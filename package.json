@@ -1,31 +1,31 @@
 {
-  "name": "@lemol/framework",
-  "version": "0.1.0",
-  "private": true,
-  "type": "module",
-  "exports": {
-    "./core": "./src/core/index.ts",
-    "./monolith": "./src/monolith/index.ts",
-    "./eventstore-sqlite": "./src/eventstore-sqlite/index.ts",
-    "./eventstore-sqlite/bun-sqlite": "./src/eventstore-sqlite/bun-sqlite.ts"
-  },
-  "scripts": {
-    "check": "biome ci . && bun run typecheck && bun run test && bun run test:boundaries",
-    "format:check": "biome ci .",
-    "lint": "biome lint .",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "bun test test",
-    "test:boundaries": "bun test test/boundaries.test.ts",
-    "test:contracts": "bun test test/contracts",
-    "test:git-consumer": "bun test test/fixtures/git-consumer.test.ts",
-    "test:composition": "bun test test/fixtures/composition.test.ts"
-  },
-  "peerDependencies": {
-    "effect": "4.0.0-rc.108"
-  },
-  "devDependencies": {
-    "@biomejs/biome": "^1.9.0",
-    "@types/bun": "latest",
-    "typescript": "^5.6.0"
-  }
+	"name": "@lemol/framework",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"exports": {
+		"./core": "./src/core/index.ts",
+		"./monolith": "./src/monolith/index.ts",
+		"./eventstore-sqlite": "./src/eventstore-sqlite/index.ts",
+		"./eventstore-sqlite/bun-sqlite": "./src/eventstore-sqlite/bun-sqlite.ts"
+	},
+	"scripts": {
+		"check": "biome ci . && bun run typecheck && bun run test && bun run test:boundaries",
+		"format:check": "biome ci .",
+		"lint": "biome lint .",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"test": "bun test test",
+		"test:boundaries": "bun test test/boundaries.test.ts",
+		"test:contracts": "bun test test/contracts",
+		"test:git-consumer": "bun test test/fixtures/git-consumer.test.ts",
+		"test:composition": "bun test test/fixtures/composition.test.ts"
+	},
+	"peerDependencies": {
+		"effect": "4.0.0-rc.108"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^1.9.0",
+		"@types/bun": "latest",
+		"typescript": "^5.6.0"
+	}
 }
