@@ -38,7 +38,7 @@ beforeAll(() => {
 		"-qm",
 		"framework@0.1.0",
 	);
-	git(source, "tag", "framework@0.1.0");
+	git(source, "tag", "-f", "framework@0.1.0");
 	git(root, "clone", "--bare", source, remote);
 });
 

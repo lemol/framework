@@ -7,7 +7,8 @@
 		"./core": "./src/core/index.ts",
 		"./monolith": "./src/monolith/index.ts",
 		"./eventstore-sqlite": "./src/eventstore-sqlite/index.ts",
-		"./eventstore-sqlite/bun-sqlite": "./src/eventstore-sqlite/bun-sqlite.ts"
+		"./eventstore-sqlite/bun-sqlite": "./src/eventstore-sqlite/bun-sqlite.ts",
+		"./eventstore-sqlite/contract": "./src/eventstore-sqlite/contract/index.ts"
 	},
 	"scripts": {
 		"check": "biome ci . && bun run typecheck && bun run test && bun run test:boundaries",

@@ -1,4 +1,5 @@
 import type { Effect, Schema } from "effect";
+import type { BatchStatement } from "../eventstore-sqlite";
 import type { DataError } from "./types";
 
 /**
@@ -24,6 +25,29 @@ export interface EventHandlerDef<E extends Tagged, R = never> {
  * The tag is passed explicitly and checked against the schema's literal, so
  * dispatch never depends on reflecting into Schema's AST.
  */
+export interface StatementHandlerOutput<R = never> {
+	readonly statements: ReadonlyArray<BatchStatement>;
+	readonly postCommit?: PostCommitAction<R>;
+}
+
+export type StatementHandlerResult<R = never> =
+	| ReadonlyArray<BatchStatement>
+	| StatementHandlerOutput<R>;
+
+export interface StatementEventHandlerDef<E extends Tagged, R = never> {
+	readonly eventTag: E["_tag"];
+	readonly eventSchema: Schema.Schema<E>;
+	readonly handler: (event: E) => Effect.Effect<StatementHandlerResult<R>, DataError, R>;
+}
+
+export function statementEventHandler<E extends Tagged, R = never>(
+	eventSchema: Schema.Schema<E>,
+	eventTag: E["_tag"],
+	handler: (event: E) => Effect.Effect<StatementHandlerResult<R>, DataError, R>,
+): StatementEventHandlerDef<E, R> {
+	return { eventTag, eventSchema, handler };
+}
+
 export function eventHandler<E extends Tagged, R = never>(
 	eventSchema: Schema.Schema<E>,
 	eventTag: E["_tag"],

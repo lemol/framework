@@ -25,6 +25,24 @@ export interface SqliteDatabase {
 
 export const SqliteDatabase = Context.Service<SqliteDatabase>("SqliteDatabase");
 
+export interface BatchStatement {
+	readonly sql: string;
+	readonly params?: ReadonlyArray<unknown>;
+}
+
+export interface BatchStatementResult {
+	readonly affectedRows: number;
+}
+
+export interface SqliteAsyncDatabase {
+	readonly all: <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) => Promise<ReadonlyArray<T>>;
+	readonly get: <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) => Promise<T | undefined>;
+	readonly batch: (statements: ReadonlyArray<BatchStatement>) => Promise<ReadonlyArray<BatchStatementResult>>;
+	readonly exec: (sql: string) => Promise<void>;
+}
+
+export const SqliteAsyncDatabase = Context.Service<SqliteAsyncDatabase>("SqliteAsyncDatabase");
+
 /**
  * Raw row as persisted. `payload` is still in its encoded (JSON) form — an
  * upcaster chain runs over it before the schema decodes it.
@@ -176,33 +194,41 @@ export function decodeStoredEvent<Event>(
 }
 
 interface EventRow {
-	readonly global_seq: number | bigint;
+	readonly global_seq: number | bigint | string;
 	readonly event_id: string;
 	readonly aggregate_type: string;
 	readonly aggregate_id: string;
-	readonly version: number | bigint;
+	readonly version: number | bigint | string;
 	readonly event_type: string;
-	readonly schema_version: number | bigint;
+	readonly schema_version: number | bigint | string;
 	readonly payload: string;
 	readonly metadata: string;
 	readonly occurred_at: string;
 }
 
+export function toSafeInteger(value: number | bigint | string, field: string): number {
+	const b = typeof value === "bigint" ? value : BigInt(value);
+	if (b > BigInt(Number.MAX_SAFE_INTEGER) || b < BigInt(Number.MIN_SAFE_INTEGER)) {
+		throw new Error(`Integer overflow on ${field}: ${value} exceeds safe integer range`);
+	}
+	return Number(b);
+}
+
 const toStoredEvent = (row: EventRow): StoredEvent => ({
-	globalSeq: Number(row.global_seq),
+	globalSeq: toSafeInteger(row.global_seq, "global_seq"),
 	eventId: row.event_id,
 	aggregateType: row.aggregate_type,
 	aggregateId: row.aggregate_id,
-	version: Number(row.version),
+	version: toSafeInteger(row.version, "version"),
 	eventType: row.event_type,
-	schemaVersion: Number(row.schema_version),
+	schemaVersion: toSafeInteger(row.schema_version, "schema_version"),
 	payload: JSON.parse(row.payload) as Schema.Json,
 	metadata: JSON.parse(row.metadata) as Schema.Json,
 	occurredAt: new Date(row.occurred_at),
 });
 
 const EVENT_COLUMNS =
-	"global_seq, event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at";
+	"CAST(global_seq AS TEXT) AS global_seq, event_id, aggregate_type, aggregate_id, CAST(version AS TEXT) AS version, event_type, CAST(schema_version AS TEXT) AS schema_version, payload, metadata, occurred_at";
 
 export class SQLiteRepository<Id extends string, State, Event>
 	implements Repository<Id, State, Event>
@@ -227,7 +253,7 @@ export class SQLiteRepository<Id extends string, State, Event>
 				this.db.all(
 					`SELECT ${EVENT_COLUMNS} FROM ${this.config.tableName}
            WHERE aggregate_type = ? AND aggregate_id = ? AND version > ?
-           ORDER BY version ASC`,
+           ORDER BY ${this.config.tableName}.version ASC`,
 					this.config.aggregateType,
 					id,
 					baseVersion,
@@ -355,8 +381,8 @@ export class SQLiteRepository<Id extends string, State, Event>
 					id,
 				) as
 					| {
-							version: number | bigint;
-							schema_version: number | bigint;
+							version: number | bigint | string;
+							schema_version: number | bigint | string;
 							payload: string;
 					  }
 					| undefined,
@@ -370,7 +396,7 @@ export class SQLiteRepository<Id extends string, State, Event>
 
 		// A snapshot is a cache, so a stale schema version is discarded rather than
 		// upcast — the log is always sufficient to rebuild it.
-		if (Number(row.success.schema_version) !== snapshots.schemaVersion) {
+		if (toSafeInteger(row.success.schema_version, "schema_version") !== snapshots.schemaVersion) {
 			return Result.succeed({ state: this.config.initial(id), version: 0 });
 		}
 
@@ -387,7 +413,7 @@ export class SQLiteRepository<Id extends string, State, Event>
 		}
 		return Result.succeed({
 			state: decoded.success,
-			version: Number(row.success.version),
+			version: toSafeInteger(row.success.version, "version"),
 		});
 	}
 
@@ -424,6 +450,86 @@ export class SQLiteRepository<Id extends string, State, Event>
 	}
 }
 
+export function makeCheckpointStatement(
+	name: string,
+	eventsTable = "events",
+	checkpointsTable = "projection_checkpoints",
+): BatchStatement {
+	return {
+		sql: `INSERT INTO ${checkpointsTable} (name, global_seq) SELECT ?, COALESCE(MAX(global_seq), 0) FROM ${eventsTable} WHERE true ON CONFLICT (name) DO UPDATE SET global_seq = excluded.global_seq`,
+		params: [name],
+	};
+}
+
+export interface AsyncSQLiteRepositoryConfig<Id extends string, State, Event>
+	extends SQLiteRepositoryConfig<Id, State, Event> {}
+
+export class AsyncSQLiteRepository<Id extends string, State, Event> {
+	constructor(
+		private readonly db: SqliteAsyncDatabase,
+		private readonly config: AsyncSQLiteRepositoryConfig<Id, State, Event>,
+	) {}
+
+	load(id: Id): Effect.Effect<Aggregate<Id, State>, DataError> {
+		const { db, config } = this;
+		return Effect.gen(function* () {
+			let state = config.initial(id);
+			let version = 0;
+			const rows = yield* Effect.tryPromise({
+				try: () => db.all<EventRow>(`SELECT ${EVENT_COLUMNS} FROM ${config.tableName} WHERE aggregate_type = ? AND aggregate_id = ? ORDER BY ${config.tableName}.version ASC`, config.aggregateType, id),
+				catch: (err): DataError => storageError(`Failed to read events for aggregate ${id}`, err),
+			});
+			for (const row of rows) {
+				const stored = toStoredEvent(row);
+				const decoded = decodeStoredEvent(config.events, config.schemaVersion, config.upcasters ?? {}, stored);
+				if (Result.isFailure(decoded)) return yield* Effect.fail(decoded.failure);
+				state = config.evolve(state, decoded.success);
+				version = stored.version;
+			}
+			const snapshots = config.snapshots;
+			if (snapshots && rows.length >= snapshots.every) {
+				const encoded = Schema.encodeResult(snapshots.codec)(state);
+				if (Result.isFailure(encoded)) return yield* Effect.fail(serializationError(`Failed to encode snapshot for aggregate ${id}: ${encoded.failure.message}`, encoded.failure));
+				yield* Effect.tryPromise({
+					try: () => db.batch([{ sql: `INSERT OR REPLACE INTO ${snapshots.tableName} (aggregate_id, version, schema_version, payload, created_at) VALUES (?, ?, ?, ?, ?)`, params: [id, version, snapshots.schemaVersion, JSON.stringify(encoded.success), new Date().toISOString()] }]),
+					catch: (err): DataError => storageError(`Failed to write snapshot for aggregate ${id}`, err),
+				});
+			}
+			return { id, version, state };
+		});
+	}
+
+	saveStatements(id: Id, expectedVersion: number, events: ReadonlyArray<Event>, metadata: EventMetadata): Result.Result<ReadonlyArray<BatchStatement>, DataError> {
+		const statements: BatchStatement[] = [];
+		let version = expectedVersion;
+		for (const event of events) {
+			version += 1;
+			const encoded = Schema.encodeResult(this.config.events)(event);
+			if (Result.isFailure(encoded)) return Result.fail(serializationError(`Failed to encode ${eventTypeOf(event)} for aggregate ${id}: ${encoded.failure.message}`, encoded.failure));
+			statements.push({ sql: `INSERT INTO ${this.config.tableName} (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, params: [crypto.randomUUID(), this.config.aggregateType, id, version, eventTypeOf(event), this.config.schemaVersion, JSON.stringify(encoded.success), JSON.stringify(metadata), (this.config.occurredAt?.(event) ?? occurredAtOf(event)).toISOString()] });
+		}
+		return Result.succeed(statements);
+	}
+
+	save(id: Id, expectedVersion: number, events: ReadonlyArray<Event>, metadata: EventMetadata): Effect.Effect<void, DataError> {
+		const { db } = this;
+		const saveStatements = this.saveStatements.bind(this);
+		return Effect.gen(function* () {
+			const statements = saveStatements(id, expectedVersion, events, metadata);
+			if (Result.isFailure(statements)) return yield* Effect.fail(statements.failure);
+			const results = yield* Effect.tryPromise({
+				try: () => db.batch(statements.success),
+				catch: (err): DataError => uniqueConstraintOf(err) ? concurrencyConflict(id, expectedVersion, err) : storageError(`Failed to save events for aggregate ${id}`, err),
+			});
+			if (results.some((result) => result.affectedRows === 0)) return yield* Effect.fail(concurrencyConflict(id, expectedVersion, new Error("Expected version guard affected 0 rows")));
+		});
+	}
+}
+
+export function makeAsyncSQLiteRepository<Id extends string, State, Event>(config: AsyncSQLiteRepositoryConfig<Id, State, Event>): Effect.Effect<AsyncSQLiteRepository<Id, State, Event>, never, SqliteAsyncDatabase> {
+	return Effect.map(Effect.service(SqliteAsyncDatabase), (db) => new AsyncSQLiteRepository(db, config));
+}
+
 /**
  * Total order over every aggregate type — the cursor projection rebuilds and
  * catch-up subscriptions read from.
@@ -443,7 +549,7 @@ export class SQLiteEventStoreReader {
 				(
 					this.db.all(
 						`SELECT ${EVENT_COLUMNS} FROM ${this.tableName}
-             WHERE global_seq > ? ORDER BY global_seq ASC LIMIT ?`,
+             WHERE global_seq > ? ORDER BY ${this.tableName}.global_seq ASC LIMIT ?`,
 						fromGlobalSeq,
 						limit,
 					) as ReadonlyArray<EventRow>
@@ -460,9 +566,9 @@ export class SQLiteEventStoreReader {
 		return Result.try({
 			try: () => {
 				const row = this.db.get(
-					`SELECT MAX(global_seq) AS seq FROM ${this.tableName}`,
-				) as { seq: number | bigint | null } | undefined;
-				return row?.seq == null ? 0 : Number(row.seq);
+					`SELECT CAST(MAX(global_seq) AS TEXT) AS seq FROM ${this.tableName}`,
+				) as { seq: number | bigint | string | null } | undefined;
+				return row?.seq == null ? 0 : toSafeInteger(row.seq, "global_seq");
 			},
 			catch: (err): DataError =>
 				storageError("Failed to read the latest global sequence", err),
@@ -480,10 +586,10 @@ export class SQLiteProjectionCheckpoints {
 		return Result.try({
 			try: () => {
 				const row = this.db.get(
-					`SELECT global_seq FROM ${this.tableName} WHERE name = ?`,
+					`SELECT CAST(global_seq AS TEXT) AS global_seq FROM ${this.tableName} WHERE name = ?`,
 					name,
-				) as { global_seq: number | bigint } | undefined;
-				return row ? Number(row.global_seq) : 0;
+				) as { global_seq: number | bigint | string } | undefined;
+				return row ? toSafeInteger(row.global_seq, "global_seq") : 0;
 			},
 			catch: (err): DataError =>
 				storageError(`Failed to read checkpoint ${name}`, err),

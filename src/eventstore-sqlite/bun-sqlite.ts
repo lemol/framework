@@ -1,7 +1,12 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { SqliteDatabase } from "./index";
+import type {
+	BatchStatement,
+	BatchStatementResult,
+	SqliteAsyncDatabase,
+	SqliteDatabase,
+} from "./index";
 
 /** `@types/bun` 1.3.14 omits `Statement.safeIntegers`, which Bun does implement. */
 interface SafeIntegerStatement {
@@ -36,6 +41,24 @@ export function makeBunSqliteDatabase(db: Database): SqliteDatabase {
 		},
 		exec: (sql: string) => {
 			db.exec(sql);
+		},
+	};
+}
+
+export function makeBunSqliteAsyncDatabase(db: Database): SqliteAsyncDatabase {
+	const read = (sql: string) =>
+		(db.prepare(sql) as unknown as SafeIntegerStatement).safeIntegers(true);
+	return {
+		all: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) => read(sql).all(...params) as ReadonlyArray<T>,
+		get: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) => read(sql).get(...params) as T | undefined,
+		exec: async (sql) => { db.exec(sql); },
+		batch: async (statements: ReadonlyArray<BatchStatement>): Promise<ReadonlyArray<BatchStatementResult>> => {
+			const run = db.transaction((items: ReadonlyArray<BatchStatement>) =>
+				items.map((stmt) => ({
+					affectedRows: db.prepare(stmt.sql).run(...((stmt.params ?? []) as ReadonlyArray<never>)).changes,
+				})),
+			);
+			return run(statements);
 		},
 	};
 }

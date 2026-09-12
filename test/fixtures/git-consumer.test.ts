@@ -18,7 +18,7 @@ beforeAll(() => {
 	const tagged = join(root, "tagged");
 	const remote = join(root, "remote.git");
 	git(root, "clone", "--local", process.cwd(), tagged);
-	git(tagged, "tag", "framework@0.1.0");
+	git(tagged, "tag", "-f", "framework@0.1.0");
 	git(root, "clone", "--bare", tagged, remote);
 });
 
