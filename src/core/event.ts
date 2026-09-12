@@ -37,7 +37,9 @@ export type StatementHandlerResult<R = never> =
 export interface StatementEventHandlerDef<E extends Tagged, R = never> {
 	readonly eventTag: E["_tag"];
 	readonly eventSchema: Schema.Schema<E>;
-	readonly handler: (event: E) => Effect.Effect<StatementHandlerResult<R>, DataError, R>;
+	readonly handler: (
+		event: E,
+	) => Effect.Effect<StatementHandlerResult<R>, DataError, R>;
 }
 
 export function statementEventHandler<E extends Tagged, R = never>(

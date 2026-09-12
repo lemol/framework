@@ -35,13 +35,23 @@ export interface BatchStatementResult {
 }
 
 export interface SqliteAsyncDatabase {
-	readonly all: <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) => Promise<ReadonlyArray<T>>;
-	readonly get: <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) => Promise<T | undefined>;
-	readonly batch: (statements: ReadonlyArray<BatchStatement>) => Promise<ReadonlyArray<BatchStatementResult>>;
+	readonly all: <T = unknown>(
+		sql: string,
+		...params: ReadonlyArray<unknown>
+	) => Promise<ReadonlyArray<T>>;
+	readonly get: <T = unknown>(
+		sql: string,
+		...params: ReadonlyArray<unknown>
+	) => Promise<T | undefined>;
+	readonly batch: (
+		statements: ReadonlyArray<BatchStatement>,
+	) => Promise<ReadonlyArray<BatchStatementResult>>;
 	readonly exec: (sql: string) => Promise<void>;
 }
 
-export const SqliteAsyncDatabase = Context.Service<SqliteAsyncDatabase>("SqliteAsyncDatabase");
+export const SqliteAsyncDatabase = Context.Service<SqliteAsyncDatabase>(
+	"SqliteAsyncDatabase",
+);
 
 /**
  * Raw row as persisted. `payload` is still in its encoded (JSON) form — an
@@ -206,10 +216,18 @@ interface EventRow {
 	readonly occurred_at: string;
 }
 
-export function toSafeInteger(value: number | bigint | string, field: string): number {
+export function toSafeInteger(
+	value: number | bigint | string,
+	field: string,
+): number {
 	const b = typeof value === "bigint" ? value : BigInt(value);
-	if (b > BigInt(Number.MAX_SAFE_INTEGER) || b < BigInt(Number.MIN_SAFE_INTEGER)) {
-		throw new Error(`Integer overflow on ${field}: ${value} exceeds safe integer range`);
+	if (
+		b > BigInt(Number.MAX_SAFE_INTEGER) ||
+		b < BigInt(Number.MIN_SAFE_INTEGER)
+	) {
+		throw new Error(
+			`Integer overflow on ${field}: ${value} exceeds safe integer range`,
+		);
 	}
 	return Number(b);
 }
@@ -376,8 +394,8 @@ export class SQLiteRepository<Id extends string, State, Event>
 		const row = Result.try({
 			try: () =>
 				this.db.get(
-					`SELECT version, schema_version, payload FROM ${snapshots.tableName}
-           WHERE aggregate_id = ? ORDER BY version DESC LIMIT 1`,
+					`SELECT CAST(version AS TEXT) AS version, CAST(schema_version AS TEXT) AS schema_version, payload FROM ${snapshots.tableName}
+           WHERE aggregate_id = ? ORDER BY ${snapshots.tableName}.version DESC LIMIT 1`,
 					id,
 				) as
 					| {
@@ -396,7 +414,10 @@ export class SQLiteRepository<Id extends string, State, Event>
 
 		// A snapshot is a cache, so a stale schema version is discarded rather than
 		// upcast — the log is always sufficient to rebuild it.
-		if (toSafeInteger(row.success.schema_version, "schema_version") !== snapshots.schemaVersion) {
+		if (
+			toSafeInteger(row.success.schema_version, "schema_version") !==
+			snapshots.schemaVersion
+		) {
 			return Result.succeed({ state: this.config.initial(id), version: 0 });
 		}
 
@@ -465,69 +486,244 @@ export interface AsyncSQLiteRepositoryConfig<Id extends string, State, Event>
 	extends SQLiteRepositoryConfig<Id, State, Event> {}
 
 export class AsyncSQLiteRepository<Id extends string, State, Event> {
+	private readonly upcasters: UpcasterRegistry;
+
 	constructor(
 		private readonly db: SqliteAsyncDatabase,
 		private readonly config: AsyncSQLiteRepositoryConfig<Id, State, Event>,
-	) {}
+	) {
+		this.upcasters = config.upcasters ?? {};
+	}
 
 	load(id: Id): Effect.Effect<Aggregate<Id, State>, DataError> {
-		const { db, config } = this;
+		const self = this;
 		return Effect.gen(function* () {
-			let state = config.initial(id);
-			let version = 0;
+			const seed = yield* self.readSnapshot(id);
+			const { state: baseState, version: baseVersion } = seed;
+
 			const rows = yield* Effect.tryPromise({
-				try: () => db.all<EventRow>(`SELECT ${EVENT_COLUMNS} FROM ${config.tableName} WHERE aggregate_type = ? AND aggregate_id = ? ORDER BY ${config.tableName}.version ASC`, config.aggregateType, id),
-				catch: (err): DataError => storageError(`Failed to read events for aggregate ${id}`, err),
+				try: () =>
+					self.db.all<EventRow>(
+						`SELECT ${EVENT_COLUMNS} FROM ${self.config.tableName}
+             WHERE aggregate_type = ? AND aggregate_id = ? AND version > ?
+             ORDER BY ${self.config.tableName}.version ASC`,
+						self.config.aggregateType,
+						id,
+						baseVersion,
+					),
+				catch: (err): DataError =>
+					storageError(`Failed to read events for aggregate ${id}`, err),
 			});
+
+			let state = baseState;
+			let version = baseVersion;
 			for (const row of rows) {
 				const stored = toStoredEvent(row);
-				const decoded = decodeStoredEvent(config.events, config.schemaVersion, config.upcasters ?? {}, stored);
-				if (Result.isFailure(decoded)) return yield* Effect.fail(decoded.failure);
-				state = config.evolve(state, decoded.success);
+				const decoded = decodeStoredEvent(
+					self.config.events,
+					self.config.schemaVersion,
+					self.upcasters,
+					stored,
+				);
+				if (Result.isFailure(decoded))
+					return yield* Effect.fail(decoded.failure);
+				state = self.config.evolve(state, decoded.success);
 				version = stored.version;
 			}
-			const snapshots = config.snapshots;
+
+			const snapshots = self.config.snapshots;
 			if (snapshots && rows.length >= snapshots.every) {
-				const encoded = Schema.encodeResult(snapshots.codec)(state);
-				if (Result.isFailure(encoded)) return yield* Effect.fail(serializationError(`Failed to encode snapshot for aggregate ${id}: ${encoded.failure.message}`, encoded.failure));
-				yield* Effect.tryPromise({
-					try: () => db.batch([{ sql: `INSERT OR REPLACE INTO ${snapshots.tableName} (aggregate_id, version, schema_version, payload, created_at) VALUES (?, ?, ?, ?, ?)`, params: [id, version, snapshots.schemaVersion, JSON.stringify(encoded.success), new Date().toISOString()] }]),
-					catch: (err): DataError => storageError(`Failed to write snapshot for aggregate ${id}`, err),
-				});
+				yield* self.writeSnapshot(snapshots, id, version, state);
 			}
+
 			return { id, version, state };
 		});
 	}
 
-	saveStatements(id: Id, expectedVersion: number, events: ReadonlyArray<Event>, metadata: EventMetadata): Result.Result<ReadonlyArray<BatchStatement>, DataError> {
+	saveStatements(
+		id: Id,
+		expectedVersion: number,
+		events: ReadonlyArray<Event>,
+		metadata: EventMetadata,
+	): Result.Result<ReadonlyArray<BatchStatement>, DataError> {
 		const statements: BatchStatement[] = [];
 		let version = expectedVersion;
 		for (const event of events) {
 			version += 1;
 			const encoded = Schema.encodeResult(this.config.events)(event);
-			if (Result.isFailure(encoded)) return Result.fail(serializationError(`Failed to encode ${eventTypeOf(event)} for aggregate ${id}: ${encoded.failure.message}`, encoded.failure));
-			statements.push({ sql: `INSERT INTO ${this.config.tableName} (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, params: [crypto.randomUUID(), this.config.aggregateType, id, version, eventTypeOf(event), this.config.schemaVersion, JSON.stringify(encoded.success), JSON.stringify(metadata), (this.config.occurredAt?.(event) ?? occurredAtOf(event)).toISOString()] });
+			if (Result.isFailure(encoded)) {
+				return Result.fail(
+					serializationError(
+						`Failed to encode ${eventTypeOf(event)} for aggregate ${id}: ${encoded.failure.message}`,
+						encoded.failure,
+					),
+				);
+			}
+			statements.push({
+				sql: `INSERT INTO ${this.config.tableName}
+          (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				params: [
+					crypto.randomUUID(),
+					this.config.aggregateType,
+					id,
+					version,
+					eventTypeOf(event),
+					this.config.schemaVersion,
+					JSON.stringify(encoded.success),
+					JSON.stringify(metadata),
+					(
+						this.config.occurredAt?.(event) ?? occurredAtOf(event)
+					).toISOString(),
+				],
+			});
 		}
 		return Result.succeed(statements);
 	}
 
-	save(id: Id, expectedVersion: number, events: ReadonlyArray<Event>, metadata: EventMetadata): Effect.Effect<void, DataError> {
-		const { db } = this;
-		const saveStatements = this.saveStatements.bind(this);
+	save(
+		id: Id,
+		expectedVersion: number,
+		events: ReadonlyArray<Event>,
+		metadata: EventMetadata,
+	): Effect.Effect<void, DataError> {
+		const self = this;
 		return Effect.gen(function* () {
-			const statements = saveStatements(id, expectedVersion, events, metadata);
-			if (Result.isFailure(statements)) return yield* Effect.fail(statements.failure);
+			if (events.length === 0) return;
+			const statements = self.saveStatements(
+				id,
+				expectedVersion,
+				events,
+				metadata,
+			);
+			if (Result.isFailure(statements))
+				return yield* Effect.fail(statements.failure);
 			const results = yield* Effect.tryPromise({
-				try: () => db.batch(statements.success),
-				catch: (err): DataError => uniqueConstraintOf(err) ? concurrencyConflict(id, expectedVersion, err) : storageError(`Failed to save events for aggregate ${id}`, err),
+				try: () => self.db.batch(statements.success),
+				catch: (err): DataError =>
+					uniqueConstraintOf(err) !== undefined
+						? concurrencyConflict(id, expectedVersion, err)
+						: storageError(`Failed to save events for aggregate ${id}`, err),
 			});
-			if (results.some((result) => result.affectedRows === 0)) return yield* Effect.fail(concurrencyConflict(id, expectedVersion, new Error("Expected version guard affected 0 rows")));
+			for (const res of results) {
+				if (res.affectedRows === 0) {
+					return yield* Effect.fail(
+						concurrencyConflict(
+							id,
+							expectedVersion,
+							new Error("Expected version guard affected 0 rows"),
+						),
+					);
+				}
+			}
+		});
+	}
+
+	private readSnapshot(
+		id: Id,
+	): Effect.Effect<{ state: State; version: number }, DataError> {
+		const snapshots = this.config.snapshots;
+		if (!snapshots) {
+			return Effect.succeed({ state: this.config.initial(id), version: 0 });
+		}
+
+		const self = this;
+		return Effect.gen(function* () {
+			const row = yield* Effect.tryPromise({
+				try: () =>
+					self.db.get<{
+						version: string | number | bigint;
+						schema_version: string | number | bigint;
+						payload: string;
+					}>(
+						`SELECT CAST(version AS TEXT) AS version, CAST(schema_version AS TEXT) AS schema_version, payload FROM ${snapshots.tableName}
+             WHERE aggregate_id = ? ORDER BY ${snapshots.tableName}.version DESC LIMIT 1`,
+						id,
+					),
+				catch: (err): DataError =>
+					storageError(`Failed to read snapshot for aggregate ${id}`, err),
+			});
+
+			if (!row) {
+				return { state: self.config.initial(id), version: 0 };
+			}
+
+			const schemaVersion = toSafeInteger(row.schema_version, "schema_version");
+			if (schemaVersion !== snapshots.schemaVersion) {
+				return { state: self.config.initial(id), version: 0 };
+			}
+
+			const decoded = Schema.decodeUnknownResult(snapshots.codec)(
+				JSON.parse(row.payload),
+			);
+			if (Result.isFailure(decoded)) {
+				return yield* Effect.fail(
+					serializationError(
+						`Failed to decode snapshot for aggregate ${id}: ${decoded.failure.message}`,
+						decoded.failure,
+					),
+				);
+			}
+
+			return {
+				state: decoded.success,
+				version: toSafeInteger(row.version, "version"),
+			};
+		});
+	}
+
+	private writeSnapshot(
+		snapshots: SnapshotConfig<State>,
+		id: Id,
+		version: number,
+		state: State,
+	): Effect.Effect<void, DataError> {
+		const self = this;
+		return Effect.gen(function* () {
+			const encoded = Schema.encodeResult(snapshots.codec)(state);
+			if (Result.isFailure(encoded)) {
+				return yield* Effect.fail(
+					serializationError(
+						`Failed to encode snapshot for aggregate ${id}: ${encoded.failure.message}`,
+						encoded.failure,
+					),
+				);
+			}
+
+			yield* Effect.tryPromise({
+				try: () =>
+					self.db.batch([
+						{
+							sql: `INSERT OR REPLACE INTO ${snapshots.tableName}
+                     (aggregate_id, version, schema_version, payload, created_at)
+                   VALUES (?, ?, ?, ?, ?)`,
+							params: [
+								id,
+								version,
+								snapshots.schemaVersion,
+								JSON.stringify(encoded.success),
+								new Date().toISOString(),
+							],
+						},
+					]),
+				catch: (err): DataError =>
+					storageError(`Failed to write snapshot for aggregate ${id}`, err),
+			});
 		});
 	}
 }
 
-export function makeAsyncSQLiteRepository<Id extends string, State, Event>(config: AsyncSQLiteRepositoryConfig<Id, State, Event>): Effect.Effect<AsyncSQLiteRepository<Id, State, Event>, never, SqliteAsyncDatabase> {
-	return Effect.map(Effect.service(SqliteAsyncDatabase), (db) => new AsyncSQLiteRepository(db, config));
+export function makeAsyncSQLiteRepository<Id extends string, State, Event>(
+	config: AsyncSQLiteRepositoryConfig<Id, State, Event>,
+): Effect.Effect<
+	AsyncSQLiteRepository<Id, State, Event>,
+	never,
+	SqliteAsyncDatabase
+> {
+	return Effect.map(
+		Effect.service(SqliteAsyncDatabase),
+		(db) => new AsyncSQLiteRepository(db, config),
+	);
 }
 
 /**

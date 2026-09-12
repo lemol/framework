@@ -49,13 +49,21 @@ export function makeBunSqliteAsyncDatabase(db: Database): SqliteAsyncDatabase {
 	const read = (sql: string) =>
 		(db.prepare(sql) as unknown as SafeIntegerStatement).safeIntegers(true);
 	return {
-		all: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) => read(sql).all(...params) as ReadonlyArray<T>,
-		get: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) => read(sql).get(...params) as T | undefined,
-		exec: async (sql) => { db.exec(sql); },
-		batch: async (statements: ReadonlyArray<BatchStatement>): Promise<ReadonlyArray<BatchStatementResult>> => {
+		all: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) =>
+			read(sql).all(...params) as ReadonlyArray<T>,
+		get: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) =>
+			read(sql).get(...params) as T | undefined,
+		exec: async (sql) => {
+			db.exec(sql);
+		},
+		batch: async (
+			statements: ReadonlyArray<BatchStatement>,
+		): Promise<ReadonlyArray<BatchStatementResult>> => {
 			const run = db.transaction((items: ReadonlyArray<BatchStatement>) =>
 				items.map((stmt) => ({
-					affectedRows: db.prepare(stmt.sql).run(...((stmt.params ?? []) as ReadonlyArray<never>)).changes,
+					affectedRows: db
+						.prepare(stmt.sql)
+						.run(...((stmt.params ?? []) as ReadonlyArray<never>)).changes,
 				})),
 			);
 			return run(statements);

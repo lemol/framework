@@ -1,19 +1,19 @@
 import {
 	type DataError,
 	type EventHandlerDef,
-	type StatementEventHandlerDef,
 	type Repository,
+	type StatementEventHandlerDef,
 	type Tagged,
 	type WorkflowDef,
 	WorkflowInternalError,
 } from "@lemol/framework/core";
+import { concurrencyConflict, storageError } from "@lemol/framework/core";
 import {
 	type AsyncSQLiteRepository,
 	type BatchStatement,
 	SqliteAsyncDatabase,
 	uniqueConstraintOf,
 } from "@lemol/framework/eventstore-sqlite";
-import { concurrencyConflict, storageError } from "@lemol/framework/core";
 import { Context, Effect, Layer, Result } from "effect";
 
 export type BusError<Error> = WorkflowInternalError | DataError | Error;
@@ -68,6 +68,9 @@ export type WorkflowRegistry<Command extends Tagged, Error, R> = {
 // biome-ignore lint/suspicious/noExplicitAny: handlers cover heterogeneous events
 type AnyEventHandlerDef<R> = EventHandlerDef<any, R>;
 
+// biome-ignore lint/suspicious/noExplicitAny: handlers cover heterogeneous events
+type AnyStatementEventHandlerDef<R> = StatementEventHandlerDef<any, R>;
+
 export interface CommandBusConfig<Command extends Tagged, Error, R> {
 	readonly workflows: WorkflowRegistry<Command, Error, R>;
 	readonly eventHandlers?: ReadonlyArray<AnyEventHandlerDef<R>>;
@@ -84,8 +87,11 @@ interface DispatchState<R> {
 
 export interface BatchCommandBusConfig<Command extends Tagged, Error, R> {
 	readonly workflows: WorkflowRegistry<Command, Error, R>;
-	readonly statementHandlers?: ReadonlyArray<StatementEventHandlerDef<Tagged, R>>;
-	readonly checkpointStatement?: (events: ReadonlyArray<unknown>) => BatchStatement | ReadonlyArray<BatchStatement>;
+	readonly statementHandlers?: ReadonlyArray<AnyStatementEventHandlerDef<R>>;
+	readonly checkpointStatement?: (
+		events: ReadonlyArray<unknown>,
+	) => BatchStatement | ReadonlyArray<BatchStatement>;
+	readonly postCommitListeners?: ReadonlyArray<EventListener<unknown, R>>;
 	readonly db?: SqliteAsyncDatabase;
 }
 
@@ -93,55 +99,169 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 	config: BatchCommandBusConfig<Command, Error, R>,
 	busIdentifier = "CommandBus",
 ): Layer.Layer<CommandBus<Command, Error>, never, R> {
-	return Layer.effect(CommandBus<Command, Error>(busIdentifier), Effect.gen(function* () {
-		const context = yield* Effect.context<R>();
-		const db = config.db ?? (yield* Effect.service(SqliteAsyncDatabase).pipe(Effect.provide(context)));
-		const workflows = config.workflows as unknown as Record<string, AnyWorkflowDef<Command, Command, Error, R>>;
-		const handlers = new Map<string, StatementEventHandlerDef<Tagged, R>[]>();
-		for (const handler of config.statementHandlers ?? []) handlers.set(handler.eventTag, [...(handlers.get(handler.eventTag) ?? []), handler]);
-		const dispatch = (root: Command): Effect.Effect<string, BusError<Error>> => Effect.gen(function* () {
-			const allEvents: unknown[] = [];
-			const statements: BatchStatement[] = [];
-			const postCommit: Effect.Effect<void, never, R>[] = [];
-			let eventCount = 0;
-			let rootId = "";
-			const run = (command: Command, isRoot: boolean): Effect.Effect<void, BusError<Error>> => Effect.gen(function* () {
-				const workflow = workflows[command._tag];
-				if (!workflow) return yield* Effect.fail(new WorkflowInternalError(`No workflow registered for command tag: ${command._tag}`));
-				const output = yield* workflow.runner(command).pipe(Effect.provide(context));
-				if (isRoot) rootId = output.aggregate.id as string;
-				if (output.events.length) {
-					const repo = yield* Effect.service(workflow.model.repositoryService).pipe(Effect.provide(context)) as Effect.Effect<AsyncSQLiteRepository<string, unknown, Tagged>>;
-					const saved = repo.saveStatements(output.aggregate.id, output.aggregate.version, output.events, { correlationId: crypto.randomUUID(), causationId: command._tag, actor: null });
-					if (Result.isFailure(saved)) return yield* Effect.fail(saved.failure);
-					statements.push(...saved.success); eventCount += saved.success.length; allEvents.push(...output.events);
-					for (const event of output.events) for (const handler of handlers.get((event as Tagged)._tag) ?? []) {
-						const result = yield* handler.handler(event).pipe(Effect.provide(context));
-						if (!("statements" in result)) {
-							statements.push(...result);
-						} else {
-							statements.push(...result.statements);
-							if (result.postCommit) postCommit.push(Effect.suspend(result.postCommit));
+	return Layer.effect(
+		CommandBus<Command, Error>(busIdentifier),
+		Effect.gen(function* () {
+			const context = yield* Effect.context<R>();
+			const db =
+				config.db ??
+				(yield* Effect.service(SqliteAsyncDatabase).pipe(
+					Effect.provide(context),
+				));
+			const workflows = config.workflows as unknown as Record<
+				string,
+				AnyWorkflowDef<Command, Command, Error, R>
+			>;
+			const handlers = new Map<string, AnyStatementEventHandlerDef<R>[]>();
+			for (const handler of config.statementHandlers ?? []) {
+				const existing = handlers.get(handler.eventTag);
+				if (existing) existing.push(handler);
+				else handlers.set(handler.eventTag, [handler]);
+			}
+
+			const repositoryOf = (
+				workflow: AnyWorkflowDef<Command, Command, Error, R>,
+			): Effect.Effect<AsyncSQLiteRepository<string, unknown, Tagged>> =>
+				Effect.service(workflow.model.repositoryService).pipe(
+					Effect.provide(context),
+				) as Effect.Effect<AsyncSQLiteRepository<string, unknown, Tagged>>;
+
+			const dispatch = (
+				root: Command,
+			): Effect.Effect<string, BusError<Error>> =>
+				Effect.gen(function* () {
+					const correlationId = crypto.randomUUID();
+					const allEvents: unknown[] = [];
+					const statements: BatchStatement[] = [];
+					const postCommit: Array<Effect.Effect<void, never, R>> = [];
+					let eventCount = 0;
+					let rootId = "";
+
+					const run = (
+						command: Command,
+						isRoot: boolean,
+					): Effect.Effect<void, BusError<Error>> => {
+						const workflow = workflows[command._tag];
+						if (!workflow) {
+							return Effect.fail(
+								new WorkflowInternalError(
+									`No workflow registered for command tag: ${command._tag}`,
+								),
+							);
+						}
+						return Effect.asVoid(
+							Effect.gen(function* () {
+								const output = yield* workflow
+									.runner(command)
+									.pipe(Effect.provide(context));
+								if (isRoot) rootId = output.aggregate.id as string;
+								if (output.events.length) {
+									const repo = yield* repositoryOf(workflow);
+									const saved = repo.saveStatements(
+										output.aggregate.id,
+										output.aggregate.version,
+										output.events,
+										{
+											correlationId,
+											causationId: command._tag,
+											actor: null,
+										},
+									);
+									if (Result.isFailure(saved))
+										return yield* Effect.fail(saved.failure);
+									statements.push(...saved.success);
+									eventCount += saved.success.length;
+									allEvents.push(...output.events);
+									for (const event of output.events) {
+										for (const handler of handlers.get(
+											(event as Tagged)._tag,
+										) ?? []) {
+											const result = yield* handler
+												.handler(event)
+												.pipe(Effect.provide(context));
+											if ("statements" in result) {
+												statements.push(...result.statements);
+												if (result.postCommit) {
+													postCommit.push(
+														Effect.suspend(result.postCommit).pipe(
+															Effect.catchCause((cause) =>
+																Effect.logError(
+																	"Error in post-commit action",
+																	cause,
+																),
+															),
+														),
+													);
+												}
+											} else {
+												statements.push(...result);
+											}
+										}
+									}
+								}
+								if (output.postCommitEffects) {
+									postCommit.push(...output.postCommitEffects);
+								}
+								for (const next of output.nextCommands ?? []) {
+									yield* run(next, false);
+								}
+							}),
+						);
+					};
+
+					yield* run(root, true);
+
+					if (allEvents.length && config.checkpointStatement) {
+						const checkpoint = config.checkpointStatement(allEvents);
+						statements.push(
+							...(Array.isArray(checkpoint) ? checkpoint : [checkpoint]),
+						);
+					}
+
+					if (statements.length) {
+						const results = yield* Effect.tryPromise({
+							try: () => db.batch(statements),
+							catch: (err): DataError =>
+								uniqueConstraintOf(err) !== undefined
+									? concurrencyConflict(rootId, 0, err)
+									: storageError("Batch execution failed", err),
+						});
+						if (
+							results
+								.slice(0, eventCount)
+								.some((result) => result.affectedRows === 0)
+						) {
+							return yield* Effect.fail(
+								concurrencyConflict(
+									rootId,
+									0,
+									new Error("Expected version guard affected 0 rows"),
+								),
+							);
 						}
 					}
-				}
-				if (output.postCommitEffects) postCommit.push(...output.postCommitEffects);
-				for (const next of output.nextCommands ?? []) yield* run(next, false);
-			});
-			yield* run(root, true);
-			if (allEvents.length && config.checkpointStatement) {
-				const checkpoint = config.checkpointStatement(allEvents);
-				statements.push(...(Array.isArray(checkpoint) ? checkpoint : [checkpoint]));
-			}
-			if (statements.length) {
-				const results = yield* Effect.tryPromise({ try: () => db.batch(statements), catch: (err): DataError => uniqueConstraintOf(err) ? concurrencyConflict(rootId, 0, err) : storageError("Batch execution failed", err) });
-				if (results.slice(0, eventCount).some((result) => result.affectedRows === 0)) return yield* Effect.fail(concurrencyConflict(rootId, 0, new Error("Expected version guard affected 0 rows")));
-			}
-			for (const effect of postCommit) yield* effect.pipe(Effect.provide(context));
-			return rootId;
-		});
-		return { dispatch };
-	})) as unknown as Layer.Layer<CommandBus<Command, Error>, never, R>;
+
+					if (allEvents.length) {
+						for (const listener of config.postCommitListeners ?? []) {
+							yield* listener(allEvents).pipe(
+								Effect.provide(context),
+								Effect.catchCause((cause) =>
+									Effect.logError("Error in post-commit listener", cause),
+								),
+							);
+						}
+					}
+
+					for (const effect of postCommit) {
+						yield* effect.pipe(Effect.provide(context));
+					}
+
+					return rootId;
+				});
+
+			return { dispatch };
+		}),
+	) as unknown as Layer.Layer<CommandBus<Command, Error>, never, R>;
 }
 
 export function makeCommandBusLayer<Command extends Tagged, Error, R>(

@@ -1,4 +1,2 @@
-export type {
-	EventStoreContractFixture,
-	EventStoreDriverFactory,
-} from "./types";
+export * from "./types";
+export * from "./suite";

@@ -7,9 +7,11 @@ import {
 	SQLiteProjectionCheckpoints,
 	SQLiteRepository,
 	type SqliteDatabase,
+	makeCheckpointStatement,
 	makeEventsTableSql,
 	makeProjectionCheckpointsTableSql,
 	makeSnapshotsTableSql,
+	toSafeInteger,
 	upcast,
 } from "../../src/eventstore-sqlite";
 import { makeBunSqliteDatabase } from "../../src/eventstore-sqlite/bun-sqlite";
@@ -483,5 +485,33 @@ describe("occurredAt", () => {
 		};
 		expect(row.occurred_at).toBe("2026-02-03T04:05:06.000Z");
 		raw.close();
+	});
+});
+
+describe("toSafeInteger", () => {
+	it("parses safe integers from string, number and bigint", () => {
+		expect(toSafeInteger(0, "test")).toBe(0);
+		expect(toSafeInteger("42", "test")).toBe(42);
+		expect(toSafeInteger(9007199254740991n, "test")).toBe(9007199254740991);
+	});
+
+	it("throws on integers exceeding safe integer range rather than rounding", () => {
+		expect(() => toSafeInteger("9007199254740993", "global_seq")).toThrow(
+			/Integer overflow on global_seq: 9007199254740993 exceeds safe integer range/,
+		);
+		expect(() => toSafeInteger(9007199254740993n, "version")).toThrow(
+			/Integer overflow on version: 9007199254740993 exceeds safe integer range/,
+		);
+	});
+});
+
+describe("makeCheckpointStatement", () => {
+	it("generates self-contained C1 checkpoint upsert statement", () => {
+		const stmt = makeCheckpointStatement("ledger");
+		expect(stmt.sql).toContain(
+			"INSERT INTO projection_checkpoints (name, global_seq)",
+		);
+		expect(stmt.sql).toContain("COALESCE(MAX(global_seq), 0)");
+		expect(stmt.params).toEqual(["ledger"]);
 	});
 });
