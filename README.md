@@ -12,7 +12,7 @@ Domain-free event-sourcing primitives for TypeScript and Bun.
 ## Install from Git
 
 ```sh
-bun add "git+ssh://git@github.com/lemol/framework.git#framework@0.1.0"
+bun add "git+ssh://git@github.com/lemol/framework.git#framework@0.2.0"
 ```
 
 ## Local composition
