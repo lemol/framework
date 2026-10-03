@@ -36,7 +36,7 @@ test("installs and imports every public framework subpath from Git", () => {
 			type: "module",
 			dependencies: {
 				"@lemol/framework": `git+file://${remote}#framework@0.1.0`,
-				effect: "4.0.0-rc.108",
+				effect: "4.0.0",
 			},
 			scripts: { contract: "bun contract.ts" },
 		}),
