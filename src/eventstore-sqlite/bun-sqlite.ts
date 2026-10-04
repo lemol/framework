@@ -74,6 +74,7 @@ export function makeBunSqliteAsyncDatabase(db: Database): SqliteAsyncDatabase {
 export function initSqliteDb(config: {
 	readonly dbPath: string;
 	readonly schemaStatements: ReadonlyArray<string>;
+	readonly busyTimeoutMs?: number;
 }): Database {
 	if (config.dbPath !== ":memory:") {
 		const dir = path.dirname(config.dbPath);
@@ -83,6 +84,11 @@ export function initSqliteDb(config: {
 	}
 
 	const db = new Database(config.dbPath);
+
+	// First statement on the connection, so every lock-taking statement below
+	// waits on contention instead of failing with SQLITE_BUSY
+	// ("database is locked").
+	db.exec(`PRAGMA busy_timeout = ${config.busyTimeoutMs ?? 10_000};`);
 
 	if (config.dbPath !== ":memory:") {
 		db.exec("PRAGMA journal_mode = WAL;");
