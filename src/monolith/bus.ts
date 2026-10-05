@@ -223,6 +223,7 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 
 					if (allEvents.length && config.checkpointStatement) {
 						const checkpoint = config.checkpointStatement(allEvents);
+
 						statements.push(
 							...(Array.isArray(checkpoint) ? checkpoint : [checkpoint]),
 						);

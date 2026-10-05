@@ -100,9 +100,11 @@ describe("makeBatchCommandBusLayer", () => {
 
 		// Inspect DB: event, count row and checkpoint all committed!
 		const events = raw.query("SELECT aggregate_id, version FROM events").all();
+
 		expect(events).toEqual([{ aggregate_id: "item-1", version: 1 }]);
 
 		const counts = raw.query("SELECT id, count FROM counts").all();
+
 		expect(counts).toEqual([{ id: "item-1", count: 1 }]);
 
 		const checkpoints = raw

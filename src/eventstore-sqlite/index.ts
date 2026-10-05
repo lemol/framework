@@ -392,6 +392,7 @@ export class SQLiteRepository<
 		try {
 			this.db.transaction(() => {
 				const result = body();
+
 				inner = result;
 
 				if (Result.isFailure(result)) throw ROLLBACK;

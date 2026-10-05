@@ -18,6 +18,7 @@ const git = (cwd: string, ...args: string[]) =>
 beforeAll(() => {
 	const tagged = join(root, "tagged");
 	const remote = join(root, "remote.git");
+
 	git(root, "clone", "--local", process.cwd(), tagged);
 	git(tagged, "tag", "-f", "framework@0.1.0");
 	git(root, "clone", "--bare", tagged, remote);
@@ -28,6 +29,7 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 test("installs and imports every public framework subpath from Git", () => {
 	const consumer = join(root, "consumer");
 	const remote = join(root, "remote.git");
+
 	mkdirSync(consumer, { recursive: true });
 	writeFileSync(
 		join(consumer, "package.json"),

@@ -25,6 +25,7 @@ const install = (cwd: string) =>
 beforeAll(() => {
 	const source = join(root, "framework-source");
 	const remote = join(root, "framework.git");
+
 	git(root, "clone", "--local", process.cwd(), source);
 	writeFileSync(
 		join(source, "src/core/index.ts"),

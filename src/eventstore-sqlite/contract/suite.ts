@@ -87,6 +87,7 @@ export function runEventStoreContractSuite(
 			);
 
 			const loaded = await Effect.runPromise(repo.load("c1"));
+
 			expect(loaded.version).toBe(2);
 			expect(loaded.state.total).toBe(35n);
 		});
@@ -123,6 +124,7 @@ export function runEventStoreContractSuite(
 			);
 
 			const first = await Effect.runPromise(repo.load("c1"));
+
 			expect(first.version).toBe(2);
 			expect(first.state.total).toBe(3n);
 
@@ -152,6 +154,7 @@ export function runEventStoreContractSuite(
 			expect(res).toEqual({ id: "c1", note: "v3" });
 
 			const gap = upcast({}, "Counted", 1, 2, { id: "c1" });
+
 			expect(Result.isFailure(gap)).toBe(true);
 		});
 
@@ -274,9 +277,11 @@ export function runEventStoreContractSuite(
 
 			// Database inspection: NOTHING was committed
 			const events = await fixture.db.all("SELECT * FROM events");
+
 			expect(events).toHaveLength(0);
 
 			const projs = await fixture.db.all("SELECT * FROM test_proj");
+
 			expect(projs).toHaveLength(0);
 
 			const checkpoints = await fixture.db.all(

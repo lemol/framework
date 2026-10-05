@@ -103,6 +103,7 @@ describe("SQLiteRepository", () => {
 
 	it("round-trips bigint and Date through the persisted payload", () => {
 		const repo = makeRepo();
+
 		Result.getOrThrow(
 			repo.save(
 				"c1",
@@ -113,6 +114,7 @@ describe("SQLiteRepository", () => {
 		);
 
 		const loaded = Result.getOrThrow(repo.load("c1"));
+
 		expect(loaded.version).toBe(1);
 		expect(loaded.state.total).toBe(9007199254740993n);
 		expect(loaded.state.notes).toEqual(["2024-01-02T03:04:05Z"]);
@@ -120,6 +122,7 @@ describe("SQLiteRepository", () => {
 
 	it("stamps event_id, schema_version and metadata on every row", () => {
 		const repo = makeRepo();
+
 		Result.getOrThrow(repo.save("c1", 0, [counted(1n), counted(2n)], metadata));
 
 		const rows = raw
@@ -143,9 +146,11 @@ describe("SQLiteRepository", () => {
 
 	it("reports a stale writer as ConcurrencyConflict, not a prose message", () => {
 		const repo = makeRepo();
+
 		Result.getOrThrow(repo.save("c1", 0, [counted(1n)], metadata));
 
 		const stale = repo.save("c1", 0, [counted(5n)], metadata);
+
 		expect(Result.isFailure(stale)).toBe(true);
 
 		if (Result.isFailure(stale)) {
@@ -164,10 +169,12 @@ describe("SQLiteRepository", () => {
 
 		// First save at version 0 -> increments to version 1
 		const first = repo.save("c-concurrency", 0, [event], metadata);
+
 		expect(Result.isSuccess(first)).toBe(true);
 
 		// Concurrent save also attempting expectedVersion 0 -> version collision (1)
 		const second = repo.save("c-concurrency", 0, [event], metadata);
+
 		expect(Result.isFailure(second)).toBe(true);
 
 		if (Result.isFailure(second)) {
@@ -177,12 +184,14 @@ describe("SQLiteRepository", () => {
 
 	it("orders events across aggregate types by global_seq", () => {
 		const repo = makeRepo();
+
 		Result.getOrThrow(repo.save("c1", 0, [counted(1n)], metadata));
 		Result.getOrThrow(repo.save("c2", 0, [counted(2n)], metadata));
 		Result.getOrThrow(repo.save("c1", 1, [counted(3n)], metadata));
 
 		const reader = new SQLiteEventStoreReader(db);
 		const all = Result.getOrThrow(reader.readAll(0));
+
 		expect(all.map((e) => `${e.aggregateId}@${e.version}`)).toEqual([
 			"c1@1",
 			"c2@1",
@@ -192,6 +201,7 @@ describe("SQLiteRepository", () => {
 		expect(Result.getOrThrow(reader.latestGlobalSeq())).toBe(3);
 
 		const after = Result.getOrThrow(reader.readAll(2));
+
 		expect(after.map((e) => e.globalSeq)).toEqual([3]);
 	});
 
@@ -227,11 +237,13 @@ describe("SQLiteRepository", () => {
 
 	it("snapshots once a load crosses the threshold and reuses it", () => {
 		const repo = makeRepo(3);
+
 		Result.getOrThrow(
 			repo.save("c1", 0, [counted(1n), counted(2n), counted(3n)], metadata),
 		);
 
 		const first = Result.getOrThrow(repo.load("c1"));
+
 		expect(first.state.total).toBe(6n);
 
 		const snapshots = raw
@@ -243,27 +255,32 @@ describe("SQLiteRepository", () => {
 		// A later load starts from the snapshot and replays only what follows.
 		Result.getOrThrow(repo.save("c1", 3, [counted(10n)], metadata));
 		const second = Result.getOrThrow(repo.load("c1"));
+
 		expect(second.version).toBe(4);
 		expect(second.state.total).toBe(16n);
 	});
 
 	it("discards a snapshot written under a different schema version", () => {
 		const repo = makeRepo(1);
+
 		Result.getOrThrow(repo.save("c1", 0, [counted(7n)], metadata));
 		Result.getOrThrow(repo.load("c1"));
 
 		raw.exec("UPDATE counter_snapshots SET schema_version = 99");
 		const reloaded = Result.getOrThrow(repo.load("c1"));
+
 		expect(reloaded.state.total).toBe(7n);
 		expect(reloaded.version).toBe(1);
 	});
 
 	it("fails to load when a payload no longer matches the schema", () => {
 		const repo = makeRepo();
+
 		Result.getOrThrow(repo.save("c1", 0, [counted(1n)], metadata));
 		raw.exec(`UPDATE events SET payload = '{"_tag":"Counted","id":"c1"}'`);
 
 		const loaded = repo.load("c1");
+
 		expect(Result.isFailure(loaded)).toBe(true);
 
 		if (Result.isFailure(loaded)) {
@@ -280,6 +297,7 @@ describe("SQLiteRepository", () => {
 
 		it("reports a unique violation as a ConstraintViolation naming the constraint", () => {
 			const repo = makeRepo();
+
 			db.run("INSERT INTO widget (id, name) VALUES (?, ?)", "1", "taken");
 
 			const result = repo.transaction(() => {
@@ -351,6 +369,7 @@ describe("SQLiteRepository", () => {
 
 		it("rolls back, leaving no row behind", () => {
 			const repo = makeRepo();
+
 			db.run("INSERT INTO widget (id, name) VALUES (?, ?)", "1", "taken");
 
 			repo.transaction(() => {
@@ -385,6 +404,7 @@ describe("upcast", () => {
 
 	it("is a no-op when the stored version is current", () => {
 		const payload = { _tag: "Counted", id: "c1" };
+
 		expect(Result.getOrThrow(upcast(registry, "Counted", 3, 3, payload))).toBe(
 			payload,
 		);
@@ -405,6 +425,7 @@ describe("upcast", () => {
 
 	it("fails loudly on a missing step rather than passing a stale shape through", () => {
 		const gap = upcast({}, "Counted", 1, 2, { _tag: "Counted" });
+
 		expect(Result.isFailure(gap)).toBe(true);
 
 		if (Result.isFailure(gap)) {
@@ -415,6 +436,7 @@ describe("upcast", () => {
 
 	it("fails when an event was written by a newer schema version", () => {
 		const ahead = upcast(registry, "Counted", 5, 3, { _tag: "Counted" });
+
 		expect(Result.isFailure(ahead)).toBe(true);
 
 		if (Result.isFailure(ahead)) {
@@ -426,6 +448,7 @@ describe("upcast", () => {
 describe("SQLiteProjectionCheckpoints", () => {
 	it("defaults to zero and upserts on write", () => {
 		const raw = new Database(":memory:");
+
 		raw.exec(makeProjectionCheckpointsTableSql());
 		const checkpoints = new SQLiteProjectionCheckpoints(
 			makeBunSqliteDatabase(raw),
@@ -443,6 +466,7 @@ describe("SQLiteProjectionCheckpoints", () => {
 describe("occurredAt", () => {
 	it("uses the configured accessor rather than guessing at field names", () => {
 		const raw = new Database(":memory:");
+
 		raw.exec(makeEventsTableSql("events"));
 		const db = makeBunSqliteDatabase(raw);
 
@@ -481,6 +505,7 @@ describe("occurredAt", () => {
 
 	it("still falls back to the field-name scan when no accessor is given", () => {
 		const raw = new Database(":memory:");
+
 		raw.exec(makeEventsTableSql("events"));
 		const db = makeBunSqliteDatabase(raw);
 
@@ -535,6 +560,7 @@ describe("toSafeInteger", () => {
 describe("makeCheckpointStatement", () => {
 	it("generates self-contained C1 checkpoint upsert statement", () => {
 		const stmt = makeCheckpointStatement("ledger");
+
 		expect(stmt.sql).toContain(
 			"INSERT INTO projection_checkpoints (name, global_seq)",
 		);

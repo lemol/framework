@@ -70,6 +70,7 @@ describe("AsyncSQLiteRepository", () => {
 
 	it("saves events and loads aggregate state asynchronously", async () => {
 		const repo = makeRepo();
+
 		await Effect.runPromise(
 			repo.save(
 				"c1",
@@ -80,12 +81,14 @@ describe("AsyncSQLiteRepository", () => {
 		);
 
 		const loaded = await Effect.runPromise(repo.load("c1"));
+
 		expect(loaded.version).toBe(1);
 		expect(loaded.state.total).toBe(10n);
 	});
 
 	it("writes snapshot during load (read phase) when threshold reached", async () => {
 		const repo = makeRepo(2);
+
 		await Effect.runPromise(
 			repo.save(
 				"c1",
@@ -99,6 +102,7 @@ describe("AsyncSQLiteRepository", () => {
 		);
 
 		const loaded = await Effect.runPromise(repo.load("c1"));
+
 		expect(loaded.version).toBe(2);
 		expect(loaded.state.total).toBe(30n);
 

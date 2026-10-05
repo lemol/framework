@@ -49,6 +49,7 @@ describe("makeBunSqliteAsyncDatabase", () => {
 
 	it("rolls back all batch statements when a later statement fails", async () => {
 		const db = makeBunSqliteAsyncDatabase(raw);
+
 		await expect(
 			db.batch([
 				{
@@ -68,6 +69,7 @@ describe("makeBunSqliteAsyncDatabase", () => {
 		).rejects.toThrow();
 
 		const rows = await db.all("SELECT id FROM items");
+
 		expect(rows).toHaveLength(0);
 	});
 });
