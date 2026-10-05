@@ -1,4 +1,4 @@
-import type { Context, Effect, Result, Schema } from "effect";
+import type { Context, Result, Schema } from "effect";
 
 export interface Aggregate<Id, State> {
 	readonly id: Id;
@@ -105,8 +105,10 @@ export interface AggregateLoader<Id, State> {
 	readonly load: (id: Id) => RepositoryResult<Aggregate<Id, State>>;
 }
 
-export interface Repository<Id, State, Event>
-	extends AggregateLoader<Id, State> {
+export interface Repository<Id, State, Event> extends AggregateLoader<
+	Id,
+	State
+> {
 	readonly save: (
 		id: Id,
 		expectedVersion: number,

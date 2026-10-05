@@ -45,6 +45,7 @@ describe("makeBatchCommandBusLayer", () => {
 
 		const RepoTag =
 			Context.Service<AsyncSQLiteRepository<string, number, Bumped>>("Repo");
+
 		const recorded: Array<string> = [];
 
 		const busLayer = makeBatchCommandBusLayer<
@@ -94,6 +95,7 @@ describe("makeBatchCommandBusLayer", () => {
 		const resultId = await Effect.runPromise(
 			bus.dispatch({ _tag: "Bump", id: "item-1" }),
 		);
+
 		expect(resultId).toBe("item-1");
 
 		// Inspect DB: event, count row and checkpoint all committed!
@@ -106,6 +108,7 @@ describe("makeBatchCommandBusLayer", () => {
 		const checkpoints = raw
 			.query("SELECT name, global_seq FROM projection_checkpoints")
 			.all();
+
 		expect(checkpoints).toEqual([{ name: "item_projection", global_seq: 1 }]);
 
 		expect(recorded).toEqual(["post:item-1"]);

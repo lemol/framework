@@ -16,6 +16,7 @@ const Counted = Schema.TaggedStruct("Counted", {
 	id: Schema.String,
 	amount: Schema.BigInt,
 });
+
 type Counted = Schema.Schema.Type<typeof Counted>;
 const CountedCodec = Schema.toCodecJson(Counted);
 
@@ -131,6 +132,7 @@ export function runEventStoreContractSuite(
 				"SELECT CAST(version AS TEXT) AS version FROM counter_snapshots WHERE aggregate_id = ?",
 				"c1",
 			);
+
 			expect(snapshots).toHaveLength(1);
 			expect(toSafeInteger(snapshots[0]?.version ?? 0, "version")).toBe(2);
 		});
@@ -138,15 +140,15 @@ export function runEventStoreContractSuite(
 		it("proves multi-step upcasting and error on missing step", () => {
 			const registry = {
 				Counted: {
-					// biome-ignore lint/suspicious/noExplicitAny: test upcasting payload
 					1: (p: any) => ({ ...p, note: "v2" }),
-					// biome-ignore lint/suspicious/noExplicitAny: test upcasting payload
 					2: (p: any) => ({ ...p, note: "v3" }),
 				},
 			};
+
 			const res = Result.getOrThrow(
 				upcast(registry, "Counted", 1, 3, { id: "c1" }),
 			);
+
 			expect(res).toEqual({ id: "c1", note: "v3" });
 
 			const gap = upcast({}, "Counted", 1, 2, { id: "c1" });
@@ -186,7 +188,9 @@ export function runEventStoreContractSuite(
 					),
 				),
 			);
+
 			expect(stale._tag).toBe("Failure");
+
 			if (stale._tag === "Failure") {
 				expect(stale.failure._tag).toBe("ConcurrencyConflict");
 			}
@@ -197,6 +201,7 @@ export function runEventStoreContractSuite(
 				...fixture.db,
 				batch: async () => [{ affectedRows: 0 }],
 			};
+
 			const repo = new AsyncSQLiteRepository<string, Counter, Counted>(mockDb, {
 				tableName: "events",
 				aggregateType: "Counter",
@@ -216,7 +221,9 @@ export function runEventStoreContractSuite(
 					),
 				),
 			);
+
 			expect(stale._tag).toBe("Failure");
+
 			if (stale._tag === "Failure") {
 				expect(stale.failure._tag).toBe("ConcurrencyConflict");
 			}
@@ -243,10 +250,12 @@ export function runEventStoreContractSuite(
 					metadata,
 				),
 			);
+
 			const projStmt = {
 				sql: "INSERT INTO test_proj (id, total) VALUES (?, ?)",
 				params: ["c1", 10],
 			};
+
 			const checkpointStmt = makeCheckpointStatement("test_proj");
 			// Deliberate failure violating CHECK (total >= 0)
 			const failingStmt = {
@@ -273,6 +282,7 @@ export function runEventStoreContractSuite(
 			const checkpoints = await fixture.db.all(
 				"SELECT * FROM projection_checkpoints",
 			);
+
 			expect(checkpoints).toHaveLength(0);
 		});
 

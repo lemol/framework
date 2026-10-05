@@ -17,7 +17,6 @@ export interface EventHandlerDef<E extends Tagged, R = never> {
 	readonly eventSchema: Schema.Schema<E>;
 	readonly handler: (
 		event: E,
-		// biome-ignore lint/suspicious/noConfusingVoidType: Effect handlers return void or a post-commit action
 	) => Effect.Effect<void | PostCommitAction<R>, DataError, R>;
 }
 
@@ -55,7 +54,6 @@ export function eventHandler<E extends Tagged, R = never>(
 	eventTag: E["_tag"],
 	handler: (
 		event: E,
-		// biome-ignore lint/suspicious/noConfusingVoidType: Effect handlers return void or a post-commit action
 	) => Effect.Effect<void | PostCommitAction<R>, DataError, R>,
 ): EventHandlerDef<E, R> {
 	return { eventTag, eventSchema, handler };

@@ -12,10 +12,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const root = mkdtempSync(join(tmpdir(), "framework-composition-"));
+
 const git = (cwd: string, ...args: string[]) =>
 	execFileSync("git", args, { cwd, stdio: "pipe" });
+
 const pinnedDependency = (remote: string) =>
 	`git+file://${remote}#framework@0.1.0`;
+
 const install = (cwd: string) =>
 	spawnSync("bun", ["install"], { cwd, encoding: "utf8" });
 
@@ -84,6 +87,7 @@ test("Bun resolves standalone Git and composed local framework sources", () => {
 		cwd: standalone,
 		encoding: "utf8",
 	});
+
 	expect(standaloneRun.status).toBe(0);
 	expect(JSON.parse(standaloneRun.stdout).marker).toBe("git-pinned");
 
@@ -108,6 +112,7 @@ test("Bun resolves standalone Git and composed local framework sources", () => {
 		cwd: mionso,
 		encoding: "utf8",
 	});
+
 	expect(composedRun.status).toBe(0);
 	expect(JSON.parse(composedRun.stdout)).toEqual({
 		marker: "local-uncommitted",

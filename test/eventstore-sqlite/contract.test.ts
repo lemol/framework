@@ -4,6 +4,7 @@ import { runEventStoreContractSuite } from "../../src/eventstore-sqlite/contract
 
 runEventStoreContractSuite("bun:sqlite", () => {
 	const raw = new Database(":memory:");
+
 	return {
 		db: makeBunSqliteAsyncDatabase(raw),
 		teardown: () => {

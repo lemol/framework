@@ -50,6 +50,7 @@ class FakeRepository implements Repository<string, number, Bumped> {
 		_metadata: EventMetadata,
 	): RepositoryResult<void> {
 		this.saved.push({ id, events });
+
 		return Result.succeed(undefined);
 	}
 
@@ -58,11 +59,15 @@ class FakeRepository implements Repository<string, number, Bumped> {
 	): Result.Result<A, E | DataError> {
 		const mark = this.saved.length;
 		const result = body();
+
 		if (Result.isFailure(result)) {
 			this.saved.length = mark;
+
 			return result;
 		}
+
 		this.committed = [...this.saved];
+
 		return result;
 	}
 }
@@ -168,7 +173,9 @@ describe("makeCommandBusLayer", () => {
 		const failed = Effect.runSync(
 			Effect.result(bus.dispatch({ _tag: "Explode", id: "a" })),
 		);
+
 		expect(Result.isFailure(failed)).toBe(true);
+
 		if (Result.isFailure(failed)) expect(failed.failure._tag).toBe("Boom");
 	});
 
@@ -180,8 +187,11 @@ describe("makeCommandBusLayer", () => {
 		const failed = Effect.runSync(
 			Effect.result(bus.dispatch({ _tag: "Cascade", id: "a" })),
 		);
+
 		expect(Result.isFailure(failed)).toBe(true);
+
 		if (Result.isFailure(failed)) expect(failed.failure._tag).toBe("Boom");
+
 		expect(repo.saved).toEqual([]);
 		// Post-commit work never runs for a rolled-back dispatch.
 		expect(recorder).toEqual(["handled:a"]);

@@ -13,6 +13,7 @@ const Counted = Schema.TaggedStruct("Counted", {
 	id: Schema.String,
 	amount: Schema.BigInt,
 });
+
 type Counted = Schema.Schema.Type<typeof Counted>;
 const CountedCodec = Schema.toCodecJson(Counted);
 
@@ -46,6 +47,7 @@ describe("AsyncSQLiteRepository", () => {
 
 	const makeRepo = (snapshotEvery?: number) => {
 		const db = makeBunSqliteAsyncDatabase(raw);
+
 		return new AsyncSQLiteRepository<string, Counter, Counted>(db, {
 			tableName: "events",
 			aggregateType: "Counter",
@@ -103,16 +105,17 @@ describe("AsyncSQLiteRepository", () => {
 		const snapshots = raw
 			.query("SELECT version FROM counter_snapshots WHERE aggregate_id = ?")
 			.all("c1") as Array<{ version: number }>;
+
 		expect(snapshots).toEqual([{ version: 2 }]);
 	});
 
 	it("treats zero affected rows on expected-version insert as ConcurrencyConflict", async () => {
-		const repo = makeRepo();
 		// Mock a database where batch returns affectedRows: 0 for the insert
 		const mockDb = {
 			...makeBunSqliteAsyncDatabase(raw),
 			batch: async () => [{ affectedRows: 0 }],
 		};
+
 		const repoWithMock = new AsyncSQLiteRepository<string, Counter, Counted>(
 			mockDb,
 			{
@@ -137,8 +140,10 @@ describe("AsyncSQLiteRepository", () => {
 		);
 
 		expect(result._tag).toBe("Failure");
+
 		if (result._tag === "Failure") {
 			expect(result.failure._tag).toBe("ConcurrencyConflict");
+
 			if (result.failure._tag === "ConcurrencyConflict") {
 				expect(result.failure.aggregateId).toBe("c1");
 				expect(result.failure.expectedVersion).toBe(2);

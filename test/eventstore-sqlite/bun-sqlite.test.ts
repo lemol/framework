@@ -40,6 +40,7 @@ describe("makeBunSqliteAsyncDatabase", () => {
 		const rows = await db.all<{ id: string; count: bigint }>(
 			"SELECT id, count FROM items ORDER BY id ASC",
 		);
+
 		expect(rows).toEqual([
 			{ id: "a", count: 15n },
 			{ id: "b", count: 20n },
@@ -138,12 +139,15 @@ async function waitForFiles(
 	timeoutMs: number,
 ): Promise<boolean> {
 	const deadline = Date.now() + timeoutMs;
+
 	while (Date.now() < deadline) {
 		if (names.every((name) => fs.existsSync(path.join(dir, name)))) {
 			return true;
 		}
+
 		await Bun.sleep(POLL_MS);
 	}
+
 	return names.every((name) => fs.existsSync(path.join(dir, name)));
 }
 
@@ -152,22 +156,28 @@ describe("initSqliteDb", () => {
 		const dir = fs.mkdtempSync(
 			path.join(os.tmpdir(), "framework-init-sqlite-"),
 		);
+
 		const procs: Array<ReturnType<typeof Bun.spawn>> = [];
 		let holder: Database | undefined;
+
 		try {
 			const dbPath = path.join(dir, "store.db");
 			const schema = [
 				makeEventsTableSql("events"),
 				"CREATE TABLE IF NOT EXISTS probe_writes (id TEXT PRIMARY KEY);",
 			];
+
 			// An existing store, already in WAL mode like a real consumer
 			// store: the WAL pragma is then a no-op and the contended
 			// statement is the write, which waits on the busy timeout.
 			{
 				const setup = new Database(dbPath);
+
 				try {
 					setup.exec("PRAGMA journal_mode = WAL;");
+
 					for (const sql of schema) setup.exec(sql);
+
 					setup.exec("INSERT INTO probe_writes (id) VALUES ('seed')");
 				} finally {
 					setup.close();
@@ -182,14 +192,17 @@ describe("initSqliteDb", () => {
 				"../../src/eventstore-sqlite/bun-sqlite.ts",
 				import.meta.url,
 			).href;
+
 			const readyNames = Array.from(
 				{ length: CONCURRENT_OPENERS },
 				(_, id) => `ready-${id}`,
 			);
+
 			const doneNames = Array.from(
 				{ length: CONCURRENT_OPENERS },
 				(_, id) => `done-${id}.json`,
 			);
+
 			for (let id = 0; id < CONCURRENT_OPENERS; id++) {
 				procs.push(
 					Bun.spawn([process.execPath, "-e", OPENER_SCRIPT], {
@@ -217,12 +230,15 @@ describe("initSqliteDb", () => {
 				doneNames,
 				CONTENTION_WINDOW_MS,
 			);
+
 			holder.exec("COMMIT");
 			expect(await waitForFiles(dir, doneNames, FINISH_TIMEOUT_MS)).toBe(true);
 
 			const results: OpenerResult[] = [];
+
 			for (let id = 0; id < CONCURRENT_OPENERS; id++) {
 				const donePath = path.join(dir, `done-${id}.json`);
+
 				if (fs.existsSync(donePath)) {
 					results.push(
 						JSON.parse(fs.readFileSync(donePath, "utf8")) as OpenerResult,
@@ -231,6 +247,7 @@ describe("initSqliteDb", () => {
 					const proc = procs[id];
 					const stderr =
 						proc?.stderr != null ? await new Response(proc.stderr).text() : "";
+
 					results.push({
 						id,
 						ok: false,
@@ -238,21 +255,25 @@ describe("initSqliteDb", () => {
 					});
 				}
 			}
+
 			// The openers must still have been blocked when the lock was
 			// released: without real contention this test would pass vacuously.
 			expect(finishedBeforeRelease).toBe(false);
 			const failures = results
 				.filter((result) => !result.ok)
 				.map((result) => `opener ${result.id}: ${result.error ?? "unknown"}`);
+
 			expect(failures).toEqual([]);
 
 			const check = new Database(dbPath);
+
 			try {
 				const rows = check
 					.query("SELECT id FROM probe_writes")
 					.all() as ReadonlyArray<{
 					id: string;
 				}>;
+
 				expect(new Set(rows.map((row) => row.id))).toEqual(
 					new Set([
 						"seed",
@@ -263,6 +284,7 @@ describe("initSqliteDb", () => {
 				const journalMode = check.query("PRAGMA journal_mode").get() as {
 					journal_mode: string;
 				};
+
 				expect(journalMode.journal_mode).toBe("wal");
 			} finally {
 				check.close();
@@ -270,16 +292,20 @@ describe("initSqliteDb", () => {
 		} finally {
 			for (const proc of procs) {
 				if (proc.exitCode === null) proc.kill();
+
 				await proc.exited;
 			}
+
 			if (holder !== undefined) {
 				try {
 					holder.exec("ROLLBACK");
 				} catch {
 					// Already committed; nothing to roll back.
 				}
+
 				holder.close();
 			}
+
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	}, 120_000);
@@ -288,23 +314,28 @@ describe("initSqliteDb", () => {
 		const dir = fs.mkdtempSync(
 			path.join(os.tmpdir(), "framework-init-sqlite-"),
 		);
+
 		try {
 			const db = initSqliteDb({
 				dbPath: path.join(dir, "store.db"),
 				schemaStatements: [makeEventsTableSql("events")],
 			});
+
 			try {
 				const journalMode = db.query("PRAGMA journal_mode").get() as {
 					journal_mode: string;
 				};
+
 				expect(journalMode.journal_mode).toBe("wal");
 				const busyTimeout = db.query("PRAGMA busy_timeout").get() as {
 					timeout: number;
 				};
+
 				expect(busyTimeout.timeout).toBe(10_000);
 				const tables = db
 					.query("SELECT name FROM sqlite_master WHERE name = 'events'")
 					.all();
+
 				expect(tables).toHaveLength(1);
 			} finally {
 				db.close();
@@ -320,20 +351,24 @@ describe("initSqliteDb", () => {
 			schemaStatements: ["CREATE TABLE t (id TEXT);"],
 			busyTimeoutMs: 250,
 		});
+
 		try {
 			const busyTimeout = custom.query("PRAGMA busy_timeout").get() as {
 				timeout: number;
 			};
+
 			expect(busyTimeout.timeout).toBe(250);
 		} finally {
 			custom.close();
 		}
 
 		const fallback = initSqliteDb({ dbPath: ":memory:", schemaStatements: [] });
+
 		try {
 			const busyTimeout = fallback.query("PRAGMA busy_timeout").get() as {
 				timeout: number;
 			};
+
 			expect(busyTimeout.timeout).toBe(10_000);
 		} finally {
 			fallback.close();

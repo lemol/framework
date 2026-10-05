@@ -22,6 +22,7 @@ const Counted = Schema.TaggedStruct("Counted", {
 	at: Schema.Date,
 	note: Schema.optional(Schema.String),
 });
+
 const TestEvent = Schema.Union([Counted]);
 type TestEvent = Schema.Schema.Type<typeof TestEvent>;
 const TestEventCodec: Schema.Codec<TestEvent, Schema.Json> =
@@ -146,8 +147,10 @@ describe("SQLiteRepository", () => {
 
 		const stale = repo.save("c1", 0, [counted(5n)], metadata);
 		expect(Result.isFailure(stale)).toBe(true);
+
 		if (Result.isFailure(stale)) {
 			expect(stale.failure._tag).toBe("ConcurrencyConflict");
+
 			if (stale.failure._tag === "ConcurrencyConflict") {
 				expect(stale.failure.aggregateId).toBe("c1");
 				expect(stale.failure.expectedVersion).toBe(0);
@@ -166,6 +169,7 @@ describe("SQLiteRepository", () => {
 		// Concurrent save also attempting expectedVersion 0 -> version collision (1)
 		const second = repo.save("c-concurrency", 0, [event], metadata);
 		expect(Result.isFailure(second)).toBe(true);
+
 		if (Result.isFailure(second)) {
 			expect(second.failure._tag).toBe("ConcurrencyConflict");
 		}
@@ -196,10 +200,12 @@ describe("SQLiteRepository", () => {
 
 		const failed = repo.transaction<string, { _tag: "Nope" }>(() => {
 			Result.getOrThrow(repo.save("c1", 0, [counted(1n)], metadata));
+
 			return Result.fail({ _tag: "Nope" as const });
 		});
 
 		expect(Result.isFailure(failed)).toBe(true);
+
 		if (Result.isFailure(failed)) expect(failed.failure._tag).toBe("Nope");
 
 		expect(
@@ -211,8 +217,10 @@ describe("SQLiteRepository", () => {
 		const repo = makeRepo();
 		const ok = repo.transaction<string, never>(() => {
 			Result.getOrThrow(repo.save("c1", 0, [counted(4n)], metadata));
+
 			return Result.succeed("done");
 		});
+
 		expect(Result.getOrThrow(ok)).toBe("done");
 		expect(Result.getOrThrow(repo.load("c1")).state.total).toBe(4n);
 	});
@@ -229,6 +237,7 @@ describe("SQLiteRepository", () => {
 		const snapshots = raw
 			.query("SELECT version, schema_version FROM counter_snapshots")
 			.all() as Array<{ version: number; schema_version: number }>;
+
 		expect(snapshots).toEqual([{ version: 3, schema_version: 1 }]);
 
 		// A later load starts from the snapshot and replays only what follows.
@@ -256,8 +265,10 @@ describe("SQLiteRepository", () => {
 
 		const loaded = repo.load("c1");
 		expect(Result.isFailure(loaded)).toBe(true);
-		if (Result.isFailure(loaded))
+
+		if (Result.isFailure(loaded)) {
 			expect(loaded.failure._tag).toBe("SerializationError");
+		}
 	});
 
 	describe("transaction", () => {
@@ -273,12 +284,15 @@ describe("SQLiteRepository", () => {
 
 			const result = repo.transaction(() => {
 				db.run("INSERT INTO widget (id, name) VALUES (?, ?)", "2", "taken");
+
 				return Result.succeed("unreachable");
 			});
 
 			expect(Result.isFailure(result)).toBe(true);
+
 			if (Result.isFailure(result)) {
 				expect(result.failure._tag).toBe("ConstraintViolation");
+
 				if (result.failure._tag === "ConstraintViolation") {
 					expect(result.failure.constraint).toBe("widget.name");
 				}
@@ -290,10 +304,12 @@ describe("SQLiteRepository", () => {
 
 			const result = repo.transaction(() => {
 				db.run("INSERT INTO nonexistent_table (id) VALUES (?)", "1");
+
 				return Result.succeed("unreachable");
 			});
 
 			expect(Result.isFailure(result)).toBe(true);
+
 			if (Result.isFailure(result)) {
 				expect(result.failure._tag).toBe("StorageError");
 			}
@@ -313,6 +329,7 @@ describe("SQLiteRepository", () => {
 			});
 
 			expect(Result.isFailure(result)).toBe(true);
+
 			if (Result.isFailure(result)) {
 				expect(result.failure._tag).toBe("StorageError");
 			}
@@ -326,6 +343,7 @@ describe("SQLiteRepository", () => {
 			});
 
 			expect(Result.isFailure(result)).toBe(true);
+
 			if (Result.isFailure(result)) {
 				expect(result.failure._tag).toBe("StorageError");
 			}
@@ -338,12 +356,14 @@ describe("SQLiteRepository", () => {
 			repo.transaction(() => {
 				db.run("INSERT INTO widget (id, name) VALUES (?, ?)", "2", "fresh");
 				db.run("INSERT INTO widget (id, name) VALUES (?, ?)", "3", "taken");
+
 				return Result.succeed("unreachable");
 			});
 
 			const rows = db.all("SELECT id FROM widget") as ReadonlyArray<{
 				id: string;
 			}>;
+
 			expect(rows).toHaveLength(1);
 		});
 	});
@@ -374,6 +394,7 @@ describe("upcast", () => {
 		const upgraded = Result.getOrThrow(
 			upcast(registry, "Counted", 1, 3, { _tag: "Counted", id: "c1" }),
 		);
+
 		expect(upgraded).toEqual({
 			_tag: "Counted",
 			id: "c1",
@@ -385,6 +406,7 @@ describe("upcast", () => {
 	it("fails loudly on a missing step rather than passing a stale shape through", () => {
 		const gap = upcast({}, "Counted", 1, 2, { _tag: "Counted" });
 		expect(Result.isFailure(gap)).toBe(true);
+
 		if (Result.isFailure(gap)) {
 			expect(gap.failure._tag).toBe("SerializationError");
 			expect(gap.failure.message).toContain("No upcaster registered");
@@ -394,8 +416,10 @@ describe("upcast", () => {
 	it("fails when an event was written by a newer schema version", () => {
 		const ahead = upcast(registry, "Counted", 5, 3, { _tag: "Counted" });
 		expect(Result.isFailure(ahead)).toBe(true);
-		if (Result.isFailure(ahead))
+
+		if (Result.isFailure(ahead)) {
 			expect(ahead.failure.message).toContain("newer than the supported");
+		}
 	});
 });
 
@@ -444,11 +468,13 @@ describe("occurredAt", () => {
 			causationId: null,
 			actor: null,
 		});
+
 		expect(Result.isSuccess(saved)).toBe(true);
 
 		const row = raw.prepare("SELECT occurred_at FROM events").get() as {
 			occurred_at: string;
 		};
+
 		expect(row.occurred_at).toBe("2026-01-02T03:04:05.000Z");
 		raw.close();
 	});
@@ -483,6 +509,7 @@ describe("occurredAt", () => {
 		const row = raw.prepare("SELECT occurred_at FROM events").get() as {
 			occurred_at: string;
 		};
+
 		expect(row.occurred_at).toBe("2026-02-03T04:05:06.000Z");
 		raw.close();
 	});

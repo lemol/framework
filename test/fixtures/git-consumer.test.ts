@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const root = mkdtempSync(join(tmpdir(), "framework-git-consumer-"));
+
 const git = (cwd: string, ...args: string[]) =>
 	execFileSync("git", args, { cwd, stdio: "pipe" });
 
@@ -49,11 +50,13 @@ test("installs and imports every public framework subpath from Git", () => {
 		cwd: consumer,
 		encoding: "utf8",
 	});
+
 	expect(install.status).toBe(0);
 	const run = spawnSync("bun", ["run", "contract"], {
 		cwd: consumer,
 		encoding: "utf8",
 	});
+
 	expect(run.status).toBe(0);
 	expect(run.stdout).toContain("ok");
 	expect(readFileSync(join(consumer, "package.json"), "utf8")).toContain(

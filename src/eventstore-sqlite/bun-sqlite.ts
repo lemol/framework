@@ -48,6 +48,7 @@ export function makeBunSqliteDatabase(db: Database): SqliteDatabase {
 export function makeBunSqliteAsyncDatabase(db: Database): SqliteAsyncDatabase {
 	const read = (sql: string) =>
 		(db.prepare(sql) as unknown as SafeIntegerStatement).safeIntegers(true);
+
 	return {
 		all: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) =>
 			read(sql).all(...params) as ReadonlyArray<T>,
@@ -66,6 +67,7 @@ export function makeBunSqliteAsyncDatabase(db: Database): SqliteAsyncDatabase {
 						.run(...((stmt.params ?? []) as ReadonlyArray<never>)).changes,
 				})),
 			);
+
 			return run(statements);
 		},
 	};
@@ -78,6 +80,7 @@ export function initSqliteDb(config: {
 }): Database {
 	if (config.dbPath !== ":memory:") {
 		const dir = path.dirname(config.dbPath);
+
 		if (!fs.existsSync(dir)) {
 			fs.mkdirSync(dir, { recursive: true });
 		}

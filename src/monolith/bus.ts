@@ -38,15 +38,11 @@ export type EventListener<Event = unknown, R = never> = (
  * all pinned, which is what the registry actually needs to check.
  */
 type AnyWorkflowDef<Command, NextCommand, Error, R> = WorkflowDef<
-	// biome-ignore lint/suspicious/noExplicitAny: heterogeneous aggregate ids
 	any,
-	// biome-ignore lint/suspicious/noExplicitAny: heterogeneous aggregate states
 	any,
-	// biome-ignore lint/suspicious/noExplicitAny: heterogeneous aggregate events
 	any,
 	Error,
 	Command,
-	// biome-ignore lint/suspicious/noExplicitAny: heterogeneous repositories
 	any,
 	R,
 	NextCommand
@@ -65,10 +61,8 @@ export type WorkflowRegistry<Command extends Tagged, Error, R> = {
 	>;
 };
 
-// biome-ignore lint/suspicious/noExplicitAny: handlers cover heterogeneous events
 type AnyEventHandlerDef<R> = EventHandlerDef<any, R>;
 
-// biome-ignore lint/suspicious/noExplicitAny: handlers cover heterogeneous events
 type AnyStatementEventHandlerDef<R> = StatementEventHandlerDef<any, R>;
 
 export interface CommandBusConfig<Command extends Tagged, Error, R> {
@@ -108,13 +102,17 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 				(yield* Effect.service(SqliteAsyncDatabase).pipe(
 					Effect.provide(context),
 				));
+
 			const workflows = config.workflows as unknown as Record<
 				string,
 				AnyWorkflowDef<Command, Command, Error, R>
 			>;
+
 			const handlers = new Map<string, AnyStatementEventHandlerDef<R>[]>();
+
 			for (const handler of config.statementHandlers ?? []) {
 				const existing = handlers.get(handler.eventTag);
+
 				if (existing) existing.push(handler);
 				else handlers.set(handler.eventTag, [handler]);
 			}
@@ -142,6 +140,7 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 						isRoot: boolean,
 					): Effect.Effect<void, BusError<Error>> => {
 						const workflow = workflows[command._tag];
+
 						if (!workflow) {
 							return Effect.fail(
 								new WorkflowInternalError(
@@ -149,12 +148,15 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 								),
 							);
 						}
+
 						return Effect.asVoid(
 							Effect.gen(function* () {
 								const output = yield* workflow
 									.runner(command)
 									.pipe(Effect.provide(context));
+
 								if (isRoot) rootId = output.aggregate.id as string;
+
 								if (output.events.length) {
 									const repo = yield* repositoryOf(workflow);
 									const saved = repo.saveStatements(
@@ -167,11 +169,15 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 											actor: null,
 										},
 									);
-									if (Result.isFailure(saved))
+
+									if (Result.isFailure(saved)) {
 										return yield* Effect.fail(saved.failure);
+									}
+
 									statements.push(...saved.success);
 									eventCount += saved.success.length;
 									allEvents.push(...output.events);
+
 									for (const event of output.events) {
 										for (const handler of handlers.get(
 											(event as Tagged)._tag,
@@ -179,8 +185,10 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 											const result = yield* handler
 												.handler(event)
 												.pipe(Effect.provide(context));
+
 											if ("statements" in result) {
 												statements.push(...result.statements);
+
 												if (result.postCommit) {
 													postCommit.push(
 														Effect.suspend(result.postCommit).pipe(
@@ -199,9 +207,11 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 										}
 									}
 								}
+
 								if (output.postCommitEffects) {
 									postCommit.push(...output.postCommitEffects);
 								}
+
 								for (const next of output.nextCommands ?? []) {
 									yield* run(next, false);
 								}
@@ -226,6 +236,7 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 									? concurrencyConflict(rootId, 0, err)
 									: storageError("Batch execution failed", err),
 						});
+
 						if (
 							results
 								.slice(0, eventCount)
@@ -288,8 +299,10 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 				) as Effect.Effect<Repository<unknown, unknown, unknown>>;
 
 			const handlersByTag = new Map<string, Array<AnyEventHandlerDef<R>>>();
+
 			for (const handler of config.eventHandlers ?? []) {
 				const existing = handlersByTag.get(handler.eventTag);
+
 				if (existing) {
 					existing.push(handler);
 				} else {
@@ -307,6 +320,7 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 				state: DispatchState<R>,
 			): Effect.Effect<string, BusError<Error>> => {
 				const workflow = workflows[command._tag];
+
 				if (!workflow) return Effect.fail(noWorkflow(command._tag));
 
 				return Effect.gen(function* () {
@@ -338,10 +352,12 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 
 						for (const event of output.events) {
 							const tag = (event as Tagged)._tag;
+
 							for (const handlerDef of handlersByTag.get(tag) ?? []) {
 								const result = yield* handlerDef
 									.handler(event)
 									.pipe(Effect.provide(context));
+
 								if (typeof result === "function") {
 									state.postCommit.push(
 										Effect.suspend(result).pipe(
@@ -372,6 +388,7 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 			): Effect.Effect<string, BusError<Error>> =>
 				Effect.gen(function* () {
 					const workflow = workflows[command._tag];
+
 					if (!workflow) return yield* Effect.fail(noWorkflow(command._tag));
 
 					const repo = yield* repositoryOf(workflow);

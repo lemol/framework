@@ -11,9 +11,9 @@
 		"./eventstore-sqlite/contract": "./src/eventstore-sqlite/contract/index.ts"
 	},
 	"scripts": {
-		"check": "biome ci . && bun run typecheck && bun run test && bun run test:boundaries",
-		"format:check": "biome ci .",
-		"lint": "biome lint .",
+		"check": "bun run lint && bun run typecheck && bun run test && bun run test:boundaries",
+		"lint": "oxfmt --check && oxlint",
+		"fix": "oxlint --fix && oxfmt",
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"test": "bun test test",
 		"test:boundaries": "bun test test/boundaries.test.ts",
@@ -21,12 +21,14 @@
 		"test:git-consumer": "bun test test/fixtures/git-consumer.test.ts",
 		"test:composition": "bun test test/fixtures/composition.test.ts"
 	},
+	"devDependencies": {
+		"@stylistic/eslint-plugin": "^5.10.0",
+		"@types/bun": "latest",
+		"oxfmt": "^0.71.0",
+		"oxlint": "^1.86.0",
+		"typescript": "^5.6.0"
+	},
 	"peerDependencies": {
 		"effect": "4.0.0"
-	},
-	"devDependencies": {
-		"@biomejs/biome": "^1.9.0",
-		"@types/bun": "latest",
-		"typescript": "^5.6.0"
 	}
 }
