@@ -18,8 +18,7 @@
 		"test": "bun test test",
 		"test:boundaries": "bun test test/boundaries.test.ts",
 		"test:contracts": "bun test test/contracts",
-		"test:git-consumer": "bun test test/fixtures/git-consumer.test.ts",
-		"test:composition": "bun test test/fixtures/composition.test.ts"
+		"test:git-consumer": "bun test test/fixtures/git-consumer.test.ts"
 	},
 	"devDependencies": {
 		"@stylistic/eslint-plugin": "^5.10.0",
