@@ -12,8 +12,8 @@
 	},
 	"scripts": {
 		"check": "bun run lint && bun run typecheck && bun run test && bun run test:boundaries",
-		"lint": "oxfmt --check && oxlint",
-		"fix": "oxlint --fix && oxfmt",
+		"lint": "bun fmt --check && oxlint",
+		"fix": "oxlint --fix && bun fmt",
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"test": "bun test test",
 		"test:boundaries": "bun test test/boundaries.test.ts",
@@ -23,7 +23,6 @@
 	"devDependencies": {
 		"@stylistic/eslint-plugin": "^5.10.0",
 		"@types/bun": "latest",
-		"oxfmt": "^0.71.0",
 		"oxlint": "^1.86.0",
 		"typescript": "^5.6.0"
 	},
