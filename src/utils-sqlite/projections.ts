@@ -225,10 +225,10 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 
 	/**
 	 * One batch, in a span that the handlers' own spans sit under. Inside a
-	 * dispatch the batch is not counted: that transaction may still roll back,
-	 * and the dispatch counts what it commits. A `locked` batch holds the write
-	 * lock from the start, so another connection's writes make it wait rather
-	 * than fail.
+	 * dispatch the batch is not counted, handled or failed, as on Postgres:
+	 * that transaction may still roll back, and the dispatch counts what it
+	 * commits. A `locked` batch holds the write lock from the start, so
+	 * another connection's writes make it wait rather than fail.
 	 */
 	const step = (
 		inline: boolean,
@@ -255,7 +255,7 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 			return stepped;
 		}).pipe(
 			Effect.tapCause((cause) =>
-				Cause.hasInterruptsOnly(cause)
+				inline || Cause.hasInterruptsOnly(cause)
 					? Effect.void
 					: count(Metrics.batchesFailed, ...metric),
 			),

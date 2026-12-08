@@ -268,6 +268,61 @@ describe.each(sqliteDrivers)("telemetry on %s", (_name, open) => {
 		).toBe(0);
 	});
 
+	it("counts no failed batch for an inline projection that fails in a dispatch", async () => {
+		const handle = setUp();
+		const telemetry = makeTelemetry();
+
+		const Repository =
+			Context.Service<SQLiteRepository<string, Counter, CounterEvent>>(
+				"Repository",
+			);
+
+		const Bus = CommandBus<CounterCommand>();
+
+		const program = Effect.gen(function* () {
+			const projector = yield* makeSqliteProjector(totals);
+
+			const app = makeCommandBusLayer({
+				workflows: counterWorkflows(Repository),
+				transactionalListeners: [
+					projector.inline as unknown as EventListener<unknown, never>,
+				],
+			}).pipe(
+				Layer.provideMerge(
+					Layer.succeed(
+						Repository,
+						new SQLiteRepository(handle.db, {
+							...counterConfig,
+							tableName: "events",
+						}),
+					),
+				),
+			);
+
+			refuse = true;
+
+			return yield* Effect.flip(
+				Effect.flatMap(Effect.service(Bus), (bus) =>
+					bus.dispatch({ _tag: "Increment", id: "a", amount: 2n }),
+				).pipe(Effect.provide(app)),
+			).pipe(Effect.ensuring(Effect.sync(() => (refuse = false))));
+		}).pipe(
+			Effect.provideService(SqliteDatabase, handle.db),
+			Effect.provide(telemetry.layer),
+		);
+
+		const failed = await Effect.runPromise(program);
+
+		handle.close();
+
+		expect(failed as unknown).toEqual({ _tag: "Refused" });
+		expect(
+			telemetry.value("framework_subscription_batches_failed", {
+				subscription: "totals",
+			}),
+		).toBe(0);
+	});
+
 	it("traces a dispatch committed as one batch, and its batch projector", async () => {
 		const handle = setUp();
 		const telemetry = makeTelemetry();
