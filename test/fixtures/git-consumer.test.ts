@@ -41,11 +41,15 @@ beforeAll(() => {
 	git(root, "clone", "--local", source, tagged);
 
 	// The release under test is the working tree, not the last commit: what is
-	// about to be committed has to install too.
+	// about to be committed has to install too. Git lists another repository
+	// inside this one, such as a worktree, as a directory: not part of it.
 	const files = git(source, "ls-files", "-co", "--exclude-standard", "-z")
 		.toString()
 		.split("\0")
-		.filter((file) => file !== "" && existsSync(join(source, file)));
+		.filter(
+			(file) =>
+				file !== "" && !file.endsWith("/") && existsSync(join(source, file)),
+		);
 
 	git(tagged, "rm", "-rq", "--ignore-unmatch", ".");
 
