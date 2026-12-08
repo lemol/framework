@@ -6,10 +6,11 @@
  *
  * Shows: a command bus where a dispatch is one transaction, a read model that
  * commits with the events, a cascade over two aggregates, refusals that leave
- * nothing behind, optimistic concurrency, snapshots, reading the log, and
- * rebuilding a read model from it.
+ * nothing behind, optimistic concurrency, snapshots, reading the log,
+ * rebuilding a read model from it, and a read model that changes shape with
+ * no window in which it is empty.
  */
-import { CommandBus } from "@lemol/framework/core";
+import { CommandBus, defineProjection, on } from "@lemol/framework/core";
 import {
 	SQLiteEventStoreReader,
 	type SQLiteRepository,
@@ -25,7 +26,7 @@ import {
 	makeSqliteProjector,
 	query,
 } from "@lemol/framework/utils-sqlite";
-import { Context, Effect, Layer, Result } from "effect";
+import { Context, Effect, Fiber, Layer, Result } from "effect";
 import {
 	BALANCES_TABLE_SQL,
 	type BalanceRow,
@@ -39,6 +40,7 @@ import {
 	type AccountEvent,
 	AccountSnapshot,
 	accountRepositoryConfig,
+	accountSource,
 	accountWorkflows,
 	say,
 } from "../bank/domain";
@@ -47,11 +49,55 @@ import {
 const layerSqlite =
 	process.env.SQLITE_DRIVER === "node" ? layerNodeSqlite : layerBunSqlite;
 
+/**
+ * Version 2 of the balances model adds a column: each account's largest
+ * deposit. It writes to a table of its own, built from the whole log while
+ * version 1 goes on answering reads.
+ */
+const BALANCES_V2_TABLE_SQL = `CREATE TABLE IF NOT EXISTS account_balances_v2 (
+  id TEXT PRIMARY KEY,
+  owner TEXT NOT NULL,
+  balance INTEGER NOT NULL,
+  movements INTEGER NOT NULL DEFAULT 0,
+  largest_deposit INTEGER NOT NULL DEFAULT 0
+)`;
+
+const balancesV2 = defineProjection({
+	name: "account_balances",
+	version: 2,
+	on: [
+		on(accountSource, {
+			AccountOpened: (event) =>
+				execute(
+					"INSERT INTO account_balances_v2 (id, owner, balance) VALUES (?, ?, 0)",
+					event.id,
+					event.owner,
+				),
+			Deposited: (event) =>
+				execute(
+					"UPDATE account_balances_v2 SET balance = balance + ?, movements = movements + 1, largest_deposit = max(largest_deposit, ?) WHERE id = ?",
+					event.amount,
+					event.amount,
+					event.id,
+				),
+			Withdrawn: (event) =>
+				execute(
+					"UPDATE account_balances_v2 SET balance = balance - ?, movements = movements + 1 WHERE id = ?",
+					event.amount,
+					event.id,
+				),
+		}),
+	],
+	reset: execute("DELETE FROM account_balances_v2"),
+});
+
 const Database = layerSqlite({
 	dbPath: process.env.SQLITE_PATH ?? ":memory:",
 	schemaStatements: [
+		// With `projection_versions`, where version 2 is marked live.
 		...makeSqliteEventStoreSchemaSql({ snapshotTables: ["account_snapshots"] }),
 		BALANCES_TABLE_SQL,
+		BALANCES_V2_TABLE_SQL,
 	],
 });
 
@@ -81,6 +127,7 @@ const Bus = CommandBus<AccountCommand, AccountError>();
 const BusLive = Layer.unwrap(
 	Effect.gen(function* () {
 		const projector = yield* makeSqliteProjector(balances);
+		const projectorV2 = yield* makeSqliteProjector(balancesV2);
 
 		return makeCommandBusLayer<
 			AccountCommand,
@@ -89,7 +136,9 @@ const BusLive = Layer.unwrap(
 		>({
 			workflows: accountWorkflows(AccountRepository),
 			// In the dispatch's transaction: the read model is never behind.
-			transactionalListeners: [projector.inline],
+			// Version 2 is listed too, and does nothing until it has been built
+			// and goes live.
+			transactionalListeners: [projector.inline, projectorV2.inline],
 			// After it: for what must not be undone with it, like sending mail.
 			postCommitListeners: [
 				(events) => say(`    committed ${events.length} event(s)`),
@@ -105,6 +154,10 @@ const App = BusLive.pipe(
 
 const readBalances = query<BalanceRow>(
 	"SELECT id, owner, balance, movements FROM account_balances ORDER BY id",
+);
+
+const readBalancesV2 = query<BalanceRow & { largest_deposit: bigint }>(
+	"SELECT id, owner, balance, movements, largest_deposit FROM account_balances_v2 ORDER BY id",
 );
 
 const program = Effect.gen(function* () {
@@ -188,11 +241,129 @@ const program = Effect.gen(function* () {
 		`    rebuilt from ${replayed} events: ${formatBalances(yield* readBalances)}`,
 	);
 
-	return yield* readBalances;
+	const rebuilt = yield* readBalances;
+
+	yield* say(
+		"7. A read model changes shape beside the live one, never empty meanwhile",
+	);
+
+	// Small batches, so that commands land between them.
+	const nextBalances = yield* makeSqliteProjector(balancesV2, {
+		batchSize: 4,
+	});
+
+	let reads = 0;
+	let empty = 0;
+
+	// The application reads version 1 throughout…
+	const reading = yield* Effect.forkChild(
+		Effect.forever(
+			Effect.andThen(
+				Effect.map(readBalances, (rows) => {
+					reads += 1;
+
+					if (rows.length === 0) empty += 1;
+				}),
+				Effect.yieldNow,
+			),
+		),
+	);
+
+	let deposited = 0;
+
+	// …while commands keep arriving, before, during and after the handover.
+	const depositing = yield* Effect.forkChild(
+		Effect.forEach(
+			Array.from({ length: DEPOSITS }, (_, n) => n),
+			(n) =>
+				Effect.andThen(
+					bus.dispatch({
+						_tag: "Deposit",
+						id: n % 2 === 0 ? "alice" : "bob",
+						amount: BigInt(1 + (n % 7)),
+					}),
+					Effect.sync(() => {
+						deposited += 1;
+					}),
+				).pipe(Effect.andThen(Effect.yieldNow)),
+			{ discard: true },
+		),
+	);
+
+	/** Gives way until that many deposits are in. */
+	const until = (count: number) =>
+		Effect.whileLoop({
+			while: () => deposited < count,
+			body: () => Effect.yieldNow,
+			step: () => {},
+		});
+
+	// From the beginning of the log, behind a checkpoint of its own, while
+	// the bus skips version 2.
+	yield* until(DEPOSITS / 3);
+
+	const built = yield* nextBalances.catchUp;
+
+	// Then the rest and the mark in one transaction. SQLite lets one writer in
+	// at a time, so every dispatch before it skipped version 2 and every one
+	// after applies it.
+	yield* until((2 * DEPOSITS) / 3);
+
+	const handedOver = yield* nextBalances.goLive;
+	const beforeHandover = deposited;
+
+	yield* Fiber.join(depositing);
+	yield* Fiber.interrupt(reading);
+
+	const live = yield* readBalances;
+	const switched = yield* readBalancesV2;
+
+	yield* say(
+		`    version 2 built from ${built} log entries, ${handedOver} more in the handover, while version 1 answered ${reads} reads, ${empty} of them empty`,
+	);
+	yield* say(
+		`    ${beforeHandover} of ${DEPOSITS} deposits were in when it went live; the bus fed version 2 the rest`,
+	);
+	yield* say(
+		`    ${switched.map((row) => `${row.id} ${row.balance}, largest deposit ${row.largest_deposit}`).join("; ")}`,
+	);
+
+	// The next deploy reads `account_balances_v2` and lists only version 2.
+	// Then, and not before, what version 1 kept goes: a bus that still listed
+	// it would find no checkpoint and replay the whole log into it. Its table
+	// is the application's to drop.
+	yield* nextBalances.retire(1);
+
+	return { rebuilt, live, switched, empty };
 });
+
+const DEPOSITS = 12;
 
 const result = await Effect.runPromise(Effect.provide(program, App));
 
-if (result.map((row) => Number(row.balance)).join() !== "70,30") {
-	throw new Error(`Unexpected balances: ${formatBalances(result)}`);
+if (result.rebuilt.map((row) => Number(row.balance)).join() !== "70,30") {
+	throw new Error(`Unexpected balances: ${formatBalances(result.rebuilt)}`);
+}
+
+// Every deposit is in both versions, once.
+const deposits = Array.from({ length: DEPOSITS }, (_, n) => 1 + (n % 7)).reduce(
+	(all, amount) => all + amount,
+	0,
+);
+
+const total = (rows: ReadonlyArray<BalanceRow>) =>
+	rows.reduce((all, row) => all + Number(row.balance), 0);
+
+const same = (row: BalanceRow) =>
+	`${row.id}:${Number(row.balance)}:${Number(row.movements)}`;
+
+if (
+	result.empty !== 0 ||
+	total(result.live) !== 100 + deposits ||
+	result.live.map(same).join() !== result.switched.map(same).join() ||
+	result.switched.map((row) => Number(row.largest_deposit)).join() !== "100,30"
+) {
+	throw new Error(
+		`Version 2 does not match version 1: ${formatBalances(result.live)} against ${formatBalances(result.switched)}`,
+	);
 }

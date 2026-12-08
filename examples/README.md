@@ -5,7 +5,7 @@ One small bank, four ways to run it, and one way to test it. The domain — comm
 
 | Example | Store | What it shows |
 | --- | --- | --- |
-| [`sqlite-monolith`](sqlite-monolith/main.ts) | SQLite, in memory or a file | A dispatch as one transaction, an inline read model, a cascade over two aggregates, refusals, optimistic concurrency, snapshots, reading the log, a rebuild. |
+| [`sqlite-monolith`](sqlite-monolith/main.ts) | SQLite, in memory or a file | A dispatch as one transaction, an inline read model, a cascade over two aggregates, refusals, optimistic concurrency, snapshots, reading the log, a rebuild, and a read model that changes shape beside the live one, goes live inline and retires the old version. |
 | [`pg-monolith`](pg-monolith/main.ts) | Postgres | The same, plus idempotent dispatch, retries on concurrent writes, a read model behind a checkpoint woken by `LISTEN`/`NOTIFY`, and a read model that changes shape beside the live one, goes live inline and retires the old version. |
 | [`pg-distributed`](pg-distributed/main.ts) | Postgres, three nodes | A durable command queue worked by any node, a process manager, an outbox, and a read model in partitions. |
 | [`d1-worker`](d1-worker/worker.ts) | Cloudflare D1 | A Worker over HTTP: events and an inline read model in one D1 batch, a read model caught up exactly once by concurrent requests, a cron trigger. |

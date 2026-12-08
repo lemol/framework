@@ -30,6 +30,7 @@ describe("examples", () => {
 			});
 
 			expect(result.output).toContain("rebuilt from 5 events");
+			expect(result.output).toContain("reads, 0 of them empty");
 			expect(result.exitCode).toBe(0);
 		},
 		30_000,
