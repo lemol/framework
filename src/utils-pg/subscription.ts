@@ -798,10 +798,15 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 						: Effect.void,
 				),
 			),
-			// A checkpoint that is gone is no batch that failed.
+			// A checkpoint that is gone is no batch that failed, nor is one a
+			// projection version going live turned away: `run` waits that out.
 			Effect.tapCause((cause) =>
 				Cause.hasInterruptsOnly(cause) ||
-				Option.exists(Cause.findErrorOption(cause), isSubscriptionRemoved)
+				Option.exists(
+					Cause.findErrorOption(cause),
+					(error) =>
+						isSubscriptionRemoved(error) || isProjectionVersionBusy(error),
+				)
 					? Effect.void
 					: count(Metrics.batchesFailed, ...metric),
 			),

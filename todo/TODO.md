@@ -5,7 +5,6 @@
 ## Projections and consumers
 
 - [ ] [18 - Pause, resume, isPaused and rebuild refuse a removed checkpoint with SubscriptionRemoved](./projections-and-consumers/18-pause-and-resume-fail-with-subscriptionremoved-when-the.md)
-- [ ] [19 - A refusal while a projection version goes live counts as no failed batch](./projections-and-consumers/19-a-refusal-while-a-projection-version-goes-live-counts-as-no.md)
 - [ ] [20 - Upgrading does not stop every Postgres consumer until the parked-aggregates table exists](./projections-and-consumers/20-upgrading-does-not-stop-every-postgres-consumer-until-the.md)
 - [ ] [21 - A paused subscription owed nothing past a full page of parked events still catches up](./projections-and-consumers/21-a-paused-subscription-owed-nothing-past-a-full-page-of.md)
 - [ ] [22 - A lag warning names a transaction only when it holds the subscription's events back](./projections-and-consumers/22-a-lag-warning-names-a-transaction-only-when-it-holds-the.md)

@@ -658,6 +658,7 @@ describe.skipIf(!pgAvailable)("a projection's versions", () => {
 
 	it("lets a consumer wait out a version going live instead of parking an event", async () => {
 		const node = await pg.node(busLayer([live, next]));
+		const telemetry = makeTelemetry();
 
 		const result = await node.run(
 			Effect.gen(function* () {
@@ -700,12 +701,18 @@ describe.skipIf(!pgAvailable)("a projection's versions", () => {
 					deadLetters: yield* consumer.deadLetters,
 					behind: Duration.toMillis((yield* consumer.lag).behind),
 				};
-			}),
+			}).pipe(Effect.provide(telemetry.layer)),
 		);
 
 		// Every event handled, none of them given up on.
 		expect(result.deadLetters).toEqual([]);
 		expect(result.behind).toBe(0);
+		// Turned away while it went live, which is no batch that failed.
+		expect(
+			telemetry.value("framework_subscription_batches_failed", {
+				subscription: "dispatcher",
+			}),
+		).toBe(0);
 	});
 
 	it("refuses to go live with dead letters, parked aggregates, or inside another transaction", async () => {
