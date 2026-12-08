@@ -24,6 +24,7 @@ import {
 	type RunOptions,
 	type SubscriptionError,
 	type SubscriptionPaused,
+	type SubscriptionRemoved,
 	makePgSubscription,
 	refusePaused,
 } from "./subscription";
@@ -58,7 +59,7 @@ export interface PgProjector<E = never, R = never> extends PgSubscription<
 	 */
 	readonly rebuild: Effect.Effect<
 		number,
-		SubscriptionError<E> | SubscriptionPaused,
+		SubscriptionError<E> | SubscriptionPaused | SubscriptionRemoved,
 		R
 	>;
 	/**
@@ -75,7 +76,7 @@ export interface PgProjector<E = never, R = never> extends PgSubscription<
 	 */
 	readonly goLive: Effect.Effect<
 		number,
-		SubscriptionError<E> | SubscriptionPaused,
+		SubscriptionError<E> | SubscriptionPaused | SubscriptionRemoved,
 		R
 	>;
 	/**

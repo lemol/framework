@@ -4,8 +4,6 @@
 
 ## Projections and consumers
 
-- [ ] [16 - A subscription whose checkpoint was removed fails instead of spinning](./projections-and-consumers/16-a-subscription-whose-checkpoint-was-removed-fails-instead-of.md)
-
 ## Consistency boundaries
 
 - [ ] [06 - Events carry tags, and an append can be conditional on a query, on Postgres](./consistency-boundaries/06-events-carry-tags-and-an-append-can-be-conditional-on-a.md)

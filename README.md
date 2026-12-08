@@ -369,7 +369,11 @@ yield* next.retire(1);
   the version has gone live inline, a step reports `closed`.
 - **Retired.** `retire(version)` removes another version's checkpoints,
   every partition's, its dead letters and its state. Dropping its tables is
-  the application's.
+  the application's. Retire a version once no instance runs it: one made
+  afresh, as on a restart, makes its checkpoint again at the start and
+  replays the log. One already running is not put back there: `step`,
+  `drain`, `catchUp`, `retryDeadLetter` and `retryParked` fail with
+  `SubscriptionRemoved`, and `run` says so once and waits.
 - **Inline, handed over.** A version that must be consistent with the write
   is listed on the bus from the start: `projections: [balances, balancesV2]`.
   The bus skips a version after the first until it goes live, so its

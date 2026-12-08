@@ -19,10 +19,11 @@ import {
 	type PgSubscriptionConfig,
 	installPgSubscriptions,
 	isSubscriptionPaused,
+	isSubscriptionRemoved,
 	layerPgSubscription,
 	makePgSubscription,
 } from "@lemol/framework/utils-pg";
-import { Effect, Layer, Schedule } from "effect";
+import { Deferred, Effect, Fiber, Layer, Schedule } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import {
 	type Counter,
@@ -38,6 +39,7 @@ import {
 	makePgFixture,
 	pgAvailable,
 } from "../support/pg";
+import { makeTelemetry } from "../support/telemetry";
 
 describe.skipIf(!pgAvailable)("makePgSubscription", () => {
 	let pg: PgFixture;
@@ -456,6 +458,126 @@ describe.skipIf(!pgAvailable)("makePgSubscription", () => {
 		);
 	});
 
+	describe("once its checkpoint is removed", () => {
+		it("fails a waiting catch-up promptly, naming the subscription", async () => {
+			const { config, repository, name } = scenario();
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+					const checkpoints = yield* makePgCheckpoints();
+					const subscription = yield* makePgSubscription(config);
+					const locked = yield* Deferred.make<void>();
+					const release = yield* Deferred.make<void>();
+
+					yield* write(repository, 2);
+
+					// Another consumer mid-batch, as far as the catch-up can tell,
+					// until the row goes as `retire` takes it: under its lock.
+					const holder = yield* Effect.forkChild(
+						sql.withTransaction(
+							Effect.gen(function* () {
+								yield* checkpoints.claimWaiting(name);
+								yield* Deferred.succeed(locked, undefined);
+								yield* Deferred.await(release);
+								yield* checkpoints.remove(name);
+							}),
+						),
+					);
+
+					yield* Deferred.await(locked);
+
+					const waiting = yield* Effect.forkChild(
+						Effect.flip(subscription.catchUp),
+					);
+
+					yield* Effect.sleep("100 millis");
+					yield* Deferred.succeed(release, undefined);
+					yield* Fiber.join(holder);
+
+					return yield* Fiber.join(waiting).pipe(Effect.timeout("2 seconds"));
+				}),
+			);
+
+			expect(isSubscriptionRemoved(result)).toBe(true);
+			expect(result).toMatchObject({ subscription: name });
+		});
+
+		it("makes a running subscription wait, saying so once, without writing a new checkpoint", async () => {
+			const telemetry = makeTelemetry();
+			const { config, repository, handled, name } = scenario();
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const checkpoints = yield* makePgCheckpoints();
+					const subscription = yield* makePgSubscription(config);
+					const repo = yield* repository;
+
+					const running = yield* Effect.forkChild(
+						subscription.run({ pollInterval: "10 millis" }),
+					);
+
+					yield* write(repository, 2);
+					yield* eventually(handled, (rows) => rows.length === 2);
+
+					const position = yield* subscription.position;
+
+					yield* checkpoints.remove(name);
+					yield* repo.save("a0", 2, [counted("a0", 3n)], metadata);
+					yield* Effect.sleep("300 millis");
+
+					const whileGone = {
+						checkpoint: yield* checkpoints.inspect(name),
+						handled: (yield* handled).length,
+					};
+
+					// Put back where it was, it goes on from there.
+					yield* checkpoints.ensure(name, position);
+					yield* eventually(handled, (rows) => rows.length === 3);
+					yield* Fiber.interrupt(running);
+
+					return whileGone;
+				}).pipe(Effect.provide(telemetry.layer)),
+			);
+
+			expect(result.checkpoint).toBeUndefined();
+			expect(result.handled).toBe(2);
+			expect(
+				telemetry.logs.filter((log) => log.message.includes("no checkpoint")),
+			).toHaveLength(1);
+			expect(
+				telemetry.logs.filter((log) =>
+					log.message.includes("has its checkpoint again"),
+				),
+			).toHaveLength(1);
+			// Measured from the start of the log, the gauge would say days.
+			expect(
+				telemetry.value("framework_subscription_lag_seconds", {
+					subscription: name,
+				}),
+			).toBeLessThan(60);
+		});
+
+		it("refuses to retry a dead letter, putting nothing into the read model", async () => {
+			const { config, name } = scenario();
+
+			const refused = await pg.run(
+				Effect.gen(function* () {
+					const subscription = yield* makePgSubscription(config);
+					const checkpoints = yield* makePgCheckpoints();
+
+					yield* checkpoints.remove(name);
+
+					return yield* Effect.flip(
+						subscription.retryDeadLetter(crypto.randomUUID()),
+					);
+				}),
+			);
+
+			expect(isSubscriptionRemoved(refused)).toBe(true);
+		});
+	});
+
 	describe("parking an aggregate", () => {
 		// Each test starts nodes of its own: their pools would add up.
 		afterEach(() => pg.closeNodes());
@@ -780,9 +902,7 @@ describe.skipIf(!pgAvailable)("makePgSubscription", () => {
 				}),
 			);
 
-			expect(result.refused).toMatchObject({
-				message: expect.stringContaining("no checkpoint"),
-			});
+			expect(isSubscriptionRemoved(result.refused)).toBe(true);
 			expect(result.parked).toHaveLength(1);
 		});
 

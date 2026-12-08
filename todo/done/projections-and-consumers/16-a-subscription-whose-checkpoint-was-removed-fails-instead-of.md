@@ -1,5 +1,8 @@
 ---
 title: A subscription whose checkpoint was removed fails instead of spinning
+group: Projections and consumers
+completed_at: 2026-12-08T19:06:24Z
+outcome: completed
 ---
 **Why.** When a subscription's checkpoint row is deleted (by `retire` or `remove`) while a process still holds the subscription, `claim` finds no row and the step reports `busy`. `catchUp`, `catchUpTo` and `drain` then sleep and retry for ever, every few milliseconds, and `run` polls without end. Found in review of task 04; it predates it.
 

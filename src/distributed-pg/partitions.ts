@@ -11,6 +11,7 @@ import {
 	type RunOptions,
 	type SubscriptionError,
 	type SubscriptionPaused,
+	type SubscriptionRemoved,
 	type SubscriptionStatus,
 	makePgProjector,
 	refusePaused,
@@ -36,7 +37,7 @@ export interface PartitionedProjector<E = never, R = never> {
 	/** Every partition caught up with what was committed before the call. */
 	readonly catchUp: Effect.Effect<
 		number,
-		SubscriptionError<E> | SubscriptionPaused,
+		SubscriptionError<E> | SubscriptionPaused | SubscriptionRemoved,
 		R
 	>;
 	/**
@@ -45,13 +46,13 @@ export interface PartitionedProjector<E = never, R = never> {
 	 */
 	readonly rebuild: Effect.Effect<
 		number,
-		SubscriptionError<E> | SubscriptionPaused,
+		SubscriptionError<E> | SubscriptionPaused | SubscriptionRemoved,
 		R
 	>;
 	/** `PgProjector.goLive`, across every partition. */
 	readonly goLive: Effect.Effect<
 		number,
-		SubscriptionError<E> | SubscriptionPaused,
+		SubscriptionError<E> | SubscriptionPaused | SubscriptionRemoved,
 		R
 	>;
 	/** `PgSubscription.pause`, on every partition at once, on every instance. */
@@ -69,7 +70,11 @@ export interface PartitionedProjector<E = never, R = never> {
 	readonly retryParked: (
 		aggregateType: string,
 		aggregateId: string,
-	) => Effect.Effect<boolean, SubscriptionError<E> | SubscriptionPaused, R>;
+	) => Effect.Effect<
+		boolean,
+		SubscriptionError<E> | SubscriptionPaused | SubscriptionRemoved,
+		R
+	>;
 	/** `PgProjector.retire`: another version's checkpoints go, every partition's. */
 	readonly retire: (version: number) => Effect.Effect<void, DataError>;
 	/** Follows the log on every partition until interrupted. */
