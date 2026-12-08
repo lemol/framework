@@ -1,0 +1,44 @@
+---
+title: An aggregate's events can be archived, and an aggregate tombstoned
+---
+**Why.** The log only grows. A finished aggregate's events cannot be taken out of the hot path, and an aggregate cannot be deleted for good. Marten has an archived flag with optional hot and cold partitions, and a hard tombstone; KurrentDB has soft and hard deletes.
+
+**What to build.**
+- **Archive.** `repository.archive(id)` marks an aggregate's events archived. Readers and subscriptions skip archived events unless asked; `load` still reads them. A partial index keeps the live path as fast as it is today.
+- **Tombstone.** `repository.tombstone(id)` deletes an aggregate's events and snapshot and leaves a marker, so the id cannot be used again and `load` fails with a typed `StreamDeleted`.
+
+**Decide first.**
+- Archive as a flag on the events table or as a move to a second table. A move changes what a consumer still behind those events would see; a flag does not.
+- Whether a rebuild replays archived events. Marten skips them by default.
+- What a tombstone owes consumers that have not read the events yet. They will never see them, so the domain has to say goodbye with an event of its own first; decide whether `tombstone` checks for that or only documents it.
+
+Record the choices in this task before building.
+
+**Tests first.**
+- A subscription and a rebuild skip an archived aggregate; `load` still returns it.
+- After a tombstone: `load` fails with `StreamDeleted`, an append is refused, the snapshot row is gone, and other aggregates are untouched.
+- The log's order and every checkpoint survive both operations.
+- On both Postgres drivers and on SQLite.
+
+**Example.** The shape intended; names may change in the building.
+
+```ts
+const accounts = yield* Effect.service(AccountRepository);
+
+// Closed years ago: out of every subscription, still loadable.
+yield* accounts.archive("acc-1");
+
+// Gone, and the id with it.
+yield* accounts.tombstone("acc-2");
+
+yield* accounts.load("acc-2");
+// fails: { _tag: "StreamDeleted", aggregateId: "acc-2" }
+```
+
+Extend `examples/sqlite-monolith/main.ts` and `examples/pg-monolith/main.ts`: close an account and archive it, rebuild the balances model and show what it does with the archived account, then tombstone another and check that loading it and writing to it are both refused.
+
+**Docs.** README: what each operation removes and what it leaves, and that neither is erasure of personal data held in read models.
+
+**Done when.** A finished aggregate can leave the hot path and a deleted one cannot come back, and `bun run check` passes.
+
+**Out of scope.** Compacting a stream into a snapshot; partitioning the events table; moving archived events to other storage.
