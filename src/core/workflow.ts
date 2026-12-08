@@ -1,4 +1,5 @@
 import { Effect, Result, type Schema } from "effect";
+import { SpanAttributes, Spans } from "./observability";
 import type {
 	Aggregate,
 	AggregateModel,
@@ -126,11 +127,27 @@ export function decideWorkflow<
 		model: { ...model, commands: commandSchema },
 		runner: Effect.fnUntraced(function* (command: C) {
 			const repository = yield* Effect.service(model.repositoryService);
-			const loaded = repository.load(aggregateId(command));
+			const id = aggregateId(command);
 
-			const aggregate = yield* Result.isResult(loaded)
-				? Effect.fromResult(loaded)
-				: loaded;
+			const load: Effect.Effect<
+				Aggregate<Id, State>,
+				DataError
+			> = Effect.suspend(() => {
+				const loaded = repository.load(id);
+
+				return Result.isResult(loaded) ? Effect.fromResult(loaded) : loaded;
+			});
+
+			// A store that answers synchronously — the one with `transaction` —
+			// cannot open a span of its own, so its load gets one here.
+			const aggregate = yield* "transaction" in repository
+				? Effect.withSpan(load, Spans.load, {
+						attributes: {
+							[SpanAttributes.aggregateType]: repository.aggregateType,
+							[SpanAttributes.aggregateId]: id,
+						},
+					})
+				: load;
 
 			const events = yield* Effect.fromResult(
 				model.decide(aggregate.state, command),

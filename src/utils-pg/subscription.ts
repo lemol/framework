@@ -1,12 +1,23 @@
-import { type DataError, storageError } from "@lemol/framework/core";
+import {
+	type DataError,
+	MetricAttributes,
+	Metrics,
+	SpanAttributes,
+	Spans,
+	count,
+	setSeconds,
+	storageError,
+} from "@lemol/framework/core";
 import {
 	DEFAULT_CHECKPOINTS_TABLE,
 	DEFAULT_EVENTS_TABLE,
 	type EventFilter,
 	EventNotifications,
 	type EventPosition,
+	type Lag,
 	type PgStoredEvent,
 	comparePositions,
+	describeBlocker,
 	installSchema,
 	makePgCheckpoints,
 	makePgEventStoreReader,
@@ -16,7 +27,7 @@ import {
 	toDataError,
 	transactional,
 } from "@lemol/framework/eventstore-pg";
-import { Cause, Duration, Effect, Layer, Pull, Schedule } from "effect";
+import { Cause, Clock, Duration, Effect, Layer, Pull, Schedule } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import { type SqlError, isSqlError } from "effect/sql/SqlError";
 
@@ -96,6 +107,20 @@ export interface RunOptions {
 	 * whose correctness depends on seeing every event, such as a read model.
 	 */
 	readonly deadLetterAfter?: number | undefined;
+	/**
+	 * How often to measure the subscription's lag and what holds the log back,
+	 * for the `framework_subscription_lag_seconds` and
+	 * `framework_horizon_age_seconds` gauges. Defaults to five seconds. An idle
+	 * subscription measures when it next looks, so at most every
+	 * `pollInterval`.
+	 */
+	readonly sampleInterval?: Duration.Input | undefined;
+	/**
+	 * Warn, naming what it waits for, once the subscription has been behind
+	 * with events held back by an open transaction for this long, as its
+	 * samples see it. Defaults to thirty seconds.
+	 */
+	readonly unsettledWarningAfter?: Duration.Input | undefined;
 }
 
 export interface DeadLetter {
@@ -135,6 +160,13 @@ export interface PgSubscription<E = never, R = never> {
 	/** Follows the log until interrupted, surviving failures. */
 	readonly run: (options?: RunOptions) => Effect.Effect<never, never, R>;
 	readonly position: Effect.Effect<EventPosition, DataError>;
+	/**
+	 * How far behind the log this subscription is: the age of the first event
+	 * its filter takes that it has not handled, and whether an open
+	 * transaction is holding events back. Sets the
+	 * `framework_subscription_lag_seconds` gauge.
+	 */
+	readonly lag: Effect.Effect<Lag, DataError>;
 	/**
 	 * Rewinds to the start of the log. `prepare` runs under the same lock, in
 	 * the same transaction, so no consumer can handle an event between the
@@ -234,6 +266,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 
 	const defaultBatchSize = config.batchSize ?? 100;
 	const inTransaction = transactional(sql, `Subscription ${name} failed`);
+	const metric = [MetricAttributes.subscription, name] as const;
 
 	yield* checkpoints.ensure(
 		name,
@@ -316,8 +349,25 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 				}),
 			);
 		}).pipe(
-			Effect.withSpan("PgSubscription.step", {
-				attributes: { subscription: name },
+			Effect.tap(([outcome]) =>
+				Effect.andThen(
+					Effect.annotateCurrentSpan({
+						[SpanAttributes.outcome]: outcome.status,
+						[SpanAttributes.eventCount]:
+							outcome.status === "processed" ? outcome.events : 0,
+					}),
+					outcome.status === "processed"
+						? count(Metrics.eventsHandled, ...metric, outcome.events)
+						: Effect.void,
+				),
+			),
+			Effect.tapCause((cause) =>
+				Cause.hasInterruptsOnly(cause)
+					? Effect.void
+					: count(Metrics.batchesFailed, ...metric),
+			),
+			Effect.withSpan(Spans.step, {
+				attributes: { [SpanAttributes.subscription]: name },
 			}),
 		);
 
@@ -405,18 +455,99 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 		);
 	});
 
+	const lag: Effect.Effect<Lag, DataError> = Effect.gen(function* () {
+		const measured = yield* reader.lag(
+			yield* checkpoints.read(name),
+			config.filter,
+		);
+
+		yield* setSeconds(Metrics.lag, measured.behind, metric);
+
+		return measured;
+	}).pipe(
+		Effect.withSpan("Subscription.lag", {
+			attributes: { [SpanAttributes.subscription]: name },
+		}),
+	);
+
 	const run = (options: RunOptions = {}): Effect.Effect<never, never, R> =>
 		Effect.gen(function* () {
 			const notifications = yield* EventNotifications;
 			const pollInterval = options.pollInterval ?? "1 second";
 			const retrySchedule = options.retrySchedule ?? defaultRetrySchedule;
+
+			const sampleEvery = Duration.toMillis(
+				Duration.fromInputUnsafe(options.sampleInterval ?? "5 seconds"),
+			);
+
+			const warnAfter = Duration.fromInputUnsafe(
+				options.unsettledWarningAfter ?? "30 seconds",
+			);
+
+			let sampledAt = Number.NEGATIVE_INFINITY;
+			/** Since when every sample found this subscription behind and held back. */
+			let unsettledSince: number | undefined;
+			let warnedAt: number | undefined;
 			let failures = 0;
 			/** Events still to take one at a time, to find the one that fails. */
 			let isolating = 0;
 			/** Consecutive looks that found events held back by an open transaction. */
 			let pending = 0;
 
+			/**
+			 * Measures the lag, and what holds the log back. Once this
+			 * subscription has been behind, with events held back, for
+			 * `warnAfter`, a warning names what it waits for — again every
+			 * `warnAfter` for as long as that lasts.
+			 */
+			const sample = Effect.gen(function* () {
+				const measured = yield* lag;
+				const blocker = yield* reader.horizonBlocker;
+				const now = yield* Clock.currentTimeMillis;
+
+				if (measured.settled || Duration.isZero(measured.behind)) {
+					unsettledSince = undefined;
+					warnedAt = undefined;
+
+					return;
+				}
+
+				unsettledSince ??= now;
+
+				const every = Duration.toMillis(warnAfter);
+
+				if (
+					blocker === undefined ||
+					now - unsettledSince < every ||
+					(warnedAt !== undefined && now - warnedAt < every)
+				) {
+					return;
+				}
+
+				warnedAt = now;
+
+				yield* Effect.logWarning(
+					`Subscription ${name} is ${Duration.format(measured.behind)} behind, waiting for ${describeBlocker(blocker)}: nothing committed after it reaches any consumer until it ends`,
+				);
+			}).pipe(
+				Effect.catchCause((cause) =>
+					Cause.hasInterruptsOnly(cause)
+						? Effect.failCause(cause as Cause.Cause<never>)
+						: Effect.logDebug(
+								`Subscription ${name} could not measure its lag`,
+								cause,
+							),
+				),
+			);
+
 			while (true) {
+				const now = yield* Clock.currentTimeMillis;
+
+				if (now - sampledAt >= sampleEvery) {
+					sampledAt = now;
+					yield* sample;
+				}
+
 				const seen = yield* notifications.count;
 				const size = isolating > 0 ? 1 : defaultBatchSize;
 
@@ -470,6 +601,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 						);
 
 						if (parked) {
+							yield* count(Metrics.deadLetters, ...metric);
 							yield* Effect.logError(
 								`Subscription ${name} parked event ${culprit.eventId} after ${failures} attempts`,
 							);
@@ -598,6 +730,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 		run,
 		reset,
 		position: checkpoints.read(name),
+		lag,
 		deadLetters: listDeadLetters,
 		retryDeadLetter,
 	};

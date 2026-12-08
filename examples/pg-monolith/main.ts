@@ -9,11 +9,13 @@
  * Shows: a dispatch as one transaction with an inline read model, idempotent
  * dispatch, retries on concurrent writes, a second read model that follows the
  * log behind a checkpoint (woken by LISTEN/NOTIFY), read-your-writes, reading
- * the log, and a rebuild.
+ * the log, a rebuild, and what a transaction left open does to consumers —
+ * with the metrics that show it.
  */
 import { defineProjection, on } from "@lemol/framework/core";
 import {
 	type PgRepository,
+	describeBlocker,
 	installPgEventStore,
 	installSchema,
 	makePgEventStoreReader,
@@ -29,7 +31,16 @@ import {
 	installPgSubscriptions,
 	makePgProjector,
 } from "@lemol/framework/utils-pg";
-import { Context, Effect, Layer, Schedule } from "effect";
+import {
+	Context,
+	Deferred,
+	Duration,
+	Effect,
+	Fiber,
+	Layer,
+	Metric,
+	Schedule,
+} from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import {
 	BALANCES_TABLE_SQL,
@@ -124,6 +135,7 @@ const program = Effect.gen(function* () {
 	yield* installPgSubscriptions();
 	yield* installSchema([
 		BALANCES_TABLE_SQL,
+		"CREATE TABLE IF NOT EXISTS maintenance_notes (note TEXT NOT NULL)",
 		`CREATE TABLE IF NOT EXISTS account_turnover (
 			id TEXT PRIMARY KEY,
 			moved BIGINT NOT NULL,
@@ -209,7 +221,80 @@ const program = Effect.gen(function* () {
 		`    ${batch.events.length} events in the log; turnover rebuilt from ${replayed}`,
 	);
 
-	return { balances: yield* readBalances, events: batch.events.length };
+	yield* say(
+		"7. A transaction left open holds every consumer back, and says so",
+	);
+
+	const sql = yield* SqlClient;
+	const opened = yield* Deferred.make<void>();
+	const end = yield* Deferred.make<void>();
+
+	// A forgotten BEGIN in a console: it wrote, and then nobody committed.
+	const forgotten = yield* Effect.forkChild(
+		sql.withTransaction(
+			Effect.gen(function* () {
+				yield* sql`SELECT set_config('application_name', 'forgotten-begin', true)`;
+				yield* sql`INSERT INTO maintenance_notes (note) VALUES ('started a fix')`;
+				yield* Deferred.succeed(opened, undefined);
+				yield* Deferred.await(end);
+			}),
+		),
+	);
+
+	yield* Deferred.await(opened);
+	yield* bus.dispatch({ _tag: "Deposit", id: "bob", amount: 5n });
+	yield* Effect.sleep("300 millis");
+
+	const waiting = yield* projector.lag;
+	const blocker = yield* reader.horizonBlocker;
+
+	yield* say(
+		`    the deposit is committed, but turnover is ${Duration.format(waiting.behind)} behind (settled: ${waiting.settled})`,
+	);
+	yield* say(
+		`    waiting for ${blocker === undefined ? "nothing" : describeBlocker(blocker)}`,
+	);
+
+	yield* Deferred.succeed(end, undefined);
+	yield* Fiber.join(forgotten);
+	yield* projector.catchUp;
+
+	const after = yield* projector.lag;
+	const cleared = yield* reader.horizonBlocker;
+
+	yield* say(
+		`    once it commits: ${Duration.format(after.behind)} behind, waiting for ${cleared === undefined ? "nothing" : describeBlocker(cleared)}`,
+	);
+
+	yield* say("    the metrics recorded along the way:");
+
+	for (const metric of yield* Metric.snapshot) {
+		if (!metric.id.startsWith("framework_")) continue;
+
+		const state = metric.state as {
+			readonly count?: unknown;
+			readonly value?: unknown;
+		};
+
+		const split = Object.entries(metric.attributes ?? {}).map(
+			([key, value]) => `${key}=${value}`,
+		);
+
+		yield* say(
+			`      ${metric.id}{${split.join(",")}} ${state.count ?? state.value}`,
+		);
+	}
+
+	return {
+		balances: yield* readBalances,
+		events: batch.events.length,
+		blocked: blocker?.application === "forgotten-begin" && !waiting.settled,
+		// Another session may be writing by now, the projector among them; the
+		// forgotten transaction is what must be gone.
+		cleared:
+			cleared?.application !== "forgotten-begin" &&
+			Duration.toMillis(after.behind) === 0,
+	};
 });
 
 const result = await Effect.runPromise(
@@ -217,10 +302,12 @@ const result = await Effect.runPromise(
 );
 
 if (
-	result.balances.map((row) => row.balance).join() !== "80,20" ||
-	result.events !== 17
+	result.balances.map((row) => row.balance).join() !== "80,25" ||
+	result.events !== 17 ||
+	!result.blocked ||
+	!result.cleared
 ) {
 	throw new Error(
-		`Unexpected outcome: ${formatBalances(result.balances)}, ${result.events} events`,
+		`Unexpected outcome: ${formatBalances(result.balances)}, ${result.events} events, blocked ${result.blocked}, cleared ${result.cleared}`,
 	);
 }

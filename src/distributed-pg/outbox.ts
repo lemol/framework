@@ -1,15 +1,25 @@
-import { type DataError, storageError } from "@lemol/framework/core";
+import {
+	type DataError,
+	MetricAttributes,
+	Metrics,
+	SpanAttributes,
+	Spans,
+	storageError,
+} from "@lemol/framework/core";
 import { withSchemaSessionLock } from "@lemol/framework/eventstore-pg";
 import {
 	Cause,
-	type Duration,
+	Context,
+	Duration,
 	Effect,
 	Layer,
+	Metric,
+	Option,
 	type Schedule,
 	Schema,
 } from "effect";
 import * as PersistedQueue from "effect/persistence/PersistedQueue";
-import type { SqlClient } from "effect/sql/SqlClient";
+import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 
 export interface PgQueueStoreOptions {
@@ -26,6 +36,35 @@ export interface PgQueueStoreOptions {
 	readonly lockExpiration?: Duration.Input | undefined;
 }
 
+/** Counts what a queue holds, for the `framework_queue_depth` gauge. */
+export interface PgQueueDepth {
+	/** Messages of the queue not done yet, delivered or not. */
+	readonly depth: (queue: string) => Effect.Effect<number, SqlError>;
+}
+
+export const PgQueueDepth = Context.Service<PgQueueDepth>(
+	"@lemol/framework/distributed-pg/PgQueueDepth",
+);
+
+const layerPgQueueDepth = (
+	options?: PgQueueStoreOptions,
+): Layer.Layer<PgQueueDepth, never, SqlClient> =>
+	Layer.effect(
+		PgQueueDepth,
+		Effect.map(SqlClient, (client) => {
+			const sql = client.withoutTransforms();
+			const table = sql(options?.tableName ?? "effect_queue");
+
+			return {
+				depth: (queue) =>
+					sql<{ readonly waiting: string }>`
+						SELECT count(*)::text AS waiting FROM ${table}
+						WHERE queue_name = ${queue} AND state = 'pending'
+					`.pipe(Effect.map((rows) => Number(rows[0]?.waiting ?? 0))),
+			};
+		}),
+	);
+
 /**
  * Durable queues in the same Postgres database as the events, on Effect's
  * `PersistedQueue`. Sharing the database is the point: a message enqueued in a
@@ -37,7 +76,9 @@ export interface PgQueueStoreOptions {
 export const layerPgQueues = (
 	options?: PgQueueStoreOptions,
 ): Layer.Layer<
-	PersistedQueue.PersistedQueueFactory | PersistedQueue.PersistedQueueStore,
+	| PersistedQueue.PersistedQueueFactory
+	| PersistedQueue.PersistedQueueStore
+	| PgQueueDepth,
 	SqlError,
 	SqlClient
 > =>
@@ -52,6 +93,7 @@ export const layerPgQueues = (
 				),
 			),
 		),
+		Layer.merge(layerPgQueueDepth(options)),
 	);
 
 /**
@@ -74,6 +116,16 @@ export interface OutboxOptions<A> {
 	readonly maxAttempts?: number | undefined;
 	/** Delay before a failed message is offered again, by attempt. */
 	readonly retrySchedule?: Schedule.Schedule<any, number> | undefined;
+}
+
+export interface RelayOptions {
+	/** Messages delivered at once by this process. Defaults to 1. */
+	readonly concurrency?: number | undefined;
+	/**
+	 * How often to count the messages waiting, for the
+	 * `framework_queue_depth` gauge. Defaults to five seconds.
+	 */
+	readonly sampleInterval?: Duration.Input | undefined;
 }
 
 export interface MessageInfo {
@@ -106,8 +158,13 @@ export interface Outbox<A> {
 	 */
 	readonly relay: <E, R>(
 		deliver: (message: A, info: MessageInfo) => Effect.Effect<unknown, E, R>,
-		options?: { readonly concurrency?: number | undefined },
+		options?: RelayOptions,
 	) => Effect.Effect<never, never, R>;
+	/**
+	 * Messages not done yet, and sets the `framework_queue_depth` gauge. Needs
+	 * the store `layerPgQueues` builds.
+	 */
+	readonly depth: Effect.Effect<number, DataError>;
 }
 
 export const makeOutbox = Effect.fnUntraced(function* <A>(
@@ -120,11 +177,45 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 		retrySchedule: options.retrySchedule,
 	});
 
+	const counter = yield* Effect.serviceOption(PgQueueDepth);
+
+	const gauge = Metric.withAttributes(Metrics.queueDepth, {
+		[MetricAttributes.queue]: options.name,
+	});
+
+	const depth: Effect.Effect<number, DataError> = Option.match(counter, {
+		onNone: () =>
+			Effect.fail(
+				storageError(
+					`The depth of ${options.name} needs the store layerPgQueues builds`,
+					undefined,
+				),
+			),
+		onSome: (store) =>
+			store.depth(options.name).pipe(
+				Effect.tap((waiting) => Metric.update(gauge, waiting)),
+				Effect.mapError((error) =>
+					storageError(`Failed to count ${options.name}`, error),
+				),
+			),
+	});
+
 	const relay = <E, R>(
 		deliver: (message: A, info: MessageInfo) => Effect.Effect<unknown, E, R>,
-		relayOptions?: { readonly concurrency?: number | undefined },
+		relayOptions?: RelayOptions,
 	): Effect.Effect<never, never, R> => {
-		const worker = queue.take(deliver).pipe(
+		const delivering = (message: A, info: MessageInfo) =>
+			deliver(message, info).pipe(
+				Effect.withSpan(Spans.deliver, {
+					attributes: {
+						[SpanAttributes.queue]: options.name,
+						[SpanAttributes.messageId]: info.id,
+						[SpanAttributes.messageAttempts]: info.attempts,
+					},
+				}),
+			);
+
+		const worker = queue.take(delivering).pipe(
 			Effect.catchCause((cause) =>
 				Cause.hasInterruptsOnly(cause)
 					? Effect.failCause(cause as Cause.Cause<never>)
@@ -138,11 +229,32 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 			Effect.forever,
 		);
 
-		return Effect.forEach(
-			Array.from({ length: Math.max(1, relayOptions?.concurrency ?? 1) }),
+		// Sampled by every relay: one that stopped would leave the gauge stale.
+		const sampler = Option.isNone(counter)
+			? Effect.never
+			: depth.pipe(
+					Effect.catch((error) =>
+						Effect.logDebug(`Could not count ${options.name}`, error),
+					),
+					Effect.andThen(
+						Effect.sleep(
+							Duration.fromInputUnsafe(
+								relayOptions?.sampleInterval ?? "5 seconds",
+							),
+						),
+					),
+					Effect.forever,
+				);
+
+		const workers = Array.from(
+			{ length: Math.max(1, relayOptions?.concurrency ?? 1) },
 			() => worker,
-			{ concurrency: "unbounded", discard: true },
-		).pipe(
+		);
+
+		return Effect.forEach([sampler, ...workers], (each) => each, {
+			concurrency: "unbounded",
+			discard: true,
+		}).pipe(
 			Effect.annotateLogs({
 				module: "@lemol/framework/distributed-pg",
 				queue: options.name,
@@ -161,5 +273,6 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 					),
 				),
 		relay,
+		depth,
 	};
 });

@@ -1,7 +1,12 @@
 import {
 	type DataError,
+	MetricAttributes,
+	Metrics,
 	type Projection,
+	SpanAttributes,
+	Spans,
 	applyProjection,
+	count,
 	storageError,
 } from "@lemol/framework/core";
 import {
@@ -75,6 +80,7 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 
 	const name = options.name ?? projection.name;
 	const batchSize = options.batchSize ?? 500;
+	const metric = [MetricAttributes.subscription, name] as const;
 
 	/** Runs an effect to completion inside the open transaction. */
 	const runNow = <A>(
@@ -103,10 +109,16 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		);
 	};
 
+	/** Log entries stepped over, and how many of them a handler took. */
+	interface Stepped {
+		readonly stepped: number;
+		readonly handled: number;
+	}
+
 	const batch = (
 		context: Context.Context<R>,
-	): Result.Result<number, E | DataError> =>
-		runSqliteTransaction(db, (): Result.Result<number, E | DataError> => {
+	): Result.Result<Stepped, E | DataError> =>
+		runSqliteTransaction(db, (): Result.Result<Stepped, E | DataError> => {
 			const from = checkpoints.read(name);
 
 			if (Result.isFailure(from)) return Result.fail(from.failure);
@@ -114,6 +126,8 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 			const rows = reader.readAll(from.success, batchSize);
 
 			if (Result.isFailure(rows)) return Result.fail(rows.failure);
+
+			let handled = 0;
 
 			for (const stored of rows.success) {
 				const applied = runNow(
@@ -123,6 +137,8 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 				);
 
 				if (Result.isFailure(applied)) return Result.fail(applied.failure);
+
+				if (applied.success) handled += 1;
 			}
 
 			const last = rows.success.at(-1);
@@ -133,22 +149,59 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 				if (Result.isFailure(written)) return Result.fail(written.failure);
 			}
 
-			return Result.succeed(rows.success.length);
+			return Result.succeed({ stepped: rows.success.length, handled });
 		});
 
-	const catchUp: Effect.Effect<number, E | DataError, R> = Effect.gen(
-		function* () {
+	/**
+	 * One batch, in a span that the handlers' own spans sit under. Inside a
+	 * dispatch the batch is not counted: that transaction may still roll back,
+	 * and the dispatch counts what it commits.
+	 */
+	const step = (inline: boolean): Effect.Effect<Stepped, E | DataError, R> =>
+		Effect.gen(function* () {
 			const context = yield* Effect.context<R>();
+			const stepped = yield* Effect.fromResult(batch(context));
+
+			yield* Effect.annotateCurrentSpan({
+				[SpanAttributes.outcome]: stepped.stepped === 0 ? "idle" : "processed",
+				[SpanAttributes.eventCount]: stepped.handled,
+			});
+
+			if (!inline) {
+				yield* count(Metrics.eventsHandled, ...metric, stepped.handled);
+			}
+
+			return stepped;
+		}).pipe(
+			Effect.tapCause((cause) =>
+				Cause.hasInterruptsOnly(cause)
+					? Effect.void
+					: count(Metrics.batchesFailed, ...metric),
+			),
+			Effect.withSpan(Spans.step, {
+				attributes: { [SpanAttributes.subscription]: name },
+			}),
+		);
+
+	/** Every batch there is; resolves to the entries and the events handled. */
+	const steps = (inline: boolean): Effect.Effect<Stepped, E | DataError, R> =>
+		Effect.gen(function* () {
 			let total = 0;
+			let handled = 0;
 
 			while (true) {
-				const stepped = yield* Effect.fromResult(batch(context));
+				const done = yield* step(inline);
 
-				total += stepped;
+				total += done.stepped;
+				handled += done.handled;
 
-				if (stepped < batchSize) return total;
+				if (done.stepped < batchSize) return { stepped: total, handled };
 			}
-		},
+		});
+
+	const catchUp: Effect.Effect<number, E | DataError, R> = Effect.map(
+		steps(false),
+		(done) => done.stepped,
 	);
 
 	const rebuild: Effect.Effect<number, E | DataError, R> = Effect.gen(
@@ -180,7 +233,16 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		catchUp,
 		rebuild,
 		position: Effect.suspend(() => Effect.fromResult(checkpoints.read(name))),
-		inline: () => Effect.asVoid(catchUp),
+		inline: () =>
+			steps(true).pipe(
+				Effect.tap((done) =>
+					Effect.annotateCurrentSpan(SpanAttributes.eventCount, done.handled),
+				),
+				Effect.asVoid,
+				Effect.withSpan(Spans.project, {
+					attributes: { [SpanAttributes.projection]: name },
+				}),
+			),
 		run: (runOptions) =>
 			catchUp.pipe(
 				Effect.catchCause((cause) =>

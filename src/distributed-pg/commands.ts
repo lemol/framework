@@ -87,6 +87,8 @@ export interface CommandQueue<Command> {
 	 * moves from running a command to deferring it by a change of wiring.
 	 */
 	readonly bus: CommandBus<Command>;
+	/** Commands not done yet; see `Outbox.depth`. */
+	readonly depth: Effect.Effect<number, DataError>;
 }
 
 const retryable = (error: unknown) =>
@@ -191,6 +193,7 @@ export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
 		work,
 		idempotencyKey,
 		bus: { dispatch: enqueue },
+		depth: outbox.depth,
 	};
 });
 

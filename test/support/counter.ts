@@ -1,5 +1,11 @@
-import type { EventMetadata } from "@lemol/framework/core";
-import { Schema } from "effect";
+import {
+	type AggregateModel,
+	type AnyWorkflowDef,
+	type EventMetadata,
+	type WorkflowRegistry,
+	decideWorkflow,
+} from "@lemol/framework/core";
+import { type Context, Effect, Result, Schema } from "effect";
 
 /** The aggregate every store suite exercises: a counter that only adds. */
 export const Counted = Schema.TaggedStruct("Counted", {
@@ -53,3 +59,54 @@ export const counterConfig = {
 	evolve,
 	initial,
 } as const;
+
+export const Increment = Schema.TaggedStruct("Increment", {
+	id: Schema.String,
+	amount: Schema.BigInt,
+});
+
+/** Writes as if the stream were empty: a stale writer, which always conflicts. */
+export const Stale = Schema.TaggedStruct("Stale", { id: Schema.String });
+
+export type CounterCommand =
+	| Schema.Schema.Type<typeof Increment>
+	| Schema.Schema.Type<typeof Stale>;
+
+/** A counter's workflows, over whichever repository a suite wires. */
+export const counterWorkflows = <Repo>(
+	repository: Context.Service<Repo, Repo>,
+): WorkflowRegistry<CounterCommand, never, Repo> => {
+	const model = {
+		commands: Schema.Union([Increment, Stale]),
+		events: CounterEventCodec,
+		evolve,
+		decide: (_state: Counter, command: CounterCommand) =>
+			Result.succeed(
+				command._tag === "Increment"
+					? [counted(command.id, command.amount)]
+					: [],
+			),
+		repositoryService: repository,
+	} as unknown as AggregateModel<
+		string,
+		Counter,
+		CounterEvent,
+		never,
+		CounterCommand,
+		any
+	>;
+
+	const stale: AnyWorkflowDef<CounterCommand, CounterCommand, never, never> = {
+		model,
+		runner: (command) =>
+			Effect.succeed({
+				aggregate: { id: command.id, version: 0, state: initial(command.id) },
+				events: [counted(command.id, 1n)],
+			}),
+	};
+
+	return {
+		Increment: decideWorkflow(model, Increment, (command) => command.id),
+		Stale: stale,
+	} as unknown as WorkflowRegistry<CounterCommand, never, Repo>;
+};

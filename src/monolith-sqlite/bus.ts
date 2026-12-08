@@ -7,20 +7,28 @@ import {
 	type DispatchOptions,
 	type EventHandlerDef,
 	type EventListener,
+	MetricAttributes,
+	Metrics,
 	type Repository,
+	SpanAttributes,
+	Spans,
 	type StatementEventHandlerDef,
 	type Tagged,
 	WorkflowInternalError,
 	type WorkflowRegistry,
 	concurrencyConflict,
+	count,
+	countAppended,
+	isConcurrencyConflict,
 	storageError,
+	tally,
 } from "@lemol/framework/core";
 import {
 	type AsyncSQLiteRepository,
 	SqliteAsyncDatabase,
 	uniqueConstraintOf,
 } from "@lemol/framework/eventstore-sqlite";
-import { Effect, Layer, Result } from "effect";
+import { Context, Effect, Layer, Result, Tracer } from "effect";
 
 // The bus contract lives in core so every bus shares it; it stays exported
 // from here because this is where its first consumers found it.
@@ -48,8 +56,35 @@ interface DispatchState<R> {
 	readonly correlationId: string;
 	readonly actor: string | null;
 	readonly events: Array<unknown>;
+	/** Events written, by aggregate type, to count once they commit. */
+	readonly appended: Map<string, number>;
 	readonly postCommit: Array<Effect.Effect<void, never, R>>;
 }
+
+/** Counts a dispatch that lost a race, and passes its failure on. */
+const countConflicts = <A, E, R>(
+	command: string,
+	dispatch: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+	dispatch.pipe(
+		Effect.tapError((error) =>
+			isConcurrencyConflict(error as DataError) === true
+				? count(Metrics.dispatchConflicts, MetricAttributes.command, command)
+				: Effect.void,
+		),
+		Effect.withSpan(Spans.dispatch, {
+			attributes: { [SpanAttributes.command]: command },
+		}),
+	);
+
+/** An event handler's result, in a span of its own. */
+const handling = <A, E, R>(
+	event: unknown,
+	handler: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+	Effect.withSpan(handler, Spans.handle, {
+		attributes: { [SpanAttributes.eventType]: (event as Tagged)._tag },
+	});
 
 export interface BatchCommandBusConfig<Command extends Tagged, Error, R> {
 	readonly workflows: WorkflowRegistry<Command, Error, R>;
@@ -68,7 +103,12 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 	return Layer.effect(
 		CommandBus<Command, Error>(busIdentifier),
 		Effect.gen(function* () {
-			const context = yield* Effect.context<R>();
+			// Without the span the layer was built in: what runs here belongs to
+			// the dispatch's span instead.
+			const context = Context.omit(Tracer.ParentSpan)(
+				yield* Effect.context<R>(),
+			) as Context.Context<R>;
+
 			const db =
 				config.db ??
 				(yield* Effect.service(SqliteAsyncDatabase).pipe(
@@ -106,6 +146,7 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 					const allEvents: unknown[] = [];
 					const statements: BatchStatement[] = [];
 					const postCommit: Array<Effect.Effect<void, never, R>> = [];
+					const appended = new Map<string, number>();
 					let eventCount = 0;
 					let rootId = "";
 
@@ -133,34 +174,48 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 
 								if (output.events.length) {
 									const repo = yield* repositoryOf(workflow);
-									const saved = repo.saveStatements(
-										output.aggregate.id,
-										output.aggregate.version,
-										output.events,
-										{
-											correlationId,
-											causationId:
-												(isRoot ? options?.causationId : undefined) ??
-												command._tag,
-											actor,
-										},
+
+									// Suspended, so the span times the work.
+									const saved = yield* Effect.suspend(() =>
+										Effect.fromResult(
+											repo.saveStatements(
+												output.aggregate.id,
+												output.aggregate.version,
+												output.events,
+												{
+													correlationId,
+													causationId:
+														(isRoot ? options?.causationId : undefined) ??
+														command._tag,
+													actor,
+												},
+											),
+										),
+									).pipe(
+										Effect.withSpan(Spans.append, {
+											attributes: {
+												[SpanAttributes.aggregateType]: repo.aggregateType,
+												[SpanAttributes.aggregateId]: output.aggregate.id,
+												[SpanAttributes.aggregateVersion]:
+													output.aggregate.version,
+												[SpanAttributes.eventCount]: output.events.length,
+											},
+										}),
 									);
 
-									if (Result.isFailure(saved)) {
-										return yield* Effect.fail(saved.failure);
-									}
-
-									statements.push(...saved.success);
-									eventCount += saved.success.length;
+									statements.push(...saved);
+									eventCount += saved.length;
 									allEvents.push(...output.events);
+									tally(appended, repo.aggregateType, output.events.length);
 
 									for (const event of output.events) {
 										for (const handler of handlers.get(
 											(event as Tagged)._tag,
 										) ?? []) {
-											const result = yield* handler
-												.handler(event)
-												.pipe(Effect.provide(context));
+											const result = yield* handling(
+												event,
+												handler.handler(event).pipe(Effect.provide(context)),
+											);
 
 											if ("statements" in result) {
 												statements.push(...result.statements);
@@ -212,7 +267,13 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 								uniqueConstraintOf(err) !== undefined
 									? concurrencyConflict(rootId, 0, err)
 									: storageError("Batch execution failed", err),
-						});
+						}).pipe(
+							Effect.withSpan(Spans.commit, {
+								attributes: {
+									[SpanAttributes.statementCount]: statements.length,
+								},
+							}),
+						);
 
 						if (
 							results
@@ -228,6 +289,8 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 							);
 						}
 					}
+
+					yield* countAppended(appended);
 
 					if (allEvents.length) {
 						for (const listener of config.postCommitListeners ?? []) {
@@ -245,7 +308,7 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 					}
 
 					return rootId;
-				});
+				}).pipe((dispatched) => countConflicts(root._tag, dispatched));
 
 			return { dispatch };
 		}),
@@ -259,7 +322,11 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 	return Layer.effect(
 		CommandBus<Command, Error>(busIdentifier),
 		Effect.gen(function* () {
-			const context = yield* Effect.context<R>();
+			// Without the span the layer was built in: what runs here belongs to
+			// the dispatch's span instead.
+			const context = Context.omit(Tracer.ParentSpan)(
+				yield* Effect.context<R>(),
+			) as Context.Context<R>;
 
 			const workflows = config.workflows as unknown as Record<
 				string,
@@ -307,22 +374,36 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 						.pipe(Effect.provide(context));
 
 					const repo = yield* repositoryOf(workflow);
+					const aggregateType = repo.aggregateType ?? "unknown";
 
-					yield* Effect.fromResult(
-						repo.save(
-							output.aggregate.id,
-							output.aggregate.version,
-							output.events,
-							{
-								correlationId: state.correlationId,
-								causationId,
-								actor: state.actor,
-							},
+					// Suspended, so the span times the write.
+					yield* Effect.suspend(() =>
+						Effect.fromResult(
+							repo.save(
+								output.aggregate.id,
+								output.aggregate.version,
+								output.events,
+								{
+									correlationId: state.correlationId,
+									causationId,
+									actor: state.actor,
+								},
+							),
 						),
+					).pipe(
+						Effect.withSpan(Spans.append, {
+							attributes: {
+								[SpanAttributes.aggregateType]: aggregateType,
+								[SpanAttributes.aggregateId]: output.aggregate.id,
+								[SpanAttributes.aggregateVersion]: output.aggregate.version,
+								[SpanAttributes.eventCount]: output.events.length,
+							},
+						}),
 					);
 
 					if (output.events.length > 0) {
 						state.events.push(...output.events);
+						tally(state.appended, aggregateType, output.events.length);
 
 						for (const listener of config.transactionalListeners ?? []) {
 							yield* listener(output.events).pipe(Effect.provide(context));
@@ -332,9 +413,10 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 							const tag = (event as Tagged)._tag;
 
 							for (const handlerDef of handlersByTag.get(tag) ?? []) {
-								const result = yield* handlerDef
-									.handler(event)
-									.pipe(Effect.provide(context));
+								const result = yield* handling(
+									event,
+									handlerDef.handler(event).pipe(Effect.provide(context)),
+								);
 
 								if (typeof result === "function") {
 									state.postCommit.push(
@@ -376,8 +458,13 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 						correlationId: options?.correlationId ?? crypto.randomUUID(),
 						actor: options?.actor ?? null,
 						events: [],
+						appended: new Map(),
 						postCommit: [],
 					};
+
+					// The fiber's own context: its tracer, its current span and its
+					// metrics, which a bare `runSync` would leave behind.
+					const fiber = yield* Effect.context<never>();
 
 					// The driver holds the transaction open only for the synchronous
 					// duration of this thunk, hence `runSync`. `Effect.result` keeps the
@@ -385,11 +472,13 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					// a defect.
 					const rootId = yield* Effect.fromResult(
 						repo.transaction(() =>
-							Effect.runSync(
+							Effect.runSyncWith(fiber)(
 								Effect.result(dispatch(command, state, options?.causationId)),
 							),
 						) as Result.Result<string, BusError<Error>>,
 					);
+
+					yield* countAppended(state.appended);
 
 					if (state.events.length > 0) {
 						for (const listener of config.postCommitListeners ?? []) {
@@ -407,7 +496,7 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					}
 
 					return rootId;
-				});
+				}).pipe((dispatched) => countConflicts(command._tag, dispatched));
 
 			return { dispatch: dispatchInTransaction };
 		}),

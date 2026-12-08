@@ -7,13 +7,20 @@ import {
 	type EventHandlerDef,
 	type EventListener,
 	type EventMetadata,
+	MetricAttributes,
+	Metrics,
 	type Projection,
+	SpanAttributes,
+	Spans,
 	type StoredEvent,
 	type Tagged,
 	WorkflowInternalError,
 	type WorkflowRegistry,
 	applyProjection,
+	count,
+	countAppended,
 	isConcurrencyConflict,
+	tally,
 } from "@lemol/framework/core";
 import {
 	installSchema,
@@ -21,7 +28,7 @@ import {
 	toDataError,
 	transactional,
 } from "@lemol/framework/eventstore-pg";
-import { Context, Effect, Layer, Option, type Schedule } from "effect";
+import { Context, Effect, Layer, Option, type Schedule, Tracer } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import { type SqlError, isSqlError } from "effect/sql/SqlError";
 
@@ -108,10 +115,13 @@ interface DispatchState<R> {
 	readonly correlationId: string;
 	readonly actor: string | null;
 	readonly events: Array<unknown>;
+	/** Events written, by aggregate type, to count once they commit. */
+	readonly appended: Map<string, number>;
 	readonly postCommit: Array<Effect.Effect<void, never, R>>;
 }
 
 interface WritableRepository {
+	readonly aggregateType?: string | undefined;
 	readonly append?: (
 		id: unknown,
 		expectedVersion: number,
@@ -141,7 +151,12 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 	return Layer.effect(
 		PgCommandBus<Command, Error>(busIdentifier),
 		Effect.gen(function* () {
-			const context = yield* Effect.context<R>();
+			// Without the span the layer was built in: what runs here belongs to
+			// the dispatch's span instead.
+			const context = Context.omit(Tracer.ParentSpan)(
+				yield* Effect.context<R>(),
+			) as Context.Context<R>;
+
 			const sql = (yield* SqlClient).withoutTransforms();
 
 			const idempotency = sql(
@@ -189,6 +204,12 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 									)(error),
 								),
 							),
+							Effect.withSpan(Spans.project, {
+								attributes: {
+									[SpanAttributes.projection]: projection.name,
+									[SpanAttributes.eventType]: event.eventType,
+								},
+							}),
 						);
 					}
 				}
@@ -223,6 +244,8 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 							actor: state.actor,
 						};
 
+						const aggregateType = repository.aggregateType ?? "unknown";
+
 						if (repository.append) {
 							const stored = yield* repository.append(
 								output.aggregate.id,
@@ -248,6 +271,7 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 						}
 
 						state.events.push(...output.events);
+						tally(state.appended, aggregateType, output.events.length);
 
 						for (const listener of config.transactionalListeners ?? []) {
 							yield* listener(output.events).pipe(Effect.provide(context));
@@ -257,9 +281,12 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 							const tag = (event as Tagged)._tag;
 
 							for (const handlerDef of handlersByTag.get(tag) ?? []) {
-								const result = yield* handlerDef
-									.handler(event)
-									.pipe(Effect.provide(context));
+								const result = yield* handlerDef.handler(event).pipe(
+									Effect.provide(context),
+									Effect.withSpan(Spans.handle, {
+										attributes: { [SpanAttributes.eventType]: tag },
+									}),
+								);
 
 								if (typeof result === "function") {
 									state.postCommit.push(
@@ -313,15 +340,18 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 				return { claimed: false, id: rows[0]?.result ?? "" };
 			});
 
+			/** `joined`: inside a caller's transaction, whose commit is not this one's. */
 			const attempt = (
 				command: Command,
 				options: PgDispatchOptions | undefined,
+				joined: boolean,
 			): Effect.Effect<string, BusError<Error>> =>
 				Effect.gen(function* () {
 					const state: DispatchState<R> = {
 						correlationId: options?.correlationId ?? crypto.randomUUID(),
 						actor: options?.actor ?? null,
 						events: [],
+						appended: new Map(),
 						postCommit: [],
 					};
 
@@ -353,6 +383,9 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 
 					if (outcome.repeated) return outcome.id;
 
+					// A caller's transaction may still roll back, and run again.
+					if (!joined) yield* countAppended(state.appended);
+
 					if (state.events.length > 0) {
 						for (const listener of config.postCommitListeners ?? []) {
 							yield* listener(state.events).pipe(
@@ -375,31 +408,50 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 				command: Command,
 				options?: PgDispatchOptions,
 			): Effect.Effect<string, BusError<Error>> => {
-				const once = attempt(command, options);
+				const byCommand = [MetricAttributes.command, command._tag] as const;
 
-				const schedule = config.conflictRetry;
+				const retried = Effect.flatMap(
+					Effect.serviceOption(sql.transactionService),
+					(outer) => {
+						const joined = Option.isSome(outer);
+						// Per run of the dispatch, not per call of `dispatch`.
+						let attempts = 0;
 
-				// Inside a caller's transaction the dispatch is a savepoint of it. A
-				// conflict cannot be retried there: the transaction keeps its id, and
-				// a writer that was newer stays newer. The caller's unit of work is
-				// what has to run again.
-				const retried =
-					schedule === undefined
-						? once
-						: Effect.flatMap(
-								Effect.serviceOption(sql.transactionService),
-								(outer) =>
-									Option.isSome(outer)
-										? once
-										: Effect.retry(once, {
-												schedule,
-												while: (error) =>
-													isConcurrencyConflict(error as DataError) === true,
-											}),
+						const once = Effect.suspend(() => {
+							attempts += 1;
+
+							return Effect.andThen(
+								attempts > 1
+									? count(Metrics.dispatchRetries, ...byCommand)
+									: Effect.void,
+								attempt(command, options, joined),
 							);
+						}).pipe(
+							Effect.tapError((error) =>
+								isConcurrencyConflict(error as DataError) === true
+									? count(Metrics.dispatchConflicts, ...byCommand)
+									: Effect.void,
+							),
+						);
 
-				return Effect.withSpan(retried, "CommandBus.dispatch", {
-					attributes: { command: command._tag },
+						const schedule = config.conflictRetry;
+
+						// Inside a caller's transaction the dispatch is a savepoint of
+						// it. A conflict cannot be retried there: the transaction keeps
+						// its id, and a writer that was newer stays newer. The caller's
+						// unit of work is what has to run again.
+						return schedule === undefined || joined
+							? once
+							: Effect.retry(once, {
+									schedule,
+									while: (error) =>
+										isConcurrencyConflict(error as DataError) === true,
+								});
+					},
+				);
+
+				return Effect.withSpan(retried, Spans.dispatch, {
+					attributes: { [SpanAttributes.command]: command._tag },
 				});
 			};
 

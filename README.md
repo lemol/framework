@@ -420,6 +420,77 @@ bundled drivers and a handwritten one pass. A SQLite driver implements `SqliteDa
 batches), and proves itself with `runEventStoreContractSuite` from
 `eventstore-sqlite/contract`.
 
+## Observability
+
+Every store records the same spans and metrics, through Effect's tracer and
+`Metric`. Exporting them is the application's part: provide a tracer and a
+metrics exporter — `effect/observability`'s `Otlp` or `PrometheusMetrics`, or
+`@effect/opentelemetry` — and they flow; with none, they cost next to
+nothing. The names are exported from `@lemol/framework/core` as `Spans`,
+`SpanAttributes`, `Metrics` and `MetricAttributes`.
+
+| Span | Attributes | Recorded by |
+| --- | --- | --- |
+| `CommandBus.dispatch` | `command` | every bus, around the whole dispatch and its retries |
+| `CommandBus.commit` | `statement.count` | the batch bus, committing on D1 or another asynchronous SQLite |
+| `Repository.load` | `aggregate.type`, `aggregate.id` | every repository |
+| `Repository.append` | `aggregate.type`, `aggregate.id`, `aggregate.version`, `event.count` | every repository; `aggregate.version` is the expected one |
+| `EventHandler.handle` | `event.type` | every bus, around each of its event handlers |
+| `Projection.apply` | `projection`, and `event.type` or `event.count` | an inline projection: per event for Postgres's `projections` (`event.type`), per catch-up for SQLite's `projector.inline` (`event.count`) |
+| `Subscription.step` | `subscription`, `event.count`, `outcome` | each batch of a subscription, projector or process manager, on every store |
+| `Subscription.lag` | `subscription` | measuring a Postgres subscription's lag |
+| `EventStoreReader.readAll`, `.readStream`, `.lag`, `.horizonBlocker` | `event.count` on `readAll` | the Postgres reader |
+| `Outbox.deliver` | `queue`, `message.id`, `message.attempts` | each delivery from an outbox; the command queue's `CommandQueue.work` sits inside it |
+
+| Metric | Kind | Split by | What it says |
+| --- | --- | --- | --- |
+| `framework_events_appended` | counter | `aggregate_type` | Events committed by a bus, counted once the dispatch commits. A dispatch that joins a caller's transaction is not counted: whether it commits is the caller's. |
+| `framework_dispatch_conflicts` | counter | `command` | Dispatch attempts that lost a race for an aggregate's next version. |
+| `framework_dispatch_retries` | counter | `command` | Attempts run again after a conflict (`conflictRetry`, Postgres). |
+| `framework_subscription_events_handled` | counter | `subscription` | Events a consumer behind a checkpoint handled and committed. An inline projector's are not counted: they commit with the dispatch. |
+| `framework_subscription_batches_failed` | counter | `subscription` | Batches that failed; nothing a failed batch did is kept. |
+| `framework_subscription_dead_letters` | counter | `subscription` | Events a Postgres subscription parked. |
+| `framework_subscription_lag_seconds` | gauge | `subscription` | Age of the first event a Postgres subscription has not handled; 0 when caught up. |
+| `framework_horizon_age_seconds` | gauge | — | How long the oldest open transaction that has written has been open; 0 when none is. |
+| `framework_queue_depth` | gauge | `queue` | Messages of a Postgres queue not done yet. |
+
+The gauges are sampled: a running Postgres subscription measures its lag and
+the horizon every `sampleInterval` (five seconds), and a running relay counts
+its queue as often. `subscription.lag`, `reader.horizonBlocker` and
+`outbox.depth` measure on demand and set the same gauges.
+
+A stalled consumer reads off these. `events_handled` not moving with
+`batches_failed` rising: a handler is failing, and the log says which event.
+`events_handled` not moving, nothing failing, `lag_seconds` rising with
+`horizon_age_seconds`: an open transaction is holding the log back — see the
+caveat below. `lag_seconds` rising alone: the consumer is not keeping up, or
+not running.
+
+### What holds the log back
+
+```ts
+const reader = yield* makePgEventStoreReader();
+
+// Nothing open that has written: undefined. Otherwise, who the log waits for.
+const blocker = yield* reader.horizonBlocker;
+// { transactionId: 812n, pid: 4242, age: 42 seconds,
+//   state: "idle in transaction", application: "psql", database: "app", user: "ops" }
+
+const status = yield* projector.lag;
+// { behind: 42 seconds, settled: false }
+```
+
+`horizonBlocker` reads `pg_stat_activity`, so it sees what the role may:
+without `pg_read_all_stats` another role's sessions are hidden. When events
+are held back by a transaction older than every session in sight, it names
+that transaction by id alone, with how long this reader has seen it hold the
+horizon. `describeBlocker(blocker)` puts it in a sentence. `settled` is false
+while events are held back: a transaction that began writing later has
+ended, and what it committed waits behind the open one. A subscription's
+`run` warns, naming what it waits for, once it has been behind and unsettled
+for `unsettledWarningAfter` (thirty seconds), and again as often for as long
+as that lasts.
+
 ## Requirements and caveats
 
 - **Bun** 1.4, **Postgres** 14 or later (developed against 16).
@@ -433,7 +504,10 @@ batches), and proves itself with `runEventStoreContractSuite` from
   database on the server, not only this one. A migration or a forgotten
   `BEGIN` that stays open holds every subscription back until it ends. Nothing
   is lost; it is latency. Keep write transactions short and set
-  `idle_in_transaction_session_timeout`.
+  `idle_in_transaction_session_timeout`. When it happens,
+  `reader.horizonBlocker` names the transaction and the
+  `framework_horizon_age_seconds` gauge shows its age: see
+  [What holds the log back](#what-holds-the-log-back).
 - **The log belongs to its cluster.** It is ordered by the cluster's
   transaction counter. Physical backups, streaming replicas and `pg_upgrade`
   keep that counter; `pg_dump`/restore and logical replication do not. If the

@@ -1,9 +1,14 @@
 import {
 	type BatchStatement,
 	type DataError,
+	MetricAttributes,
+	Metrics,
 	type Projection,
+	SpanAttributes,
+	Spans,
 	applyProjection,
 	constraintViolation,
+	count,
 	storageError,
 } from "@lemol/framework/core";
 import {
@@ -86,6 +91,7 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 
 	const name = options.name ?? projection.name;
 	const batchSize = options.batchSize ?? 500;
+	const metric = [MetricAttributes.subscription, name] as const;
 
 	const collect = <A>(
 		effect: Effect.Effect<A, E | DataError, R>,
@@ -119,14 +125,17 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 			if (last === undefined) return 0;
 
 			const statements = [checkpoints.guardStatement(name, from)];
+			let handled = 0;
 
 			for (const stored of rows) {
-				yield* collect(applyProjection(projection, stored), statements);
+				if (yield* collect(applyProjection(projection, stored), statements)) {
+					handled += 1;
+				}
 			}
 
 			statements.push(checkpoints.writeStatement(name, last.globalSeq));
 
-			return yield* commit(statements).pipe(
+			const stepped = yield* commit(statements).pipe(
 				Effect.as<number | undefined>(rows.length),
 				// Whatever the driver calls the guard's failure, it shows in the
 				// checkpoint: if that moved, the batch was refused, not broken.
@@ -136,7 +145,29 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 					),
 				),
 			);
-		});
+
+			if (stepped !== undefined) {
+				yield* Effect.annotateCurrentSpan(SpanAttributes.eventCount, handled);
+				yield* count(Metrics.eventsHandled, ...metric, handled);
+			}
+
+			return stepped;
+		}).pipe(
+			Effect.tap((stepped) =>
+				Effect.annotateCurrentSpan(
+					SpanAttributes.outcome,
+					stepped === undefined ? "busy" : stepped === 0 ? "idle" : "processed",
+				),
+			),
+			Effect.tapCause((cause) =>
+				Cause.hasInterruptsOnly(cause)
+					? Effect.void
+					: count(Metrics.batchesFailed, ...metric),
+			),
+			Effect.withSpan(Spans.step, {
+				attributes: { [SpanAttributes.subscription]: name },
+			}),
+		);
 
 	const catchUp: Effect.Effect<number, E | DataError, Services> = Effect.gen(
 		function* () {

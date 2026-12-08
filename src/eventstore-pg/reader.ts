@@ -1,5 +1,11 @@
-import type { DataError } from "@lemol/framework/core";
-import { Effect } from "effect";
+import {
+	type DataError,
+	Metrics,
+	SpanAttributes,
+	Spans,
+	setSeconds,
+} from "@lemol/framework/core";
+import { Clock, Duration, Effect } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import type { Fragment } from "effect/sql/Statement";
 import { toDataError } from "./errors";
@@ -84,12 +90,123 @@ export interface PgEventStoreReader {
 	 * the transactions still running, whose outcome nobody knows yet.
 	 */
 	readonly tip: Effect.Effect<EventPosition, DataError>;
+	/**
+	 * How far a consumer at `after` is behind `tip`: the age of the first
+	 * committed event past it that its filter takes, whether that event is
+	 * final yet or still held back by an open transaction.
+	 */
+	readonly lag: (
+		after: EventPosition,
+		filter?: EventFilter,
+	) => Effect.Effect<Lag, DataError>;
+	/**
+	 * What holds the horizon back: the oldest open transaction that has
+	 * written, anywhere in the cluster, or nothing when none is open. Every
+	 * event committed after it waits, for every consumer of the log, until it
+	 * ends. Sets the `framework_horizon_age_seconds` gauge to its age, or to 0.
+	 */
+	readonly horizonBlocker: Effect.Effect<HorizonBlocker | undefined, DataError>;
 }
+
+export interface Lag {
+	/** Zero when the consumer has handled everything committed. */
+	readonly behind: Duration.Duration;
+	/**
+	 * Whether no committed event was held back by an open transaction: see
+	 * `EventBatch.settled`.
+	 */
+	readonly settled: boolean;
+}
+
+/**
+ * An open transaction the log waits for, and what `pg_stat_activity` says of
+ * it, as far as the role may see. Without `pg_read_all_stats` the sessions of
+ * other roles are hidden: then only the horizon is known, and only once an
+ * event has committed behind it.
+ */
+export interface HorizonBlocker {
+	readonly transactionId: bigint;
+	/**
+	 * How long the transaction has been open, or, when its session cannot be
+	 * seen, how long this reader has seen the horizon held at it.
+	 */
+	readonly age: Duration.Duration;
+	readonly pid: number | undefined;
+	/** `active`, `idle in transaction` and so on. */
+	readonly state: string | undefined;
+	readonly application: string | undefined;
+	readonly database: string | undefined;
+	readonly user: string | undefined;
+}
+
+/** `transaction 812 (pid 4242, idle in transaction, application psql, database fw), open for 42s` */
+export const describeBlocker = (blocker: HorizonBlocker): string => {
+	const known = [
+		blocker.pid === undefined ? undefined : `pid ${blocker.pid}`,
+		blocker.state,
+		blocker.application === undefined
+			? undefined
+			: `application ${blocker.application}`,
+		blocker.database === undefined ? undefined : `database ${blocker.database}`,
+		blocker.user === undefined ? undefined : `user ${blocker.user}`,
+	].filter((part) => part !== undefined);
+
+	const session =
+		known.length === 0
+			? " (its session is not visible to this role)"
+			: ` (${known.join(", ")})`;
+
+	return `transaction ${blocker.transactionId}${session}, open for ${Duration.format(blocker.age)}`;
+};
 
 interface BatchRow extends Partial<EventRow> {
 	readonly xmin: string;
 	readonly xmax: string;
 }
+
+interface LagRow {
+	readonly xmin: string;
+	readonly xmax: string;
+	readonly behind: string | null;
+}
+
+interface BlockerRow {
+	readonly xmin: string;
+	readonly xmax: string;
+	readonly xid: string | null;
+	readonly pid: number | string | null;
+	readonly state: string | null;
+	readonly application_name: string | null;
+	readonly datname: string | null;
+	readonly usename: string | null;
+	readonly age: string | null;
+}
+
+const optional = (value: string | null): string | undefined =>
+	value === null || value === "" ? undefined : value;
+
+const EPOCH = 1n << 32n;
+
+/**
+ * A session's `backend_xid` is 32 bits; the log's ids carry the epoch too.
+ * A running transaction lies within half a wraparound of the snapshot's
+ * `xmax`, on either side, so the epoch is the one that puts it nearest.
+ */
+const widenXid = (xid: bigint, near: bigint): bigint => {
+	const base = (near / EPOCH) * EPOCH + xid;
+
+	const distance = (id: bigint) => (id > near ? id - near : near - id);
+
+	return [base - EPOCH, base, base + EPOCH]
+		.filter((id) => id >= 0n)
+		.reduce((best, id) => (distance(id) < distance(best) ? id : best));
+};
+
+const SNAPSHOT_CTE = `
+	WITH snap AS (
+		SELECT pg_snapshot_xmin(s) AS xmin, pg_snapshot_xmax(s) AS xmax
+		FROM pg_current_snapshot() AS s
+	)`;
 
 const DEFAULT_LIMIT = 1000;
 
@@ -100,16 +217,15 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 	const table = sql(tableName);
 	const columns = sql.literal(EVENT_COLUMNS);
 
-	const readAll = Effect.fn("PgEventStoreReader.readAll")(function* (
-		after: EventPosition,
-		options?: ReadOptions,
-	): Effect.fn.Return<EventBatch, DataError> {
-		const limit = options?.limit ?? DEFAULT_LIMIT;
-		const filter = options?.filter;
+	const snapshot = sql.literal(SNAPSHOT_CTE);
 
+	/** Past `after`, and taken by the filter. */
+	const clausesOf = (
+		after: EventPosition,
+		filter: EventFilter | undefined,
+	): Fragment[] => {
 		const clauses: Fragment[] = [
 			sql`(transaction_id, global_seq) > (${after.transactionId.toString()}::text::xid8, ${after.globalSeq}::bigint)`,
-			sql`transaction_id < snap.xmin`,
 		];
 
 		if (filter?.aggregateTypes) {
@@ -126,13 +242,22 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 			);
 		}
 
+		return clauses;
+	};
+
+	const readAll = Effect.fn(Spans.readAll)(function* (
+		after: EventPosition,
+		options?: ReadOptions,
+	): Effect.fn.Return<EventBatch, DataError> {
+		const limit = options?.limit ?? DEFAULT_LIMIT;
+		const clauses = clausesOf(after, options?.filter);
+
+		clauses.push(sql`transaction_id < snap.xmin`);
+
 		// The horizon and the rows have to come from one snapshot, hence one
 		// statement: under READ COMMITTED each statement sees a newer one.
 		const rows = yield* sql<BatchRow>`
-			WITH snap AS (
-				SELECT pg_snapshot_xmin(s) AS xmin, pg_snapshot_xmax(s) AS xmax
-				FROM pg_current_snapshot() AS s
-			)
+			${snapshot}
 			SELECT snap.xmin::text AS xmin, snap.xmax::text AS xmax, e.*
 			FROM snap
 			LEFT JOIN LATERAL (
@@ -148,6 +273,8 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 			toPgStoredEvent,
 			"Failed to read the event log",
 		);
+
+		yield* Effect.annotateCurrentSpan(SpanAttributes.eventCount, events.length);
 
 		const last = events.at(-1);
 		const caughtUp = events.length < limit;
@@ -165,7 +292,7 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 		};
 	});
 
-	const readStream = Effect.fn("PgEventStoreReader.readStream")(function* (
+	const readStream = Effect.fn(Spans.readStream)(function* (
 		aggregateType: string,
 		aggregateId: string,
 		fromVersion = 0,
@@ -203,5 +330,120 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 		Effect.map((rows) => horizonPosition(BigInt(rows[0]?.xmax ?? "0"))),
 	);
 
-	return { readAll, readStream, horizon, tip };
+	const lag = Effect.fn("EventStoreReader.lag")(function* (
+		after: EventPosition,
+		filter?: EventFilter,
+	): Effect.fn.Return<Lag, DataError> {
+		// The first event past `after`, final or not: a plain read sees every
+		// committed row, including those the horizon still holds back.
+		const rows = yield* sql<LagRow>`
+			${snapshot}
+			SELECT snap.xmin::text AS xmin, snap.xmax::text AS xmax, (
+				SELECT EXTRACT(EPOCH FROM clock_timestamp() - ev.recorded_at)::text
+				FROM ${table} AS ev
+				WHERE ${sql.and(clausesOf(after, filter))}
+				ORDER BY ev.transaction_id ASC, ev.global_seq ASC
+				LIMIT 1
+			) AS behind
+			FROM snap
+		`.pipe(Effect.mapError(toDataError("Failed to read a consumer's lag")));
+
+		const row = rows[0];
+		const seconds = row?.behind == null ? 0 : Number(row.behind);
+
+		return {
+			behind: Duration.millis(Math.max(0, Math.round(seconds * 1000))),
+			settled: row === undefined || row.xmin === row.xmax,
+		};
+	});
+
+	/** When this reader first saw the horizon held by a transaction it cannot see. */
+	let heldSince: { readonly xmin: string; readonly at: number } | undefined;
+
+	const horizonBlocker = Effect.gen(function* () {
+		// A transaction gets an id when it first writes, and the oldest id still
+		// running is the horizon. The snapshot cannot be asked for it: until
+		// something commits after it, its xmin equals its xmax and the open
+		// transaction does not show — though it already holds back whatever
+		// commits next. The sessions can, as far as the role sees them.
+		const rows = yield* sql<BlockerRow>`
+			${snapshot}
+			SELECT snap.xmin::text AS xmin, snap.xmax::text AS xmax, a.xid, a.pid,
+				a.state, a.application_name, a.datname, a.usename,
+				EXTRACT(EPOCH FROM clock_timestamp() - a.xact_start)::text AS age
+			FROM snap
+			LEFT JOIN LATERAL (
+				SELECT backend_xid::text AS xid, pid, state, application_name,
+					datname::text AS datname, usename::text AS usename, xact_start
+				FROM pg_stat_activity
+				WHERE backend_xid IS NOT NULL AND pid <> pg_backend_pid()
+				ORDER BY age(backend_xid) DESC
+				LIMIT 1
+			) a ON true
+		`.pipe(
+			Effect.mapError(toDataError("Failed to read what holds the log back")),
+		);
+
+		const row = rows[0];
+		const now = yield* Clock.currentTimeMillis;
+		const none = Effect.gen(function* () {
+			heldSince = undefined;
+			yield* setSeconds(Metrics.horizonAge, Duration.zero);
+
+			return undefined;
+		});
+
+		if (row === undefined) return yield* none;
+
+		const xmin = BigInt(row.xmin);
+		const held = row.xmin !== row.xmax;
+
+		const visible =
+			row.xid === null
+				? undefined
+				: widenXid(BigInt(row.xid), BigInt(row.xmax));
+
+		// Events held behind a transaction older than any session in sight: the
+		// one holding them is hidden from this role, and the horizon is all
+		// that is known of it.
+		if (visible === undefined || (held && visible > xmin)) {
+			if (!held) return yield* none;
+
+			if (heldSince?.xmin !== row.xmin) heldSince = { xmin: row.xmin, at: now };
+
+			const age = Duration.millis(now - heldSince.at);
+
+			yield* setSeconds(Metrics.horizonAge, age);
+
+			return {
+				transactionId: xmin,
+				age,
+				pid: undefined,
+				state: undefined,
+				application: undefined,
+				database: undefined,
+				user: undefined,
+			} satisfies HorizonBlocker;
+		}
+
+		heldSince = undefined;
+
+		const age = Duration.millis(
+			Math.max(0, Math.round(Number(row.age ?? 0) * 1000)),
+		);
+
+		yield* setSeconds(Metrics.horizonAge, age);
+
+		return {
+			transactionId: visible,
+			age,
+			pid: row.pid === null ? undefined : Number(row.pid),
+			state: optional(row.state),
+			application: optional(row.application_name),
+			database: optional(row.datname),
+			user: optional(row.usename),
+		} satisfies HorizonBlocker;
+	}).pipe(Effect.withSpan("EventStoreReader.horizonBlocker"));
+
+	return { readAll, readStream, horizon, tip, lag, horizonBlocker };
 });

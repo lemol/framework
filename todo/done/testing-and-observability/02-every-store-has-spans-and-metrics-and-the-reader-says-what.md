@@ -1,6 +1,9 @@
 ---
 title: Every store has spans and metrics, and the reader says what holds its horizon
   back
+group: Testing and observability
+completed_at: 2026-12-08T15:00:36Z
+outcome: completed
 ---
 **Why.** Postgres has spans on `PgRepository.load`, `PgRepository.append`, the reader, `CommandBus.dispatch`, `PgSubscription.step` and `CommandQueue.work`. SQLite and D1 have none, and no module records a metric. The README's first caveat — a long transaction anywhere in the cluster holds every consumer back — is invisible when it happens: consumers only look idle.
 

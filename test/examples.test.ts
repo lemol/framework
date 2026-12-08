@@ -58,6 +58,7 @@ describe("examples", () => {
 				});
 
 				expect(result.output).toContain("17 events in the log");
+				expect(result.output).toContain("application forgotten-begin");
 				expect(result.exitCode).toBe(0);
 			}, 60_000);
 

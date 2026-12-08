@@ -2,8 +2,6 @@
 
 ## Testing and observability
 
-- [ ] [02 - Every store has spans and metrics, and the reader says what holds its horizon back](./testing-and-observability/02-every-store-has-spans-and-metrics-and-the-reader-says-what.md)
-
 ## Projections and consumers
 
 - [ ] [03 - A projector builds a new version beside the live one and switches when it has caught up](./projections-and-consumers/03-a-projector-builds-a-new-version-beside-the-live-one-and.md)

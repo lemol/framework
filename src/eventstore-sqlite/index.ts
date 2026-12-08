@@ -5,6 +5,8 @@ import {
 	type DataError,
 	type EventMetadata,
 	type Repository,
+	SpanAttributes,
+	Spans,
 	type RepositoryResult,
 	type StoredEvent,
 	type UpcasterRegistry,
@@ -250,6 +252,10 @@ export class SQLiteRepository<
 		this.upcasters = config.upcasters ?? {};
 	}
 
+	get aggregateType(): string {
+		return this.config.aggregateType;
+	}
+
 	load(id: Id): RepositoryResult<Aggregate<Id, State>> {
 		const seed = this.readSnapshot(id);
 
@@ -483,6 +489,10 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 		this.upcasters = config.upcasters ?? {};
 	}
 
+	get aggregateType(): string {
+		return this.config.aggregateType;
+	}
+
 	load(id: Id): Effect.Effect<Aggregate<Id, State>, DataError> {
 		const db = this.db;
 		const config = this.config;
@@ -535,7 +545,14 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 			}
 
 			return { id, version, state };
-		});
+		}).pipe(
+			Effect.withSpan(Spans.load, {
+				attributes: {
+					[SpanAttributes.aggregateType]: config.aggregateType,
+					[SpanAttributes.aggregateId]: id,
+				},
+			}),
+		);
 	}
 
 	saveStatements(
@@ -620,7 +637,16 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 					);
 				}
 			}
-		});
+		}).pipe(
+			Effect.withSpan(Spans.append, {
+				attributes: {
+					[SpanAttributes.aggregateType]: this.config.aggregateType,
+					[SpanAttributes.aggregateId]: id,
+					[SpanAttributes.aggregateVersion]: expectedVersion,
+					[SpanAttributes.eventCount]: events.length,
+				},
+			}),
+		);
 	}
 
 	private readSnapshot(

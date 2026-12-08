@@ -109,6 +109,9 @@ export interface Repository<Id, State, Event> extends AggregateLoader<
 	Id,
 	State
 > {
+	/** What a bus counts the events it commits by. */
+	readonly aggregateType?: string | undefined;
+
 	readonly save: (
 		id: Id,
 		expectedVersion: number,
@@ -135,6 +138,9 @@ export interface Repository<Id, State, Event> extends AggregateLoader<
  * whole unit of work instead.
  */
 export interface EffectRepository<Id, State, Event> {
+	/** What a bus counts the events it commits by. */
+	readonly aggregateType?: string | undefined;
+
 	readonly load: (id: Id) => Effect.Effect<Aggregate<Id, State>, DataError>;
 
 	readonly save: (

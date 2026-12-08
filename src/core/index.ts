@@ -4,3 +4,4 @@ export * from "./event";
 export * from "./stored";
 export * from "./bus";
 export * from "./projection";
+export * from "./observability";

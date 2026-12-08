@@ -3,6 +3,8 @@ import {
 	type DataError,
 	type EffectRepository,
 	type EventMetadata,
+	SpanAttributes,
+	Spans,
 	type UpcasterRegistry,
 	concurrencyConflict,
 	decodeStoredEvent,
@@ -189,9 +191,14 @@ export const makePgRepository = Effect.fnUntraced(function* <
 		);
 	});
 
-	const load = Effect.fn("PgRepository.load")(function* (
+	const load = Effect.fn(Spans.load)(function* (
 		id: Id,
 	): Effect.fn.Return<Aggregate<Id, State>, DataError> {
+		yield* Effect.annotateCurrentSpan({
+			[SpanAttributes.aggregateType]: aggregateType,
+			[SpanAttributes.aggregateId]: id,
+		});
+
 		const seed = yield* readSnapshot(id);
 
 		const rows = yield* sql<EventRow>`
@@ -236,12 +243,19 @@ export const makePgRepository = Effect.fnUntraced(function* <
 		return { id, version, state };
 	});
 
-	const append = Effect.fn("PgRepository.append")(function* (
+	const append = Effect.fn(Spans.append)(function* (
 		id: Id,
 		expectedVersion: number,
 		events: ReadonlyArray<Event>,
 		metadata: EventMetadata,
 	): Effect.fn.Return<ReadonlyArray<PgStoredEvent>, DataError> {
+		yield* Effect.annotateCurrentSpan({
+			[SpanAttributes.aggregateType]: aggregateType,
+			[SpanAttributes.aggregateId]: id,
+			[SpanAttributes.aggregateVersion]: expectedVersion,
+			[SpanAttributes.eventCount]: events.length,
+		});
+
 		if (events.length === 0) return [];
 
 		const now = new Date(yield* Clock.currentTimeMillis);
@@ -344,6 +358,7 @@ export const makePgRepository = Effect.fnUntraced(function* <
 	});
 
 	return {
+		aggregateType,
 		load,
 		append,
 		save: (id, expectedVersion, events, metadata) =>
