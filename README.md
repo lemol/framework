@@ -305,8 +305,20 @@ yield* next.retire(1);
   catches up the rest and marks the version inline in `projection_versions`.
   SQLite lets one writer in at a time, so no lock is needed: every dispatch
   that skipped the version committed before that transaction, and every
-  later one applies it. The projector on the bus and the one that goes live
-  must keep the same checkpoint, so give them the same `name`.
+  later one applies it. Each of its transactions holds the write lock from
+  its start, so other connections' writes make it wait rather than fail, and
+  it is refused inside another transaction. The projector on the bus and the
+  one that goes live must keep the same checkpoint, so give them the same
+  `name`. An instance that does not list the version leaves it behind until
+  the next dispatch of one that does, which catches it up.
+- **The table, on SQLite.** `makeSqliteEventStoreSchemaSql` creates
+  `projection_versions`; a database whose schema predates it needs
+  `makeProjectionVersionsTableSql` run once. A projector for a later version
+  is refused where it is made if the table is missing.
+- **Retiring, on SQLite.** The bus applies a version by catching up its
+  checkpoint, so `retire` it only once no instance lists it inline: a bus
+  that still did would find no checkpoint, and replay the whole log into the
+  version's tables in its next dispatch.
 - **On D1.** `makeSqliteBatchProjector` builds a version beside the live one
   and retires the old one the same way. It has no `goLive`: the batch bus
   keeps no projection inline. Once the new version has caught up, reads move

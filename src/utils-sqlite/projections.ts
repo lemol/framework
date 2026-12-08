@@ -15,6 +15,7 @@ import {
 	SQLiteProjectionCheckpoints,
 	SQLiteProjectionVersions,
 	SqliteDatabase,
+	runSqliteImmediateTransaction,
 	runSqliteTransaction,
 } from "@lemol/framework/eventstore-sqlite";
 import {
@@ -83,14 +84,17 @@ export interface SqliteProjector<E = never, R = never> {
 	 * the way.
 	 *
 	 * The listener and this projector must keep the same checkpoint: give them
-	 * the same `name`. For a version 2 or later only; the first is always
-	 * applied by a bus that lists it.
+	 * the same `name`. It runs in transactions of its own, each holding the
+	 * write lock from its start, and is refused inside another. For a version
+	 * 2 or later only; the first is always applied by a bus that lists it.
 	 */
 	readonly goLive: Effect.Effect<number, E | DataError, R>;
 	/**
 	 * Removes what another version of the projection kept: its checkpoint and
 	 * its state. Run it once no instance runs that version any more, nor lists
-	 * it inline. The tables it wrote are the application's to drop.
+	 * it inline: a bus that still lists it would find no checkpoint, and replay
+	 * the whole log into its tables in its next dispatch. The tables it wrote
+	 * are the application's to drop.
 	 */
 	readonly retire: (version: number) => Effect.Effect<void, DataError>;
 }
@@ -109,7 +113,7 @@ export interface SqliteProjector<E = never, R = never> {
 export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 	projection: Projection<E, R>,
 	options: SqliteProjectorOptions = {},
-): Effect.fn.Return<SqliteProjector<E, R>, never, SqliteDatabase> {
+): Effect.fn.Return<SqliteProjector<E, R>, DataError, SqliteDatabase> {
 	const db = yield* Effect.service(SqliteDatabase);
 	const reader = new SQLiteEventStoreReader(db, options.eventsTable);
 
@@ -132,6 +136,22 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 	const handsOver = version > 1;
 	const batchSize = options.batchSize ?? 500;
 	const metric = [MetricAttributes.subscription, name] as const;
+
+	/** Whether a bus that lists this version applies it. Once it does, it always will. */
+	let live = !handsOver;
+
+	// Read now, so that a database without the table fails here and not in
+	// every dispatch of a bus that lists the version.
+	if (handsOver) {
+		live = yield* Effect.fromResult(versions.isInline(name)).pipe(
+			Effect.mapError((error) =>
+				storageError(
+					`Projection version ${name} keeps its state in ${options.projectionVersionsTable ?? "projection_versions"}, which could not be read; create it with makeSqliteEventStoreSchemaSql or makeProjectionVersionsTableSql`,
+					error,
+				),
+			),
+		);
+	}
 
 	/** Runs an effect to completion inside the open transaction. */
 	const runNow = <A>(
@@ -206,12 +226,22 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 	/**
 	 * One batch, in a span that the handlers' own spans sit under. Inside a
 	 * dispatch the batch is not counted: that transaction may still roll back,
-	 * and the dispatch counts what it commits.
+	 * and the dispatch counts what it commits. A `locked` batch holds the write
+	 * lock from the start, so another connection's writes make it wait rather
+	 * than fail.
 	 */
-	const step = (inline: boolean): Effect.Effect<Stepped, E | DataError, R> =>
+	const step = (
+		inline: boolean,
+		locked = false,
+	): Effect.Effect<Stepped, E | DataError, R> =>
 		Effect.gen(function* () {
 			const context = yield* Effect.context<R>();
-			const stepped = yield* Effect.fromResult(batch(context));
+
+			const stepped = yield* Effect.fromResult(
+				locked
+					? runSqliteImmediateTransaction(db, () => batch(context))
+					: batch(context),
+			);
 
 			yield* Effect.annotateCurrentSpan({
 				[SpanAttributes.outcome]: stepped.stepped === 0 ? "idle" : "processed",
@@ -235,13 +265,16 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		);
 
 	/** Every batch there is; resolves to the entries and the events handled. */
-	const steps = (inline: boolean): Effect.Effect<Stepped, E | DataError, R> =>
+	const steps = (
+		inline: boolean,
+		locked = false,
+	): Effect.Effect<Stepped, E | DataError, R> =>
 		Effect.gen(function* () {
 			let total = 0;
 			let handled = 0;
 
 			while (true) {
-				const done = yield* step(inline);
+				const done = yield* step(inline, locked);
 
 				total += done.stepped;
 				handled += done.handled;
@@ -254,9 +287,6 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		steps(false),
 		(done) => done.stepped,
 	);
-
-	/** Whether a bus that lists this version applies it. Once it does, it always will. */
-	let live = !handsOver;
 
 	const applied = (): Result.Result<boolean, DataError> => {
 		if (live) return Result.succeed(true);
@@ -307,31 +337,37 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		},
 	);
 
-	/** The rest of the log and the mark, in one transaction: one writer at a time. */
+	/**
+	 * The rest of the log and the mark, in one transaction that holds the write
+	 * lock from its start: no dispatch commits between its read and its mark.
+	 */
 	const handOver = (
 		context: Context.Context<R>,
 	): Result.Result<Stepped, E | DataError> =>
-		runSqliteTransaction(db, (): Result.Result<Stepped, E | DataError> => {
-			let stepped = 0;
-			let handled = 0;
+		runSqliteImmediateTransaction(
+			db,
+			(): Result.Result<Stepped, E | DataError> => {
+				let stepped = 0;
+				let handled = 0;
 
-			while (true) {
-				const done = batch(context);
+				while (true) {
+					const done = batch(context);
 
-				if (Result.isFailure(done)) return done;
+					if (Result.isFailure(done)) return done;
 
-				stepped += done.success.stepped;
-				handled += done.success.handled;
+					stepped += done.success.stepped;
+					handled += done.success.handled;
 
-				if (done.success.stepped < batchSize) break;
-			}
+					if (done.success.stepped < batchSize) break;
+				}
 
-			const marked = versions.markInline(name);
+				const marked = versions.markInline(name);
 
-			if (Result.isFailure(marked)) return Result.fail(marked.failure);
+				if (Result.isFailure(marked)) return Result.fail(marked.failure);
 
-			return Result.succeed({ stepped, handled });
-		});
+				return Result.succeed({ stepped, handled });
+			},
+		);
 
 	const goLive: Effect.Effect<number, E | DataError, R> = Effect.gen(
 		function* () {
@@ -345,8 +381,10 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 			}
 
 			// Most of the way in batches of their own, so dispatches wait only for
-			// the rest.
-			const before = yield* steps(false);
+			// the rest. Each holds the write lock from its start, and so cannot
+			// run inside another transaction: one that rolled back would leave the
+			// version marked in this process alone.
+			const before = yield* steps(false, true);
 			const context = yield* Effect.context<R>();
 
 			const after = yield* Effect.suspend(() =>
@@ -461,7 +499,7 @@ export const layerSqliteProjector = <E, R>(
 	options?: SqliteProjectorOptions & {
 		readonly pollInterval?: Duration.Input | undefined;
 	},
-): Layer.Layer<never, never, R | SqliteDatabase> =>
+): Layer.Layer<never, DataError, R | SqliteDatabase> =>
 	Layer.effectDiscard(
 		Effect.gen(function* () {
 			const projector = yield* makeSqliteProjector(projection, options);

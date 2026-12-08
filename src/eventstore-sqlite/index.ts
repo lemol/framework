@@ -139,6 +139,53 @@ export function runSqliteTransaction<A, E>(
 	);
 }
 
+/**
+ * `runSqliteTransaction`, holding the write lock from the start. A transaction
+ * that reads before it writes otherwise asks for the lock only at its first
+ * write, and if another connection has written since its read, it fails with
+ * `SQLITE_BUSY` instead of waiting. This one waits for the lock as long as the
+ * busy timeout allows. It cannot nest: inside a transaction that is already
+ * open it is refused, since the lock is the outer one's to take.
+ */
+export function runSqliteImmediateTransaction<A, E>(
+	db: SqliteDatabase,
+	body: () => Result.Result<A, E>,
+): Result.Result<A, E | DataError> {
+	try {
+		db.exec("BEGIN IMMEDIATE");
+	} catch (err) {
+		const nested =
+			err instanceof Error && err.message.includes("within a transaction");
+
+		return Result.fail(
+			storageError(
+				nested
+					? "A transaction that holds the write lock from the start cannot begin inside another"
+					: "Failed to take the write lock",
+				err,
+			),
+		);
+	}
+
+	// Inside the transaction just begun, the body's own is a savepoint.
+	const result = runSqliteTransaction(db, body);
+
+	try {
+		db.exec(Result.isSuccess(result) ? "COMMIT" : "ROLLBACK");
+	} catch (err) {
+		// SQLite ends the transaction by itself after some failures.
+		try {
+			db.exec("ROLLBACK");
+		} catch {}
+
+		return Result.isFailure(result)
+			? result
+			: Result.fail(storageError("Transaction failed and rolled back", err));
+	}
+
+	return result;
+}
+
 /** Exported because every writer of a projection table needs the same reading of
  * a unique violation, and two detectors that can drift is a bug this repo has
  * already shipped once. */
