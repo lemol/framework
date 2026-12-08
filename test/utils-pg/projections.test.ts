@@ -3,6 +3,7 @@ import { makePartitionedProjector } from "@lemol/framework/distributed-pg";
 import {
 	installPgEventStore,
 	installSchema,
+	makePgCheckpoints,
 } from "@lemol/framework/eventstore-pg";
 import {
 	PgCommandBus,
@@ -12,6 +13,7 @@ import {
 import {
 	installPgSubscriptions,
 	isSubscriptionPaused,
+	isSubscriptionRemoved,
 	layerPgProjector,
 	makePgProjector,
 } from "@lemol/framework/utils-pg";
@@ -206,6 +208,45 @@ describe.skipIf(!pgAvailable)("makePgProjector", () => {
 		expect(result.nonePaused).toEqual([false, false, false]);
 		expect(result.after).toEqual(result.position);
 		expect(result.balances).toHaveLength(2);
+	});
+
+	it("pauses no lane of a partitioned model when one lane's checkpoint is gone", async () => {
+		const node = await pg.node(WriteSide);
+
+		const result = await node.run(
+			Effect.gen(function* () {
+				const checkpoints = yield* makePgCheckpoints();
+
+				const partitioned = yield* makePartitionedProjector(
+					balancesProjection,
+					{ name: "balances_lanes", partitions: 3 },
+				);
+
+				const gone = partitioned.partitions[1]!;
+
+				yield* checkpoints.remove(gone.name);
+
+				const paused = yield* Effect.flip(partitioned.pause);
+				const resumed = yield* Effect.flip(partitioned.resume);
+
+				return {
+					paused,
+					resumed,
+					gone: gone.name,
+					others: yield* Effect.forEach(
+						[partitioned.partitions[0]!, partitioned.partitions[2]!],
+						(lane) => lane.isPaused,
+					),
+					row: yield* checkpoints.inspect(gone.name),
+				};
+			}),
+		);
+
+		expect(isSubscriptionRemoved(result.paused)).toBe(true);
+		expect(result.paused).toMatchObject({ subscription: result.gone });
+		expect(isSubscriptionRemoved(result.resumed)).toBe(true);
+		expect(result.others).toEqual([false, false]);
+		expect(result.row).toBeUndefined();
 	});
 
 	it("splits one read model across partitions that advance independently", async () => {

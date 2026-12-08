@@ -10,6 +10,7 @@ import {
 	type PgSubscriptionConfig,
 	installPgSubscriptions,
 	isSubscriptionPaused,
+	isSubscriptionRemoved,
 	layerPgSubscription,
 	listPgSubscriptions,
 	makePgSubscription,
@@ -412,13 +413,16 @@ describe.skipIf(!pgAvailable)("a subscription's pause and status", () => {
 				return {
 					paused: yield* Effect.flip(subscription.pause),
 					resumed: yield* Effect.flip(subscription.resume),
+					isPaused: yield* Effect.flip(subscription.isPaused),
 					row: yield* checkpoints.inspect(name),
 				};
 			}),
 		);
 
-		expect(outcome.paused.message).toContain("has no checkpoint");
-		expect(outcome.resumed.message).toContain("has no checkpoint");
+		expect(isSubscriptionRemoved(outcome.paused)).toBe(true);
+		expect(isSubscriptionRemoved(outcome.resumed)).toBe(true);
+		expect(isSubscriptionRemoved(outcome.isPaused)).toBe(true);
+		expect(outcome.paused).toMatchObject({ subscription: name });
 		expect(outcome.row).toBeUndefined();
 	});
 

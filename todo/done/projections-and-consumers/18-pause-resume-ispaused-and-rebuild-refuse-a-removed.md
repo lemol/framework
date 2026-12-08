@@ -1,6 +1,9 @@
 ---
 title: Pause, resume, isPaused and rebuild refuse a removed checkpoint with
   SubscriptionRemoved
+group: Projections and consumers
+completed_at: 2026-12-08T21:57:23Z
+outcome: completed
 ---
 **Why.** `pause` and `resume` on a subscription whose checkpoint is gone fail with a plain `StorageError` ("has no checkpoint to pause"), while `step`, `catchUp`, `status`, `lag`, `retryDeadLetter` and `retryParked` fail with the typed `SubscriptionRemoved`. A caller cannot rely on `isSubscriptionRemoved` across the whole API and has to match message text for these two. Found in review of task 16.
 

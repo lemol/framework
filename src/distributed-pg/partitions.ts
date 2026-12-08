@@ -3,7 +3,10 @@ import {
 	type Projection,
 	projectionVersionName,
 } from "@lemol/framework/core";
-import { transactional } from "@lemol/framework/eventstore-pg";
+import {
+	makePgCheckpoints,
+	transactional,
+} from "@lemol/framework/eventstore-pg";
 import {
 	type ParkedAggregate,
 	type PgProjector,
@@ -15,6 +18,7 @@ import {
 	type SubscriptionStatus,
 	makePgProjector,
 	refusePaused,
+	refuseRemoved,
 } from "@lemol/framework/utils-pg";
 import { Effect, Layer } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
@@ -43,6 +47,9 @@ export interface PartitionedProjector<E = never, R = never> {
 	/**
 	 * Empties the read model and replays the log into it. Every partition is
 	 * locked before the model is emptied, so no lane can write into the gap.
+	 * Refused with `SubscriptionRemoved` once any lane's checkpoint is gone,
+	 * and makes none again. Started together with `retire`, which deletes the
+	 * lanes in no set order, one of the two may fail with a deadlock instead.
 	 */
 	readonly rebuild: Effect.Effect<
 		number,
@@ -55,10 +62,14 @@ export interface PartitionedProjector<E = never, R = never> {
 		SubscriptionError<E> | SubscriptionPaused | SubscriptionRemoved,
 		R
 	>;
-	/** `PgSubscription.pause`, on every partition at once, on every instance. */
-	readonly pause: Effect.Effect<void, DataError>;
-	/** `PgSubscription.resume`, on every partition. */
-	readonly resume: Effect.Effect<void, DataError>;
+	/**
+	 * `PgSubscription.pause`, on every partition at once, on every instance.
+	 * With one lane's checkpoint gone it fails with `SubscriptionRemoved` and
+	 * pauses none.
+	 */
+	readonly pause: Effect.Effect<void, DataError | SubscriptionRemoved>;
+	/** `PgSubscription.resume`, on every partition, or on none. */
+	readonly resume: Effect.Effect<void, DataError | SubscriptionRemoved>;
 	/**
 	 * Each partition's `PgSubscription.status`, in partition order; fails with
 	 * `SubscriptionRemoved` for the first lane whose checkpoint is gone.
@@ -109,6 +120,8 @@ export const makePartitionedProjector = Effect.fnUntraced(function* <E, R>(
 		`Partitioned projector ${options.name ?? projection.name} failed`,
 	);
 
+	const checkpoints = yield* makePgCheckpoints(options.checkpointsTable);
+
 	const count = Math.max(1, Math.floor(options.partitions));
 	const name = options.name ?? projection.name;
 	const version = projection.version ?? 1;
@@ -142,7 +155,11 @@ export const makePartitionedProjector = Effect.fnUntraced(function* <E, R>(
 	// rebuilds started together queue up instead of deadlocking. With every
 	// lane held, none can be paused unseen; a paused one would not catch up.
 	const reset = partitions.reduceRight<
-		Effect.Effect<unknown, SubscriptionError<E> | SubscriptionPaused, R>
+		Effect.Effect<
+			unknown,
+			SubscriptionError<E> | SubscriptionPaused | SubscriptionRemoved,
+			R
+		>
 	>(
 		(inner, partition) => partition.reset(inner),
 		Effect.andThen(
@@ -157,14 +174,23 @@ export const makePartitionedProjector = Effect.fnUntraced(function* <E, R>(
 
 	/** Every lane in one transaction: all of them change, or none. */
 	const everyLane = (
-		change: (lane: PgProjector<E, R>) => Effect.Effect<void, DataError>,
+		change: (
+			lane: PgProjector<E, R>,
+		) => Effect.Effect<void, DataError | SubscriptionRemoved>,
 	) => inTransaction(Effect.forEach(partitions, change, { discard: true }));
 
 	return {
 		name: projectionVersionName(name, version),
 		partitions,
 		catchUp,
-		rebuild: Effect.andThen(reset, catchUp),
+		// Every lane held, in partition order, before the resets, which would
+		// make a missing checkpoint again.
+		rebuild: Effect.andThen(
+			inTransaction(
+				Effect.andThen(refuseRemoved(checkpoints, partitions), reset),
+			),
+			catchUp,
+		),
 		goLive: first.goLive,
 		retire: first.retire,
 		pause: everyLane((lane) => lane.pause),

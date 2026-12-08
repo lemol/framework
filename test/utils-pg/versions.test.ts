@@ -450,6 +450,60 @@ describe.skipIf(!pgAvailable)("a projection's versions", () => {
 		expect(result.invalid.message).toContain("positive integer");
 	});
 
+	it("will not rebuild a retired version, plain or partitioned, nor bring it back", async () => {
+		const node = await pg.node(busLayer([]));
+
+		const result = await node.run(
+			Effect.gen(function* () {
+				const sql = yield* SqlClient;
+
+				yield* open;
+
+				// Version 1 twice over, in tables of its own: plain and in lanes.
+				const plain = yield* makePgProjector(live);
+				const lanes = yield* makePartitionedProjector(
+					balancesProjectionOf(THIRD),
+					{ partitions: 2 },
+				);
+
+				const built = yield* makePgProjector(next);
+
+				yield* plain.catchUp;
+				yield* lanes.catchUp;
+				yield* built.catchUp;
+
+				// A mark a replay would wash out.
+				yield* sql`UPDATE ${sql(LIVE)} SET owner = 'kept'`;
+				yield* sql`UPDATE ${sql(THIRD)} SET owner = 'kept'`;
+
+				yield* built.retire(1);
+
+				return {
+					plain: yield* Effect.flip(plain.rebuild),
+					lanes: yield* Effect.flip(lanes.rebuild),
+					checkpoints: yield* names(
+						"SELECT name FROM subscription_checkpoints ORDER BY name",
+					),
+					live: yield* readAllBalances(LIVE),
+					third: yield* readAllBalances(THIRD),
+				};
+			}),
+		);
+
+		expect(isSubscriptionRemoved(result.plain)).toBe(true);
+		expect(result.plain).toMatchObject({ subscription: "account_balances" });
+		expect(isSubscriptionRemoved(result.lanes)).toBe(true);
+		expect(result.lanes).toMatchObject({
+			subscription: "account_balances#0/2",
+		});
+		expect(result.checkpoints).toEqual(["account_balances@2"]);
+
+		for (const rows of [result.live, result.third]) {
+			expect(rows).toHaveLength(ACCOUNTS);
+			expect(rows.every((row) => row.owner === "kept")).toBe(true);
+		}
+	});
+
 	it("waits for a dispatch that skipped the version, and applies it in every one after", async () => {
 		const node = await pg.node(busLayer([live, next]));
 

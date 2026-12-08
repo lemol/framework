@@ -16,6 +16,7 @@ import {
 	EventNotifications,
 	type EventPosition,
 	type Lag,
+	type PgCheckpoints,
 	type PgStoredEvent,
 	comparePositions,
 	describeBlocker,
@@ -240,7 +241,8 @@ export const subscriptionPaused = (
 });
 
 /**
- * Fails with `SubscriptionPaused` for the first of them that is paused. Run
+ * Fails with `SubscriptionPaused` for the first of them that is paused, and
+ * with `SubscriptionRemoved` for the first whose checkpoint is gone. Run
  * under their locks, before anything is emptied: a rebuild that cannot catch
  * up has no business clearing the model first.
  */
@@ -248,7 +250,7 @@ export const refusePaused = (
 	subscriptions: ReadonlyArray<
 		Pick<PgSubscription<any, any>, "name" | "isPaused">
 	>,
-): Effect.Effect<void, SubscriptionPaused | DataError> =>
+): Effect.Effect<void, SubscriptionPaused | SubscriptionRemoved | DataError> =>
 	Effect.forEach(
 		subscriptions,
 		(subscription) =>
@@ -290,6 +292,30 @@ export const isSubscriptionRemoved = (
 	error: unknown,
 ): error is SubscriptionRemoved =>
 	Predicate.isTagged(error, "SubscriptionRemoved");
+
+/**
+ * Takes each one's checkpoint lock, in their order, for the rest of the
+ * caller's transaction, and fails with `SubscriptionRemoved` for the first
+ * whose checkpoint is gone. It makes none again: a rebuild runs it before its
+ * reset, which would. A `retire` that comes after waits for the caller to
+ * commit; one that deletes several rows at once may take them in another
+ * order and end in a deadlock, which Postgres resolves by failing one of
+ * the two.
+ */
+export const refuseRemoved = (
+	checkpoints: PgCheckpoints,
+	subscriptions: ReadonlyArray<Pick<PgSubscription<any, any>, "name">>,
+): Effect.Effect<void, SubscriptionRemoved | DataError> =>
+	Effect.forEach(
+		subscriptions,
+		(subscription) =>
+			Effect.flatMap(checkpoints.claimWaiting(subscription.name), (position) =>
+				position === undefined
+					? Effect.fail(subscriptionRemoved(subscription.name))
+					: Effect.void,
+			),
+		{ discard: true },
+	);
 
 /** A subscription as an operator sees it, from any instance. */
 export interface SubscriptionStatus {
@@ -374,16 +400,18 @@ export interface PgSubscription<E = never, R = never> {
 	 * Stops every consumer of this subscription, on every instance, until it
 	 * is resumed: `step` handles nothing and says `paused`, `run` waits.
 	 * Kept with the checkpoint, so it outlives every process. It waits for a
-	 * batch in flight; once it returns, nothing more is handled.
+	 * batch in flight; once it returns, nothing more is handled. Fails with
+	 * `SubscriptionRemoved` once its checkpoint is gone, which it never makes
+	 * again; so do `resume` and `isPaused`.
 	 */
-	readonly pause: Effect.Effect<void, DataError>;
+	readonly pause: Effect.Effect<void, DataError | SubscriptionRemoved>;
 	/**
 	 * Lets the consumers go on from where they stood. A running one notices
 	 * when it next looks: at the next event, or within its `pollInterval`.
 	 */
-	readonly resume: Effect.Effect<void, DataError>;
+	readonly resume: Effect.Effect<void, DataError | SubscriptionRemoved>;
 	/** Whether it is paused right now, as every instance sees it. */
-	readonly isPaused: Effect.Effect<boolean, DataError>;
+	readonly isPaused: Effect.Effect<boolean, DataError | SubscriptionRemoved>;
 	/**
 	 * Where it stands, as any instance can tell: its position, how many
 	 * events it is behind, whether it is paused, how its handler has been
@@ -418,7 +446,9 @@ export interface PgSubscription<E = never, R = never> {
 	/**
 	 * Rewinds to the start of the log. `prepare` runs under the same lock, in
 	 * the same transaction, so no consumer can handle an event between the
-	 * cleanup and the rewind.
+	 * cleanup and the rewind. A checkpoint that is gone is made again, at the
+	 * start: this is how a removed subscription is brought back on purpose. A
+	 * projector's `rebuild` refuses one instead.
 	 */
 	readonly reset: <E2 = never, R2 = never>(
 		prepare?: Effect.Effect<unknown, E2, R2>,
@@ -1429,16 +1459,11 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 		);
 
 	/** Never on a checkpoint that is gone: that would bring it back at the start. */
-	const setPaused = (paused: boolean): Effect.Effect<void, DataError> =>
+	const setPaused = (
+		paused: boolean,
+	): Effect.Effect<void, DataError | SubscriptionRemoved> =>
 		Effect.flatMap(checkpoints.setPaused(name, paused), (found) =>
-			found
-				? Effect.void
-				: Effect.fail(
-						storageError(
-							`Subscription ${name} has no checkpoint to ${paused ? "pause" : "resume"}: it was retired or removed`,
-							undefined,
-						),
-					),
+			found ? Effect.void : Effect.fail(subscriptionRemoved(name)),
 		);
 
 	const status: Effect.Effect<
@@ -1469,10 +1494,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 		catchUpTo,
 		pause: setPaused(true),
 		resume: setPaused(false),
-		isPaused: Effect.map(
-			checkpoints.inspect(name),
-			(state) => state?.paused ?? false,
-		),
+		isPaused: Effect.map(checkpoint, (state) => state.paused),
 		status,
 		run,
 		reset,

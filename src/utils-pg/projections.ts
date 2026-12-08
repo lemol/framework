@@ -13,6 +13,7 @@ import {
 	DEFAULT_CHECKPOINTS_TABLE,
 	type EventPartition,
 	type EventPosition,
+	makePgCheckpoints,
 	makePgEventStoreReader,
 	makePgProjectionVersions,
 	toDataError,
@@ -30,6 +31,7 @@ import {
 	type SubscriptionRemoved,
 	makePgSubscription,
 	refusePaused,
+	refuseRemoved,
 } from "./subscription";
 
 export interface PgProjectorOptions {
@@ -58,7 +60,10 @@ export interface PgProjector<E = never, R = never> extends PgSubscription<
 	 * the rewind are one transaction; the replay then proceeds in batches, so
 	 * readers see the model fill up again rather than a single switch. To
 	 * change a model that is being read, build a new version beside it instead.
-	 * Refused, as `reset` is, for a version that has gone live inline.
+	 * Refused, as `reset` is, for a version that has gone live inline; and,
+	 * unlike `reset`, with `SubscriptionRemoved` once its checkpoint is gone,
+	 * which it never makes again: it would replay the log into a version that
+	 * was retired.
 	 */
 	readonly rebuild: Effect.Effect<
 		number,
@@ -160,9 +165,11 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 	const inTransaction = transactional(sql, `Projector ${name} failed`);
 	const reader = yield* makePgEventStoreReader(options.eventsTable);
 
-	const checkpoints = sql(
-		options.checkpointsTable ?? DEFAULT_CHECKPOINTS_TABLE,
-	);
+	const checkpointsTable =
+		options.checkpointsTable ?? DEFAULT_CHECKPOINTS_TABLE;
+
+	const checkpoints = sql(checkpointsTable);
+	const checkpointStore = yield* makePgCheckpoints(checkpointsTable);
 
 	const deadLetters = sql(
 		options.deadLettersTable ?? DEFAULT_DEAD_LETTERS_TABLE,
@@ -370,11 +377,17 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 		...subscription,
 		version,
 		reset,
+		// Its checkpoint held before the reset, which would make a missing one.
 		rebuild: Effect.andThen(
-			reset(
+			inTransaction(
 				Effect.andThen(
-					refusePaused([subscription]),
-					projection.reset ?? Effect.void,
+					refuseRemoved(checkpointStore, [subscription]),
+					reset(
+						Effect.andThen(
+							refusePaused([subscription]),
+							projection.reset ?? Effect.void,
+						),
+					),
 				),
 			),
 			subscription.catchUp,

@@ -315,7 +315,8 @@ yield* projector.resume;
   `SubscriptionPaused` rather than wait for ever; `rebuild` fails the same way
   before it empties anything. **`resume`** goes on from the same position; a
   running consumer notices at the next event or within its `pollInterval`.
-  Neither brings back a checkpoint that was retired.
+  Neither brings back a checkpoint that was retired: both fail with
+  `SubscriptionRemoved`, as does `isPaused`.
 - **`status`** counts the events it is behind, by its filter, and reports the
   batches that failed on any instance since one last got through, with the
   last error. One whose gate a consumer found shut, such as a projection
@@ -325,7 +326,8 @@ yield* projector.resume;
   checkpoint, so the counts are exact without knowing it — as of the last
   instance to make it, which during a deploy that changes the filter may be
   an old one. A partitioned projector's `pause` and `resume` act on every lane
-  in one transaction, and its `status` lists them.
+  in one transaction, so with one lane's checkpoint gone they change none,
+  and its `status` lists them.
 
 Counting what is behind scans the log past the position: these are for an
 operator to look, not for every batch. `installPgEventStore` adds the columns
@@ -373,7 +375,11 @@ yield* next.retire(1);
   afresh, as on a restart, makes its checkpoint again at the start and
   replays the log. One already running is not put back there: `step`,
   `drain`, `catchUp`, `retryDeadLetter` and `retryParked` fail with
-  `SubscriptionRemoved`, and `run` says so once and waits. Nor is it
+  `SubscriptionRemoved`, and `run` says so once and waits; so do `pause`,
+  `resume` and `rebuild`, which makes nothing again. A bare `reset` does make
+  the checkpoint again, at the start: that is how a removed subscription is
+  brought back on purpose. A partitioned `rebuild` started together with
+  `retire` may instead fail with a Postgres deadlock, as a `DataError`. Nor is it
   reported from there: `status`, `position`, `lag` and `parked` fail the same
   way, so a retired version never looks behind by the whole log, and `lag`
   leaves its gauge alone. `listPgSubscriptions` simply no longer lists it.
