@@ -298,8 +298,19 @@ yield* next.retire(1);
   holds the lock, which READ COMMITTED does; a dispatch in a stricter
   transaction is turned away when its snapshot cannot be trusted. Both
   refusals are `StorageError`s that `isProjectionVersionBusy` recognises.
-- **Postgres only, so far.** The SQLite and D1 projectors refuse a version
-  after the first.
+- **On SQLite.** `makeSqliteProjector` keeps a version's checkpoint under
+  `name@version` too, and has `retire`. A version kept inline is listed on
+  the bus from the start, as its projector's `inline`, which does nothing
+  until the version goes live. `goLive` catches up, then in one transaction
+  catches up the rest and marks the version inline in `projection_versions`.
+  SQLite lets one writer in at a time, so no lock is needed: every dispatch
+  that skipped the version committed before that transaction, and every
+  later one applies it. The projector on the bus and the one that goes live
+  must keep the same checkpoint, so give them the same `name`.
+- **On D1.** `makeSqliteBatchProjector` builds a version beside the live one
+  and retires the old one the same way. It has no `goLive`: the batch bus
+  keeps no projection inline. Once the new version has caught up, reads move
+  to it.
 - **Process managers need nothing.** A command's id derives from the event
   that caused it, so a replay cannot issue one twice.
 

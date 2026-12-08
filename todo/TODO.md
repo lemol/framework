@@ -4,7 +4,6 @@
 
 ## Projections and consumers
 
-- [ ] [14 - SQLite and D1 projectors build a new version beside the live one](./projections-and-consumers/14-sqlite-and-d1-projectors-build-a-new-version-beside-the-live.md)
 - [ ] [04 - A subscription can be paused from any instance and reports its status](./projections-and-consumers/04-a-subscription-can-be-paused-from-any-instance-and-reports.md)
 - [ ] [05 - A failing event parks its aggregate, not only itself](./projections-and-consumers/05-a-failing-event-parks-its-aggregate-not-only-itself.md)
 

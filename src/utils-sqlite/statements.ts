@@ -7,6 +7,7 @@ import {
 	SqliteDatabase,
 	makeEventsTableSql,
 	makeProjectionCheckpointsTableSql,
+	makeProjectionVersionsTableSql,
 	makeSnapshotsTableSql,
 	uniqueConstraintOf,
 } from "@lemol/framework/eventstore-sqlite";
@@ -52,6 +53,8 @@ export const query = <Row = unknown>(
 export interface SqliteEventStoreSchemaOptions {
 	readonly eventsTable?: string | undefined;
 	readonly checkpointsTable?: string | undefined;
+	/** Where a projection's later versions are marked inline by `goLive`. */
+	readonly projectionVersionsTable?: string | undefined;
 	/** One table per aggregate type that keeps snapshots. */
 	readonly snapshotTables?: ReadonlyArray<string> | undefined;
 }
@@ -63,6 +66,7 @@ export function makeSqliteEventStoreSchemaSql(
 	return [
 		makeEventsTableSql(options.eventsTable),
 		makeProjectionCheckpointsTableSql(options.checkpointsTable),
+		makeProjectionVersionsTableSql(options.projectionVersionsTable),
 		...(options.snapshotTables ?? []).map(makeSnapshotsTableSql),
 	];
 }

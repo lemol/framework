@@ -9,6 +9,7 @@ import {
 	applyProjection,
 	constraintViolation,
 	count,
+	projectionVersionName,
 	storageError,
 } from "@lemol/framework/core";
 import {
@@ -22,7 +23,10 @@ import { Cause, type Duration, Effect, Layer } from "effect";
 import type { SqliteProjectorOptions } from "./projections";
 
 export interface SqliteBatchProjector<E = never, R = never> {
+	/** The checkpoint's name: `name@version` from the second version on. */
 	readonly name: string;
+	/** The projection's version this projector builds; 1 unless it says. */
+	readonly version: number;
 	/**
 	 * Applies every event after the checkpoint, a batch at a time, and resolves
 	 * to how many log entries it stepped over. The read model's writes and the
@@ -31,7 +35,10 @@ export interface SqliteBatchProjector<E = never, R = never> {
 	 * however many callers catch up at the same time.
 	 */
 	readonly catchUp: Effect.Effect<number, E | DataError, R>;
-	/** Empties the read model and replays the whole log into it. */
+	/**
+	 * Empties the read model and replays the whole log into it. To change a
+	 * model that is being read, build a new version beside it instead.
+	 */
 	readonly rebuild: Effect.Effect<number, E | DataError, R>;
 	/** Catches up at an interval until interrupted, surviving failures. */
 	readonly run: (options?: {
@@ -39,6 +46,12 @@ export interface SqliteBatchProjector<E = never, R = never> {
 	}) => Effect.Effect<never, never, R>;
 	/** The sequence number of the last log entry stepped over. */
 	readonly position: Effect.Effect<number, DataError>;
+	/**
+	 * Removes what another version of the projection kept: its checkpoint.
+	 * Run it once no instance runs that version any more. The tables it wrote
+	 * are the application's to drop.
+	 */
+	readonly retire: (version: number) => Effect.Effect<void, DataError>;
 }
 
 const NO_READS =
@@ -70,6 +83,11 @@ const recorder = (statements: Array<BatchStatement>): SqliteDatabase => ({
  * then committed in one batch with the checkpoint. What a handler cannot do is
  * read, so a read model kept this way is written with statements that need no
  * prior state: `INSERT … ON CONFLICT DO UPDATE SET total = total + excluded.total`.
+ *
+ * A projection with a `version` keeps its checkpoint under `name@version`, so
+ * a new version replays the log from the beginning while the old one goes on
+ * serving reads; once it has caught up, reads move to it. There is no
+ * handover to a bus: the batch bus keeps no projection inline.
  */
 export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 	projection: Projection<E, R>,
@@ -79,16 +97,6 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 	never,
 	SqliteAsyncDatabase
 > {
-	// The checkpoint, the handover and retiring are Postgres's alone so far:
-	// here a later version would share the first one's place in the log.
-	if ((projection.version ?? 1) > 1) {
-		return yield* Effect.die(
-			new Error(
-				`Projection ${projection.name} is at version ${projection.version}; versions after the first are not supported on SQLite yet`,
-			),
-		);
-	}
-
 	type Services = Exclude<R, SqliteDatabase>;
 
 	const db = yield* Effect.service(SqliteAsyncDatabase);
@@ -99,7 +107,9 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 		options.checkpointsTable,
 	);
 
-	const name = options.name ?? projection.name;
+	const version = projection.version ?? 1;
+	const base = options.name ?? projection.name;
+	const name = projectionVersionName(base, version);
 	const batchSize = options.batchSize ?? 500;
 	const metric = [MetricAttributes.subscription, name] as const;
 
@@ -211,10 +221,40 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 		},
 	);
 
+	const retire = (other: number): Effect.Effect<void, DataError> =>
+		Effect.gen(function* () {
+			if (other === version) {
+				return yield* Effect.fail(
+					storageError(
+						`Projector ${name} cannot retire its own version`,
+						undefined,
+					),
+				);
+			}
+
+			if (other > version) {
+				return yield* Effect.fail(
+					storageError(
+						`Projector ${name} cannot retire version ${other}, which is newer; retire a version from one that replaces it`,
+						undefined,
+					),
+				);
+			}
+
+			const retired = yield* Effect.try({
+				try: () => projectionVersionName(base, other),
+				catch: (error) => storageError(String(error), error),
+			});
+
+			yield* commit([checkpoints.removeStatement(retired)]);
+		});
+
 	return {
 		name,
+		version,
 		catchUp,
 		rebuild,
+		retire,
 		position: Effect.suspend(() => checkpoints.read(name)),
 		run: (runOptions) =>
 			catchUp.pipe(

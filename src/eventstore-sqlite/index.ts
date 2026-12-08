@@ -844,6 +844,66 @@ export class SQLiteProjectionCheckpoints {
 				storageError(`Failed to write checkpoint ${name}`, err),
 		});
 	}
+
+	remove(name: string): RepositoryResult<void> {
+		return Result.try({
+			try: () =>
+				this.db.run(`DELETE FROM ${this.tableName} WHERE name = ?`, name),
+			catch: (err): DataError =>
+				storageError(`Failed to remove checkpoint ${name}`, err),
+		});
+	}
+}
+
+/**
+ * Which versions of a projection, after its first, have gone live inline. A
+ * version is building, fed by its projector, until `goLive` gives it a row;
+ * from then on the command bus that lists it applies it in each dispatch. A
+ * version never goes back: its row goes only when it retires.
+ */
+export class SQLiteProjectionVersions {
+	constructor(
+		private readonly db: SqliteDatabase,
+		private readonly tableName = "projection_versions",
+	) {}
+
+	isInline(name: string): RepositoryResult<boolean> {
+		return Result.try({
+			// A driver answers `null` or `undefined` for no row.
+			try: () =>
+				Boolean(
+					this.db.get(
+						`SELECT 1 AS inline FROM ${this.tableName} WHERE name = ?`,
+						name,
+					),
+				),
+			catch: (err): DataError =>
+				storageError(`Failed to read projection version ${name}`, err),
+		});
+	}
+
+	/** Keeps the first time it was marked, if it already was. */
+	markInline(name: string): RepositoryResult<void> {
+		return Result.try({
+			try: () =>
+				this.db.run(
+					`INSERT INTO ${this.tableName} (name, inline_since) VALUES (?, ?) ON CONFLICT (name) DO NOTHING`,
+					name,
+					new Date().toISOString(),
+				),
+			catch: (err): DataError =>
+				storageError(`Failed to mark projection version ${name} inline`, err),
+		});
+	}
+
+	remove(name: string): RepositoryResult<void> {
+		return Result.try({
+			try: () =>
+				this.db.run(`DELETE FROM ${this.tableName} WHERE name = ?`, name),
+			catch: (err): DataError =>
+				storageError(`Failed to remove projection version ${name}`, err),
+		});
+	}
 }
 
 /** `SQLiteEventStoreReader` for a database that answers asynchronously. */
@@ -932,6 +992,13 @@ export class AsyncSQLiteProjectionCheckpoints {
 		};
 	}
 
+	removeStatement(name: string): BatchStatement {
+		return {
+			sql: `DELETE FROM ${this.tableName} WHERE name = ?`,
+			params: [name],
+		};
+	}
+
 	/** A statement that sets the checkpoint, to put last in the same batch. */
 	writeStatement(name: string, globalSeq: number): BatchStatement {
 		return {
@@ -979,5 +1046,15 @@ export function makeProjectionCheckpointsTableSql(
 	return `CREATE TABLE IF NOT EXISTS ${tableName} (
     name TEXT PRIMARY KEY,
     global_seq INTEGER NOT NULL
+  );`;
+}
+
+/** The versions of projections that have gone live inline, one row each. */
+export function makeProjectionVersionsTableSql(
+	tableName = "projection_versions",
+): string {
+	return `CREATE TABLE IF NOT EXISTS ${tableName} (
+    name TEXT PRIMARY KEY,
+    inline_since TEXT NOT NULL
   );`;
 }

@@ -109,12 +109,6 @@ describe.each(asyncSqliteDrivers)(
 				events: Number(row.events),
 			}));
 
-		it("refuses a version after the first, which only Postgres keeps apart so far", async () => {
-			await expect(
-				run(makeSqliteBatchProjector({ ...totals, version: 2 })),
-			).rejects.toThrow("not supported on SQLite yet");
-		});
-
 		it("applies each event once, a batch at a time", async () => {
 			await save("a", 0, counted("a", 1n), counted("a", 2n), counted("a", 3n));
 			await save("b", 0, counted("b", 10n), counted("b", 20n));

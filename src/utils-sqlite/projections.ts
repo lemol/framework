@@ -7,11 +7,13 @@ import {
 	Spans,
 	applyProjection,
 	count,
+	projectionVersionName,
 	storageError,
 } from "@lemol/framework/core";
 import {
 	SQLiteEventStoreReader,
 	SQLiteProjectionCheckpoints,
+	SQLiteProjectionVersions,
 	SqliteDatabase,
 	runSqliteTransaction,
 } from "@lemol/framework/eventstore-sqlite";
@@ -27,23 +29,35 @@ import {
 } from "effect";
 
 export interface SqliteProjectorOptions {
-	/** The checkpoint's name; the projection's own unless given. */
+	/**
+	 * The checkpoint's name, before the version is added to it; the
+	 * projection's own unless given.
+	 */
 	readonly name?: string | undefined;
 	/** Events per transaction. Defaults to 500. */
 	readonly batchSize?: number | undefined;
 	readonly eventsTable?: string | undefined;
 	readonly checkpointsTable?: string | undefined;
+	/** Where `goLive` marks a version inline. The batch projector has none. */
+	readonly projectionVersionsTable?: string | undefined;
 }
 
 export interface SqliteProjector<E = never, R = never> {
+	/** The checkpoint's name: `name@version` from the second version on. */
 	readonly name: string;
+	/** The projection's version this projector builds; 1 unless it says. */
+	readonly version: number;
 	/**
 	 * Applies every event after the checkpoint, a batch per transaction, and
 	 * resolves to how many log entries it stepped over. The read model's writes
 	 * and the checkpoint commit together, so each event is applied exactly once.
 	 */
 	readonly catchUp: Effect.Effect<number, E | DataError, R>;
-	/** Empties the read model and replays the whole log into it. */
+	/**
+	 * Empties the read model and replays the whole log into it. To change a
+	 * model that is being read, build a new version beside it instead. Refused
+	 * for a version that has gone live inline.
+	 */
 	readonly rebuild: Effect.Effect<number, E | DataError, R>;
 	/** Catches up at an interval until interrupted, surviving failures. */
 	readonly run: (options?: {
@@ -55,12 +69,38 @@ export interface SqliteProjector<E = never, R = never> {
 	 * For a command bus's `transactionalListeners`: catches up inside the
 	 * dispatch's own transaction, so the read model commits with the events and
 	 * shares one code path with catch-up and rebuild.
+	 *
+	 * A version after the first does nothing here until it has gone live: its
+	 * projector builds it from the log, and `goLive` hands it over.
 	 */
 	readonly inline: () => Effect.Effect<void, E | DataError, R>;
+	/**
+	 * Hands this version to the command buses that list its `inline`. It
+	 * catches up, then, in one transaction, catches up the rest and marks the
+	 * version inline. SQLite has one writer at a time, so every dispatch that
+	 * skipped the version committed before that transaction, and every one
+	 * after it applies the version. Resolves to how many events it applied on
+	 * the way.
+	 *
+	 * The listener and this projector must keep the same checkpoint: give them
+	 * the same `name`. For a version 2 or later only; the first is always
+	 * applied by a bus that lists it.
+	 */
+	readonly goLive: Effect.Effect<number, E | DataError, R>;
+	/**
+	 * Removes what another version of the projection kept: its checkpoint and
+	 * its state. Run it once no instance runs that version any more, nor lists
+	 * it inline. The tables it wrote are the application's to drop.
+	 */
+	readonly retire: (version: number) => Effect.Effect<void, DataError>;
 }
 
 /**
  * Keeps a read model up to date from the log, behind a checkpoint.
+ *
+ * A projection with a `version` keeps its checkpoint under `name@version`, so
+ * a new version replays the log from the beginning while the old one goes on
+ * serving reads.
  *
  * Handlers run inside a transaction the driver holds open only for a
  * synchronous call, so they must not suspend: write through the `execute` and
@@ -70,16 +110,6 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 	projection: Projection<E, R>,
 	options: SqliteProjectorOptions = {},
 ): Effect.fn.Return<SqliteProjector<E, R>, never, SqliteDatabase> {
-	// The checkpoint, the handover and retiring are Postgres's alone so far:
-	// here a later version would share the first one's place in the log.
-	if ((projection.version ?? 1) > 1) {
-		return yield* Effect.die(
-			new Error(
-				`Projection ${projection.name} is at version ${projection.version}; versions after the first are not supported on SQLite yet`,
-			),
-		);
-	}
-
 	const db = yield* Effect.service(SqliteDatabase);
 	const reader = new SQLiteEventStoreReader(db, options.eventsTable);
 
@@ -88,7 +118,18 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		options.checkpointsTable,
 	);
 
-	const name = options.name ?? projection.name;
+	const versions = new SQLiteProjectionVersions(
+		db,
+		options.projectionVersionsTable,
+	);
+
+	const version = projection.version ?? 1;
+	const base = options.name ?? projection.name;
+	// The state goes by the checkpoint's name, not the projection's: here the
+	// bus applies a version by catching its checkpoint up.
+	const name = projectionVersionName(base, version);
+	// The first version is not handed over: a bus that lists it applies it.
+	const handsOver = version > 1;
 	const batchSize = options.batchSize ?? 500;
 	const metric = [MetricAttributes.subscription, name] as const;
 
@@ -214,12 +255,40 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		(done) => done.stepped,
 	);
 
+	/** Whether a bus that lists this version applies it. Once it does, it always will. */
+	let live = !handsOver;
+
+	const applied = (): Result.Result<boolean, DataError> => {
+		if (live) return Result.succeed(true);
+
+		const inline = versions.isInline(name);
+
+		if (Result.isSuccess(inline)) live = inline.success;
+
+		return inline;
+	};
+
 	const rebuild: Effect.Effect<number, E | DataError, R> = Effect.gen(
 		function* () {
 			const context = yield* Effect.context<R>();
 
 			yield* Effect.fromResult(
 				runSqliteTransaction(db, (): Result.Result<void, E | DataError> => {
+					// Read in the transaction that empties it: emptied once the bus
+					// feeds it, it would stay empty.
+					const inline = handsOver ? applied() : Result.succeed(false);
+
+					if (Result.isFailure(inline)) return Result.fail(inline.failure);
+
+					if (inline.success) {
+						return Result.fail(
+							storageError(
+								`Projection version ${name} is live inline and cannot be rebuilt; build a new version instead`,
+								undefined,
+							),
+						);
+					}
+
 					if (projection.reset) {
 						const cleared = runNow(
 							Effect.asVoid(projection.reset),
@@ -238,21 +307,140 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		},
 	);
 
+	/** The rest of the log and the mark, in one transaction: one writer at a time. */
+	const handOver = (
+		context: Context.Context<R>,
+	): Result.Result<Stepped, E | DataError> =>
+		runSqliteTransaction(db, (): Result.Result<Stepped, E | DataError> => {
+			let stepped = 0;
+			let handled = 0;
+
+			while (true) {
+				const done = batch(context);
+
+				if (Result.isFailure(done)) return done;
+
+				stepped += done.success.stepped;
+				handled += done.success.handled;
+
+				if (done.success.stepped < batchSize) break;
+			}
+
+			const marked = versions.markInline(name);
+
+			if (Result.isFailure(marked)) return Result.fail(marked.failure);
+
+			return Result.succeed({ stepped, handled });
+		});
+
+	const goLive: Effect.Effect<number, E | DataError, R> = Effect.gen(
+		function* () {
+			if (!handsOver) {
+				return yield* Effect.fail(
+					storageError(
+						`Projection ${projection.name} is at version 1, which a bus that lists it always applies; only a later version goes live`,
+						undefined,
+					),
+				);
+			}
+
+			// Most of the way in batches of their own, so dispatches wait only for
+			// the rest.
+			const before = yield* steps(false);
+			const context = yield* Effect.context<R>();
+
+			const after = yield* Effect.suspend(() =>
+				Effect.fromResult(handOver(context)),
+			).pipe(
+				Effect.tap((done) =>
+					Effect.annotateCurrentSpan({
+						[SpanAttributes.outcome]: "processed",
+						[SpanAttributes.eventCount]: done.handled,
+					}),
+				),
+				Effect.tapCause((cause) =>
+					Cause.hasInterruptsOnly(cause)
+						? Effect.void
+						: count(Metrics.batchesFailed, ...metric),
+				),
+				Effect.withSpan(Spans.step, {
+					attributes: { [SpanAttributes.subscription]: name },
+				}),
+			);
+
+			yield* count(Metrics.eventsHandled, ...metric, after.handled);
+
+			live = true;
+
+			return before.handled + after.handled;
+		},
+	);
+
+	const retire = (other: number): Effect.Effect<void, DataError> =>
+		Effect.gen(function* () {
+			if (other === version) {
+				return yield* Effect.fail(
+					storageError(
+						`Projector ${name} cannot retire its own version`,
+						undefined,
+					),
+				);
+			}
+
+			if (other > version) {
+				return yield* Effect.fail(
+					storageError(
+						`Projector ${name} cannot retire version ${other}, which is newer; retire a version from one that replaces it`,
+						undefined,
+					),
+				);
+			}
+
+			const retired = yield* Effect.try({
+				try: () => projectionVersionName(base, other),
+				catch: (error) => storageError(String(error), error),
+			});
+
+			yield* Effect.fromResult(
+				runSqliteTransaction(db, (): Result.Result<void, DataError> => {
+					const removed = checkpoints.remove(retired);
+
+					if (Result.isFailure(removed)) return removed;
+
+					return versions.remove(retired);
+				}),
+			);
+		});
+
+	const inline = steps(true).pipe(
+		Effect.tap((done) =>
+			Effect.annotateCurrentSpan(SpanAttributes.eventCount, done.handled),
+		),
+		Effect.asVoid,
+		Effect.withSpan(Spans.project, {
+			attributes: { [SpanAttributes.projection]: name },
+		}),
+	);
+
 	return {
 		name,
+		version,
 		catchUp,
 		rebuild,
+		goLive,
+		retire,
 		position: Effect.suspend(() => Effect.fromResult(checkpoints.read(name))),
+		// Read in the dispatch's transaction, after its events are written: it
+		// holds the one write lock SQLite has, so `goLive` is wholly before it
+		// or wholly after.
 		inline: () =>
-			steps(true).pipe(
-				Effect.tap((done) =>
-					Effect.annotateCurrentSpan(SpanAttributes.eventCount, done.handled),
-				),
-				Effect.asVoid,
-				Effect.withSpan(Spans.project, {
-					attributes: { [SpanAttributes.projection]: name },
-				}),
-			),
+			Effect.suspend(() => {
+				const applies = applied();
+
+				if (Result.isFailure(applies)) return Effect.fail(applies.failure);
+
+				return applies.success ? inline : Effect.void;
+			}),
 		run: (runOptions) =>
 			catchUp.pipe(
 				Effect.catchCause((cause) =>

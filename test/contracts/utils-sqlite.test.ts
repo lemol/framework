@@ -13,6 +13,6 @@ describe("@lemol/framework/utils-sqlite", () => {
 		expect(typeof layerSqliteProjector).toBe("function");
 		expect(typeof execute).toBe("function");
 		expect(typeof query).toBe("function");
-		expect(makeSqliteEventStoreSchemaSql()).toHaveLength(2);
+		expect(makeSqliteEventStoreSchemaSql()).toHaveLength(3);
 	});
 });
