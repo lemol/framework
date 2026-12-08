@@ -9,6 +9,23 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: fw
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Set, so an unreachable database fails the run instead of skipping suites.
+      FRAMEWORK_PG_URL: postgres://postgres:postgres@localhost:5432/fw
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -16,5 +33,7 @@ jobs:
           bun-version: "1.4.4"
       - run: bun install --frozen-lockfile
       - run: bun run check
+      # The gate ran the Postgres suites on Effect's client; again on Bun's.
+      - run: bun run test:pg:bun
       - run: bun run test:contracts
       - run: bun run test:git-consumer

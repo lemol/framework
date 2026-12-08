@@ -1,0 +1,308 @@
+/**
+ * Several processes sharing one Postgres. Here they are three runtimes in one
+ * process, each with its own connection pool and its own copy of every
+ * service — which is all that separate machines would have in common too.
+ *
+ *   bun examples/pg-distributed/main.ts
+ *   PG_DRIVER=bun bun examples/pg-distributed/main.ts
+ *
+ * Shows: commands accepted into a durable queue and worked by any node, with
+ * redeliveries that change nothing; a process manager that answers events with
+ * commands; an outbox whose messages exist only if the transaction that wrote
+ * them committed; and a read model split into partitions that both nodes
+ * advance, each event applied once.
+ */
+import {
+	layerCommandWorkers,
+	layerPartitionedProjector,
+	layerPgQueues,
+	layerProcessManager,
+	makeCommandQueue,
+	makeOutbox,
+	react,
+} from "@lemol/framework/distributed-pg";
+import {
+	type PgRepository,
+	installPgEventStore,
+	installSchema,
+	makePgRepository,
+} from "@lemol/framework/eventstore-pg";
+import {
+	PgCommandBus,
+	installPgCommandBus,
+	makePgCommandBusLayer,
+} from "@lemol/framework/monolith-pg";
+import { installPgSubscriptions } from "@lemol/framework/utils-pg";
+import {
+	Context,
+	Effect,
+	Layer,
+	ManagedRuntime,
+	Schedule,
+	Schema,
+} from "effect";
+import {
+	BALANCES_TABLE_SQL,
+	type BalanceRow,
+	balances,
+	formatBalances,
+	readBalances,
+} from "../bank/balances-pg";
+import {
+	type Account,
+	AccountCommand,
+	type AccountError,
+	type AccountEvent,
+	AccountOpened,
+	accountRepositoryConfig,
+	accountSource,
+	accountWorkflows,
+	say,
+} from "../bank/domain";
+import { layerSchema, resetSchema } from "../bank/pg";
+
+const SCHEMA = "example_pg_distributed";
+const owners = ["Alice", "Bob", "Carol", "Dave", "Erin", "Frank"];
+
+type AccountRepository = PgRepository<string, Account, AccountEvent>;
+
+const AccountRepository = Context.Service<AccountRepository>(
+	"examples/AccountRepository",
+);
+
+const Bus = PgCommandBus<AccountCommand, AccountError>();
+
+const queueOptions = { commands: AccountCommand };
+
+/** Mail to send: written in the transaction that opens the account. */
+const Mail = Schema.Struct({ to: Schema.String, text: Schema.String });
+
+const mailOptions = { name: "mail", schema: Mail };
+
+// What each node did, to print at the end.
+const handled = new Map<string, number>();
+const delivered: Array<string> = [];
+const rejected: Array<string> = [];
+
+/** The database, the queues, and the write side: what every node has. */
+const node = (name: string) => {
+	const WriteSide = Layer.unwrap(
+		Effect.gen(function* () {
+			const mail = yield* makeOutbox(mailOptions);
+
+			return makePgCommandBusLayer<
+				AccountCommand,
+				AccountError,
+				AccountRepository
+			>({
+				workflows: accountWorkflows(AccountRepository),
+				conflictRetry: Schedule.spaced("5 millis"),
+				// In the dispatch's transaction: the mail is queued if and only if
+				// the account was opened.
+				transactionalListeners: [
+					(events) =>
+						Effect.forEach(
+							events.filter(Schema.is(AccountOpened)),
+							(event) =>
+								mail.publish({
+									to: event.owner,
+									text: `Your account ${event.id} is open`,
+								}),
+							{ discard: true },
+						),
+				],
+				postCommitListeners: [
+					() =>
+						Effect.sync(() => {
+							handled.set(name, (handled.get(name) ?? 0) + 1);
+						}),
+				],
+			});
+		}),
+	);
+
+	return WriteSide.pipe(
+		Layer.provideMerge(
+			Layer.effect(
+				AccountRepository,
+				makePgRepository<string, Account, AccountEvent>(
+					accountRepositoryConfig,
+				),
+			),
+		),
+		Layer.provideMerge(
+			Layer.orDie(layerPgQueues({ pollInterval: "50 millis" })),
+		),
+		Layer.provideMerge(Layer.orDie(layerSchema(SCHEMA))),
+	);
+};
+
+/** What runs in the background on a node, for as long as it lives. */
+const Background = Layer.mergeAll(
+	// Dispatch queued commands. A command's id is its idempotency key, so a
+	// redelivery after a crash changes nothing.
+	layerCommandWorkers(queueOptions, Bus, {
+		concurrency: 4,
+		onRejected: (command, error) =>
+			Effect.sync(() => {
+				rejected.push(`${command._tag} (${error._tag})`);
+			}),
+	}),
+	// A saga: every new account is answered with a welcome deposit. The
+	// command's id derives from the event, so no node can issue it twice.
+	layerProcessManager({
+		name: "welcome-bonus",
+		queue: makeCommandQueue(queueOptions),
+		on: [
+			react(accountSource, {
+				AccountOpened: (event): ReadonlyArray<AccountCommand> => [
+					{ _tag: "Deposit", id: event.id, amount: 10n },
+				],
+			}),
+		],
+	}),
+	// One read model, four lanes. Nodes compete for each lane's checkpoint;
+	// the events of one account always go through the same lane, in order.
+	layerPartitionedProjector(balances, { partitions: 4 }),
+	// Deliver the outbox, at least once.
+	Layer.effectDiscard(
+		Effect.gen(function* () {
+			const mail = yield* makeOutbox(mailOptions);
+
+			yield* Effect.forkScoped(
+				mail.relay((message) =>
+					Effect.sync(() => {
+						delivered.push(message.to);
+					}),
+				),
+			);
+		}),
+	),
+);
+
+const worker = (name: string) =>
+	ManagedRuntime.make(Layer.orDie(Layer.provideMerge(Background, node(name))));
+
+const eventually = <A, E, R>(
+	read: Effect.Effect<A, E, R>,
+	done: (value: A) => boolean,
+) =>
+	read.pipe(
+		Effect.flatMap((value) =>
+			done(value) ? Effect.succeed(value) : Effect.fail("not yet" as const),
+		),
+		Effect.retry(Schedule.spaced("20 millis")),
+		Effect.timeout("20 seconds"),
+	);
+
+const total = (rows: ReadonlyArray<BalanceRow>) =>
+	rows.reduce((sum, row) => sum + row.balance, 0n);
+
+await Effect.runPromise(resetSchema(SCHEMA));
+
+// A node that only accepts work: it has the write side but runs nothing.
+const api = ManagedRuntime.make(node("api"));
+
+await api.runPromise(
+	Effect.gen(function* () {
+		// Idempotent, safe on every start and from every node at once.
+		yield* installPgEventStore();
+		yield* installPgCommandBus();
+		yield* installPgSubscriptions();
+		yield* installSchema([BALANCES_TABLE_SQL]);
+	}),
+);
+
+const workers = [worker("node-a"), worker("node-b")];
+
+// Building a runtime starts its background work.
+await Promise.all(workers.map((runtime) => runtime.runPromise(Effect.void)));
+
+const result = await api.runPromise(
+	Effect.gen(function* () {
+		const queue = yield* makeCommandQueue(queueOptions);
+
+		yield* say("1. The API accepts commands into a durable queue");
+
+		for (const delivery of [1, 2]) {
+			// Delivered twice, as a retried request would be: the id makes the
+			// second one a no-op.
+			for (const owner of owners) {
+				yield* queue.enqueue(
+					{ _tag: "OpenAccount", id: owner.toLowerCase(), owner },
+					{ id: `open:${owner}`, actor: `api delivery ${delivery}` },
+				);
+			}
+		}
+
+		yield* say(`    ${owners.length} accounts requested, each twice`);
+
+		yield* say("2. Workers open them; a process manager adds a welcome bonus");
+
+		const opened = yield* eventually(
+			readBalances,
+			(rows) => rows.length === owners.length && total(rows) === 60n,
+		);
+
+		yield* say(`    ${formatBalances(opened)}`);
+
+		yield* say("3. More work, spread over the nodes");
+
+		for (const owner of owners) {
+			yield* queue.enqueue({
+				_tag: "Deposit",
+				id: owner.toLowerCase(),
+				amount: 5n,
+			});
+		}
+
+		// The queue as a `CommandBus`: for code that only knows how to dispatch.
+		yield* queue.bus.dispatch({
+			_tag: "Transfer",
+			from: "alice",
+			to: "bob",
+			amount: 10n,
+		});
+		// One the domain refuses: handed to `onRejected`, and not retried.
+		yield* queue.enqueue({ _tag: "Withdraw", id: "carol", amount: 999n });
+
+		const settled = yield* eventually(
+			readBalances,
+			(rows) =>
+				total(rows) === 90n &&
+				rows.some((row) => row.id === "bob" && row.balance === 25n) &&
+				rejected.length === 1,
+		);
+
+		yield* say(`    ${formatBalances(settled)}`);
+		yield* say(`    rejected: ${rejected.join(", ")}`);
+
+		yield* say("4. Who did what");
+		yield* eventually(
+			Effect.sync(() => delivered.length),
+			(count) => count >= owners.length,
+		);
+		yield* say(
+			`    dispatches: ${[...handled].map(([name, count]) => `${name} ${count}`).join(", ")}`,
+		);
+		yield* say(`    mail delivered to: ${delivered.toSorted().join(", ")}`);
+
+		return settled;
+	}),
+);
+
+await Promise.all(workers.map((runtime) => runtime.dispose()));
+await api.dispose();
+
+const dispatches = [...handled.values()].reduce((sum, count) => sum + count, 0);
+
+// 6 opened + 6 bonuses + 6 deposits + 1 transfer, each exactly once.
+if (
+	dispatches !== 19 ||
+	result.map((row) => row.balance).join() !== "5,25,15,15,15,15" ||
+	delivered.toSorted().join() !== owners.join()
+) {
+	throw new Error(
+		`Unexpected outcome: ${dispatches} dispatches, ${formatBalances(result)}, mail to ${delivered.join()}`,
+	);
+}

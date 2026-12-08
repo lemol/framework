@@ -13,7 +13,7 @@ import {
 	CommandBus,
 	type WorkflowRegistry,
 	makeCommandBusLayer,
-} from "../../src/monolith/bus";
+} from "../../src/monolith-sqlite/bus";
 
 const Bumped = Schema.TaggedStruct("Bumped", { id: Schema.String });
 type Bumped = Schema.Schema.Type<typeof Bumped>;
@@ -107,7 +107,7 @@ describe("makeCommandBusLayer", () => {
 			Repository<string, number, Bumped>
 		> = {
 			Bump: {
-				model,
+				model: { ...model, commands: Bump },
 				runner: (command) =>
 					Effect.succeed({
 						aggregate: aggregate(command.id),
@@ -120,11 +120,11 @@ describe("makeCommandBusLayer", () => {
 					}),
 			},
 			Explode: {
-				model,
+				model: { ...model, commands: Explode },
 				runner: () => Effect.fail({ _tag: "Boom" as const }),
 			},
 			Cascade: {
-				model,
+				model: { ...model, commands: Cascade },
 				runner: (command) =>
 					Effect.succeed({
 						aggregate: aggregate(command.id),

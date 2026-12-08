@@ -1,0 +1,409 @@
+import {
+	type AnyWorkflowDef,
+	type BusError,
+	type CommandBus,
+	type DataError,
+	type DispatchOptions,
+	type EventHandlerDef,
+	type EventListener,
+	type EventMetadata,
+	type Projection,
+	type StoredEvent,
+	type Tagged,
+	WorkflowInternalError,
+	type WorkflowRegistry,
+	applyProjection,
+	isConcurrencyConflict,
+} from "@lemol/framework/core";
+import {
+	installSchema,
+	quoteIdentifier,
+	toDataError,
+	transactional,
+} from "@lemol/framework/eventstore-pg";
+import { Context, Effect, Layer, Option, type Schedule } from "effect";
+import { SqlClient } from "effect/sql/SqlClient";
+import { type SqlError, isSqlError } from "effect/sql/SqlError";
+
+export const DEFAULT_IDEMPOTENCY_TABLE = "command_idempotency";
+
+/** One row per idempotency key, written in the transaction of the dispatch it guards. */
+export function makePgIdempotencyTableSql(
+	tableName = DEFAULT_IDEMPOTENCY_TABLE,
+): ReadonlyArray<string> {
+	return [
+		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(tableName)} (
+    key TEXT PRIMARY KEY,
+    result TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`,
+	];
+}
+
+export const installPgCommandBus = (
+	options: { readonly idempotencyTable?: string | undefined } = {},
+): Effect.Effect<void, DataError, SqlClient> =>
+	installSchema(makePgIdempotencyTableSql(options.idempotencyTable));
+
+export interface PgDispatchOptions extends DispatchOptions {
+	/**
+	 * Makes the dispatch happen at most once. The key is claimed in the same
+	 * transaction as the events, so a repeat — a redelivered message, a retried
+	 * request — changes nothing and resolves to what the first dispatch did.
+	 */
+	readonly idempotencyKey?: string | undefined;
+}
+
+/** `CommandBus`, as this module provides it: with idempotent dispatch. */
+export type PgCommandBus<Command, Error = never> = CommandBus<
+	Command,
+	Error,
+	PgDispatchOptions
+>;
+
+/**
+ * The same service the core `CommandBus` tag names, typed with the options
+ * this bus adds. Code that only needs to dispatch keeps using the core tag.
+ */
+export const PgCommandBus = <Command, Error = never>(
+	identifier = "CommandBus",
+) => Context.Service<PgCommandBus<Command, Error>>(identifier);
+
+type AnyEventHandlerDef<R> = EventHandlerDef<any, R>;
+
+export interface PgCommandBusConfig<Command extends Tagged, Error, R> {
+	readonly workflows: WorkflowRegistry<Command, Error, R>;
+	/**
+	 * Read models kept in the transaction that stores the events, so a reader
+	 * never sees one without the other.
+	 */
+	readonly projections?:
+		| ReadonlyArray<Projection<DataError | SqlError, R | SqlClient>>
+		| undefined;
+	/** Run in the transaction, after the event they react to is stored. */
+	readonly eventHandlers?: ReadonlyArray<AnyEventHandlerDef<R>> | undefined;
+	readonly transactionalListeners?:
+		| ReadonlyArray<EventListener<unknown, R>>
+		| undefined;
+	readonly postCommitListeners?:
+		| ReadonlyArray<EventListener<unknown, R>>
+		| undefined;
+	/**
+	 * How to retry a dispatch that lost the race for an aggregate's next
+	 * version. Each attempt is a new transaction that loads afresh. Off unless
+	 * given: only the application knows whether its commands are safe to re-decide.
+	 *
+	 * A dispatch made inside a transaction — from a subscription's handler, say
+	 * — joins it and is not retried: that transaction as a whole has to be.
+	 * Its post-commit listeners then run when the dispatch returns, which is
+	 * before the outer commit; to act on events once they are final, enqueue a
+	 * command or follow the log instead.
+	 */
+	readonly conflictRetry?: Schedule.Schedule<unknown> | undefined;
+	readonly idempotencyTable?: string | undefined;
+}
+
+/** Scoped to a single root dispatch so concurrent dispatches cannot interleave. */
+interface DispatchState<R> {
+	readonly correlationId: string;
+	readonly actor: string | null;
+	readonly events: Array<unknown>;
+	readonly postCommit: Array<Effect.Effect<void, never, R>>;
+}
+
+interface WritableRepository {
+	readonly append?: (
+		id: unknown,
+		expectedVersion: number,
+		events: ReadonlyArray<unknown>,
+		metadata: EventMetadata,
+	) => Effect.Effect<ReadonlyArray<StoredEvent>, DataError>;
+	readonly save: (
+		id: unknown,
+		expectedVersion: number,
+		events: ReadonlyArray<unknown>,
+		metadata: EventMetadata,
+	) => Effect.Effect<void, DataError>;
+}
+
+/**
+ * A command bus over Postgres. One dispatch — the command, every command it
+ * cascades into, the events, the inline projections and handlers — is one
+ * database transaction; post-commit work runs once that transaction is durable.
+ *
+ * Nothing here is held in the process, so any number of instances can run it
+ * against one database: the stream's version constraint settles their races.
+ */
+export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
+	config: PgCommandBusConfig<Command, Error, R>,
+	busIdentifier = "CommandBus",
+): Layer.Layer<PgCommandBus<Command, Error>, never, R | SqlClient> {
+	return Layer.effect(
+		PgCommandBus<Command, Error>(busIdentifier),
+		Effect.gen(function* () {
+			const context = yield* Effect.context<R>();
+			const sql = (yield* SqlClient).withoutTransforms();
+
+			const idempotency = sql(
+				config.idempotencyTable ?? DEFAULT_IDEMPOTENCY_TABLE,
+			);
+
+			const projections = config.projections ?? [];
+
+			const workflows = config.workflows as unknown as Record<
+				string,
+				AnyWorkflowDef<Command, Command, Error, R> | undefined
+			>;
+
+			const handlersByTag = new Map<string, Array<AnyEventHandlerDef<R>>>();
+
+			for (const handler of config.eventHandlers ?? []) {
+				const existing = handlersByTag.get(handler.eventTag);
+
+				if (existing) {
+					existing.push(handler);
+				} else {
+					handlersByTag.set(handler.eventTag, [handler]);
+				}
+			}
+
+			const repositoryOf = (
+				workflow: AnyWorkflowDef<Command, Command, Error, R>,
+			): Effect.Effect<WritableRepository> =>
+				Effect.service(workflow.model.repositoryService).pipe(
+					Effect.provide(context),
+				) as Effect.Effect<WritableRepository>;
+
+			const project = Effect.fnUntraced(function* (
+				stored: ReadonlyArray<StoredEvent>,
+			): Effect.fn.Return<void, DataError> {
+				for (const event of stored) {
+					for (const projection of projections) {
+						yield* applyProjection(projection, event).pipe(
+							// The layer's context holds the client beside `R`.
+							Effect.provide(context as Context.Context<R | SqlClient>),
+							Effect.catchIf(isSqlError, (error) =>
+								Effect.fail(
+									toDataError(
+										`Projection ${projection.name} failed on event ${event.eventId}`,
+									)(error),
+								),
+							),
+						);
+					}
+				}
+			});
+
+			const run = (
+				command: Command,
+				state: DispatchState<R>,
+				causationId: string,
+			): Effect.Effect<string, BusError<Error>> => {
+				const workflow = workflows[command._tag];
+
+				if (!workflow) {
+					return Effect.fail(
+						new WorkflowInternalError(
+							`No workflow registered for command tag: ${command._tag}`,
+						),
+					);
+				}
+
+				return Effect.gen(function* () {
+					const output = yield* workflow
+						.runner(command)
+						.pipe(Effect.provide(context));
+
+					if (output.events.length > 0) {
+						const repository = yield* repositoryOf(workflow);
+
+						const metadata: EventMetadata = {
+							correlationId: state.correlationId,
+							causationId,
+							actor: state.actor,
+						};
+
+						if (repository.append) {
+							const stored = yield* repository.append(
+								output.aggregate.id,
+								output.aggregate.version,
+								output.events,
+								metadata,
+							);
+
+							yield* project(stored);
+						} else if (projections.length > 0) {
+							return yield* Effect.fail(
+								new WorkflowInternalError(
+									`The repository behind ${command._tag} cannot report what it stored, which inline projections need`,
+								),
+							);
+						} else {
+							yield* repository.save(
+								output.aggregate.id,
+								output.aggregate.version,
+								output.events,
+								metadata,
+							);
+						}
+
+						state.events.push(...output.events);
+
+						for (const listener of config.transactionalListeners ?? []) {
+							yield* listener(output.events).pipe(Effect.provide(context));
+						}
+
+						for (const event of output.events) {
+							const tag = (event as Tagged)._tag;
+
+							for (const handlerDef of handlersByTag.get(tag) ?? []) {
+								const result = yield* handlerDef
+									.handler(event)
+									.pipe(Effect.provide(context));
+
+								if (typeof result === "function") {
+									state.postCommit.push(
+										Effect.suspend(result).pipe(
+											Effect.catchCause((cause) =>
+												Effect.logError("Error in post-commit action", cause),
+											),
+										),
+									);
+								}
+							}
+						}
+					}
+
+					for (const nextCommand of output.nextCommands ?? []) {
+						yield* run(nextCommand, state, command._tag);
+					}
+
+					if (output.postCommitEffects) {
+						state.postCommit.push(...output.postCommitEffects);
+					}
+
+					return output.aggregate.id as string;
+				});
+			};
+
+			/**
+			 * Claims the key, or reports what the dispatch that claimed it did.
+			 * A concurrent dispatch with the same key blocks on the insert until
+			 * the first one commits or rolls back, so there is no window in
+			 * which both run.
+			 */
+			const claim = Effect.fnUntraced(function* (
+				key: string,
+			): Effect.fn.Return<
+				{ readonly claimed: true } | { readonly claimed: false; id: string },
+				SqlError
+			> {
+				const inserted = yield* sql`
+					INSERT INTO ${idempotency} (key) VALUES (${key})
+					ON CONFLICT (key) DO NOTHING
+					RETURNING key
+				`;
+
+				if (inserted.length > 0) return { claimed: true };
+
+				const rows = yield* sql<{ readonly result: string }>`
+					SELECT result FROM ${idempotency} WHERE key = ${key}
+				`;
+
+				return { claimed: false, id: rows[0]?.result ?? "" };
+			});
+
+			const attempt = (
+				command: Command,
+				options: PgDispatchOptions | undefined,
+			): Effect.Effect<string, BusError<Error>> =>
+				Effect.gen(function* () {
+					const state: DispatchState<R> = {
+						correlationId: options?.correlationId ?? crypto.randomUUID(),
+						actor: options?.actor ?? null,
+						events: [],
+						postCommit: [],
+					};
+
+					const key = options?.idempotencyKey;
+
+					const outcome = yield* transactional(sql)(
+						Effect.gen(function* () {
+							if (key !== undefined) {
+								const claimed = yield* claim(key);
+
+								if (!claimed.claimed) {
+									return { id: claimed.id, repeated: true };
+								}
+							}
+
+							const id = yield* run(
+								command,
+								state,
+								options?.causationId ?? command._tag,
+							);
+
+							if (key !== undefined) {
+								yield* sql`UPDATE ${idempotency} SET result = ${id} WHERE key = ${key}`;
+							}
+
+							return { id, repeated: false };
+						}),
+					);
+
+					if (outcome.repeated) return outcome.id;
+
+					if (state.events.length > 0) {
+						for (const listener of config.postCommitListeners ?? []) {
+							yield* listener(state.events).pipe(
+								Effect.provide(context),
+								Effect.catchCause((cause) =>
+									Effect.logError("Error in post-commit listener", cause),
+								),
+							);
+						}
+					}
+
+					for (const effect of state.postCommit) {
+						yield* effect.pipe(Effect.provide(context));
+					}
+
+					return outcome.id;
+				});
+
+			const dispatch = (
+				command: Command,
+				options?: PgDispatchOptions,
+			): Effect.Effect<string, BusError<Error>> => {
+				const once = attempt(command, options);
+
+				const schedule = config.conflictRetry;
+
+				// Inside a caller's transaction the dispatch is a savepoint of it. A
+				// conflict cannot be retried there: the transaction keeps its id, and
+				// a writer that was newer stays newer. The caller's unit of work is
+				// what has to run again.
+				const retried =
+					schedule === undefined
+						? once
+						: Effect.flatMap(
+								Effect.serviceOption(sql.transactionService),
+								(outer) =>
+									Option.isSome(outer)
+										? once
+										: Effect.retry(once, {
+												schedule,
+												while: (error) =>
+													isConcurrencyConflict(error as DataError) === true,
+											}),
+							);
+
+				return Effect.withSpan(retried, "CommandBus.dispatch", {
+					attributes: { command: command._tag },
+				});
+			};
+
+			return { dispatch };
+		}),
+	);
+}

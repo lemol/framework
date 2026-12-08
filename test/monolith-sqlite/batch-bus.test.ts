@@ -9,7 +9,10 @@ import {
 } from "@lemol/framework/eventstore-sqlite";
 import { makeBunSqliteAsyncDatabase } from "@lemol/framework/eventstore-sqlite/bun-sqlite";
 import { Context, Effect, Layer, Result, Schema } from "effect";
-import { CommandBus, makeBatchCommandBusLayer } from "../../src/monolith/bus";
+import {
+	CommandBus,
+	makeBatchCommandBusLayer,
+} from "../../src/monolith-sqlite/bus";
 
 const Bump = Schema.TaggedStruct("Bump", { id: Schema.String });
 type Bump = Schema.Schema.Type<typeof Bump>;

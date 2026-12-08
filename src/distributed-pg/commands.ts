@@ -1,0 +1,214 @@
+import type {
+	BusError,
+	CommandBus,
+	DataError,
+	DispatchOptions,
+} from "@lemol/framework/core";
+import type { PgCommandBus } from "@lemol/framework/monolith-pg";
+import {
+	type Context,
+	Effect,
+	Layer,
+	Predicate,
+	type Schedule,
+	Schema,
+} from "effect";
+import type * as PersistedQueue from "effect/persistence/PersistedQueue";
+import { type MessageInfo, type Outbox, makeOutbox } from "./outbox";
+
+export const DEFAULT_COMMAND_QUEUE = "commands";
+
+export interface CommandQueueOptions<Command> {
+	/** Names the queue; every producer and worker of one name shares it. */
+	readonly name?: string | undefined;
+	readonly commands: Schema.Codec<Command, any>;
+	/** Attempts before a command that keeps failing is set aside. Defaults to 10. */
+	readonly maxAttempts?: number | undefined;
+	readonly retrySchedule?: Schedule.Schedule<any, number> | undefined;
+}
+
+export interface EnqueueOptions extends DispatchOptions {
+	/**
+	 * Identifies the command: a second one with the same id is dropped, and the
+	 * id, prefixed with the queue's name, is the idempotency key of its
+	 * dispatch. Derive it from the cause
+	 * — a request id, an event id — and a retried producer cannot double up.
+	 */
+	readonly id?: string | undefined;
+}
+
+export interface CommandWorkerOptions<Command, Error> {
+	/** Commands dispatched at once by this process. Defaults to 1. */
+	readonly concurrency?: number | undefined;
+	/**
+	 * Whether a failed dispatch is worth another attempt. By default only a
+	 * storage failure or a version conflict is: a command the domain refused
+	 * will be refused again.
+	 */
+	readonly retryWhen?: ((error: BusError<Error>) => boolean) | undefined;
+	/**
+	 * Told about a command that will not be tried again: one the domain
+	 * refused, which is then done, or one that failed on its last attempt,
+	 * which the queue sets aside as failed. This is where giving up becomes
+	 * something else — a compensating command, a notification. It may run more
+	 * than once. Defaults to a warning in the log.
+	 */
+	readonly onRejected?:
+		| ((
+				command: Command,
+				error: BusError<Error>,
+				info: MessageInfo,
+		  ) => Effect.Effect<unknown>)
+		| undefined;
+}
+
+/**
+ * Commands that outlive the process that issued them. Enqueueing commits with
+ * the caller's transaction; workers anywhere dispatch each command through the
+ * command bus exactly once, in effect — delivery is at least once, and the
+ * command's id as idempotency key turns a redelivery into a no-op.
+ */
+export interface CommandQueue<Command> {
+	readonly name: string;
+	readonly enqueue: (
+		command: Command,
+		options?: EnqueueOptions,
+	) => Effect.Effect<string, DataError>;
+	/** The idempotency key a worker dispatches the command of that id under. */
+	readonly idempotencyKey: (id: string) => string;
+	/** Dispatches queued commands through `bus` until interrupted. */
+	readonly work: <Error>(
+		bus: PgCommandBus<Command, Error>,
+		options?: CommandWorkerOptions<Command, Error>,
+	) => Effect.Effect<never>;
+	/**
+	 * The queue behind the bus contract: `dispatch` enqueues and resolves to the
+	 * command's id instead of an aggregate's. Code written against `CommandBus`
+	 * moves from running a command to deferring it by a change of wiring.
+	 */
+	readonly bus: CommandBus<Command>;
+}
+
+const retryable = (error: unknown) =>
+	Predicate.isTagged(error, "StorageError") ||
+	Predicate.isTagged(error, "ConcurrencyConflict");
+
+const envelopeOf = <Command>(commands: Schema.Codec<Command, any>) =>
+	Schema.Struct({
+		command: commands as Schema.Codec<Command, unknown>,
+		actor: Schema.optional(Schema.String),
+		correlationId: Schema.optional(Schema.String),
+		causationId: Schema.optional(Schema.String),
+	});
+
+export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
+	options: CommandQueueOptions<Command>,
+): Effect.fn.Return<
+	CommandQueue<Command>,
+	never,
+	PersistedQueue.PersistedQueueFactory
+> {
+	type Envelope = {
+		readonly command: Command;
+		readonly actor?: string | undefined;
+		readonly correlationId?: string | undefined;
+		readonly causationId?: string | undefined;
+	};
+
+	const outbox: Outbox<Envelope> = yield* makeOutbox<Envelope>({
+		name: options.name ?? DEFAULT_COMMAND_QUEUE,
+		schema: envelopeOf(options.commands) as unknown as Schema.Codec<
+			Envelope,
+			any
+		>,
+		maxAttempts: options.maxAttempts,
+		retrySchedule: options.retrySchedule,
+	});
+
+	const maxAttempts = options.maxAttempts ?? 10;
+
+	// Idempotency keys are one namespace per bus. Prefixed, a command's key
+	// cannot meet a caller's own, nor another queue's command with the same id.
+	const idempotencyKey = (id: string) => `${outbox.name}:${id}`;
+
+	const enqueue = (
+		command: Command,
+		enqueueOptions?: EnqueueOptions,
+	): Effect.Effect<string, DataError> =>
+		outbox.publish(
+			{
+				command,
+				actor: enqueueOptions?.actor,
+				correlationId: enqueueOptions?.correlationId,
+				causationId: enqueueOptions?.causationId,
+			},
+			{ id: enqueueOptions?.id },
+		);
+
+	const work = <Error>(
+		bus: PgCommandBus<Command, Error>,
+		workOptions?: CommandWorkerOptions<Command, Error>,
+	): Effect.Effect<never> => {
+		const retryWhen = workOptions?.retryWhen ?? retryable;
+
+		const onRejected =
+			workOptions?.onRejected ??
+			((_command, error, info) =>
+				Effect.logWarning(`Command ${info.id} was rejected`, error));
+
+		return outbox.relay(
+			(envelope, info) =>
+				bus
+					.dispatch(envelope.command, {
+						idempotencyKey: idempotencyKey(info.id),
+						actor: envelope.actor,
+						correlationId: envelope.correlationId,
+						causationId: envelope.causationId,
+					})
+					.pipe(
+						Effect.catch((error) => {
+							const rejected = onRejected(envelope.command, error, info);
+
+							if (!retryWhen(error)) return rejected;
+
+							// Out of attempts: say so, then fail, so the queue sets the
+							// command aside as failed rather than done.
+							return info.attempts >= maxAttempts
+								? Effect.andThen(rejected, Effect.fail(error))
+								: Effect.fail(error);
+						}),
+						Effect.withSpan("CommandQueue.work", {
+							attributes: { queue: outbox.name, command: info.id },
+						}),
+					),
+			{ concurrency: workOptions?.concurrency },
+		);
+	};
+
+	return {
+		name: outbox.name,
+		enqueue,
+		work,
+		idempotencyKey,
+		bus: { dispatch: enqueue },
+	};
+});
+
+/**
+ * Runs command workers for as long as the layer lives. Put it on as many
+ * instances as the load needs: they share the queue and never take the same
+ * command at the same time.
+ */
+export const layerCommandWorkers = <Command, Error, Id>(
+	queue: CommandQueueOptions<Command>,
+	bus: Context.Key<Id, PgCommandBus<Command, Error>>,
+	options?: CommandWorkerOptions<Command, Error>,
+): Layer.Layer<never, never, Id | PersistedQueue.PersistedQueueFactory> =>
+	Layer.effectDiscard(
+		Effect.gen(function* () {
+			const commands = yield* makeCommandQueue(queue);
+			const dispatcher = yield* Effect.service(bus);
+
+			yield* Effect.forkScoped(commands.work(dispatcher, options));
+		}),
+	);

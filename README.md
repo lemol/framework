@@ -1,18 +1,422 @@
 # @lemol/framework
 
-Domain-free event-sourcing primitives for TypeScript and Bun.
+Domain-free building blocks for DDD, event sourcing and CQRS in TypeScript on
+Bun, built on [Effect](https://effect.website). The same domain code runs on a
+single SQLite file, on Cloudflare D1, and on a fleet of processes sharing
+Postgres: what changes is the wiring. [`examples/`](examples/README.md) has
+one small bank running each way.
 
 ## Public subpaths
 
-- `@lemol/framework/core`
-- `@lemol/framework/monolith`
-- `@lemol/framework/eventstore-sqlite`
-- `@lemol/framework/eventstore-sqlite/bun-sqlite`
+| Subpath | What it holds |
+| --- | --- |
+| `@lemol/framework/core` | Aggregates, workflows, events, the `CommandBus` contract, projection definitions. No store. |
+| `@lemol/framework/eventstore-sqlite` | Event store, snapshots, reader and checkpoints on SQLite. |
+| `@lemol/framework/eventstore-sqlite/bun-sqlite` | Driver: `bun:sqlite`. |
+| `@lemol/framework/eventstore-sqlite/node-sqlite` | Driver: `node:sqlite`, which Node and Bun both ship. |
+| `@lemol/framework/eventstore-sqlite/contract` | A test suite any SQLite driver has to pass. |
+| `@lemol/framework/eventstore-d1` | Driver and schema for Cloudflare D1. |
+| `@lemol/framework/monolith-sqlite` | Command bus: one dispatch, one SQLite transaction — or one batch, on D1. |
+| `@lemol/framework/utils-sqlite` | Projectors, statement helpers and schema for SQLite and D1. |
+| `@lemol/framework/eventstore-pg` | Event store, snapshots, gap-free reader and checkpoints on Postgres, and the driver interface. |
+| `@lemol/framework/eventstore-pg/effect-pg` | Driver: `@effect/sql-pg`. The only module that needs it. |
+| `@lemol/framework/eventstore-pg/bun-sql` | Driver: Bun's built-in Postgres client. Nothing to install. |
+| `@lemol/framework/monolith-pg` | Command bus: one dispatch, one Postgres transaction, with idempotency keys. |
+| `@lemol/framework/utils-pg` | Subscriptions, projectors and dead letters for Postgres. |
+| `@lemol/framework/distributed-pg` | Outbox, durable command queue, process managers, partitioned projectors. |
+
+## From basic to scale
+
+Each step keeps the code of the one before it.
+
+1. **One process, one file.** `eventstore-sqlite` + `monolith-sqlite`. Read
+   models are updated in the command's transaction. On Cloudflare the file is
+   a D1 database and the transaction a batch: `eventstore-d1`.
+2. **One process, Postgres.** `eventstore-pg` + `monolith-pg`. Same shape, with
+   inline projections, optimistic concurrency retries and idempotent dispatch.
+3. **Several processes.** Run the same layers on every instance. Add
+   `utils-pg` projectors for read models that may lag: instances compete for
+   each checkpoint, so every event is applied once, by whichever instance is up.
+4. **Work that outlives a request.** `distributed-pg`: commands queued in the
+   transaction that decided them, process managers that answer events with
+   commands, and read models split into partitions that advance in parallel.
+
+## The domain, written once
+
+```ts
+import {
+	type AggregateModel,
+	type WorkflowRegistry,
+	decideWorkflow,
+	defineProjection,
+	on,
+} from "@lemol/framework/core";
+import { Context, Effect, Result, Schema } from "effect";
+import { SqlClient } from "effect/sql/SqlClient";
+
+const OpenAccount = Schema.TaggedStruct("OpenAccount", { id: Schema.String });
+const Deposit = Schema.TaggedStruct("Deposit", {
+	id: Schema.String,
+	amount: Schema.BigInt,
+});
+const AccountCommand = Schema.Union([OpenAccount, Deposit]);
+type AccountCommand = Schema.Schema.Type<typeof AccountCommand>;
+
+const AccountEvent = Schema.Union([
+	Schema.TaggedStruct("AccountOpened", { id: Schema.String }),
+	Schema.TaggedStruct("Deposited", { id: Schema.String, amount: Schema.BigInt }),
+]);
+type AccountEvent = Schema.Schema.Type<typeof AccountEvent>;
+
+// How to read these events back out of any log.
+const accountSource = {
+	aggregateType: "Account",
+	events: Schema.toCodecJson(AccountEvent),
+	schemaVersion: 1,
+} as const;
+
+// A read model: the same definition runs inline, behind a checkpoint, or
+// through a rebuild.
+const balances = defineProjection({
+	name: "account_balances",
+	on: [
+		on(accountSource, {
+			AccountOpened: (event) =>
+				Effect.flatMap(
+					Effect.service(SqlClient),
+					(sql) => sql`INSERT INTO account_balances (id, balance) VALUES (${event.id}, 0)`,
+				),
+			Deposited: (event) =>
+				Effect.flatMap(
+					Effect.service(SqlClient),
+					(sql) =>
+						sql`UPDATE account_balances SET balance = balance + ${event.amount} WHERE id = ${event.id}`,
+				),
+		}),
+	],
+	reset: Effect.flatMap(Effect.service(SqlClient), (sql) => sql`TRUNCATE account_balances`),
+});
+```
+
+`decideWorkflow(model, commandSchema, (command) => aggregateId)` turns an
+`AggregateModel` — `decide`, `evolve`, schemas and a repository tag — into the
+workflow a command bus runs. It works with a synchronous repository and with an
+Effect one, so the model does not change between SQLite and Postgres.
+
+## Postgres
+
+```ts
+import { installPgEventStore, makePgRepository } from "@lemol/framework/eventstore-pg";
+import { layerPg } from "@lemol/framework/eventstore-pg/effect-pg";
+import {
+	PgCommandBus,
+	installPgCommandBus,
+	makePgCommandBusLayer,
+} from "@lemol/framework/monolith-pg";
+import { installPgSubscriptions, layerPgProjector } from "@lemol/framework/utils-pg";
+import { Effect, Layer, Schedule } from "effect";
+
+const AccountRepositoryLive = Layer.effect(
+	AccountRepository,
+	makePgRepository({
+		...accountSource,
+		evolve,
+		initial: (id) => ({ id, open: false, balance: 0n }),
+		snapshots: { codec: AccountSnapshot, schemaVersion: 1, every: 100 },
+	}),
+);
+
+const Bus = PgCommandBus<AccountCommand, AccountError>();
+
+const App = makePgCommandBusLayer({
+	workflows,
+	// Inline: consistent with the write, in its transaction.
+	projections: [balances],
+	conflictRetry: Schedule.recurs(5),
+}).pipe(
+	// Or behind a checkpoint, on every instance, when a read model may lag:
+	// Layer.merge(layerPgProjector(balances)),
+	Layer.provideMerge(AccountRepositoryLive),
+	// The connection pool, and LISTEN/NOTIFY wake-ups for consumers.
+	Layer.provideMerge(layerPg({ url: databaseUrl })),
+);
+
+const program = Effect.gen(function* () {
+	// Idempotent, safe on every start and from every instance at once.
+	yield* installPgEventStore();
+	yield* installPgCommandBus();
+	yield* installPgSubscriptions();
+
+	const bus = yield* Effect.service(Bus);
+
+	yield* bus.dispatch(
+		{ _tag: "Deposit", id: "acc-1", amount: 10n },
+		{ idempotencyKey: requestId, actor: userId },
+	);
+});
+```
+
+What the Postgres modules guarantee:
+
+- **A dispatch is one transaction.** Events, inline projections,
+  transactional listeners, cascaded commands and the idempotency key commit
+  together or not at all.
+- **Optimistic concurrency.** A stale write fails with `ConcurrencyConflict`;
+  `conflictRetry` re-runs the decision against the new state.
+- **A total order with no gaps.** Sequence numbers alone are not safe to
+  follow: a transaction that started earlier can commit later. Readers order
+  by `(transaction_id, global_seq)` and stop at the oldest transaction still
+  open, so a consumer never steps over an event that is about to appear.
+- **Exactly-once for what a handler writes to the same database.** A
+  subscription's handler runs in the transaction that advances its
+  checkpoint. Anything it does elsewhere happens at least once.
+- **No leader.** Instances compete for a checkpoint row with `SKIP LOCKED`;
+  one that dies releases it with its connection.
+- **Read your writes.** `projector.catchUp` returns once everything committed
+  before the call has been applied, by this instance or another.
+
+### Subscriptions and dead letters
+
+`makePgSubscription({ name, handle, filter })` is the engine under projectors
+and process managers. `run` follows the log, retries a failing batch with
+backoff, narrows down to the one event that fails, and — only if
+`deadLetterAfter` is set — parks it in `subscription_dead_letters` and moves
+on. Leave that off for read models: a model that skips an event is wrong.
+
+### Distributed
+
+```ts
+import {
+	layerCommandWorkers,
+	layerPartitionedProjector,
+	layerPgQueues,
+	layerProcessManager,
+	makeCommandQueue,
+	react,
+} from "@lemol/framework/distributed-pg";
+
+const queueOptions = { commands: AccountCommand };
+
+const Workers = Layer.mergeAll(
+	// Dispatch queued commands; the command's id is its idempotency key.
+	layerCommandWorkers(queueOptions, Bus, { concurrency: 4 }),
+	// A saga: answer events with commands, enqueued with the checkpoint.
+	layerProcessManager({
+		name: "welcome",
+		queue: makeCommandQueue(queueOptions),
+		on: [
+			react(accountSource, {
+				AccountOpened: (event) => [{ _tag: "Deposit", id: event.id, amount: 10n }],
+			}),
+		],
+	}),
+	// One read model, eight lanes; events of one aggregate stay in order.
+	layerPartitionedProjector(balances, { partitions: 8 }),
+).pipe(Layer.provideMerge(layerPgQueues()));
+```
+
+- **Outbox.** `makeOutbox(...).publish` inside a transaction enqueues only if
+  that transaction commits; `relay` delivers at least once, with retries and a
+  failed state after `maxAttempts`.
+- **Command queue.** `enqueue` is the outbox for commands. A worker
+  dispatches with `<queue>:<message id>` as idempotency key, so a redelivery
+  after a crash changes nothing. A command the domain refuses is handed to
+  `onRejected` and not retried; so is one that fails on its last attempt,
+  which the queue then keeps as failed. `queue.bus` is the queue behind the
+  `CommandBus` contract.
+- **Process managers.** Command ids derive from the event that caused them,
+  so even a rewound process cannot issue one twice.
+- **Partitions.** A subscription, projector or process manager given a
+  `partition` keeps its checkpoint under `name#index/count`. The count is
+  part of the name: changing it means `rebuild`.
+
+The queues are Effect's `PersistedQueue` on its SQL store; `layerCleanup` from
+`effect/persistence/PersistedQueue` prunes completed messages, on top of
+`layerPgQueues`. For work that
+must run on exactly one instance, Effect's cluster `Singleton` is the tool —
+nothing here needs it.
+
+## SQLite
+
+```ts
+import { makeSQLiteRepository } from "@lemol/framework/eventstore-sqlite";
+import { layerSqlite } from "@lemol/framework/eventstore-sqlite/bun-sqlite";
+import { makeCommandBusLayer } from "@lemol/framework/monolith-sqlite";
+import {
+	execute,
+	makeSqliteEventStoreSchemaSql,
+	makeSqliteProjector,
+} from "@lemol/framework/utils-sqlite";
+
+const Database = layerSqlite({
+	dbPath: "app.db",
+	schemaStatements: makeSqliteEventStoreSchemaSql(),
+});
+```
+
+`makeSqliteProjector(projection)` gives `catchUp`, `rebuild`, a polling `run`
+and `inline` — a transactional listener for the command bus, so the read model
+commits with the events. SQLite holds a transaction open only for a synchronous
+call, so handlers there must not suspend: write through `execute` and `query`.
+
+## Cloudflare D1
+
+```ts
+import { installD1EventStore, layerD1 } from "@lemol/framework/eventstore-d1";
+import { makeAsyncSQLiteRepository } from "@lemol/framework/eventstore-sqlite";
+import { makeBatchCommandBusLayer } from "@lemol/framework/monolith-sqlite";
+import { makeSqliteBatchProjector } from "@lemol/framework/utils-sqlite";
+
+const app = (env: { DB: D1Database }) =>
+	makeBatchCommandBusLayer({ workflows }).pipe(
+		Layer.provideMerge(AccountRepositoryLive),
+		Layer.provideMerge(layerD1(env.DB)),
+	);
+```
+
+D1 is SQLite with no transaction to hold open; its unit of work is a batch of
+statements that commit together. `layerD1` offers a binding as
+`SqliteAsyncDatabase`, and everything written against that runs on it:
+
+- **A dispatch is one batch.** `makeBatchCommandBusLayer` reads, decides, and
+  commits the events of the command and of every command it cascades into,
+  with the statements of its `statementHandlers`, together or not at all. Two
+  writers of the same version cannot both commit: one gets
+  `ConcurrencyConflict`.
+- **A read model behind a checkpoint, applied exactly once.**
+  `makeSqliteBatchProjector(projection)` runs the same projection the SQLite
+  projector does: what its handlers `execute` is collected and committed in
+  one batch with the checkpoint. A batch built from a checkpoint that has
+  since moved is refused whole, so concurrent requests and a cron trigger can
+  all catch up at once. Handlers there can write but not read.
+- **Schema.** `installD1EventStore` creates the tables; `makeD1EventStoreSchemaSql`
+  gives the statements for a `wrangler d1 migrations` file.
+
+D1 returns every integer as a float64 and binds no `bigint`. The stores read
+their own columns exactly, as text. For yours: an integer that fits is bound as
+a number, and one that does not is refused instead of rounded — keep those in
+a `TEXT` column.
+
+## Drivers
+
+No module but a driver's own knows which client talks to the database, and the
+drivers of one store export the same function with the same options. Changing
+drivers is changing an import:
+
+```ts
+// Postgres: Effect's client, or the one built into Bun.
+import { layerPg } from "@lemol/framework/eventstore-pg/effect-pg";
+import { layerPg } from "@lemol/framework/eventstore-pg/bun-sql";
+
+layerPg({ url, schema: "app", maxConnections: 10 });
+
+// SQLite: Bun's, or the one Node and Bun both ship.
+import { layerSqlite } from "@lemol/framework/eventstore-sqlite/bun-sqlite";
+import { layerSqlite } from "@lemol/framework/eventstore-sqlite/node-sqlite";
+
+layerSqlite({ dbPath: "app.db", schemaStatements });
+```
+
+| Driver | Needs | Notes |
+| --- | --- | --- |
+| `eventstore-pg/effect-pg` | `@effect/sql-pg` | Effect's own client; also gives the rest of an Effect application its `PgClient`. |
+| `eventstore-pg/bun-sql` | nothing | Bun's built-in client. |
+| `eventstore-sqlite/bun-sqlite` | nothing | Bun only. |
+| `eventstore-sqlite/node-sqlite` | nothing | The module Node ships too; tested here on Bun. |
+| `eventstore-d1` | a D1 binding | Asynchronous only: batches instead of transactions. |
+
+The Postgres modules are written against Effect's `SqlClient`, so any layer
+that provides one works. To bring another client — `pg`, `postgres` — without
+writing a `SqlClient`, implement `PgDriver`: `query`, `reserve` and, optionally,
+`listen`. `layerPgDriver(driver)` builds the rest: statements, transactions,
+savepoints, typed errors, notifications.
+
+```ts
+import { type PgDriver, layerPgDriver } from "@lemol/framework/eventstore-pg";
+
+// A sketch over a pool shaped like node-postgres's.
+const rows = (result) => Object.assign(result.rows, { command: result.command });
+
+const driver: PgDriver = {
+	query: (sql, params) => pool.query(sql, params).then(rows),
+	reserve: async () => {
+		const client = await pool.connect();
+
+		return {
+			query: (sql, params) => client.query(sql, params).then(rows),
+			release: () => client.release(),
+		};
+	},
+};
+
+const Database = layerPgDriver(Effect.succeed(driver));
+```
+
+A driver returns `int8` as `bigint`, `timestamptz` as `Date` and `jsonb` parsed,
+and the command tag of a statement if it knows it, which is how a `COMMIT`
+that Postgres turned into a `ROLLBACK` is noticed. Its errors are read by
+SQLSTATE, from `code` or `errno`, unless it says otherwise with
+`describeError`. `test/eventstore-pg/driver.test.ts` is the suite the two
+bundled drivers and a handwritten one pass. A SQLite driver implements `SqliteDatabase`
+(synchronous, with transactions) or `SqliteAsyncDatabase` (asynchronous, with
+batches), and proves itself with `runEventStoreContractSuite` from
+`eventstore-sqlite/contract`.
+
+## Requirements and caveats
+
+- **Bun** 1.4, **Postgres** 14 or later (developed against 16).
+- `effect` is an exact peer dependency. `@effect/sql-pg` is an optional exact
+  peer, needed only for `eventstore-pg/effect-pg`; everything else depends on
+  Effect's `SqlClient` interface.
+  Effect marks its SQL and persistence modules unstable: expect to move with
+  them on an `effect` upgrade, which is why both peers are pinned exactly.
+- **Long transactions delay consumers.** The reader's horizon is the oldest
+  open transaction that has written anything, in the whole cluster — every
+  database on the server, not only this one. A migration or a forgotten
+  `BEGIN` that stays open holds every subscription back until it ends. Nothing
+  is lost; it is latency. Keep write transactions short and set
+  `idle_in_transaction_session_timeout`.
+- **The log belongs to its cluster.** It is ordered by the cluster's
+  transaction counter. Physical backups, streaming replicas and `pg_upgrade`
+  keep that counter; `pg_dump`/restore and logical replication do not. If the
+  counter of the new cluster is behind the log, new events would sort before
+  old ones and never reach consumers, so `installPgEventStore` refuses to
+  start. Move the counter past the log first (`pg_resetwal
+  --next-transaction-id` on the stopped cluster).
+- **A write can conflict without a version race.** A transaction that wrote
+  something before loading an aggregate — an idempotency key, a cascaded
+  command's parent — is refused with `ConcurrencyConflict` if a newer
+  transaction committed to that aggregate in between, because the log is
+  ordered by transaction and its event would be filed out of order. Set
+  `conflictRetry`; the retry runs in a newer transaction.
+- **A dispatch inside a transaction joins it.** From a subscription's handler,
+  for instance: it is not retried on conflict — the batch is — and its
+  post-commit listeners run before the outer commit. To act on events once
+  they are final, use a process manager.
+- Without notifications — `layerPg({ notifications: false })`, or a driver
+  that cannot `listen` — consumers poll (`pollInterval`, one second by
+  default). `LISTEN` needs a direct connection, not a transaction-mode pooler.
+- **JSON goes in as text.** Bind `JSON.stringify(value)` and cast
+  `::text::jsonb`: drivers disagree on what a string bound to a `jsonb`
+  parameter means, and this is the one form they all read the same way.
+- `command_idempotency` and completed queue rows grow until pruned.
+
+## Development
+
+`bun run check` runs lint, typecheck, tests and boundaries. The Postgres suites
+use `postgres://localhost:5432/fw`, each in a schema of its own, and are
+skipped when it is unreachable; set `FRAMEWORK_PG_URL` to point elsewhere, and
+then an unreachable database is a failure. They run on Effect's client;
+`bun run test:pg:bun` runs them again on Bun's. The D1 suites run on a real
+local D1, through Miniflare. The examples are run as tests too.
 
 ## Install from Git
 
 Releases are tagged `framework@<version>`:
 
 ```sh
-bun add "git+ssh://git@github.com/lemol/framework.git#framework@0.2.1"
+bun add "git+ssh://git@github.com/lemol/framework.git#framework@0.3.0"
 ```
+
+`0.3.0` renames `@lemol/framework/monolith` to
+`@lemol/framework/monolith-sqlite`.

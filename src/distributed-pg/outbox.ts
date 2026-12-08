@@ -1,0 +1,165 @@
+import { type DataError, storageError } from "@lemol/framework/core";
+import { withSchemaSessionLock } from "@lemol/framework/eventstore-pg";
+import {
+	Cause,
+	type Duration,
+	Effect,
+	Layer,
+	type Schedule,
+	Schema,
+} from "effect";
+import * as PersistedQueue from "effect/persistence/PersistedQueue";
+import type { SqlClient } from "effect/sql/SqlClient";
+import type { SqlError } from "effect/sql/SqlError";
+
+export interface PgQueueStoreOptions {
+	/**
+	 * The queue table, as a plain name: the store derives index names from it
+	 * and cannot take a schema-qualified one. Choose the schema with the
+	 * connection's `search_path`.
+	 */
+	readonly tableName?: string | undefined;
+	/** How often an idle worker looks for messages another process enqueued. */
+	readonly pollInterval?: Duration.Input | undefined;
+	readonly lockRefreshInterval?: Duration.Input | undefined;
+	/** How long a message stays claimed after its worker stops refreshing it. */
+	readonly lockExpiration?: Duration.Input | undefined;
+}
+
+/**
+ * Durable queues in the same Postgres database as the events, on Effect's
+ * `PersistedQueue`. Sharing the database is the point: a message enqueued in a
+ * transaction commits or rolls back with everything else that transaction did.
+ *
+ * It creates its table on first use, one instance at a time: every node of a
+ * deployment builds this layer as it starts.
+ */
+export const layerPgQueues = (
+	options?: PgQueueStoreOptions,
+): Layer.Layer<
+	PersistedQueue.PersistedQueueFactory | PersistedQueue.PersistedQueueStore,
+	SqlError,
+	SqlClient
+> =>
+	PersistedQueue.layer.pipe(
+		// The store stays visible, for `PersistedQueue.layerCleanup`.
+		Layer.provideMerge(
+			Layer.effect(
+				PersistedQueue.PersistedQueueStore,
+				Effect.andThen(
+					installPgQueues(options),
+					PersistedQueue.makeStoreSql(options),
+				),
+			),
+		),
+	);
+
+/**
+ * Creates the queue table if it is missing, behind the lock the rest of the
+ * schema installs under. The store migrates itself, but not safely when two
+ * sessions start at once; this runs that migration with the others kept out.
+ */
+export const installPgQueues = (
+	options?: PgQueueStoreOptions,
+): Effect.Effect<void, SqlError, SqlClient> =>
+	withSchemaSessionLock(
+		Effect.scoped(Effect.asVoid(PersistedQueue.makeStoreSql(options))),
+	);
+
+export interface OutboxOptions<A> {
+	/** Names the queue; publishers and relays with one name share it. */
+	readonly name: string;
+	readonly schema: Schema.Codec<A, any>;
+	/** Deliveries to attempt before a message is set aside as failed. Defaults to 10. */
+	readonly maxAttempts?: number | undefined;
+	/** Delay before a failed message is offered again, by attempt. */
+	readonly retrySchedule?: Schedule.Schedule<any, number> | undefined;
+}
+
+export interface MessageInfo {
+	readonly id: string;
+	/** 1 on the first delivery. */
+	readonly attempts: number;
+}
+
+/**
+ * The transactional outbox: record the intent to tell someone in the same
+ * transaction as the change, and let a relay do the telling afterwards.
+ */
+export interface Outbox<A> {
+	readonly name: string;
+	/**
+	 * Enqueues a message and resolves to its id. Inside a transaction the
+	 * message exists only if that transaction commits. A message with an id the
+	 * queue has already seen is dropped, so a caller that can derive the id from
+	 * its cause may publish as often as it likes.
+	 */
+	readonly publish: (
+		message: A,
+		options?: { readonly id?: string | undefined },
+	) => Effect.Effect<string, DataError>;
+	/**
+	 * Delivers messages until interrupted, across as many processes as run it.
+	 * Delivery is at least once: a message counts as delivered when `deliver`
+	 * succeeds, and a crash just after that hands it out again, so `deliver`
+	 * has to tolerate a repeat.
+	 */
+	readonly relay: <E, R>(
+		deliver: (message: A, info: MessageInfo) => Effect.Effect<unknown, E, R>,
+		options?: { readonly concurrency?: number | undefined },
+	) => Effect.Effect<never, never, R>;
+}
+
+export const makeOutbox = Effect.fnUntraced(function* <A>(
+	options: OutboxOptions<A>,
+): Effect.fn.Return<Outbox<A>, never, PersistedQueue.PersistedQueueFactory> {
+	const queue = yield* PersistedQueue.make({
+		name: options.name,
+		schema: options.schema as Schema.Codec<A, unknown>,
+		maxAttempts: options.maxAttempts,
+		retrySchedule: options.retrySchedule,
+	});
+
+	const relay = <E, R>(
+		deliver: (message: A, info: MessageInfo) => Effect.Effect<unknown, E, R>,
+		relayOptions?: { readonly concurrency?: number | undefined },
+	): Effect.Effect<never, never, R> => {
+		const worker = queue.take(deliver).pipe(
+			Effect.catchCause((cause) =>
+				Cause.hasInterruptsOnly(cause)
+					? Effect.failCause(cause as Cause.Cause<never>)
+					: // The queue has already scheduled the retry; the pause only
+						// keeps a failing store from being hammered.
+						Effect.andThen(
+							Effect.logWarning(`Delivery from ${options.name} failed`, cause),
+							Effect.sleep("50 millis"),
+						),
+			),
+			Effect.forever,
+		);
+
+		return Effect.forEach(
+			Array.from({ length: Math.max(1, relayOptions?.concurrency ?? 1) }),
+			() => worker,
+			{ concurrency: "unbounded", discard: true },
+		).pipe(
+			Effect.annotateLogs({
+				module: "@lemol/framework/distributed-pg",
+				queue: options.name,
+			}),
+		) as Effect.Effect<never, never, R>;
+	};
+
+	return {
+		name: options.name,
+		publish: (message, publishOptions) =>
+			queue
+				.offer(message, { id: publishOptions?.id })
+				.pipe(
+					Effect.mapError((error) =>
+						storageError(`Failed to enqueue on ${options.name}`, error),
+					),
+				),
+		relay,
+	};
+});

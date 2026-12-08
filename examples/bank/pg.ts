@@ -1,0 +1,38 @@
+/** How the Postgres examples connect, and get a clean schema to work in. */
+import { layerPg as layerBunSql } from "@lemol/framework/eventstore-pg/bun-sql";
+import { layerPg as layerEffectPg } from "@lemol/framework/eventstore-pg/effect-pg";
+import { Effect, Layer } from "effect";
+import { SqlClient } from "effect/sql/SqlClient";
+
+export const databaseUrl =
+	process.env.DATABASE_URL ??
+	process.env.FRAMEWORK_PG_URL ??
+	"postgres://localhost:5432/fw";
+
+// Changing drivers is changing which module `layerPg` comes from: Effect's own
+// client (`@effect/sql-pg`), or the one built into Bun, with nothing to install.
+export const layerPg =
+	process.env.PG_DRIVER === "bun" ? layerBunSql : layerEffectPg;
+
+/** Empties a schema, so an example can be run again against the same database. */
+export const resetSchema = (schema: string): Effect.Effect<void, unknown> =>
+	Effect.gen(function* () {
+		const sql = yield* SqlClient;
+
+		yield* sql.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+		yield* sql.unsafe(`CREATE SCHEMA "${schema}"`);
+	}).pipe(
+		Effect.provide(
+			layerPg({ url: databaseUrl, maxConnections: 1, notifications: false }),
+		),
+	);
+
+/** A connection pool on that schema, with LISTEN/NOTIFY wake-ups. */
+export const layerSchema = (schema: string): Layer.Layer<SqlClient, unknown> =>
+	layerPg({ url: databaseUrl, schema, maxConnections: 10 });
+
+/** Both: a pool on a schema that starts empty. */
+export const layerExampleDatabase = (
+	schema: string,
+): Layer.Layer<SqlClient, unknown> =>
+	Layer.unwrap(Effect.as(resetSchema(schema), layerSchema(schema)));

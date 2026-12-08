@@ -1,0 +1,67 @@
+import { describe, expect, it } from "bun:test";
+import { pgAvailable, pgUrl } from "./support/pg";
+
+/**
+ * Every example checks its own outcome and exits non-zero when it is not what
+ * it promises, so running them is the test.
+ */
+const run = async (path: string, env: Record<string, string> = {}) => {
+	const child = Bun.spawn(["bun", path], {
+		env: { ...process.env, DATABASE_URL: pgUrl, ...env },
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+
+	return { stdout, output: `${stdout}\n${stderr}`, exitCode };
+};
+
+describe("examples", () => {
+	it.each(["bun", "node"])(
+		"sqlite-monolith runs on the %s driver",
+		async (driver) => {
+			const result = await run("examples/sqlite-monolith/main.ts", {
+				SQLITE_DRIVER: driver,
+			});
+
+			expect(result.output).toContain("rebuilt from 5 events");
+			expect(result.exitCode).toBe(0);
+		},
+		30_000,
+	);
+
+	it("d1-worker runs on the Workers runtime", async () => {
+		const result = await run("examples/d1-worker/main.ts");
+
+		expect(result.output).toContain("told to retry (409)");
+		expect(result.exitCode).toBe(0);
+	}, 60_000);
+
+	describe.skipIf(!pgAvailable)("on Postgres", () => {
+		// One at a time per example: each works in a schema of its own name.
+		for (const driver of ["effect", "bun"]) {
+			it(`pg-monolith runs on the ${driver} driver`, async () => {
+				const result = await run("examples/pg-monolith/main.ts", {
+					PG_DRIVER: driver,
+				});
+
+				expect(result.output).toContain("17 events in the log");
+				expect(result.exitCode).toBe(0);
+			}, 60_000);
+
+			it(`pg-distributed runs on the ${driver} driver`, async () => {
+				const result = await run("examples/pg-distributed/main.ts", {
+					PG_DRIVER: driver,
+				});
+
+				expect(result.output).toContain("mail delivered to: Alice, Bob");
+				expect(result.exitCode).toBe(0);
+			}, 90_000);
+		}
+	});
+});

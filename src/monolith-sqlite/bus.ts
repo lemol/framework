@@ -1,65 +1,36 @@
 import {
+	type AnyWorkflowDef,
+	type BatchStatement,
+	type BusError,
+	CommandBus,
 	type DataError,
+	type DispatchOptions,
 	type EventHandlerDef,
+	type EventListener,
 	type Repository,
 	type StatementEventHandlerDef,
 	type Tagged,
-	type WorkflowDef,
 	WorkflowInternalError,
+	type WorkflowRegistry,
+	concurrencyConflict,
+	storageError,
 } from "@lemol/framework/core";
-import { concurrencyConflict, storageError } from "@lemol/framework/core";
 import {
 	type AsyncSQLiteRepository,
-	type BatchStatement,
 	SqliteAsyncDatabase,
 	uniqueConstraintOf,
 } from "@lemol/framework/eventstore-sqlite";
-import { Context, Effect, Layer, Result } from "effect";
+import { Effect, Layer, Result } from "effect";
 
-export type BusError<Error> = WorkflowInternalError | DataError | Error;
-
-export interface CommandBus<Command, Error = never> {
-	readonly dispatch: (
-		command: Command,
-	) => Effect.Effect<string, BusError<Error>>;
-}
-
-export const CommandBus = <Command, Error = never>(identifier = "CommandBus") =>
-	Context.Service<CommandBus<Command, Error>>(identifier);
-
-export type EventListener<Event = unknown, R = never> = (
-	events: ReadonlyArray<Event>,
-) => Effect.Effect<void, DataError, R>;
-
-/**
- * `Id`, `State` and `Event` are unavoidably `any`: one registry holds workflows
- * for heterogeneous aggregates, and `Repository` is invariant in its id type so
- * `unknown` would reject every real repository. `Command`, `Error` and `R` are
- * all pinned, which is what the registry actually needs to check.
- */
-type AnyWorkflowDef<Command, NextCommand, Error, R> = WorkflowDef<
-	any,
-	any,
-	any,
-	Error,
-	Command,
-	any,
-	R,
-	NextCommand
->;
-
-/**
- * Keyed by command tag, so a command with no workflow — or a workflow filed
- * under the wrong tag — is a compile error rather than a runtime dispatch miss.
- */
-export type WorkflowRegistry<Command extends Tagged, Error, R> = {
-	readonly [T in Command["_tag"]]: AnyWorkflowDef<
-		Extract<Command, { readonly _tag: T }>,
-		Command,
-		Error,
-		R
-	>;
-};
+// The bus contract lives in core so every bus shares it; it stays exported
+// from here because this is where its first consumers found it.
+export {
+	type BusError,
+	CommandBus,
+	type DispatchOptions,
+	type EventListener,
+	type WorkflowRegistry,
+} from "@lemol/framework/core";
 
 type AnyEventHandlerDef<R> = EventHandlerDef<any, R>;
 
@@ -75,6 +46,7 @@ export interface CommandBusConfig<Command extends Tagged, Error, R> {
 /** Scoped to a single root dispatch so concurrent dispatches cannot interleave. */
 interface DispatchState<R> {
 	readonly correlationId: string;
+	readonly actor: string | null;
 	readonly events: Array<unknown>;
 	readonly postCommit: Array<Effect.Effect<void, never, R>>;
 }
@@ -126,9 +98,11 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 
 			const dispatch = (
 				root: Command,
+				options?: DispatchOptions,
 			): Effect.Effect<string, BusError<Error>> =>
 				Effect.gen(function* () {
-					const correlationId = crypto.randomUUID();
+					const correlationId = options?.correlationId ?? crypto.randomUUID();
+					const actor = options?.actor ?? null;
 					const allEvents: unknown[] = [];
 					const statements: BatchStatement[] = [];
 					const postCommit: Array<Effect.Effect<void, never, R>> = [];
@@ -165,8 +139,10 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 										output.events,
 										{
 											correlationId,
-											causationId: command._tag,
-											actor: null,
+											causationId:
+												(isRoot ? options?.causationId : undefined) ??
+												command._tag,
+											actor,
 										},
 									);
 
@@ -319,6 +295,7 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 			const dispatch = (
 				command: Command,
 				state: DispatchState<R>,
+				causationId: string = command._tag,
 			): Effect.Effect<string, BusError<Error>> => {
 				const workflow = workflows[command._tag];
 
@@ -338,8 +315,8 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 							output.events,
 							{
 								correlationId: state.correlationId,
-								causationId: command._tag,
-								actor: null,
+								causationId,
+								actor: state.actor,
 							},
 						),
 					);
@@ -386,6 +363,7 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 
 			const dispatchInTransaction = (
 				command: Command,
+				options?: DispatchOptions,
 			): Effect.Effect<string, BusError<Error>> =>
 				Effect.gen(function* () {
 					const workflow = workflows[command._tag];
@@ -395,7 +373,8 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					const repo = yield* repositoryOf(workflow);
 
 					const state: DispatchState<R> = {
-						correlationId: crypto.randomUUID(),
+						correlationId: options?.correlationId ?? crypto.randomUUID(),
+						actor: options?.actor ?? null,
 						events: [],
 						postCommit: [],
 					};
@@ -406,7 +385,9 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					// a defect.
 					const rootId = yield* Effect.fromResult(
 						repo.transaction(() =>
-							Effect.runSync(Effect.result(dispatch(command, state))),
+							Effect.runSync(
+								Effect.result(dispatch(command, state, options?.causationId)),
+							),
 						) as Result.Result<string, BusError<Error>>,
 					);
 

@@ -1,0 +1,162 @@
+import { layerPgDriverNotifications } from "@lemol/framework/eventstore-pg";
+import { layerPg as layerBunSql } from "@lemol/framework/eventstore-pg/bun-sql";
+import {
+	layerEventNotifications,
+	layerPg as layerEffectPg,
+} from "@lemol/framework/eventstore-pg/effect-pg";
+import { Effect, Layer, ManagedRuntime } from "effect";
+import { SqlClient } from "effect/sql/SqlClient";
+
+/**
+ * The database the Postgres suites run against. Each fixture works in a schema
+ * of its own, so suites and files can run side by side in one database.
+ */
+const explicitUrl = process.env.FRAMEWORK_PG_URL;
+
+export const pgUrl = explicitUrl ?? "postgres://localhost:5432/fw";
+
+/**
+ * Which driver the suites run on: `effect` (the default) or `bun`. Every
+ * suite is written against `SqlClient` alone, so the same tests hold for both.
+ */
+export const pgDriver = process.env.FRAMEWORK_PG_DRIVER ?? "effect";
+
+if (pgDriver !== "effect" && pgDriver !== "bun") {
+	throw new Error(`FRAMEWORK_PG_DRIVER must be effect or bun, not ${pgDriver}`);
+}
+
+const clientLayer = (schema?: string): Layer.Layer<SqlClient, unknown> =>
+	(pgDriver === "bun" ? layerBunSql : layerEffectPg)({
+		url: pgUrl,
+		schema,
+		maxConnections: 8,
+		// A suite that wants notifications adds `listening` itself.
+		notifications: false,
+	});
+
+/**
+ * `EventNotifications` through the driver under test. It leans on a service
+ * the fixture's layer provides beside `SqlClient` — which one depends on the
+ * driver, so the type does not say.
+ */
+export const listening = (pgDriver === "bun"
+	? layerPgDriverNotifications()
+	: layerEventNotifications()) as unknown as Layer.Layer<
+	never,
+	never,
+	SqlClient
+>;
+
+const reachable = await Effect.runPromise(
+	Effect.gen(function* () {
+		const sql = yield* SqlClient;
+
+		yield* sql`SELECT 1`;
+
+		return true;
+	}).pipe(
+		Effect.provide(clientLayer()),
+		Effect.timeout("5 seconds"),
+		Effect.catchCause(() => Effect.succeed(false)),
+	),
+);
+
+if (!reachable && explicitUrl !== undefined) {
+	throw new Error(`FRAMEWORK_PG_URL is set but ${explicitUrl} is unreachable`);
+}
+
+if (!reachable) {
+	console.warn(
+		`Postgres is not reachable at ${pgUrl}; its suites are skipped. Set FRAMEWORK_PG_URL to run them.`,
+	);
+}
+
+/** False only when no database was asked for and the default one is absent. */
+export const pgAvailable = reachable;
+
+export type PgServices = SqlClient;
+
+export interface PgNode<R = never> {
+	readonly run: <A, E>(
+		effect: Effect.Effect<A, E, PgServices | R>,
+	) => Promise<A>;
+	readonly dispose: () => Promise<void>;
+}
+
+export interface PgFixture extends PgNode {
+	readonly schema: string;
+	/** The client layer, for building a node with more on top of it. */
+	readonly layer: Layer.Layer<PgServices>;
+	/**
+	 * Another process's worth of state on the same schema: its own connection
+	 * pool and its own copies of whatever the layer builds.
+	 */
+	readonly node: <R, E>(
+		layer: Layer.Layer<R, E, PgServices>,
+	) => Promise<PgNode<R>>;
+	/**
+	 * Closes the nodes made so far, and their connections with them. A suite
+	 * that makes a node per test on one fixture calls this between tests, or
+	 * the pools add up to more connections than the server allows.
+	 */
+	readonly closeNodes: () => Promise<void>;
+	readonly teardown: () => Promise<void>;
+}
+
+export async function makePgFixture(): Promise<PgFixture> {
+	const schema = `t_${crypto.randomUUID().replaceAll("-", "")}`;
+	const admin = ManagedRuntime.make(clientLayer());
+
+	await admin.runPromise(
+		Effect.gen(function* () {
+			const sql = yield* SqlClient;
+
+			yield* sql.unsafe(`CREATE SCHEMA "${schema}"`);
+		}),
+	);
+
+	const layer = Layer.orDie(clientLayer(schema));
+	const nodes: Array<PgNode<any>> = [];
+
+	const node = async <R, E>(
+		extra: Layer.Layer<R, E, PgServices>,
+	): Promise<PgNode<R>> => {
+		const runtime = ManagedRuntime.make(Layer.provideMerge(extra, layer));
+
+		const created: PgNode<R> = {
+			run: (effect) => runtime.runPromise(effect),
+			dispose: () => runtime.dispose(),
+		};
+
+		nodes.push(created);
+
+		return created;
+	};
+
+	const main = await node(Layer.empty);
+
+	const closeNodes = async () => {
+		const extra = nodes.splice(1);
+
+		await Promise.all(extra.map((each) => each.dispose()));
+	};
+
+	return {
+		...main,
+		schema,
+		layer,
+		node,
+		closeNodes,
+		teardown: async () => {
+			await Promise.all(nodes.map((each) => each.dispose()));
+			await admin.runPromise(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					yield* sql.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+				}),
+			);
+			await admin.dispose();
+		},
+	};
+}

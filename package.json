@@ -1,14 +1,23 @@
 {
 	"name": "@lemol/framework",
-	"version": "0.2.1",
+	"version": "0.3.0",
 	"private": true,
 	"type": "module",
 	"exports": {
 		"./core": "./src/core/index.ts",
-		"./monolith": "./src/monolith/index.ts",
 		"./eventstore-sqlite": "./src/eventstore-sqlite/index.ts",
 		"./eventstore-sqlite/bun-sqlite": "./src/eventstore-sqlite/bun-sqlite.ts",
-		"./eventstore-sqlite/contract": "./src/eventstore-sqlite/contract/index.ts"
+		"./eventstore-sqlite/node-sqlite": "./src/eventstore-sqlite/node-sqlite.ts",
+		"./eventstore-d1": "./src/eventstore-d1/index.ts",
+		"./eventstore-sqlite/contract": "./src/eventstore-sqlite/contract/index.ts",
+		"./eventstore-pg": "./src/eventstore-pg/index.ts",
+		"./eventstore-pg/effect-pg": "./src/eventstore-pg/effect-pg.ts",
+		"./eventstore-pg/bun-sql": "./src/eventstore-pg/bun-sql.ts",
+		"./monolith-sqlite": "./src/monolith-sqlite/index.ts",
+		"./monolith-pg": "./src/monolith-pg/index.ts",
+		"./utils-sqlite": "./src/utils-sqlite/index.ts",
+		"./utils-pg": "./src/utils-pg/index.ts",
+		"./distributed-pg": "./src/distributed-pg/index.ts"
 	},
 	"scripts": {
 		"check": "bun run lint && bun run typecheck && bun run test && bun run test:boundaries",
@@ -17,16 +26,27 @@
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"test": "bun test test",
 		"test:boundaries": "bun test test/boundaries.test.ts",
+		"test:pg": "bun test test/eventstore-pg test/monolith-pg test/utils-pg test/distributed-pg",
+		"test:pg:bun": "FRAMEWORK_PG_DRIVER=bun bun run test:pg",
 		"test:contracts": "bun test test/contracts",
 		"test:git-consumer": "bun test test/fixtures/git-consumer.test.ts"
 	},
 	"devDependencies": {
+		"@effect/sql-pg": "4.0.0",
 		"@stylistic/eslint-plugin": "^5.10.0",
 		"@types/bun": "latest",
+		"effect": "4.0.0",
+		"miniflare": "^4.20260730.0",
 		"oxlint": "^1.86.0",
 		"typescript": "^5.6.0"
 	},
 	"peerDependencies": {
+		"@effect/sql-pg": "4.0.0",
 		"effect": "4.0.0"
+	},
+	"peerDependenciesMeta": {
+		"@effect/sql-pg": {
+			"optional": true
+		}
 	}
 }

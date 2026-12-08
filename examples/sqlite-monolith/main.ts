@@ -1,0 +1,198 @@
+/**
+ * One process, one SQLite file: the simplest complete setup.
+ *
+ *   bun examples/sqlite-monolith/main.ts
+ *   SQLITE_DRIVER=node bun examples/sqlite-monolith/main.ts
+ *
+ * Shows: a command bus where a dispatch is one transaction, a read model that
+ * commits with the events, a cascade over two aggregates, refusals that leave
+ * nothing behind, optimistic concurrency, snapshots, reading the log, and
+ * rebuilding a read model from it.
+ */
+import { CommandBus } from "@lemol/framework/core";
+import {
+	SQLiteEventStoreReader,
+	type SQLiteRepository,
+	SqliteDatabase,
+	makeSQLiteRepository,
+} from "@lemol/framework/eventstore-sqlite";
+import { layerSqlite as layerBunSqlite } from "@lemol/framework/eventstore-sqlite/bun-sqlite";
+import { layerSqlite as layerNodeSqlite } from "@lemol/framework/eventstore-sqlite/node-sqlite";
+import { makeCommandBusLayer } from "@lemol/framework/monolith-sqlite";
+import {
+	execute,
+	makeSqliteEventStoreSchemaSql,
+	makeSqliteProjector,
+	query,
+} from "@lemol/framework/utils-sqlite";
+import { Context, Effect, Layer, Result } from "effect";
+import {
+	BALANCES_TABLE_SQL,
+	type BalanceRow,
+	balances,
+	formatBalances,
+} from "../bank/balances-sqlite";
+import {
+	type Account,
+	type AccountCommand,
+	type AccountError,
+	type AccountEvent,
+	AccountSnapshot,
+	accountRepositoryConfig,
+	accountWorkflows,
+	say,
+} from "../bank/domain";
+
+// Changing drivers is changing which module `layerSqlite` comes from.
+const layerSqlite =
+	process.env.SQLITE_DRIVER === "node" ? layerNodeSqlite : layerBunSqlite;
+
+const Database = layerSqlite({
+	dbPath: process.env.SQLITE_PATH ?? ":memory:",
+	schemaStatements: [
+		...makeSqliteEventStoreSchemaSql({ snapshotTables: ["account_snapshots"] }),
+		BALANCES_TABLE_SQL,
+	],
+});
+
+type AccountRepository = SQLiteRepository<string, Account, AccountEvent>;
+
+const AccountRepository = Context.Service<AccountRepository>(
+	"examples/AccountRepository",
+);
+
+const Repository = Layer.effect(
+	AccountRepository,
+	makeSQLiteRepository({
+		...accountRepositoryConfig,
+		tableName: "events",
+		// A long-lived aggregate loads from its last snapshot, not from event one.
+		snapshots: {
+			tableName: "account_snapshots",
+			codec: AccountSnapshot,
+			schemaVersion: 1,
+			every: 3,
+		},
+	}),
+);
+
+const Bus = CommandBus<AccountCommand, AccountError>();
+
+const BusLive = Layer.unwrap(
+	Effect.gen(function* () {
+		const projector = yield* makeSqliteProjector(balances);
+
+		return makeCommandBusLayer<
+			AccountCommand,
+			AccountError,
+			AccountRepository | SqliteDatabase
+		>({
+			workflows: accountWorkflows(AccountRepository),
+			// In the dispatch's transaction: the read model is never behind.
+			transactionalListeners: [projector.inline],
+			// After it: for what must not be undone with it, like sending mail.
+			postCommitListeners: [
+				(events) => say(`    committed ${events.length} event(s)`),
+			],
+		});
+	}),
+);
+
+const App = BusLive.pipe(
+	Layer.provideMerge(Repository),
+	Layer.provideMerge(Database),
+);
+
+const readBalances = query<BalanceRow>(
+	"SELECT id, owner, balance, movements FROM account_balances ORDER BY id",
+);
+
+const program = Effect.gen(function* () {
+	const bus = yield* Effect.service(Bus);
+	const repository = yield* Effect.service(AccountRepository);
+	const db = yield* Effect.service(SqliteDatabase);
+
+	yield* say("1. Commands become events, and the read model follows at once");
+	yield* bus.dispatch({ _tag: "OpenAccount", id: "alice", owner: "Alice" });
+	yield* bus.dispatch({ _tag: "OpenAccount", id: "bob", owner: "Bob" });
+	yield* bus.dispatch({ _tag: "Deposit", id: "alice", amount: 100n });
+	yield* say(`    ${formatBalances(yield* readBalances)}`);
+
+	yield* say("2. A transfer touches two aggregates in one transaction");
+	yield* bus.dispatch({
+		_tag: "Transfer",
+		from: "alice",
+		to: "bob",
+		amount: 30n,
+	});
+	yield* say(`    ${formatBalances(yield* readBalances)}`);
+
+	yield* say("3. What the domain refuses leaves nothing behind");
+
+	const overdraft = yield* Effect.flip(
+		bus.dispatch({ _tag: "Withdraw", id: "bob", amount: 500n }),
+	);
+
+	// The withdrawal would succeed; the deposit to a missing account does not,
+	// and the withdrawal is undone with it.
+	const nowhere = yield* Effect.flip(
+		bus.dispatch({ _tag: "Transfer", from: "alice", to: "carol", amount: 10n }),
+	);
+
+	yield* say(`    refused: ${overdraft._tag}, then ${nowhere._tag}`);
+	yield* say(`    ${formatBalances(yield* readBalances)}`);
+
+	yield* say("4. A writer with a stale version is told so");
+
+	const alice = yield* Effect.fromResult(repository.load("alice"));
+
+	const stale = repository.save(
+		"alice",
+		alice.version - 1,
+		[{ _tag: "Deposited", id: "alice", amount: 1n }],
+		{ correlationId: "example", causationId: "manual", actor: null },
+	);
+
+	yield* say(
+		`    alice is at version ${alice.version}; writing at ${alice.version - 1}: ${Result.isFailure(stale) ? stale.failure._tag : "accepted"}`,
+	);
+
+	yield* say("5. The log is the source of truth");
+
+	const log = yield* Effect.fromResult(
+		new SQLiteEventStoreReader(db).readAll(0),
+	);
+
+	for (const event of log) {
+		yield* say(
+			`    #${event.globalSeq} ${event.aggregateId} v${event.version} ${event.eventType}`,
+		);
+	}
+
+	const snapshots = yield* query<{ aggregate_id: string; version: bigint }>(
+		"SELECT aggregate_id, MAX(version) AS version FROM account_snapshots GROUP BY aggregate_id",
+	);
+
+	yield* say(
+		`    snapshots: ${snapshots.map((row) => `${row.aggregate_id}@v${row.version}`).join(", ") || "none yet"}`,
+	);
+
+	yield* say("6. A read model can always be rebuilt from the log");
+	yield* execute("UPDATE account_balances SET balance = -1");
+	yield* say(`    damaged: ${formatBalances(yield* readBalances)}`);
+
+	const projector = yield* makeSqliteProjector(balances);
+	const replayed = yield* projector.rebuild;
+
+	yield* say(
+		`    rebuilt from ${replayed} events: ${formatBalances(yield* readBalances)}`,
+	);
+
+	return yield* readBalances;
+});
+
+const result = await Effect.runPromise(Effect.provide(program, App));
+
+if (result.map((row) => Number(row.balance)).join() !== "70,30") {
+	throw new Error(`Unexpected balances: ${formatBalances(result)}`);
+}

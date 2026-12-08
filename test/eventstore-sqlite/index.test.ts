@@ -329,7 +329,7 @@ describe("SQLiteRepository", () => {
 			expect(Result.isFailure(result)).toBe(true);
 
 			if (Result.isFailure(result)) {
-				expect(result.failure._tag).toBe("StorageError");
+				expect((result.failure as { _tag: string })._tag).toBe("StorageError");
 			}
 		});
 
@@ -349,7 +349,7 @@ describe("SQLiteRepository", () => {
 			expect(Result.isFailure(result)).toBe(true);
 
 			if (Result.isFailure(result)) {
-				expect(result.failure._tag).toBe("StorageError");
+				expect((result.failure as { _tag: string })._tag).toBe("StorageError");
 			}
 		});
 
@@ -363,7 +363,7 @@ describe("SQLiteRepository", () => {
 			expect(Result.isFailure(result)).toBe(true);
 
 			if (Result.isFailure(result)) {
-				expect(result.failure._tag).toBe("StorageError");
+				expect((result.failure as { _tag: string })._tag).toBe("StorageError");
 			}
 		});
 

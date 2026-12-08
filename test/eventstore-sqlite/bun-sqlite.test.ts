@@ -248,7 +248,9 @@ describe("initSqliteDb", () => {
 				} else {
 					const proc = procs[id];
 					const stderr =
-						proc?.stderr != null ? await new Response(proc.stderr).text() : "";
+						proc?.stderr != null
+							? await new Response(proc.stderr as ReadableStream).text()
+							: "";
 
 					results.push({
 						id,

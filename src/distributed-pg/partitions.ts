@@ -1,0 +1,114 @@
+import type { DataError, Projection } from "@lemol/framework/core";
+import {
+	type PgProjector,
+	type PgProjectorOptions,
+	type RunOptions,
+	type SubscriptionError,
+	makePgProjector,
+} from "@lemol/framework/utils-pg";
+import { Effect, Layer } from "effect";
+import type { SqlClient } from "effect/sql/SqlClient";
+
+export interface PartitionedProjectorOptions extends Omit<
+	PgProjectorOptions,
+	"partition"
+> {
+	/**
+	 * How many independent lanes the log is split into, by aggregate id. This
+	 * is the read model's parallelism across the whole deployment, and it is
+	 * part of each checkpoint's name: change it and the model has to be rebuilt.
+	 */
+	readonly partitions: number;
+}
+
+export interface PartitionedProjector<E = never, R = never> {
+	readonly name: string;
+	readonly partitions: ReadonlyArray<PgProjector<E, R>>;
+	/** Every partition caught up with what was committed before the call. */
+	readonly catchUp: Effect.Effect<number, SubscriptionError<E>, R>;
+	/**
+	 * Empties the read model and replays the log into it. Every partition is
+	 * locked before the model is emptied, so no lane can write into the gap.
+	 */
+	readonly rebuild: Effect.Effect<number, SubscriptionError<E>, R>;
+	/** Follows the log on every partition until interrupted. */
+	readonly run: (options?: RunOptions) => Effect.Effect<never, never, R>;
+}
+
+/**
+ * One read model kept by several consumers at once. Events of one aggregate
+ * always fall in the same partition, so they are still applied in order;
+ * events of different aggregates no longer wait for each other.
+ *
+ * Every instance may run every partition: a partition is handled by whichever
+ * instance holds its checkpoint at that moment, so the lanes spread over the
+ * instances that are up, and an instance that goes away is simply replaced by
+ * the next one to ask.
+ */
+export const makePartitionedProjector = Effect.fnUntraced(function* <E, R>(
+	projection: Projection<E, R>,
+	options: PartitionedProjectorOptions,
+): Effect.fn.Return<PartitionedProjector<E, R>, DataError, SqlClient> {
+	const count = Math.max(1, Math.floor(options.partitions));
+	const name = options.name ?? projection.name;
+
+	const partitions = yield* Effect.forEach(
+		Array.from({ length: count }, (_, index) => index),
+		(index) =>
+			// Each lane's checkpoint is `partitionName(name, index, count)`.
+			makePgProjector(projection, {
+				...options,
+				name,
+				partition: { count, index },
+			}),
+	);
+
+	const total = (counts: ReadonlyArray<number>) =>
+		counts.reduce((sum, handled) => sum + handled, 0);
+
+	const catchUp = Effect.map(
+		Effect.forEach(partitions, (partition) => partition.catchUp, {
+			concurrency: "unbounded",
+		}),
+		total,
+	);
+
+	// Each reset nests inside the previous one's lock, in partition order, so
+	// the read model is emptied only once every lane is held — and two
+	// rebuilds started together queue up instead of deadlocking.
+	const reset = partitions.reduceRight<
+		Effect.Effect<unknown, SubscriptionError<E>, R>
+	>(
+		(inner, partition) => partition.reset(inner),
+		(projection.reset ?? Effect.void) as Effect.Effect<
+			unknown,
+			SubscriptionError<E>,
+			R
+		>,
+	);
+
+	return {
+		name,
+		partitions,
+		catchUp,
+		rebuild: Effect.andThen(reset, catchUp),
+		run: (runOptions) =>
+			Effect.forEach(partitions, (partition) => partition.run(runOptions), {
+				concurrency: "unbounded",
+				discard: true,
+			}) as Effect.Effect<never, never, R>,
+	};
+});
+
+/** Runs every partition of a read model for as long as the layer lives. */
+export const layerPartitionedProjector = <E, R>(
+	projection: Projection<E, R>,
+	options: PartitionedProjectorOptions & RunOptions,
+): Layer.Layer<never, DataError, R | SqlClient> =>
+	Layer.effectDiscard(
+		Effect.gen(function* () {
+			const projector = yield* makePartitionedProjector(projection, options);
+
+			yield* Effect.forkScoped(projector.run(options));
+		}),
+	);

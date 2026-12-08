@@ -1,4 +1,4 @@
-import type { Context, Result, Schema } from "effect";
+import type { Context, Effect, Result, Schema } from "effect";
 
 export interface Aggregate<Id, State> {
 	readonly id: Id;
@@ -128,6 +128,28 @@ export interface Repository<Id, State, Event> extends AggregateLoader<
 	) => Result.Result<A, E | DataError>;
 }
 
+/**
+ * The same contract for a store whose driver suspends: Postgres, or SQLite
+ * behind an async client. A transaction is not a method here because an
+ * `Effect` already carries one in its context — the store's client wraps the
+ * whole unit of work instead.
+ */
+export interface EffectRepository<Id, State, Event> {
+	readonly load: (id: Id) => Effect.Effect<Aggregate<Id, State>, DataError>;
+
+	readonly save: (
+		id: Id,
+		expectedVersion: number,
+		events: ReadonlyArray<Event>,
+		metadata: EventMetadata,
+	) => Effect.Effect<void, DataError>;
+}
+
+/** Either shape; a workflow is written against whichever its store offers. */
+export type AnyRepository<Id, State, Event> =
+	| Repository<Id, State, Event>
+	| EffectRepository<Id, State, Event>;
+
 /** Rewrites one stored payload from `fromVersion` to `fromVersion + 1`. */
 export type Upcaster = (payload: Schema.Json) => Schema.Json;
 
@@ -155,7 +177,7 @@ export interface AggregateModel<
 	Event,
 	Error,
 	Command,
-	Repo extends Repository<Id, State, Event>,
+	Repo extends AnyRepository<Id, State, Event>,
 	EventEncoded = Schema.Json,
 > {
 	readonly commands: Schema.Schema<Command>;

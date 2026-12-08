@@ -1,10 +1,12 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type {
-	BatchStatement,
-	BatchStatementResult,
+import { Context, Effect, Layer } from "effect";
+import {
+	type BatchStatement,
+	type BatchStatementResult,
 	SqliteAsyncDatabase,
+	type SqliteConnectOptions,
 	SqliteDatabase,
 } from "./index";
 
@@ -53,7 +55,8 @@ export function makeBunSqliteAsyncDatabase(db: Database): SqliteAsyncDatabase {
 		all: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) =>
 			read(sql).all(...params) as ReadonlyArray<T>,
 		get: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) =>
-			read(sql).get(...params) as T | undefined,
+			// `bun:sqlite` answers a missing row with `null`.
+			(read(sql).get(...params) ?? undefined) as T | undefined,
 		exec: async (sql) => {
 			db.exec(sql);
 		},
@@ -73,11 +76,7 @@ export function makeBunSqliteAsyncDatabase(db: Database): SqliteAsyncDatabase {
 	};
 }
 
-export function initSqliteDb(config: {
-	readonly dbPath: string;
-	readonly schemaStatements: ReadonlyArray<string>;
-	readonly busyTimeoutMs?: number;
-}): Database {
+export function initSqliteDb(config: SqliteConnectOptions): Database {
 	if (config.dbPath !== ":memory:") {
 		const dir = path.dirname(config.dbPath);
 
@@ -97,9 +96,31 @@ export function initSqliteDb(config: {
 		db.exec("PRAGMA journal_mode = WAL;");
 	}
 
-	for (const sql of config.schemaStatements) {
+	for (const sql of config.schemaStatements ?? []) {
 		db.exec(sql);
 	}
 
 	return db;
 }
+
+/**
+ * SQLite through `bun:sqlite`: one connection, offered both ways the stores
+ * ask for it, and closed with the layer. The `node:sqlite` driver exports a
+ * `layerSqlite` that takes the same options, so changing drivers is changing
+ * the module this is imported from.
+ */
+export const layerSqlite = (
+	options: SqliteConnectOptions,
+): Layer.Layer<SqliteDatabase | SqliteAsyncDatabase> =>
+	Layer.effectContext(
+		Effect.map(
+			Effect.acquireRelease(
+				Effect.sync(() => initSqliteDb(options)),
+				(db) => Effect.sync(() => db.close()),
+			),
+			(db) =>
+				Context.make(SqliteDatabase, makeBunSqliteDatabase(db)).pipe(
+					Context.add(SqliteAsyncDatabase, makeBunSqliteAsyncDatabase(db)),
+				),
+		),
+	);

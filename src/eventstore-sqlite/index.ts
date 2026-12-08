@@ -1,16 +1,33 @@
 import {
 	type Aggregate,
+	type BatchStatement,
+	type BatchStatementResult,
 	type DataError,
 	type EventMetadata,
 	type Repository,
 	type RepositoryResult,
+	type StoredEvent,
 	type UpcasterRegistry,
 	concurrencyConflict,
 	constraintViolation,
+	decodeStoredEvent,
+	eventTypeOf,
 	serializationError,
 	storageError,
+	toSafeInteger,
 } from "@lemol/framework/core";
 import { Context, Effect, Result, Schema } from "effect";
+
+// These live in core so every store shares them; they stay exported from here
+// because this is where their first consumers found them.
+export {
+	type BatchStatement,
+	type BatchStatementResult,
+	type StoredEvent,
+	decodeStoredEvent,
+	toSafeInteger,
+	upcast,
+} from "@lemol/framework/core";
 
 export interface SqliteDatabase {
 	readonly all: (
@@ -24,15 +41,6 @@ export interface SqliteDatabase {
 }
 
 export const SqliteDatabase = Context.Service<SqliteDatabase>("SqliteDatabase");
-
-export interface BatchStatement {
-	readonly sql: string;
-	readonly params?: ReadonlyArray<unknown>;
-}
-
-export interface BatchStatementResult {
-	readonly affectedRows: number;
-}
 
 export interface SqliteAsyncDatabase {
 	readonly all: <T = unknown>(
@@ -52,23 +60,6 @@ export interface SqliteAsyncDatabase {
 export const SqliteAsyncDatabase = Context.Service<SqliteAsyncDatabase>(
 	"SqliteAsyncDatabase",
 );
-
-/**
- * Raw row as persisted. `payload` is still in its encoded (JSON) form — an
- * upcaster chain runs over it before the schema decodes it.
- */
-export interface StoredEvent {
-	readonly globalSeq: number;
-	readonly eventId: string;
-	readonly aggregateType: string;
-	readonly aggregateId: string;
-	readonly version: number;
-	readonly eventType: string;
-	readonly schemaVersion: number;
-	readonly payload: Schema.Json;
-	readonly metadata: Schema.Json;
-	readonly occurredAt: Date;
-}
 
 export interface SnapshotConfig<State> {
 	readonly tableName: string;
@@ -107,15 +98,61 @@ export function makeSQLiteRepository<Id extends string, State, Event>(
 
 const ROLLBACK = Symbol("transaction.rollback");
 
+/**
+ * Runs `body` in one transaction and rolls it back when the result is a
+ * failure, so a typed failure undoes the work without becoming a defect.
+ * Inside a transaction that is already open it nests as a savepoint.
+ */
+export function runSqliteTransaction<A, E>(
+	db: SqliteDatabase,
+	body: () => Result.Result<A, E>,
+): Result.Result<A, E | DataError> {
+	let inner: Result.Result<A, E> | undefined;
+
+	try {
+		db.transaction(() => {
+			const result = body();
+
+			inner = result;
+
+			if (Result.isFailure(result)) throw ROLLBACK;
+		})();
+	} catch (err) {
+		if (err !== ROLLBACK) {
+			const constraint = uniqueConstraintOf(err);
+
+			return Result.fail(
+				constraint === undefined
+					? storageError("Transaction failed and rolled back", err)
+					: constraintViolation(constraint, err),
+			);
+		}
+	}
+
+	return (
+		inner ??
+		Result.fail(
+			storageError("Transaction body did not produce a result", undefined),
+		)
+	);
+}
+
 /** Exported because every writer of a projection table needs the same reading of
  * a unique violation, and two detectors that can drift is a bug this repo has
  * already shipped once. */
 export function uniqueConstraintOf(err: unknown): string | undefined {
 	if (typeof err !== "object" || err === null) return undefined;
 
-	const code = (err as { code?: unknown }).code;
+	// `bun:sqlite` names the extended result code; `node:sqlite` gives its
+	// number. A driver that does neither raises `sqliteUniqueViolation`.
+	const { code, errcode } = err as { code?: unknown; errcode?: unknown };
 
-	if (code !== "SQLITE_CONSTRAINT_UNIQUE") return undefined;
+	if (
+		code !== "SQLITE_CONSTRAINT_UNIQUE" &&
+		errcode !== SQLITE_CONSTRAINT_UNIQUE
+	) {
+		return undefined;
+	}
 
 	const message = (err as { message?: unknown }).message;
 
@@ -126,11 +163,29 @@ export function uniqueConstraintOf(err: unknown): string | undefined {
 	return match?.[1]?.trim();
 }
 
-const eventTypeOf = (event: unknown): string => {
-	const tag = (event as { readonly _tag?: unknown })._tag;
+const SQLITE_CONSTRAINT_UNIQUE = 2067;
 
-	return typeof tag === "string" ? tag : "Event";
-};
+/**
+ * What a driver throws for a broken unique constraint when its own error does
+ * not say so in a way `uniqueConstraintOf` reads. `columns` is SQLite's own
+ * wording, `table.column, table.column`.
+ */
+export function sqliteUniqueViolation(columns: string, cause: unknown): Error {
+	return Object.assign(
+		new Error(`UNIQUE constraint failed: ${columns}`, { cause }),
+		{ code: "SQLITE_CONSTRAINT_UNIQUE" },
+	);
+}
+
+/** What every driver's `layerSqlite` takes, so that they are interchangeable. */
+export interface SqliteConnectOptions {
+	/** A file, or `:memory:`. */
+	readonly dbPath: string;
+	/** Run on the connection once it is open, each in order. */
+	readonly schemaStatements?: ReadonlyArray<string> | undefined;
+	/** How long a statement waits on a lock. Defaults to ten seconds. */
+	readonly busyTimeoutMs?: number | undefined;
+}
 
 const occurredAtOf = (event: unknown): Date => {
 	const rec = event as Record<string, unknown>;
@@ -152,72 +207,6 @@ const occurredAtOf = (event: unknown): Date => {
 	return new Date();
 };
 
-/**
- * Walks the upcaster chain from the stored version up to the current one.
- * Fails loudly on a gap rather than handing a stale shape to the decoder.
- */
-export function upcast(
-	upcasters: UpcasterRegistry,
-	eventType: string,
-	fromVersion: number,
-	toVersion: number,
-	payload: Schema.Json,
-): Result.Result<Schema.Json, DataError> {
-	if (fromVersion > toVersion) {
-		return Result.fail(
-			serializationError(
-				`Event ${eventType} was written with schema version ${fromVersion}, newer than the supported ${toVersion}`,
-				undefined,
-			),
-		);
-	}
-
-	let current = payload;
-
-	for (let v = fromVersion; v < toVersion; v++) {
-		const step = upcasters[eventType]?.[v];
-
-		if (!step) {
-			return Result.fail(
-				serializationError(
-					`No upcaster registered for ${eventType} from schema version ${v} to ${v + 1}`,
-					undefined,
-				),
-			);
-		}
-
-		current = step(current);
-	}
-
-	return Result.succeed(current);
-}
-
-export function decodeStoredEvent<Event>(
-	codec: Schema.Codec<Event, Schema.Json>,
-	schemaVersion: number,
-	upcasters: UpcasterRegistry,
-	stored: StoredEvent,
-): Result.Result<Event, DataError> {
-	return Result.flatMap(
-		upcast(
-			upcasters,
-			stored.eventType,
-			stored.schemaVersion,
-			schemaVersion,
-			stored.payload,
-		),
-		(payload) =>
-			Result.mapError(
-				Schema.decodeUnknownResult(codec)(payload),
-				(issue): DataError =>
-					serializationError(
-						`Failed to decode ${stored.eventType} (event ${stored.eventId}): ${issue.message}`,
-						issue,
-					),
-			),
-	);
-}
-
 interface EventRow {
 	readonly global_seq: number | bigint | string;
 	readonly event_id: string;
@@ -229,24 +218,6 @@ interface EventRow {
 	readonly payload: string;
 	readonly metadata: string;
 	readonly occurred_at: string;
-}
-
-export function toSafeInteger(
-	value: number | bigint | string,
-	field: string,
-): number {
-	const b = typeof value === "bigint" ? value : BigInt(value);
-
-	if (
-		b > BigInt(Number.MAX_SAFE_INTEGER) ||
-		b < BigInt(Number.MIN_SAFE_INTEGER)
-	) {
-		throw new Error(
-			`Integer overflow on ${field}: ${value} exceeds safe integer range`,
-		);
-	}
-
-	return Number(b);
 }
 
 const toStoredEvent = (row: EventRow): StoredEvent => ({
@@ -387,34 +358,7 @@ export class SQLiteRepository<
 	transaction<A, E>(
 		body: () => Result.Result<A, E>,
 	): Result.Result<A, E | DataError> {
-		let inner: Result.Result<A, E> | undefined;
-
-		try {
-			this.db.transaction(() => {
-				const result = body();
-
-				inner = result;
-
-				if (Result.isFailure(result)) throw ROLLBACK;
-			})();
-		} catch (err) {
-			if (err !== ROLLBACK) {
-				const constraint = uniqueConstraintOf(err);
-
-				return Result.fail(
-					constraint === undefined
-						? storageError("Transaction failed and rolled back", err)
-						: constraintViolation(constraint, err),
-				);
-			}
-		}
-
-		return (
-			inner ??
-			Result.fail(
-				storageError("Transaction body did not produce a result", undefined),
-			)
-		);
+		return runSqliteTransaction(this.db, body);
 	}
 
 	private readSnapshot(
@@ -873,6 +817,101 @@ export class SQLiteProjectionCheckpoints {
 			catch: (err): DataError =>
 				storageError(`Failed to write checkpoint ${name}`, err),
 		});
+	}
+}
+
+/** `SQLiteEventStoreReader` for a database that answers asynchronously. */
+export class AsyncSQLiteEventStoreReader {
+	constructor(
+		private readonly db: SqliteAsyncDatabase,
+		private readonly tableName = "events",
+	) {}
+
+	readAll(
+		fromGlobalSeq: number,
+		limit = 1000,
+	): Effect.Effect<ReadonlyArray<StoredEvent>, DataError> {
+		return Effect.tryPromise({
+			try: async () =>
+				(
+					await this.db.all<EventRow>(
+						`SELECT ${EVENT_COLUMNS} FROM ${this.tableName}
+             WHERE global_seq > ? ORDER BY ${this.tableName}.global_seq ASC LIMIT ?`,
+						fromGlobalSeq,
+						limit,
+					)
+				).map(toStoredEvent),
+			catch: (err): DataError =>
+				storageError(
+					`Failed to read events after global_seq ${fromGlobalSeq}`,
+					err,
+				),
+		});
+	}
+
+	latestGlobalSeq(): Effect.Effect<number, DataError> {
+		return Effect.tryPromise({
+			try: async () => {
+				const row = await this.db.get<{
+					seq: number | bigint | string | null;
+				}>(
+					`SELECT CAST(MAX(global_seq) AS TEXT) AS seq FROM ${this.tableName}`,
+				);
+
+				return row?.seq == null ? 0 : toSafeInteger(row.seq, "global_seq");
+			},
+			catch: (err): DataError =>
+				storageError("Failed to read the latest global sequence", err),
+		});
+	}
+}
+
+/**
+ * `SQLiteProjectionCheckpoints` for a database that answers asynchronously
+ * and commits a batch of statements at a time. With no transaction to read
+ * and write inside, a checkpoint moves by compare-and-swap instead.
+ */
+export class AsyncSQLiteProjectionCheckpoints {
+	constructor(
+		private readonly db: SqliteAsyncDatabase,
+		private readonly tableName = "projection_checkpoints",
+	) {}
+
+	read(name: string): Effect.Effect<number, DataError> {
+		return Effect.tryPromise({
+			try: async () => {
+				const row = await this.db.get<{
+					global_seq: number | bigint | string;
+				}>(
+					`SELECT CAST(global_seq AS TEXT) AS global_seq FROM ${this.tableName} WHERE name = ?`,
+					name,
+				);
+
+				return row ? toSafeInteger(row.global_seq, "global_seq") : 0;
+			},
+			catch: (err): DataError =>
+				storageError(`Failed to read checkpoint ${name}`, err),
+		});
+	}
+
+	/**
+	 * A statement to put first in a batch that was built from the checkpoint
+	 * being at `expected`. If it has moved since, the statement breaks the
+	 * table's primary key, and the whole batch is undone with it.
+	 */
+	guardStatement(name: string, expected: number): BatchStatement {
+		return {
+			sql: `INSERT INTO ${this.tableName} (name, global_seq) SELECT name, global_seq FROM ${this.tableName} WHERE name = ? AND global_seq <> ?`,
+			params: [name, expected],
+		};
+	}
+
+	/** A statement that sets the checkpoint, to put last in the same batch. */
+	writeStatement(name: string, globalSeq: number): BatchStatement {
+		return {
+			sql: `INSERT INTO ${this.tableName} (name, global_seq) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET global_seq = excluded.global_seq`,
+			params: [name, globalSeq],
+		};
 	}
 }
 

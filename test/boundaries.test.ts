@@ -25,3 +25,40 @@ test("framework source and manifest have no edge to another lemol package", () =
 		}
 	}
 });
+
+test("only its own module needs the Effect Postgres driver", () => {
+	for (const file of new Glob("src/**/*.ts").scanSync({ onlyFiles: true })) {
+		if (file === "src/eventstore-pg/effect-pg.ts") continue;
+
+		expect(
+			readFileSync(file, "utf8"),
+			`${file} must depend on effect's SqlClient, not on a driver`,
+		).not.toContain("@effect/sql-pg");
+	}
+});
+
+test("a module for one store does not reach into the other's", () => {
+	for (const file of new Glob("src/**/*.ts").scanSync({ onlyFiles: true })) {
+		const text = readFileSync(file, "utf8");
+		const module = file.split("/")[1] ?? "";
+
+		if (module === "core") {
+			expect(text, `${file}: core knows no store`).not.toMatch(
+				/@lemol\/framework\/(?!core\b)/,
+			);
+		}
+
+		// D1 is SQLite, reached another way: it builds on the SQLite modules.
+		if (module.endsWith("-sqlite") || module.endsWith("-d1")) {
+			expect(text, `${file} must not import a Postgres module`).not.toMatch(
+				/@lemol\/framework\/[a-z-]+-pg\b/,
+			);
+		}
+
+		if (module.endsWith("-pg")) {
+			expect(text, `${file} must not import a SQLite module`).not.toMatch(
+				/@lemol\/framework\/[a-z-]+-sqlite\b/,
+			);
+		}
+	}
+});

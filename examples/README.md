@@ -1,0 +1,51 @@
+# Examples
+
+One small bank, four ways to run it. The domain — commands, events, rules — is
+`bank/domain.ts`, and no example changes it: what differs is the wiring.
+
+| Example | Store | What it shows |
+| --- | --- | --- |
+| [`sqlite-monolith`](sqlite-monolith/main.ts) | SQLite, in memory or a file | A dispatch as one transaction, an inline read model, a cascade over two aggregates, refusals, optimistic concurrency, snapshots, reading the log, a rebuild. |
+| [`pg-monolith`](pg-monolith/main.ts) | Postgres | The same, plus idempotent dispatch, retries on concurrent writes, and a read model behind a checkpoint woken by `LISTEN`/`NOTIFY`. |
+| [`pg-distributed`](pg-distributed/main.ts) | Postgres, three nodes | A durable command queue worked by any node, a process manager, an outbox, and a read model in partitions. |
+| [`d1-worker`](d1-worker/worker.ts) | Cloudflare D1 | A Worker over HTTP: events and an inline read model in one D1 batch, a read model caught up exactly once by concurrent requests, a cron trigger. |
+
+Each one prints what it does, checks its own outcome, and exits non-zero if it
+is not what it promises. `bun test test/examples.test.ts` runs them all.
+
+```sh
+bun examples/sqlite-monolith/main.ts
+bun examples/pg-monolith/main.ts
+bun examples/pg-distributed/main.ts
+bun examples/d1-worker/main.ts
+```
+
+## Drivers
+
+Changing drivers is changing which module one function is imported from. The
+examples choose by environment variable, to show both:
+
+```sh
+SQLITE_DRIVER=node bun examples/sqlite-monolith/main.ts   # node:sqlite instead of bun:sqlite
+PG_DRIVER=bun bun examples/pg-monolith/main.ts            # Bun's built-in client instead of @effect/sql-pg
+```
+
+## Postgres
+
+The Postgres examples use `postgres://localhost:5432/fw`, or `DATABASE_URL`.
+Each works in a schema of its own (`example_pg_monolith`,
+`example_pg_distributed`), which it drops and creates again when it starts.
+
+## D1
+
+`d1-worker/main.ts` bundles `worker.ts` and runs it on the Workers runtime
+with a local D1, through Miniflare — what `wrangler dev` does. To deploy it,
+create a database with `wrangler d1 create bank`, put its id in
+`d1-worker/wrangler.toml`, and run `wrangler deploy` there.
+
+## Layout
+
+- `bank/domain.ts` — the domain, with no store in it.
+- `bank/balances-sqlite.ts` — a read model for SQLite and D1.
+- `bank/balances-pg.ts` — the same read model for Postgres.
+- `bank/pg.ts` — how the Postgres examples connect.

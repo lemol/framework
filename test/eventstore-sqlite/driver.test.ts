@@ -1,0 +1,198 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import {
+	SQLiteEventStoreReader,
+	SQLiteRepository,
+	SqliteAsyncDatabase,
+	SqliteDatabase,
+	makeEventsTableSql,
+	runSqliteTransaction,
+	sqliteUniqueViolation,
+	uniqueConstraintOf,
+} from "@lemol/framework/eventstore-sqlite";
+import { Effect, Result } from "effect";
+import {
+	type Counter,
+	type CounterEvent,
+	counted,
+	counterConfig,
+	metadata,
+} from "../support/counter";
+import { type SqliteHandle, sqliteDrivers } from "../support/sqlite";
+
+describe.each(sqliteDrivers)("SQLite through %s", (_name, open, layer) => {
+	let handle: SqliteHandle;
+
+	beforeEach(() => {
+		handle = open();
+		handle.db.exec(
+			"CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT UNIQUE, n INTEGER, flag INTEGER)",
+		);
+		handle.db.exec(makeEventsTableSql());
+	});
+
+	afterEach(() => handle.close());
+
+	const caught = (run: () => unknown): unknown => {
+		try {
+			run();
+		} catch (error) {
+			return error;
+		}
+
+		return undefined;
+	};
+
+	it("reads integers exactly, as bigint", () => {
+		handle.db.run(
+			"INSERT INTO things (id, name, n, flag) VALUES (?, ?, ?, ?)",
+			1,
+			"big",
+			9007199254740993n,
+			true,
+		);
+
+		expect(handle.db.get("SELECT * FROM things WHERE id = ?", 1)).toEqual({
+			id: 1n,
+			name: "big",
+			n: 9007199254740993n,
+			flag: 1n,
+		});
+		expect(handle.db.all("SELECT n FROM things")).toEqual([
+			{ n: 9007199254740993n },
+		]);
+		expect(handle.db.get("SELECT * FROM things WHERE id = 2")).toBeFalsy();
+	});
+
+	it("says which unique constraint a statement broke", () => {
+		handle.db.run("INSERT INTO things (id, name) VALUES (1, 'one')");
+
+		const unique = caught(() =>
+			handle.db.run("INSERT INTO things (id, name) VALUES (2, 'one')"),
+		);
+
+		const primaryKey = caught(() =>
+			handle.db.run("INSERT INTO things (id, name) VALUES (1, 'other')"),
+		);
+
+		expect(uniqueConstraintOf(unique)).toBe("things.name");
+		// A primary key is not what the stores mean by a unique constraint.
+		expect(primaryKey).toBeDefined();
+		expect(uniqueConstraintOf(primaryKey)).toBeUndefined();
+		expect(uniqueConstraintOf(sqliteUniqueViolation("t.a, t.b", null))).toBe(
+			"t.a, t.b",
+		);
+	});
+
+	it("undoes a transaction that fails, and only the savepoint of a nested one", () => {
+		const outcome = runSqliteTransaction(handle.db, () => {
+			handle.db.run("INSERT INTO things (id, name) VALUES (1, 'kept')");
+
+			const inner = runSqliteTransaction(handle.db, () => {
+				handle.db.run("INSERT INTO things (id, name) VALUES (2, 'inner')");
+
+				return Result.fail("undo the savepoint" as const);
+			});
+
+			expect(Result.isFailure(inner)).toBe(true);
+
+			return Result.succeed("done" as const);
+		});
+
+		const lost = runSqliteTransaction(handle.db, () => {
+			handle.db.run("INSERT INTO things (id, name) VALUES (3, 'lost')");
+
+			return Result.fail("undo it all" as const);
+		});
+
+		const thrown = runSqliteTransaction(handle.db, () => {
+			handle.db.run("INSERT INTO things (id, name) VALUES (4, 'four')");
+			handle.db.run("INSERT INTO things (id, name) VALUES (5, 'four')");
+
+			return Result.succeed("unreachable" as const);
+		});
+
+		expect(Result.isSuccess(outcome)).toBe(true);
+		expect(Result.isFailure(lost)).toBe(true);
+		expect(Result.isFailure(thrown) && thrown.failure).toMatchObject({
+			_tag: "ConstraintViolation",
+		});
+		expect(handle.db.all("SELECT name FROM things ORDER BY id")).toEqual([
+			{ name: "kept" },
+		]);
+	});
+
+	it("commits a batch whole or not at all", async () => {
+		const results = await handle.asyncDb.batch([
+			{ sql: "INSERT INTO things (id, name) VALUES (?, ?)", params: [1, "a"] },
+			{ sql: "UPDATE things SET n = 1 WHERE name = ?", params: ["nobody"] },
+		]);
+
+		expect(results.map((result) => result.affectedRows)).toEqual([1, 0]);
+
+		const failure = await handle.asyncDb
+			.batch([
+				{ sql: "INSERT INTO things (id, name) VALUES (2, 'b')" },
+				{ sql: "INSERT INTO things (id, name) VALUES (3, 'a')" },
+			])
+			.catch((error: unknown) => error);
+
+		expect(uniqueConstraintOf(failure)).toBe("things.name");
+		expect(
+			await handle.asyncDb.all("SELECT name FROM things ORDER BY id"),
+		).toEqual([{ name: "a" }]);
+		expect(await handle.asyncDb.get("SELECT 1 AS n WHERE 1 = 0")).toBeFalsy();
+	});
+
+	it("runs the event store, whichever driver is underneath", () => {
+		const repository = new SQLiteRepository<string, Counter, CounterEvent>(
+			handle.db,
+			{ ...counterConfig, tableName: "events" },
+		);
+
+		const saved = repository.save(
+			"c1",
+			0,
+			[counted("c1", 2n), counted("c1", 2n ** 60n)],
+			metadata,
+		);
+
+		const stale = repository.save("c1", 0, [counted("c1", 1n)], metadata);
+		const loaded = Result.getOrThrow(repository.load("c1"));
+
+		expect(Result.isSuccess(saved)).toBe(true);
+		expect(Result.isFailure(stale) && stale.failure._tag).toBe(
+			"ConcurrencyConflict",
+		);
+		expect(loaded.state.total).toBe(2n + 2n ** 60n);
+		expect(loaded.version).toBe(2);
+		expect(
+			Result.getOrThrow(new SQLiteEventStoreReader(handle.db).readAll(0)).map(
+				(event) => event.globalSeq,
+			),
+		).toEqual([1, 2]);
+	});
+
+	it("offers one connection both ways through its layer", async () => {
+		const seen = await Effect.runPromise(
+			Effect.gen(function* () {
+				const db = yield* SqliteDatabase;
+				const asyncDb = yield* SqliteAsyncDatabase;
+
+				db.run("INSERT INTO notes (body) VALUES (?)", "written synchronously");
+
+				return yield* Effect.promise(() =>
+					asyncDb.all("SELECT body FROM notes"),
+				);
+			}).pipe(
+				Effect.provide(
+					layer({
+						dbPath: ":memory:",
+						schemaStatements: ["CREATE TABLE notes (body TEXT)"],
+					}),
+				),
+			),
+		);
+
+		expect(seen).toEqual([{ body: "written synchronously" }]);
+	});
+});

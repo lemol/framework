@@ -1,14 +1,10 @@
-import { Database } from "bun:sqlite";
-import { makeBunSqliteAsyncDatabase } from "../../src/eventstore-sqlite/bun-sqlite";
 import { runEventStoreContractSuite } from "../../src/eventstore-sqlite/contract";
+import { sqliteDrivers } from "../support/sqlite";
 
-runEventStoreContractSuite("bun:sqlite", () => {
-	const raw = new Database(":memory:");
+for (const [name, open] of sqliteDrivers) {
+	runEventStoreContractSuite(name, () => {
+		const handle = open();
 
-	return {
-		db: makeBunSqliteAsyncDatabase(raw),
-		teardown: () => {
-			raw.close();
-		},
-	};
-});
+		return { db: handle.asyncDb, teardown: handle.close };
+	});
+}

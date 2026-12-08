@@ -1,5 +1,5 @@
 import type { Effect, Schema } from "effect";
-import type { BatchStatement } from "../eventstore-sqlite";
+import type { BatchStatement } from "./stored";
 import type { DataError } from "./types";
 
 /**

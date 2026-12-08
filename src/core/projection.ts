@@ -1,0 +1,175 @@
+import { Effect, Result, type Schema } from "effect";
+import type { Tagged } from "./event";
+import { type StoredEvent, decodeStoredEvent } from "./stored";
+import type { DataError, UpcasterRegistry } from "./types";
+
+/**
+ * How to read one aggregate type's events back out of the log. A repository's
+ * own config already has this shape, so the same object serves both.
+ */
+export interface EventSource<Event extends Tagged> {
+	readonly aggregateType: string;
+	readonly events: Schema.Codec<Event, Schema.Json>;
+	readonly schemaVersion: number;
+	readonly upcasters?: UpcasterRegistry | undefined;
+}
+
+/**
+ * Keyed by event tag and partial on purpose: an event with no handler is
+ * skipped before it is decoded, so a projection never fails on an event it
+ * does not care about.
+ */
+export type ProjectionHandlers<Event extends Tagged, E, R> = {
+	readonly [T in Event["_tag"]]?: (
+		event: Extract<Event, { readonly _tag: T }>,
+		stored: StoredEvent,
+	) => Effect.Effect<unknown, E, R>;
+};
+
+/** One source with its handlers, with the event type erased. */
+export interface ProjectionSource<E = never, R = never> {
+	readonly aggregateType: string;
+	readonly eventTypes: ReadonlyArray<string>;
+	/** Resolves to whether a handler ran. */
+	readonly apply: (
+		stored: StoredEvent,
+	) => Effect.Effect<boolean, E | DataError, R>;
+}
+
+type HandlerError<Handler> = Handler extends (
+	...args: any
+) => Effect.Effect<any, infer E, any>
+	? E
+	: never;
+
+type HandlerServices<Handler> = Handler extends (
+	...args: any
+) => Effect.Effect<any, any, infer R>
+	? R
+	: never;
+
+/**
+ * Handlers for some of a source's events. What they can fail with and what
+ * they need is read off the handlers themselves, so a projection knows its
+ * requirements without anyone writing them down. A key that is no event of
+ * the source is an error, which is what catches a misspelt tag.
+ */
+export function on<
+	Event extends Tagged,
+	Handlers extends ProjectionHandlers<Event, any, any>,
+>(
+	source: EventSource<Event>,
+	handlers: Handlers & Record<Exclude<keyof Handlers, Event["_tag"]>, never>,
+): ProjectionSource<
+	HandlerError<Handlers[keyof Handlers]>,
+	HandlerServices<Handlers[keyof Handlers]>
+> {
+	return projectionSource(source, handlers);
+}
+
+/** `on`, with the error and the services stated instead of inferred. */
+export function projectionSource<Event extends Tagged, E = never, R = never>(
+	source: EventSource<Event>,
+	handlers: ProjectionHandlers<Event, E, R>,
+): ProjectionSource<E, R> {
+	const byTag = handlers as Readonly<
+		Record<
+			string,
+			| ((event: Event, stored: StoredEvent) => Effect.Effect<unknown, E, R>)
+			| undefined
+		>
+	>;
+
+	const upcasters = source.upcasters ?? {};
+
+	return {
+		aggregateType: source.aggregateType,
+		eventTypes: Object.keys(byTag).filter((tag) => byTag[tag] !== undefined),
+		apply: (stored) => {
+			const handler = byTag[stored.eventType];
+
+			if (handler === undefined) return Effect.succeed(false);
+
+			const decoded = decodeStoredEvent(
+				source.events,
+				source.schemaVersion,
+				upcasters,
+				stored,
+			);
+
+			if (Result.isFailure(decoded)) return Effect.fail(decoded.failure);
+
+			return Effect.as(handler(decoded.success, stored), true);
+		},
+	};
+}
+
+/**
+ * A read model's definition, free of any store: the same value runs inline in
+ * a command's transaction, behind a checkpoint, or through a rebuild.
+ */
+export interface Projection<E = never, R = never> {
+	readonly name: string;
+	readonly sources: ReadonlyArray<ProjectionSource<E, R>>;
+	/** Empties the read model so a rebuild can replay the log into it. */
+	readonly reset?: Effect.Effect<unknown, E, R> | undefined;
+}
+
+type SourceError<S> = S extends ProjectionSource<infer E, any> ? E : never;
+
+type SourceServices<S> = S extends ProjectionSource<any, infer R> ? R : never;
+
+export function defineProjection<
+	const Sources extends ReadonlyArray<ProjectionSource<any, any>>,
+	E = never,
+	R = never,
+>(definition: {
+	readonly name: string;
+	readonly on: Sources;
+	readonly reset?: Effect.Effect<unknown, E, R>;
+}): Projection<
+	SourceError<Sources[number]> | E,
+	SourceServices<Sources[number]> | R
+> {
+	return {
+		name: definition.name,
+		sources: definition.on,
+		reset: definition.reset,
+	};
+}
+
+/** Which rows of the log a projection can react to at all. */
+export interface ProjectionInterest {
+	readonly aggregateTypes: ReadonlyArray<string>;
+	readonly eventTypes: ReadonlyArray<string>;
+}
+
+export function projectionInterest(
+	projection: Projection<any, any>,
+): ProjectionInterest {
+	return {
+		aggregateTypes: [
+			...new Set(projection.sources.map((source) => source.aggregateType)),
+		],
+		eventTypes: [
+			...new Set(projection.sources.flatMap((source) => source.eventTypes)),
+		],
+	};
+}
+
+/** Runs every handler the projection has for one stored event, in order. */
+export function applyProjection<E, R>(
+	projection: Projection<E, R>,
+	stored: StoredEvent,
+): Effect.Effect<boolean, E | DataError, R> {
+	const matching = projection.sources.filter(
+		(source) => source.aggregateType === stored.aggregateType,
+	);
+
+	if (matching.length === 0) return Effect.succeed(false);
+
+	return Effect.map(
+		Effect.forEach(matching, (source) => source.apply(stored)),
+		(handled) => handled.some(Boolean),
+	);
+}

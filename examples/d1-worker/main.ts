@@ -1,0 +1,121 @@
+/**
+ * Runs the worker beside this file on the Workers runtime, locally, with a
+ * real D1 — Miniflare, the same thing `wrangler dev` uses — and talks to it
+ * over HTTP.
+ *
+ *   bun examples/d1-worker/main.ts
+ *
+ * Shows: commands over HTTP, events and an inline read model committed in one
+ * D1 batch, a refusal and a lost race as status codes, a read model caught up
+ * exactly once by concurrent requests, a cron trigger, and a rebuild.
+ */
+import { join } from "node:path";
+import { Miniflare } from "miniflare";
+
+const built = await Bun.build({
+	entrypoints: [join(import.meta.dir, "worker.ts")],
+	target: "browser",
+	format: "esm",
+});
+
+if (!built.success || built.outputs[0] === undefined) {
+	throw new AggregateError(built.logs, "Could not bundle the worker");
+}
+
+const miniflare = new Miniflare({
+	modules: true,
+	script: await built.outputs[0].text(),
+	compatibilityDate: "2026-01-01",
+	d1Databases: { DB: "bank" },
+});
+
+const call = async (method: string, path: string, body?: unknown) => {
+	const response = await miniflare.dispatchFetch(`http://bank.example${path}`, {
+		method,
+		...(body === undefined ? {} : { body: JSON.stringify(body) }),
+	});
+
+	return { status: response.status, body: (await response.json()) as any };
+};
+
+const balancesOf = (rows: ReadonlyArray<{ owner: string; balance: number }>) =>
+	rows.map((row) => `${row.owner}: ${row.balance}`).join(", ");
+
+try {
+	console.log("1. Commands over HTTP become events in D1");
+	await call("POST", "/open", { id: "alice", owner: "Alice" });
+	await call("POST", "/open", { id: "bob", owner: "Bob" });
+	await call("POST", "/deposit", { id: "alice", amount: 100 });
+	await call("POST", "/transfer", { from: "alice", to: "bob", amount: 30 });
+
+	const owners = await call("GET", "/owners");
+
+	console.log(
+		`    owners, written in the batch with the events: ${owners.body.map((row: { owner: string }) => row.owner).join(", ")}`,
+	);
+
+	console.log(
+		"2. What the domain refuses is a status code, and nothing is written",
+	);
+
+	const refused = await call("POST", "/withdraw", { id: "bob", amount: 500 });
+	const twice = await call("POST", "/open", { id: "alice", owner: "Alice" });
+
+	console.log(
+		`    ${refused.status} ${refused.body.error}, ${twice.status} ${twice.body.error}`,
+	);
+
+	console.log("3. Writers of the same version cannot both win");
+
+	const race = await Promise.all(
+		Array.from({ length: 8 }, () =>
+			call("POST", "/deposit", { id: "bob", amount: 1 }),
+		),
+	);
+
+	const won = race.filter((response) => response.status === 201).length;
+	const lost = race.filter((response) => response.status === 409).length;
+
+	// How many lose depends on timing; that none is lost or doubled does not.
+	console.log(
+		`    eight deposits at once: ${won} written, ${lost} told to retry (409)`,
+	);
+
+	console.log("4. The read model catches up exactly once, whoever asks");
+
+	const reads = await Promise.all(
+		Array.from({ length: 5 }, () => call("GET", "/balances")),
+	);
+
+	const balances = reads[0]?.body ?? [];
+
+	console.log(`    five requests at once: ${balancesOf(balances)}`);
+
+	console.log("5. A cron trigger keeps it fresh, and it can be rebuilt");
+	await call("POST", "/deposit", { id: "alice", amount: 5 });
+
+	const worker = (await miniflare.getWorker()) as unknown as {
+		readonly scheduled: (options: { cron: string }) => Promise<unknown>;
+	};
+
+	await worker.scheduled({ cron: "* * * * *" });
+
+	const rebuilt = await call("POST", "/rebuild");
+	const final = await call("GET", "/balances");
+
+	console.log(
+		`    rebuilt from ${rebuilt.body.replayed} events: ${balancesOf(final.body)}`,
+	);
+
+	if (
+		balancesOf(final.body) !== `Alice: 75, Bob: ${30 + won}` ||
+		refused.status !== 422 ||
+		won < 1 ||
+		won + lost !== race.length ||
+		reads.some((read) => balancesOf(read.body) !== balancesOf(balances))
+	) {
+		throw new Error(`Unexpected outcome: ${balancesOf(final.body)}`);
+	}
+} finally {
+	await miniflare.dispose();
+}

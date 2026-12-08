@@ -1,5 +1,10 @@
-import type { Effect, Schema } from "effect";
-import type { Aggregate, AggregateModel, DataError, Repository } from "./types";
+import { Effect, Result, type Schema } from "effect";
+import type {
+	Aggregate,
+	AggregateModel,
+	AnyRepository,
+	DataError,
+} from "./types";
 
 export class WorkflowInternalError {
 	readonly _tag = "WorkflowInternalError" as const;
@@ -62,7 +67,7 @@ export interface WorkflowDef<
 	Event,
 	Error,
 	Command,
-	Repo extends Repository<Id, State, Event>,
+	Repo extends AnyRepository<Id, State, Event>,
 	R = never,
 	NextCommand = never,
 > {
@@ -84,7 +89,7 @@ export function createDefineWorkflow<
 	Event,
 	Error,
 	Command,
-	Repo extends Repository<Id, State, Event>,
+	Repo extends AnyRepository<Id, State, Event>,
 >(model: AggregateModel<Id, State, Event, Error, Command, Repo>) {
 	return <C extends Command, R = never, NextCommand = never>(
 		commandSchema: Schema.Schema<C>,
@@ -98,4 +103,40 @@ export function createDefineWorkflow<
 		},
 		runner,
 	});
+}
+
+/**
+ * The workflow most commands need: load the aggregate, let the model decide,
+ * hand the bus what to persist. Works over either repository shape.
+ */
+export function decideWorkflow<
+	Id,
+	State,
+	Event,
+	Error,
+	Command,
+	Repo extends AnyRepository<Id, State, Event>,
+	C extends Command,
+>(
+	model: AggregateModel<Id, State, Event, Error, Command, Repo>,
+	commandSchema: Schema.Schema<C>,
+	aggregateId: (command: C) => Id,
+): WorkflowDef<Id, State, Event, Error, C, Repo, Repo> {
+	return {
+		model: { ...model, commands: commandSchema },
+		runner: Effect.fnUntraced(function* (command: C) {
+			const repository = yield* Effect.service(model.repositoryService);
+			const loaded = repository.load(aggregateId(command));
+
+			const aggregate = yield* Result.isResult(loaded)
+				? Effect.fromResult(loaded)
+				: loaded;
+
+			const events = yield* Effect.fromResult(
+				model.decide(aggregate.state, command),
+			);
+
+			return { aggregate, events };
+		}),
+	};
 }

@@ -1,0 +1,272 @@
+import { type DataError, storageError } from "@lemol/framework/core";
+import { Effect } from "effect";
+import { SqlClient } from "effect/sql/SqlClient";
+import type { SqlError } from "effect/sql/SqlError";
+
+export const DEFAULT_EVENTS_TABLE = "events";
+export const DEFAULT_SNAPSHOTS_TABLE = "snapshots";
+export const DEFAULT_CHECKPOINTS_TABLE = "subscription_checkpoints";
+
+/**
+ * Quotes a possibly schema-qualified name for use in DDL, the way the SQL
+ * client quotes one in a query.
+ */
+export function quoteIdentifier(name: string): string {
+	return name
+		.split(".")
+		.map((part) => `"${part.replaceAll('"', '""')}"`)
+		.join(".");
+}
+
+/** `schema.events` + `_notify` → `schema.events_notify`, still qualified. */
+export function derivedName(tableName: string, suffix: string): string {
+	return `${tableName}${suffix}`;
+}
+
+const unqualified = (name: string): string => name.split(".").at(-1) ?? name;
+
+/** A constraint or index name: never schema-qualified, even if the table is. */
+const localName = (tableName: string, suffix: string): string =>
+	quoteIdentifier(`${unqualified(tableName)}${suffix}`);
+
+/** The constraint a stale writer trips over. */
+export const streamConstraintName = (tableName: string): string =>
+	`${unqualified(tableName)}_stream_version_key`;
+
+/**
+ * One table for every aggregate type. `(aggregate_type, aggregate_id, version)`
+ * is what turns a stale writer into a constraint violation instead of a lost
+ * update.
+ *
+ * `global_seq` alone is not a safe cursor here: sequence values are handed out
+ * when a row is inserted, but rows become visible when their transaction
+ * commits, and those two orders differ under concurrency. `transaction_id`
+ * records the writer, so a reader can hold back everything a still-running
+ * transaction might yet add and read `(transaction_id, global_seq)` as a total
+ * order with no late arrivals.
+ */
+export function makePgEventsTableSql(
+	tableName = DEFAULT_EVENTS_TABLE,
+): ReadonlyArray<string> {
+	const table = quoteIdentifier(tableName);
+
+	return [
+		`CREATE TABLE IF NOT EXISTS ${table} (
+    global_seq BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    transaction_id XID8 NOT NULL DEFAULT pg_current_xact_id(),
+    event_id UUID NOT NULL,
+    aggregate_type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version > 0),
+    event_type TEXT NOT NULL,
+    schema_version INTEGER NOT NULL,
+    payload JSONB NOT NULL,
+    metadata JSONB NOT NULL,
+    occurred_at TIMESTAMPTZ NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT ${localName(tableName, "_event_id_key")} UNIQUE (event_id),
+    CONSTRAINT ${localName(tableName, "_stream_version_key")} UNIQUE (aggregate_type, aggregate_id, version)
+  )`,
+		`CREATE INDEX IF NOT EXISTS ${localName(tableName, "_position_idx")} ON ${table} (transaction_id, global_seq)`,
+	];
+}
+
+/**
+ * Wakes listeners when a statement appends events. The channel is derived from
+ * the table's own schema and name inside the trigger, so two schemas in one
+ * database never hear each other, and hashed because a channel name is capped
+ * at 63 bytes.
+ */
+export function makePgEventsNotifySql(
+	tableName = DEFAULT_EVENTS_TABLE,
+): ReadonlyArray<string> {
+	const table = quoteIdentifier(tableName);
+	const fn = quoteIdentifier(derivedName(tableName, "_notify"));
+
+	return [
+		`CREATE OR REPLACE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $fn$
+  BEGIN
+    PERFORM pg_notify('es_' || md5(TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME), '');
+    RETURN NULL;
+  END
+  $fn$`,
+		`CREATE OR REPLACE TRIGGER ${localName(tableName, "_notify")} AFTER INSERT ON ${table}
+    FOR EACH STATEMENT EXECUTE FUNCTION ${fn}()`,
+	];
+}
+
+/** One row per aggregate: a snapshot is a cache, so only the latest is kept. */
+export function makePgSnapshotsTableSql(
+	tableName = DEFAULT_SNAPSHOTS_TABLE,
+): ReadonlyArray<string> {
+	return [
+		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(tableName)} (
+    aggregate_type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    schema_version INTEGER NOT NULL,
+    payload JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (aggregate_type, aggregate_id)
+  )`,
+	];
+}
+
+/** Where each subscription has read up to, as a position in the log. */
+export function makePgCheckpointsTableSql(
+	tableName = DEFAULT_CHECKPOINTS_TABLE,
+): ReadonlyArray<string> {
+	return [
+		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(tableName)} (
+    name TEXT PRIMARY KEY,
+    transaction_id XID8 NOT NULL DEFAULT '0',
+    global_seq BIGINT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`,
+	];
+}
+
+export interface PgEventStoreSchemaOptions {
+	readonly eventsTable?: string | undefined;
+	readonly snapshotsTable?: string | undefined;
+	readonly checkpointsTable?: string | undefined;
+	/** Install the trigger that wakes listeners on append. Defaults to true. */
+	readonly notify?: boolean | undefined;
+}
+
+export function makePgEventStoreSchemaSql(
+	options: PgEventStoreSchemaOptions = {},
+): ReadonlyArray<string> {
+	const events = options.eventsTable ?? DEFAULT_EVENTS_TABLE;
+
+	return [
+		...makePgEventsTableSql(events),
+		...(options.notify === false ? [] : makePgEventsNotifySql(events)),
+		...makePgSnapshotsTableSql(options.snapshotsTable),
+		...makePgCheckpointsTableSql(options.checkpointsTable),
+	];
+}
+
+/**
+ * Runs DDL in one transaction behind an advisory lock. `CREATE … IF NOT
+ * EXISTS` still fails when two sessions race to create the same object, and
+ * every node of a deployment runs this at startup.
+ */
+export const installSchema = Effect.fn("installSchema")(function* (
+	statements: ReadonlyArray<string>,
+): Effect.fn.Return<void, DataError, SqlClient> {
+	const sql = yield* SqlClient;
+
+	yield* withSchemaLock(
+		Effect.forEach(statements, (statement) => sql.unsafe(statement), {
+			discard: true,
+		}),
+	).pipe(
+		Effect.mapError((error) =>
+			storageError("Failed to install the schema", error),
+		),
+	);
+});
+
+/**
+ * Runs an effect that changes the schema in one transaction, after every
+ * other holder of the same lock has finished.
+ */
+export const withSchemaLock = <A, E, R>(
+	effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E | SqlError, R | SqlClient> =>
+	Effect.flatMap(Effect.service(SqlClient), (sql) =>
+		sql.withTransaction(
+			Effect.andThen(
+				sql`SELECT pg_advisory_xact_lock(hashtext('lemol/framework/schema'))`,
+				effect,
+			),
+		),
+	);
+
+/**
+ * The same lock, held by a session of its own instead of a transaction: for
+ * schema changes that manage their own transactions, such as another
+ * library's migrations. It occupies one connection for as long as it runs, so
+ * the pool needs a second one for the work itself.
+ */
+export const withSchemaSessionLock = <A, E, R>(
+	effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E | SqlError, R | SqlClient> =>
+	Effect.scoped(
+		Effect.gen(function* () {
+			const sql = yield* SqlClient;
+			const connection = yield* sql.reserve;
+
+			yield* Effect.acquireRelease(
+				connection.execute(
+					"SELECT pg_advisory_lock(hashtext('lemol/framework/schema'))",
+					[],
+					undefined,
+				),
+				() =>
+					Effect.ignore(
+						connection.execute(
+							"SELECT pg_advisory_unlock(hashtext('lemol/framework/schema'))",
+							[],
+							undefined,
+						),
+					),
+			);
+
+			return yield* effect;
+		}),
+	);
+
+/**
+ * Creates the event store's tables if they are missing, and checks that the
+ * log still belongs to this cluster. Safe to run on every start, and usable
+ * as a migration with Effect's `Migrator`.
+ */
+export const installPgEventStore = (
+	options: PgEventStoreSchemaOptions = {},
+): Effect.Effect<void, DataError, SqlClient> =>
+	Effect.andThen(
+		installSchema(makePgEventStoreSchemaSql(options)),
+		verifyPgEventStore(options.eventsTable),
+	);
+
+/**
+ * Fails when the log holds transaction ids this cluster has not reached yet.
+ *
+ * The log is ordered by the cluster's transaction counter. A physical backup,
+ * a streaming replica and `pg_upgrade` carry that counter along; `pg_dump`
+ * and logical replication copy the rows into a cluster with a counter of its
+ * own. If that counter is behind the rows, new events would be filed before
+ * old ones — before every consumer's checkpoint, never to be delivered. That
+ * is not something to start writing into: the counter has to be moved past
+ * the log first (`pg_resetwal --next-transaction-id`, on the stopped cluster).
+ */
+export const verifyPgEventStore = Effect.fn("verifyPgEventStore")(function* (
+	eventsTable: string = DEFAULT_EVENTS_TABLE,
+): Effect.fn.Return<void, DataError, SqlClient> {
+	const sql = (yield* SqlClient).withoutTransforms();
+
+	const rows = yield* sql<{ readonly newest: string; readonly next: string }>`
+		SELECT ev.transaction_id::text AS newest,
+			pg_snapshot_xmax(pg_current_snapshot())::text AS next
+		FROM ${sql(eventsTable)} AS ev
+		ORDER BY ev.transaction_id DESC
+		LIMIT 1
+	`.pipe(
+		Effect.mapError((error) =>
+			storageError("Failed to check the event log", error),
+		),
+	);
+
+	const row = rows[0];
+
+	if (row !== undefined && BigInt(row.newest) >= BigInt(row.next)) {
+		return yield* Effect.fail(
+			storageError(
+				`The event log holds transaction id ${row.newest}, but this cluster's next one is ${row.next}: the database was copied logically (pg_dump, logical replication) into a cluster whose transaction counter is behind it. New events would be ordered before existing ones and never reach consumers. Advance the cluster's transaction counter past ${row.newest} before writing.`,
+				undefined,
+			),
+		);
+	}
+});
