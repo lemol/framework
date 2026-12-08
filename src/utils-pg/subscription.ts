@@ -640,6 +640,18 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 		) as Effect.Effect<void, SubscriptionError<E>, R>;
 
 	/**
+	 * Inside a caller's transaction a batch commits only as a savepoint, and
+	 * the transaction may still roll it back: what it handled is the caller's
+	 * to count once it commits, as `goLive` does.
+	 */
+	const countCommitted = (handled: number): Effect.Effect<void> =>
+		Effect.flatMap(Effect.serviceOption(sql.transactionService), (outer) =>
+			Option.isSome(outer)
+				? Effect.void
+				: count(Metrics.eventsHandled, ...metric, handled),
+		);
+
+	/**
 	 * A step, plus how far the log was known to be final when it ran, and
 	 * whether more may become final without a notification saying so.
 	 */
@@ -782,7 +794,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 							outcome.status === "processed" ? outcome.events : 0,
 					}),
 					outcome.status === "processed"
-						? count(Metrics.eventsHandled, ...metric, outcome.events)
+						? countCommitted(outcome.events)
 						: Effect.void,
 				),
 			),

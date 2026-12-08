@@ -31,6 +31,7 @@ import {
 	readAllBalances,
 } from "../support/account";
 import { type PgFixture, makePgFixture, pgAvailable } from "../support/pg";
+import { makeTelemetry } from "../support/telemetry";
 
 const Bus = PgCommandBus<AccountCommand, AccountError>();
 
@@ -549,6 +550,66 @@ describe.skipIf(!pgAvailable)("a projection's versions", () => {
 		expect(result.name).toBe("balances_projector@2");
 		expect(result.live.reduce((sum, row) => sum + row.balance, 0n)).toBe(44n);
 		expect(result.built).toEqual(result.live);
+	});
+
+	it("counts what going live handled once, the locked part after it commits", async () => {
+		const node = await pg.node(busLayer([live, next]));
+		const telemetry = makeTelemetry();
+
+		const result = await node.run(
+			Effect.gen(function* () {
+				const sql = yield* SqlClient;
+				const versions = yield* makePgProjectionVersions();
+				const projector = yield* makePgProjector(next);
+
+				yield* open;
+
+				const admitted = yield* Deferred.make<void>();
+				const release = yield* Deferred.make<void>();
+
+				// A dispatch that has decided to skip the version: `goLive` waits
+				// for it under the lock, and then handles its event there.
+				const skipping = yield* Effect.forkChild(
+					sql.withTransaction(
+						Effect.gen(function* () {
+							yield* versions.admit("account_balances@2");
+							yield* Deferred.succeed(admitted, undefined);
+							yield* Deferred.await(release);
+							yield* dispatch({ _tag: "Deposit", id: "acc-0", amount: 5n });
+						}),
+					),
+				);
+
+				yield* Deferred.await(admitted);
+
+				const going = yield* Effect.forkChild(projector.goLive);
+
+				yield* Effect.sleep("150 millis");
+
+				// Everything but the waiting dispatch's event, before the lock.
+				const unlocked = telemetry.value(
+					"framework_subscription_events_handled",
+					{ subscription: projector.name },
+				);
+
+				yield* Deferred.succeed(release, undefined);
+				yield* Fiber.join(skipping);
+
+				return {
+					name: projector.name,
+					unlocked,
+					handled: yield* Fiber.join(going),
+				};
+			}).pipe(Effect.provide(telemetry.layer)),
+		);
+
+		expect(result.unlocked).toBe(2 * ACCOUNTS);
+		expect(result.handled).toBe(2 * ACCOUNTS + 1);
+		expect(
+			telemetry.value("framework_subscription_events_handled", {
+				subscription: result.name,
+			}),
+		).toBe(result.handled);
 	});
 
 	it("turns away a stricter transaction whose snapshot predates going live, rather than skip", async () => {

@@ -1,7 +1,10 @@
 import {
 	type DataError,
+	MetricAttributes,
+	Metrics,
 	type Projection,
 	applyProjection,
+	count,
 	projectionInterest,
 	projectionVersionName,
 	storageError,
@@ -265,13 +268,19 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 								: lane({ index, count: partition.count }),
 					);
 
+		/** What each lane handled, by its name. */
 		const catchUp = Effect.fnUntraced(function* (target: EventPosition) {
-			let handled = 0;
+			const handled: Array<readonly [string, number]> = [];
 
-			for (const each of lanes) handled += yield* each.catchUpTo(target);
+			for (const each of lanes) {
+				handled.push([each.name, yield* each.catchUpTo(target)]);
+			}
 
 			return handled;
 		});
+
+		const total = (handled: ReadonlyArray<readonly [string, number]>) =>
+			handled.reduce((sum, [, events]) => sum + events, 0);
 
 		// Most of the way without the lock, so dispatches wait only for the rest.
 		const before = yield* Effect.flatMap(reader.tip, catchUp);
@@ -297,7 +306,21 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 			}),
 		);
 
-		return before + after;
+		// Its lanes stepped inside the transaction, which counted nothing:
+		// what they handled is counted now that it has committed.
+		yield* Effect.forEach(
+			after,
+			([lane, events]) =>
+				count(
+					Metrics.eventsHandled,
+					MetricAttributes.subscription,
+					lane,
+					events,
+				),
+			{ discard: true },
+		);
+
+		return total(before) + total(after);
 	});
 
 	const retire = (other: number): Effect.Effect<void, DataError> =>

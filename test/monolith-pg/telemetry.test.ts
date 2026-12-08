@@ -242,6 +242,64 @@ describe.skipIf(!pgAvailable)("telemetry on Postgres", () => {
 		expect(telemetry.value("framework_subscription_dead_letters", by)).toBe(1);
 	});
 
+	it("counts no events a step handled in a transaction that rolled back", async () => {
+		const telemetry = makeTelemetry();
+		const aggregateType = `Counter-${crypto.randomUUID()}`;
+		const name = `sub-${crypto.randomUUID()}`;
+		const by = { subscription: name };
+
+		const counts = await pg.run(
+			Effect.gen(function* () {
+				const sql = yield* SqlClient;
+
+				const repository = yield* makePgRepository({
+					...counterConfig,
+					aggregateType,
+				});
+
+				const subscription = yield* makePgSubscription({
+					name,
+					filter: { aggregateTypes: [aggregateType] },
+					handle: () => Effect.void,
+				});
+
+				yield* repository.append(
+					"a",
+					0,
+					[counted("a", 1n), counted("a", 2n)],
+					metadata,
+				);
+
+				// The step's own savepoint commits; the transaction around it
+				// does not.
+				yield* Effect.flip(
+					sql.withTransaction(
+						Effect.andThen(subscription.step(), Effect.fail("rolled back")),
+					),
+				);
+
+				const rolledBack = telemetry.value(
+					"framework_subscription_events_handled",
+					by,
+				);
+
+				const committed = yield* subscription.step();
+
+				return { rolledBack, committed };
+			}).pipe(Effect.provide(telemetry.layer)),
+		);
+
+		expect(counts.rolledBack).toBe(0);
+		expect(counts.committed).toEqual({
+			status: "processed",
+			events: 2,
+			caughtUp: true,
+		});
+		expect(telemetry.value("framework_subscription_events_handled", by)).toBe(
+			2,
+		);
+	});
+
 	it("traces each delivery from an outbox, and samples how deep the queue is", async () => {
 		const telemetry = makeTelemetry();
 		const queue = `notes-${crypto.randomUUID()}`;
