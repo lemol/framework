@@ -410,8 +410,9 @@ export interface PgSubscription<E = never, R = never> {
 	 * How far behind the log this subscription is: the age of the first event
 	 * its filter takes that it has not handled, and whether an open
 	 * transaction is holding events back. Sets the
-	 * `framework_subscription_lag_seconds` gauge; without a checkpoint it
-	 * leaves the gauge alone and fails with `SubscriptionRemoved`.
+	 * `framework_subscription_lag_seconds` gauge. With its gate shut, as
+	 * `status` says `closed`, it owes nothing and is not behind. Without a
+	 * checkpoint it leaves the gauge alone and fails with `SubscriptionRemoved`.
 	 */
 	readonly lag: Effect.Effect<Lag, DataError | SubscriptionRemoved>;
 	/**
@@ -931,8 +932,15 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			}),
 		);
 
+	/** A shut gate's lag: something else feeds what it would. */
+	const noLag = setSeconds(Metrics.lag, Duration.zero, metric);
+
 	const lag: Effect.Effect<Lag, DataError | SubscriptionRemoved> =
-		Effect.flatMap(checkpoint, (state) => lagFrom(state.position));
+		Effect.flatMap(checkpoint, (state) =>
+			state.closed
+				? Effect.as(noLag, { behind: Duration.zero, settled: true })
+				: lagFrom(state.position),
+		);
 
 	const run = (options: RunOptions = {}): Effect.Effect<never, never, R> =>
 		Effect.gen(function* () {
@@ -976,6 +984,10 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 				// Gone since the last look: measured from the start of the log,
 				// the lag would be the whole of it.
 				if (state === undefined) return;
+
+				// Shut since a consumer last looked, as a version gone live
+				// inline is: its checkpoint stopped where the bus took over.
+				if (state.closed) return yield* noLag;
 
 				const measured = yield* lagFrom(state.position);
 				const blocker = yield* reader.horizonBlocker;
@@ -1159,6 +1171,11 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 				}
 
 				failures = 0;
+
+				// It owes nothing from here on, and samples no more: what was
+				// measured before would stand on the gauge for good.
+				if (outcome.status === "closed" && !closed) yield* noLag;
+
 				closed = outcome.status === "closed";
 
 				if ((outcome.status === "paused") !== paused) {

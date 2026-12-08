@@ -458,6 +458,85 @@ describe.skipIf(!pgAvailable)("makePgSubscription", () => {
 		);
 	});
 
+	describe("with its gate shut", () => {
+		const lagWhileShut = async (closedBefore: boolean) => {
+			const telemetry = makeTelemetry();
+			const { config, repository, name } = scenario();
+
+			await pg.run(
+				Effect.gen(function* () {
+					const shut = { ...config, gate: Effect.succeed(false) };
+
+					yield* write(repository, 2);
+
+					// Shut since go-live, its checkpoint stopped there: measured
+					// from it, the lag would be the time since.
+					if (closedBefore) {
+						yield* (yield* makePgSubscription(shut)).step();
+					}
+
+					yield* Effect.sleep("50 millis");
+
+					// As on a restart: a run that has yet to find the gate shut.
+					const subscription = yield* makePgSubscription(shut);
+
+					const running = yield* Effect.forkChild(
+						subscription.run({
+							pollInterval: "10 millis",
+							sampleInterval: "10 millis",
+						}),
+					);
+
+					yield* Effect.sleep("100 millis");
+					yield* Fiber.interrupt(running);
+				}).pipe(Effect.provide(telemetry.layer)),
+			);
+
+			return telemetry.value("framework_subscription_lag_seconds", {
+				subscription: name,
+			});
+		};
+
+		it("owes nothing on a restart once its checkpoint is marked closed", async () => {
+			expect(await lagWhileShut(true)).toBe(0);
+		});
+
+		it("is not behind when asked, as its status says", async () => {
+			const telemetry = makeTelemetry();
+			const { config, repository, name } = scenario();
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const subscription = yield* makePgSubscription({
+						...config,
+						gate: Effect.succeed(false),
+					});
+
+					yield* write(repository, 2);
+					yield* subscription.step();
+					yield* Effect.sleep("50 millis");
+
+					return {
+						lag: yield* subscription.lag,
+						status: yield* subscription.status,
+					};
+				}).pipe(Effect.provide(telemetry.layer)),
+			);
+
+			expect(result.status).toMatchObject({ closed: true, behind: 0 });
+			expect(result.lag).toEqual({ behind: Duration.zero, settled: true });
+			expect(
+				telemetry.value("framework_subscription_lag_seconds", {
+					subscription: name,
+				}),
+			).toBe(0);
+		});
+
+		it("owes nothing once it finds the gate shut, whatever it measured before", async () => {
+			expect(await lagWhileShut(false)).toBe(0);
+		});
+	});
+
 	describe("once its checkpoint is removed", () => {
 		it("fails a waiting catch-up promptly, naming the subscription", async () => {
 			const { config, repository, name } = scenario();
