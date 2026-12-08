@@ -2,8 +2,6 @@
 
 ## Testing and observability
 
-- [ ] [24 - storedEvents takes a history of any length](./testing-and-observability/24-storedevents-takes-a-history-of-any-length.md)
-
 ## Projections and consumers
 
 - [ ] [18 - Pause, resume, isPaused and rebuild refuse a removed checkpoint with SubscriptionRemoved](./projections-and-consumers/18-pause-and-resume-fail-with-subscriptionremoved-when-the.md)

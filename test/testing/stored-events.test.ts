@@ -60,6 +60,33 @@ describe("storedEvents", () => {
 		).toEqual(["1 acc-1@1", "2 acc-1@2", "3 acc-2@1", "4 acc-1@3"]);
 	});
 
+	it("continues a history of any length", () => {
+		const deposits: ReadonlyArray<AccountEvent> = Array.from(
+			{ length: 1_000_000 },
+			() => ({ _tag: "Deposited", id: "acc-1", amount: 1n }),
+		);
+
+		const long = storedEvents(accountSource, "acc-1", deposits);
+
+		const other = storedEvents(
+			accountSource,
+			"acc-2",
+			[{ _tag: "AccountOpened", id: "acc-2", owner: "Bia" }],
+			{ after: long },
+		);
+
+		const next = storedEvents(accountSource, "acc-1", history.slice(1), {
+			after: [...long, ...other],
+		});
+
+		expect(
+			next.map(
+				(stored) =>
+					`${stored.globalSeq} ${stored.aggregateId}@${stored.version}`,
+			),
+		).toEqual(["1000002 acc-1@1000001", "1000003 acc-1@1000002"]);
+	});
+
 	it("takes the metadata and time it is given", () => {
 		const occurredAt = new Date("2026-01-02T03:04:05Z");
 

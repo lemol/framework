@@ -39,18 +39,21 @@ export function storedEvents<Event extends Tagged>(
 	const occurredAt = options.occurredAt ?? new Date();
 	const encode = Schema.encodeResult(source.events);
 
-	const lastSeq = Math.max(0, ...after.map((stored) => stored.globalSeq));
+	// A loop, not `Math.max(...after)`: spreading a long log into arguments
+	// overflows the stack.
+	let lastSeq = 0;
+	let lastVersion = 0;
 
-	const lastVersion = Math.max(
-		0,
-		...after
-			.filter(
-				(stored) =>
-					stored.aggregateType === source.aggregateType &&
-					stored.aggregateId === aggregateId,
-			)
-			.map((stored) => stored.version),
-	);
+	for (const stored of after) {
+		lastSeq = Math.max(lastSeq, stored.globalSeq);
+
+		if (
+			stored.aggregateType === source.aggregateType &&
+			stored.aggregateId === aggregateId
+		) {
+			lastVersion = Math.max(lastVersion, stored.version);
+		}
+	}
 
 	return events.map((event, i) => {
 		const eventType = eventTypeOf(event);
