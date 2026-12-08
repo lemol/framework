@@ -100,6 +100,15 @@ export interface PgEventStoreReader {
 		filter?: EventFilter,
 	) => Effect.Effect<Lag, DataError>;
 	/**
+	 * How many committed events past `after` the filter takes, final or not:
+	 * what a consumer there has yet to handle. It counts them, so it costs a
+	 * scan of everything past `after`; it is for looking, not for every batch.
+	 */
+	readonly backlog: (
+		after: EventPosition,
+		filter?: EventFilter,
+	) => Effect.Effect<number, DataError>;
+	/**
 	 * What holds the horizon back: the oldest open transaction that has
 	 * written, anywhere in the cluster, or nothing when none is open. Every
 	 * event committed after it waits, for every consumer of the log, until it
@@ -357,6 +366,20 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 		};
 	});
 
+	const backlog = Effect.fn("EventStoreReader.backlog")(function* (
+		after: EventPosition,
+		filter?: EventFilter,
+	): Effect.fn.Return<number, DataError> {
+		const rows = yield* sql<{ readonly backlog: number | string | bigint }>`
+			SELECT count(*) AS backlog FROM ${table} AS ev
+			WHERE ${sql.and(clausesOf(after, filter))}
+		`.pipe(
+			Effect.mapError(toDataError("Failed to count a consumer's backlog")),
+		);
+
+		return Number(rows[0]?.backlog ?? 0);
+	});
+
 	/** When this reader first saw the horizon held by a transaction it cannot see. */
 	let heldSince: { readonly xmin: string; readonly at: number } | undefined;
 
@@ -445,5 +468,5 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 		} satisfies HorizonBlocker;
 	}).pipe(Effect.withSpan("EventStoreReader.horizonBlocker"));
 
-	return { readAll, readStream, horizon, tip, lag, horizonBlocker };
+	return { readAll, readStream, horizon, tip, lag, backlog, horizonBlocker };
 });

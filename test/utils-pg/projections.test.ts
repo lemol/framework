@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { makePartitionedProjector } from "@lemol/framework/distributed-pg";
 import {
 	installPgEventStore,
 	installSchema,
@@ -10,6 +11,7 @@ import {
 } from "@lemol/framework/monolith-pg";
 import {
 	installPgSubscriptions,
+	isSubscriptionPaused,
 	layerPgProjector,
 	makePgProjector,
 } from "@lemol/framework/utils-pg";
@@ -139,6 +141,71 @@ describe.skipIf(!pgAvailable)("makePgProjector", () => {
 			{ id: "acc-0", owner: "O0", balance: 6n, events: 4 },
 			{ id: "acc-1", owner: "O1", balance: 6n, events: 4 },
 		]);
+	});
+
+	it("refuses to rebuild while paused, before anything is emptied", async () => {
+		const node = await pg.node(WriteSide);
+
+		const result = await node.run(
+			Effect.gen(function* () {
+				const projector = yield* makePgProjector(balancesProjection);
+
+				const partitioned = yield* makePartitionedProjector(
+					balancesProjection,
+					{ name: "balances_lanes", partitions: 3 },
+				);
+
+				yield* seed(2, 3);
+				yield* projector.catchUp;
+				yield* projector.pause;
+
+				const refused = yield* Effect.flip(projector.rebuild);
+				const position = yield* projector.position;
+
+				yield* projector.resume;
+
+				// One lane paused is enough to refuse the whole model.
+				yield* Effect.forEach(
+					partitioned.partitions.slice(1, 2),
+					(lane) => lane.pause,
+					{ discard: true },
+				);
+
+				const lanes = yield* Effect.flip(partitioned.rebuild);
+
+				// Every lane, in one transaction, both ways.
+				yield* partitioned.pause;
+
+				const allPaused = yield* Effect.forEach(
+					partitioned.partitions,
+					(lane) => lane.isPaused,
+				);
+
+				yield* partitioned.resume;
+
+				const nonePaused = yield* Effect.forEach(
+					partitioned.partitions,
+					(lane) => lane.isPaused,
+				);
+
+				return {
+					refused,
+					lanes,
+					allPaused,
+					nonePaused,
+					position,
+					after: yield* projector.position,
+					balances: yield* readBalances(ids(2)),
+				};
+			}),
+		);
+
+		expect(isSubscriptionPaused(result.refused)).toBe(true);
+		expect(isSubscriptionPaused(result.lanes)).toBe(true);
+		expect(result.allPaused).toEqual([true, true, true]);
+		expect(result.nonePaused).toEqual([false, false, false]);
+		expect(result.after).toEqual(result.position);
+		expect(result.balances).toHaveLength(2);
 	});
 
 	it("splits one read model across partitions that advance independently", async () => {

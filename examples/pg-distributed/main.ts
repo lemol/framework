@@ -9,8 +9,9 @@
  * Shows: commands accepted into a durable queue and worked by any node, with
  * redeliveries that change nothing; a process manager that answers events with
  * commands; an outbox whose messages exist only if the transaction that wrote
- * them committed; and a read model split into partitions that both nodes
- * advance, each event applied once.
+ * them committed; a read model split into partitions that both nodes
+ * advance, each event applied once; and that read model paused from a node
+ * that does not even run it, inspected, and resumed.
  */
 import {
 	layerCommandWorkers,
@@ -18,11 +19,13 @@ import {
 	layerPgQueues,
 	layerProcessManager,
 	makeCommandQueue,
+	makePartitionedProjector,
 	makeOutbox,
 	react,
 } from "@lemol/framework/distributed-pg";
 import {
 	type PgRepository,
+	comparePositions,
 	installPgEventStore,
 	installSchema,
 	makePgRepository,
@@ -32,7 +35,10 @@ import {
 	installPgCommandBus,
 	makePgCommandBusLayer,
 } from "@lemol/framework/monolith-pg";
-import { installPgSubscriptions } from "@lemol/framework/utils-pg";
+import {
+	installPgSubscriptions,
+	listPgSubscriptions,
+} from "@lemol/framework/utils-pg";
 import {
 	Context,
 	Effect,
@@ -198,6 +204,9 @@ const eventually = <A, E, R>(
 const total = (rows: ReadonlyArray<BalanceRow>) =>
 	rows.reduce((sum, row) => sum + row.balance, 0n);
 
+const dispatchCount = () =>
+	[...handled.values()].reduce((sum, count) => sum + count, 0);
+
 await Effect.runPromise(resetSchema(SCHEMA));
 
 // A node that only accepts work: it has the write side but runs nothing.
@@ -277,7 +286,71 @@ const result = await api.runPromise(
 		yield* say(`    ${formatBalances(settled)}`);
 		yield* say(`    rejected: ${rejected.join(", ")}`);
 
-		yield* say("4. Who did what");
+		yield* say("4. The API node pauses the read model; no node advances it");
+
+		// The API node runs no projector, yet the pause holds on every node:
+		// it is kept with the checkpoints.
+		const projector = yield* makePartitionedProjector(balances, {
+			partitions: 4,
+		});
+
+		yield* projector.pause;
+
+		// A pause waits for a batch in flight, so the lanes stand still now.
+		const before = yield* projector.status;
+		const dispatched = dispatchCount();
+
+		for (const owner of owners) {
+			yield* queue.enqueue({
+				_tag: "Deposit",
+				id: owner.toLowerCase(),
+				amount: 1n,
+			});
+		}
+
+		// Commands go on being worked; only the read model waits.
+		yield* eventually(
+			Effect.sync(dispatchCount),
+			(count) => count === dispatched + owners.length,
+		);
+		yield* Effect.sleep("300 millis");
+
+		const paused = yield* projector.status;
+		const unchanged = yield* readBalances;
+
+		const moved = paused.some(
+			(lane, index) =>
+				comparePositions(
+					lane.position,
+					before[index]?.position ?? lane.position,
+				) !== 0,
+		);
+
+		if (moved || total(unchanged) !== 90n) {
+			throw new Error(
+				`The paused read model moved: ${formatBalances(unchanged)}`,
+			);
+		}
+
+		yield* say(`    ${formatBalances(unchanged)}`);
+
+		// Every checkpoint in the table, from any node, knowing none of them.
+		for (const each of yield* listPgSubscriptions()) {
+			yield* say(
+				`    ${each.name}: ${each.paused ? "paused, " : ""}${each.behind} behind, ${each.failures} failures, ${each.deadLetters} dead letters`,
+			);
+		}
+
+		yield* projector.resume;
+
+		const resumed = yield* eventually(
+			readBalances,
+			(rows) => total(rows) === 96n,
+		);
+
+		yield* say(`    resumed: ${formatBalances(resumed)}`);
+
+		yield* say("5. Who did what");
 		yield* eventually(
 			Effect.sync(() => delivered.length),
 			(count) => count >= owners.length,
@@ -287,19 +360,19 @@ const result = await api.runPromise(
 		);
 		yield* say(`    mail delivered to: ${delivered.toSorted().join(", ")}`);
 
-		return settled;
+		return resumed;
 	}),
 );
 
 await Promise.all(workers.map((runtime) => runtime.dispose()));
 await api.dispose();
 
-const dispatches = [...handled.values()].reduce((sum, count) => sum + count, 0);
+const dispatches = dispatchCount();
 
-// 6 opened + 6 bonuses + 6 deposits + 1 transfer, each exactly once.
+// 6 opened + 6 bonuses + 12 deposits + 1 transfer, each exactly once.
 if (
-	dispatches !== 19 ||
-	result.map((row) => row.balance).join() !== "5,25,15,15,15,15" ||
+	dispatches !== 25 ||
+	result.map((row) => row.balance).join() !== "6,26,16,16,16,16" ||
 	delivered.toSorted().join() !== owners.join()
 ) {
 	throw new Error(

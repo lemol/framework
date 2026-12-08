@@ -241,6 +241,48 @@ backoff, narrows down to the one event that fails, and — only if
 `deadLetterAfter` is set — parks it in `subscription_dead_letters` and moves
 on. Leave that off for read models: a model that skips an event is wrong.
 
+A subscription is stopped and inspected from any instance, through what it
+keeps with its checkpoint, with no deploy and no word to the instances that
+run it:
+
+```ts
+yield* projector.pause;
+
+yield* projector.status;
+// { name: "account_balances", position, paused: true, closed: false,
+//   behind: 12, failures: 0, lastError: undefined, deadLetters: 0, updatedAt }
+
+yield* listPgSubscriptions();
+// [{ name: "account_balances#0/8", … }, { name: "welcome", … }]
+
+yield* projector.resume;
+```
+
+- **`pause`** waits for a batch in flight; once it returns, no instance
+  handles anything more. `step` then says `{ status: "paused" }`, `drain`
+  returns, `run` waits, and `retryDeadLetter` is refused. `catchUp` still
+  returns when nothing it takes is left, or its gate is shut, and otherwise
+  fails with `SubscriptionPaused` rather than wait for ever; `rebuild` fails
+  the same way before it empties anything. **`resume`** goes on from the same
+  position; a running consumer notices at the next event or within its
+  `pollInterval`. Neither brings back a checkpoint that was retired.
+- **`status`** counts the events it is behind, by its filter, and reports the
+  batches that failed on any instance since one last got through, with the
+  last error. One whose gate a consumer found shut, such as a projection
+  version gone live inline, is `closed`: fed elsewhere, and not behind.
+- **`listPgSubscriptions`** gives the status of every checkpoint in the
+  table, each partition's on its own. A subscription keeps its filter with its
+  checkpoint, so the counts are exact without knowing it — as of the last
+  instance to make it, which during a deploy that changes the filter may be
+  an old one. A partitioned projector's `pause` and `resume` act on every lane
+  in one transaction, and its `status` lists them.
+
+Counting what is behind scans the log past the position: these are for an
+operator to look, not for every batch. `installPgEventStore` adds the columns
+they need to a checkpoints table from 0.3.0, keeping its rows. Run it before
+the code that reads them, and expect instances still on 0.3.0 to ignore a
+pause.
+
 ### Changing a read model's shape
 
 `projector.rebuild` empties the model and replays the log into it in

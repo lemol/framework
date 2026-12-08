@@ -22,7 +22,9 @@ import {
 	type PgSubscription,
 	type RunOptions,
 	type SubscriptionError,
+	type SubscriptionPaused,
 	makePgSubscription,
+	refusePaused,
 } from "./subscription";
 
 export interface PgProjectorOptions {
@@ -52,7 +54,11 @@ export interface PgProjector<E = never, R = never> extends PgSubscription<
 	 * change a model that is being read, build a new version beside it instead.
 	 * Refused, as `reset` is, for a version that has gone live inline.
 	 */
-	readonly rebuild: Effect.Effect<number, SubscriptionError<E>, R>;
+	readonly rebuild: Effect.Effect<
+		number,
+		SubscriptionError<E> | SubscriptionPaused,
+		R
+	>;
 	/**
 	 * Hands this version to the command bus that lists it inline. It catches
 	 * up, then, holding the version's lock against every dispatch, catches up
@@ -65,7 +71,11 @@ export interface PgProjector<E = never, R = never> extends PgSubscription<
 	 * waits for the handover. For a version 2 or later only; the first is
 	 * always applied inline by a bus that lists it.
 	 */
-	readonly goLive: Effect.Effect<number, SubscriptionError<E>, R>;
+	readonly goLive: Effect.Effect<
+		number,
+		SubscriptionError<E> | SubscriptionPaused,
+		R
+	>;
 	/**
 	 * Removes what another version of the projection kept: its checkpoints,
 	 * every partition's among them, its dead letters and its state. Run it
@@ -308,7 +318,15 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 		...subscription,
 		version,
 		reset,
-		rebuild: Effect.andThen(reset(projection.reset), subscription.catchUp),
+		rebuild: Effect.andThen(
+			reset(
+				Effect.andThen(
+					refusePaused([subscription]),
+					projection.reset ?? Effect.void,
+				),
+			),
+			subscription.catchUp,
+		),
 		goLive,
 		retire,
 	} as PgProjector<E, R>;

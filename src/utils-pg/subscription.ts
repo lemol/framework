@@ -10,6 +10,7 @@ import {
 } from "@lemol/framework/core";
 import {
 	DEFAULT_CHECKPOINTS_TABLE,
+	type CheckpointState,
 	DEFAULT_EVENTS_TABLE,
 	type EventFilter,
 	EventNotifications,
@@ -35,6 +36,7 @@ import {
 	Effect,
 	Layer,
 	Option,
+	Predicate,
 	Pull,
 	Schedule,
 } from "effect";
@@ -79,6 +81,11 @@ export interface PgSubscriptionConfig<E, R> {
 	 * it does elsewhere happens at least once and has to tolerate a repeat.
 	 */
 	readonly handle: (event: PgStoredEvent) => Effect.Effect<unknown, E, R>;
+	/**
+	 * Which events it handles. Kept with the checkpoint when the subscription
+	 * is made, so `listPgSubscriptions` can count what it is behind: the last
+	 * instance to make it is the one that counts.
+	 */
 	readonly filter?: EventFilter | undefined;
 	/**
 	 * Asked first in every batch's transaction, before the checkpoint is
@@ -108,7 +115,9 @@ export type StepOutcome =
 	/** Another consumer of this subscription is mid-batch. */
 	| { readonly status: "busy" }
 	/** The gate is shut: something else feeds what this would. */
-	| { readonly status: "closed" };
+	| { readonly status: "closed" }
+	/** Someone paused it, from this instance or another, until it is resumed. */
+	| { readonly status: "paused" };
 
 export interface RunOptions {
 	/**
@@ -153,6 +162,71 @@ export interface DeadLetter {
 
 export type SubscriptionError<E> = Exclude<E, SqlError> | DataError;
 
+/** What a catch-up fails with when it cannot get there: the subscription is paused. */
+export interface SubscriptionPaused {
+	readonly _tag: "SubscriptionPaused";
+	readonly message: string;
+	readonly subscription: string;
+}
+
+export const subscriptionPaused = (
+	subscription: string,
+): SubscriptionPaused => ({
+	_tag: "SubscriptionPaused",
+	message: `Subscription ${subscription} is paused and will not catch up until it is resumed`,
+	subscription,
+});
+
+/**
+ * Fails with `SubscriptionPaused` for the first of them that is paused. Run
+ * under their locks, before anything is emptied: a rebuild that cannot catch
+ * up has no business clearing the model first.
+ */
+export const refusePaused = (
+	subscriptions: ReadonlyArray<
+		Pick<PgSubscription<any, any>, "name" | "isPaused">
+	>,
+): Effect.Effect<void, SubscriptionPaused | DataError> =>
+	Effect.forEach(
+		subscriptions,
+		(subscription) =>
+			Effect.flatMap(subscription.isPaused, (paused) =>
+				paused
+					? Effect.fail(subscriptionPaused(subscription.name))
+					: Effect.void,
+			),
+		{ discard: true },
+	);
+
+export const isSubscriptionPaused = (
+	error: unknown,
+): error is SubscriptionPaused =>
+	Predicate.isTagged(error, "SubscriptionPaused");
+
+/** A subscription as an operator sees it, from any instance. */
+export interface SubscriptionStatus {
+	/** The checkpoint's name: a partition's is `partitionName` of its subscription's. */
+	readonly name: string;
+	readonly position: EventPosition;
+	readonly paused: boolean;
+	/**
+	 * Whether its gate was shut when a consumer last looked: something else
+	 * feeds what it would, as the command bus does a projection version gone
+	 * live inline. It owes nothing then, and is not counted behind.
+	 */
+	readonly closed: boolean;
+	/** Committed events past its position that it has yet to handle. */
+	readonly behind: number;
+	/** Batches that failed, on any instance, since a consumer last got through. */
+	readonly failures: number;
+	/** What the last of those failures said. */
+	readonly lastError: string | undefined;
+	/** Events it gave up on, waiting in the dead letters. */
+	readonly deadLetters: number;
+	/** When its position last moved; `undefined` when it has no checkpoint. */
+	readonly updatedAt: Date | undefined;
+}
+
 /** The checkpoint a partition keeps: `orders#2/8` is lane 2 of 8. */
 export const partitionName = (name: string, index: number, count: number) =>
 	`${name}#${index}/${count}`;
@@ -173,9 +247,14 @@ export interface PgSubscription<E = never, R = never> {
 	 * Returns once everything committed before the call has been handled, by
 	 * this consumer or another; resolves to how many events this one handled.
 	 * This is the read-your-writes primitive: dispatch, catch up, then query. It
-	 * waits for as long as an older transaction stays open.
+	 * waits for as long as an older transaction stays open. A paused
+	 * subscription will not get there, so it fails with `SubscriptionPaused`.
 	 */
-	readonly catchUp: Effect.Effect<number, SubscriptionError<E>, R>;
+	readonly catchUp: Effect.Effect<
+		number,
+		SubscriptionError<E> | SubscriptionPaused,
+		R
+	>;
 	/**
 	 * `catchUp`, to a position read earlier, such as the `tip` of the event
 	 * store's reader. Inside a transaction that has written, read the target
@@ -184,7 +263,28 @@ export interface PgSubscription<E = never, R = never> {
 	 */
 	readonly catchUpTo: (
 		target: EventPosition,
-	) => Effect.Effect<number, SubscriptionError<E>, R>;
+	) => Effect.Effect<number, SubscriptionError<E> | SubscriptionPaused, R>;
+	/**
+	 * Stops every consumer of this subscription, on every instance, until it
+	 * is resumed: `step` handles nothing and says `paused`, `run` waits.
+	 * Kept with the checkpoint, so it outlives every process. It waits for a
+	 * batch in flight; once it returns, nothing more is handled.
+	 */
+	readonly pause: Effect.Effect<void, DataError>;
+	/**
+	 * Lets the consumers go on from where they stood. A running one notices
+	 * when it next looks: at the next event, or within its `pollInterval`.
+	 */
+	readonly resume: Effect.Effect<void, DataError>;
+	/** Whether it is paused right now, as every instance sees it. */
+	readonly isPaused: Effect.Effect<boolean, DataError>;
+	/**
+	 * Where it stands, as any instance can tell: its position, how many
+	 * events it is behind, whether it is paused, how its handler has been
+	 * failing and what it parked. Counting what it is behind scans the log past
+	 * its position, so this is for looking, not for every batch.
+	 */
+	readonly status: Effect.Effect<SubscriptionStatus, DataError>;
 	/** Follows the log until interrupted, surviving failures. */
 	readonly run: (options?: RunOptions) => Effect.Effect<never, never, R>;
 	readonly position: Effect.Effect<EventPosition, DataError>;
@@ -204,10 +304,13 @@ export interface PgSubscription<E = never, R = never> {
 		prepare?: Effect.Effect<unknown, E2, R2>,
 	) => Effect.Effect<void, SubscriptionError<E2>, R2>;
 	readonly deadLetters: Effect.Effect<ReadonlyArray<DeadLetter>, DataError>;
-	/** Handles a parked event again; resolves to false when it is not parked. */
+	/**
+	 * Handles a parked event again; resolves to false when it is not parked.
+	 * Refused with `SubscriptionPaused` while the subscription is paused.
+	 */
 	readonly retryDeadLetter: (
 		eventId: string,
-	) => Effect.Effect<boolean, SubscriptionError<E>, R>;
+	) => Effect.Effect<boolean, SubscriptionError<E> | SubscriptionPaused, R>;
 }
 
 const defaultRetrySchedule = Schedule.min([
@@ -300,6 +403,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 		name,
 		config.startFrom === "end" ? yield* reader.horizon : startPosition,
 	);
+	yield* checkpoints.recordFilter(name, config.filter);
 
 	/** The last event a handler was given, so a failure can be pinned on it. */
 	let attempted: PgStoredEvent | undefined;
@@ -337,14 +441,44 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			// Look before locking: an idle poll then costs two reads and no
 			// transaction id. The look ignores the filter on purpose — rows the
 			// filter rejects still have to be stepped over.
-			const current = yield* checkpoints.read(name);
-			const ahead = yield* reader.readAll(current, { limit: 1 });
+			const current = yield* checkpoints.inspect(name);
+			const position = current?.position ?? startPosition;
 
-			if (ahead.events.length === 0) {
-				return [{ status: "idle" }, ahead.next, !ahead.settled] as const;
+			if (current?.paused) {
+				// It moves nothing while paused, but it may have nothing to move
+				// for, and then a catch-up is already where it was going. Nothing
+				// is stepped over here, so only the events its filter takes count.
+				const pending = yield* reader.readAll(position, {
+					limit: 1,
+					filter: config.filter,
+				});
+
+				if (pending.events.length === 0) {
+					return [
+						{ status: "paused" },
+						pending.next,
+						!pending.settled,
+					] as const;
+				}
+
+				// A shut gate owes nothing either: the transaction asks it first.
+				if (config.gate === undefined) {
+					return [{ status: "paused" }, undefined, false] as const;
+				}
+			} else {
+				const ahead = yield* reader.readAll(position, { limit: 1 });
+
+				if (ahead.events.length === 0) {
+					// Through, with nothing to move: what failed before is over.
+					if (current !== undefined && current.failures > 0) {
+						yield* checkpoints.clearFailures(name);
+					}
+
+					return [{ status: "idle" }, ahead.next, !ahead.settled] as const;
+				}
 			}
 
-			return yield* inTransaction(
+			const result = yield* inTransaction(
 				Effect.gen(function* () {
 					if (config.gate !== undefined && !(yield* config.gate)) {
 						return [{ status: "closed" }, undefined, false] as const;
@@ -352,8 +486,15 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 
 					const claimed = yield* checkpoints.claim(name);
 
+					// Paused since the look, or held by another consumer.
 					if (claimed === undefined) {
-						return [{ status: "busy" }, undefined, false] as const;
+						const state = yield* checkpoints.inspect(name);
+
+						return [
+							{ status: state?.paused ? "paused" : "busy" },
+							undefined,
+							false,
+						] as const;
 					}
 
 					const batch = yield* reader.readAll(claimed, {
@@ -380,6 +521,13 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 					] as const;
 				}),
 			);
+
+			// For `status`: a shut gate is not falling behind.
+			if (result[0].status === "closed" && current?.closed !== true) {
+				yield* checkpoints.markClosed(name);
+			}
+
+			return result;
 		}).pipe(
 			Effect.tap(([outcome]) =>
 				Effect.andThen(
@@ -410,7 +558,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 
 	const catchUpTo = (
 		target: EventPosition,
-	): Effect.Effect<number, SubscriptionError<E>, R> =>
+	): Effect.Effect<number, SubscriptionError<E> | SubscriptionPaused, R> =>
 		Effect.gen(function* () {
 			let handled = 0;
 
@@ -425,6 +573,10 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 					return handled;
 				}
 
+				if (outcome.status === "paused") {
+					return yield* Effect.fail(subscriptionPaused(name));
+				}
+
 				// Either another consumer holds the batch, or an older transaction
 				// is still open and the log is not final up to the target yet.
 				if (outcome.status !== "processed" || outcome.caughtUp) {
@@ -435,7 +587,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 
 	const catchUp: Effect.Effect<
 		number,
-		SubscriptionError<E>,
+		SubscriptionError<E> | SubscriptionPaused,
 		R
 	> = Effect.flatMap(reader.tip, catchUpTo);
 
@@ -451,9 +603,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 					continue;
 				}
 
-				if (outcome.status === "idle" || outcome.status === "closed") {
-					return handled;
-				}
+				if (outcome.status !== "processed") return handled;
 
 				handled += outcome.events;
 
@@ -539,6 +689,8 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			let pending = 0;
 			/** Whether the gate was shut at the last look: then there is no lag to speak of. */
 			let closed = false;
+			/** Whether it was paused at the last look: then it is behind on purpose. */
+			let paused = false;
 
 			/**
 			 * Measures the lag, and what holds the log back. Once this
@@ -551,7 +703,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 				const blocker = yield* reader.horizonBlocker;
 				const now = yield* Clock.currentTimeMillis;
 
-				if (measured.settled || Duration.isZero(measured.behind)) {
+				if (paused || measured.settled || Duration.isZero(measured.behind)) {
 					unsettledSince = undefined;
 					warnedAt = undefined;
 
@@ -636,6 +788,20 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 						`Subscription ${name} failed (attempt ${failures})`,
 						outcome.cause,
 					);
+					// For `status`, on every instance: the attempts counted
+					// there are the subscription's, whoever made them.
+					yield* checkpoints
+						.recordFailure(name, Cause.pretty(outcome.cause))
+						.pipe(
+							Effect.catchCause((cause) =>
+								Cause.hasInterruptsOnly(cause)
+									? Effect.failCause(cause as Cause.Cause<never>)
+									: Effect.logDebug(
+											`Subscription ${name} could not record its failure`,
+											cause,
+										),
+							),
+						);
 
 					if (
 						single &&
@@ -677,6 +843,13 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 
 				failures = 0;
 				closed = outcome.status === "closed";
+
+				if ((outcome.status === "paused") !== paused) {
+					paused = outcome.status === "paused";
+					yield* Effect.logDebug(
+						`Subscription ${name} is ${paused ? "paused" : "resumed"}`,
+					);
+				}
 
 				if (outcome.status === "processed") {
 					isolating = Math.max(0, isolating - Math.max(outcome.events, 1));
@@ -749,9 +922,17 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 
 	const retryDeadLetter = (
 		eventId: string,
-	): Effect.Effect<boolean, SubscriptionError<E>, R> =>
+	): Effect.Effect<boolean, SubscriptionError<E> | SubscriptionPaused, R> =>
 		inTransaction(
 			Effect.gen(function* () {
+				// The checkpoint's lock first, as a batch and `park` take it: a
+				// pause then either waits for this or is seen by it.
+				yield* checkpoints.claimWaiting(name);
+
+				if ((yield* checkpoints.inspect(name))?.paused) {
+					return yield* Effect.fail(subscriptionPaused(name));
+				}
+
 				const parked = yield* sql<ParkedRow>`
 					SELECT e.aggregate_type, e.aggregate_id, e.version
 					FROM ${deadLetters} d JOIN ${events} e ON e.event_id = d.event_id
@@ -784,12 +965,51 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			}),
 		);
 
+	/** Never on a checkpoint that is gone: that would bring it back at the start. */
+	const setPaused = (paused: boolean): Effect.Effect<void, DataError> =>
+		Effect.flatMap(checkpoints.setPaused(name, paused), (found) =>
+			found
+				? Effect.void
+				: Effect.fail(
+						storageError(
+							`Subscription ${name} has no checkpoint to ${paused ? "pause" : "resume"}: it was retired or removed`,
+							undefined,
+						),
+					),
+		);
+
+	const status: Effect.Effect<SubscriptionStatus, DataError> = Effect.gen(
+		function* () {
+			const state = yield* checkpoints.inspect(name);
+			const position = state?.position ?? startPosition;
+			const parked = yield* countDeadLetters(sql, deadLetters, name);
+
+			return toStatus(
+				name,
+				state,
+				state?.closed ? 0 : yield* reader.backlog(position, config.filter),
+				parked.get(name) ?? 0,
+			);
+		},
+	).pipe(
+		Effect.withSpan("Subscription.status", {
+			attributes: { [SpanAttributes.subscription]: name },
+		}),
+	);
+
 	return {
 		name,
 		step,
 		drain,
 		catchUp,
 		catchUpTo,
+		pause: setPaused(true),
+		resume: setPaused(false),
+		isPaused: Effect.map(
+			checkpoints.inspect(name),
+			(state) => state?.paused ?? false,
+		),
+		status,
 		run,
 		reset,
 		position: checkpoints.read(name),
@@ -797,6 +1017,81 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 		deadLetters: listDeadLetters,
 		retryDeadLetter,
 	};
+});
+
+const toStatus = (
+	name: string,
+	state: CheckpointState | undefined,
+	behind: number,
+	deadLetters: number,
+): SubscriptionStatus => ({
+	name,
+	position: state?.position ?? startPosition,
+	paused: state?.paused ?? false,
+	closed: state?.closed ?? false,
+	behind,
+	failures: state?.failures ?? 0,
+	lastError: state?.lastError,
+	deadLetters,
+	updatedAt: state?.updatedAt,
+});
+
+/** Dead letters per subscription: one's, or every one's. */
+const countDeadLetters = (
+	sql: SqlClient,
+	table: ReturnType<SqlClient>,
+	name?: string,
+): Effect.Effect<ReadonlyMap<string, number>, DataError> =>
+	sql<{ readonly subscription: string; readonly parked: number | string }>`
+		SELECT subscription, count(*) AS parked FROM ${table}
+		${name === undefined ? sql.literal("") : sql`WHERE subscription = ${name}`}
+		GROUP BY subscription
+	`.pipe(
+		Effect.mapError(toDataError("Failed to count dead letters")),
+		Effect.map(
+			(rows) =>
+				new Map(rows.map((row) => [row.subscription, Number(row.parked)])),
+		),
+	);
+
+export interface ListPgSubscriptionsOptions {
+	readonly eventsTable?: string | undefined;
+	readonly checkpointsTable?: string | undefined;
+	readonly deadLettersTable?: string | undefined;
+}
+
+/**
+ * The status of every checkpoint in the table, each partition's on its own,
+ * from any instance, without knowing the subscriptions: each keeps its filter
+ * with its checkpoint. One not made since 0.3.0 has said nothing of its
+ * filter yet, so until it is, `behind` counts every event past its position.
+ */
+export const listPgSubscriptions = Effect.fn("listPgSubscriptions")(function* (
+	options: ListPgSubscriptionsOptions = {},
+): Effect.fn.Return<ReadonlyArray<SubscriptionStatus>, DataError, SqlClient> {
+	const sql = (yield* SqlClient).withoutTransforms();
+	const reader = yield* makePgEventStoreReader(options.eventsTable);
+
+	const checkpoints = yield* makePgCheckpoints(
+		options.checkpointsTable ?? DEFAULT_CHECKPOINTS_TABLE,
+	);
+
+	const states = yield* checkpoints.list;
+
+	const parked = yield* countDeadLetters(
+		sql,
+		sql(options.deadLettersTable ?? DEFAULT_DEAD_LETTERS_TABLE),
+	);
+
+	return yield* Effect.forEach(states, (state) =>
+		Effect.map(
+			state.closed
+				? Effect.succeed(0)
+				: reader.backlog(state.position, state.filter),
+			(behind) =>
+				toStatus(state.name, state, behind, parked.get(state.name) ?? 0),
+		),
+	);
 });
 
 /**

@@ -19,6 +19,11 @@ export function quoteIdentifier(name: string): string {
 		.join(".");
 }
 
+/** Quotes a string as a literal, for DDL that cannot take parameters. */
+function quoteLiteral(value: string): string {
+	return `'${value.replaceAll("'", "''")}'`;
+}
+
 /** `schema.events` + `_notify` → `schema.events_notify`, still qualified. */
 export function derivedName(tableName: string, suffix: string): string {
 	return `${tableName}${suffix}`;
@@ -113,17 +118,51 @@ export function makePgSnapshotsTableSql(
 	];
 }
 
-/** Where each subscription has read up to, as a position in the log. */
+/**
+ * Where each subscription has read up to, as a position in the log, and what
+ * every instance has to know of it: whether it is paused or its gate shut, how
+ * its handler has been failing, and which events it takes.
+ *
+ * The columns after `updated_at` came after 0.3.0, and a table created by it
+ * gains them here. `ALTER TABLE` locks the whole table, waiting for every
+ * batch in flight and holding up every one behind it, even when there is
+ * nothing to add; so it runs only when a column is missing.
+ */
 export function makePgCheckpointsTableSql(
 	tableName = DEFAULT_CHECKPOINTS_TABLE,
 ): ReadonlyArray<string> {
+	const table = quoteIdentifier(tableName);
+	const added = ["paused", "failures", "last_error", "filter", "closed"];
+
 	return [
-		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(tableName)} (
+		`CREATE TABLE IF NOT EXISTS ${table} (
     name TEXT PRIMARY KEY,
     transaction_id XID8 NOT NULL DEFAULT '0',
     global_seq BIGINT NOT NULL DEFAULT 0,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    paused BOOLEAN NOT NULL DEFAULT false,
+    failures INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    filter JSONB,
+    closed BOOLEAN NOT NULL DEFAULT false
   )`,
+		`DO $do$
+  BEGIN
+    IF (
+      SELECT count(*) FROM pg_attribute
+      WHERE attrelid = to_regclass(${quoteLiteral(table)})
+        AND attname IN (${added.map(quoteLiteral).join(", ")})
+        AND NOT attisdropped
+    ) < ${added.length} THEN
+      ALTER TABLE ${table}
+        ADD COLUMN IF NOT EXISTS paused BOOLEAN NOT NULL DEFAULT false,
+        ADD COLUMN IF NOT EXISTS failures INTEGER NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS last_error TEXT,
+        ADD COLUMN IF NOT EXISTS filter JSONB,
+        ADD COLUMN IF NOT EXISTS closed BOOLEAN NOT NULL DEFAULT false;
+    END IF;
+  END
+  $do$`,
 	];
 }
 

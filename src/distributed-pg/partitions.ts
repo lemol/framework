@@ -3,15 +3,19 @@ import {
 	type Projection,
 	projectionVersionName,
 } from "@lemol/framework/core";
+import { transactional } from "@lemol/framework/eventstore-pg";
 import {
 	type PgProjector,
 	type PgProjectorOptions,
 	type RunOptions,
 	type SubscriptionError,
+	type SubscriptionPaused,
+	type SubscriptionStatus,
 	makePgProjector,
+	refusePaused,
 } from "@lemol/framework/utils-pg";
 import { Effect, Layer } from "effect";
-import type { SqlClient } from "effect/sql/SqlClient";
+import { SqlClient } from "effect/sql/SqlClient";
 
 export interface PartitionedProjectorOptions extends Omit<
 	PgProjectorOptions,
@@ -29,14 +33,32 @@ export interface PartitionedProjector<E = never, R = never> {
 	readonly name: string;
 	readonly partitions: ReadonlyArray<PgProjector<E, R>>;
 	/** Every partition caught up with what was committed before the call. */
-	readonly catchUp: Effect.Effect<number, SubscriptionError<E>, R>;
+	readonly catchUp: Effect.Effect<
+		number,
+		SubscriptionError<E> | SubscriptionPaused,
+		R
+	>;
 	/**
 	 * Empties the read model and replays the log into it. Every partition is
 	 * locked before the model is emptied, so no lane can write into the gap.
 	 */
-	readonly rebuild: Effect.Effect<number, SubscriptionError<E>, R>;
+	readonly rebuild: Effect.Effect<
+		number,
+		SubscriptionError<E> | SubscriptionPaused,
+		R
+	>;
 	/** `PgProjector.goLive`, across every partition. */
-	readonly goLive: Effect.Effect<number, SubscriptionError<E>, R>;
+	readonly goLive: Effect.Effect<
+		number,
+		SubscriptionError<E> | SubscriptionPaused,
+		R
+	>;
+	/** `PgSubscription.pause`, on every partition at once, on every instance. */
+	readonly pause: Effect.Effect<void, DataError>;
+	/** `PgSubscription.resume`, on every partition. */
+	readonly resume: Effect.Effect<void, DataError>;
+	/** Each partition's `PgSubscription.status`, in partition order. */
+	readonly status: Effect.Effect<ReadonlyArray<SubscriptionStatus>, DataError>;
 	/** `PgProjector.retire`: another version's checkpoints go, every partition's. */
 	readonly retire: (version: number) => Effect.Effect<void, DataError>;
 	/** Follows the log on every partition until interrupted. */
@@ -57,6 +79,11 @@ export const makePartitionedProjector = Effect.fnUntraced(function* <E, R>(
 	projection: Projection<E, R>,
 	options: PartitionedProjectorOptions,
 ): Effect.fn.Return<PartitionedProjector<E, R>, DataError, SqlClient> {
+	const inTransaction = transactional(
+		yield* SqlClient,
+		`Partitioned projector ${options.name ?? projection.name} failed`,
+	);
+
 	const count = Math.max(1, Math.floor(options.partitions));
 	const name = options.name ?? projection.name;
 	const version = projection.version ?? 1;
@@ -87,17 +114,26 @@ export const makePartitionedProjector = Effect.fnUntraced(function* <E, R>(
 
 	// Each reset nests inside the previous one's lock, in partition order, so
 	// the read model is emptied only once every lane is held — and two
-	// rebuilds started together queue up instead of deadlocking.
+	// rebuilds started together queue up instead of deadlocking. With every
+	// lane held, none can be paused unseen; a paused one would not catch up.
 	const reset = partitions.reduceRight<
-		Effect.Effect<unknown, SubscriptionError<E>, R>
+		Effect.Effect<unknown, SubscriptionError<E> | SubscriptionPaused, R>
 	>(
 		(inner, partition) => partition.reset(inner),
-		(projection.reset ?? Effect.void) as Effect.Effect<
-			unknown,
-			SubscriptionError<E>,
-			R
-		>,
+		Effect.andThen(
+			refusePaused(partitions),
+			(projection.reset ?? Effect.void) as Effect.Effect<
+				unknown,
+				SubscriptionError<E>,
+				R
+			>,
+		),
 	);
+
+	/** Every lane in one transaction: all of them change, or none. */
+	const everyLane = (
+		change: (lane: PgProjector<E, R>) => Effect.Effect<void, DataError>,
+	) => inTransaction(Effect.forEach(partitions, change, { discard: true }));
 
 	return {
 		name: projectionVersionName(name, version),
@@ -106,6 +142,9 @@ export const makePartitionedProjector = Effect.fnUntraced(function* <E, R>(
 		rebuild: Effect.andThen(reset, catchUp),
 		goLive: first.goLive,
 		retire: first.retire,
+		pause: everyLane((lane) => lane.pause),
+		resume: everyLane((lane) => lane.resume),
+		status: Effect.forEach(partitions, (partition) => partition.status),
 		run: (runOptions) =>
 			Effect.forEach(partitions, (partition) => partition.run(runOptions), {
 				concurrency: "unbounded",

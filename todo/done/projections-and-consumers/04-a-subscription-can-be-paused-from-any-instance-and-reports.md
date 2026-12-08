@@ -1,5 +1,8 @@
 ---
 title: A subscription can be paused from any instance and reports its status
+group: Projections and consumers
+completed_at: 2026-12-08T17:03:04Z
+outcome: completed
 ---
 **Why.** A consumer is running in some process or it is not; nothing in the database says whether it is healthy, retrying or stopped on purpose. An operator cannot stop one projector across a fleet without a deploy. Patchlevel keeps a status per subscription for this.
 
