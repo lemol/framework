@@ -1,6 +1,6 @@
 # Examples
 
-One small bank, four ways to run it. The domain — commands, events, rules — is
+One small bank, four ways to run it, and one way to test it. The domain — commands, events, rules — is
 `bank/domain.ts`, and no example changes it: what differs is the wiring.
 
 | Example | Store | What it shows |
@@ -9,6 +9,7 @@ One small bank, four ways to run it. The domain — commands, events, rules — 
 | [`pg-monolith`](pg-monolith/main.ts) | Postgres | The same, plus idempotent dispatch, retries on concurrent writes, and a read model behind a checkpoint woken by `LISTEN`/`NOTIFY`. |
 | [`pg-distributed`](pg-distributed/main.ts) | Postgres, three nodes | A durable command queue worked by any node, a process manager, an outbox, and a read model in partitions. |
 | [`d1-worker`](d1-worker/worker.ts) | Cloudflare D1 | A Worker over HTTP: events and an inline read model in one D1 batch, a read model caught up exactly once by concurrent requests, a cron trigger. |
+| [`specs`](specs/main.ts) | None; SQLite in memory for the read model | The bank's rules as given/when/then specs, the message a broken spec gives, and a read model fed stored events with no log. |
 
 Each one prints what it does, checks its own outcome, and exits non-zero if it
 is not what it promises. `bun test test/examples.test.ts` runs them all.
@@ -18,6 +19,7 @@ bun examples/sqlite-monolith/main.ts
 bun examples/pg-monolith/main.ts
 bun examples/pg-distributed/main.ts
 bun examples/d1-worker/main.ts
+bun examples/specs/main.ts
 ```
 
 ## Drivers

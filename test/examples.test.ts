@@ -35,6 +35,13 @@ describe("examples", () => {
 		30_000,
 	);
 
+	it("specs tests the bank with no event store", async () => {
+		const result = await run("examples/specs/main.ts");
+
+		expect(result.output).toContain("Alice (alice): 70, Bob (bob): 30");
+		expect(result.exitCode).toBe(0);
+	}, 30_000);
+
 	it("d1-worker runs on the Workers runtime", async () => {
 		const result = await run("examples/d1-worker/main.ts");
 

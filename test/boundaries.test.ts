@@ -62,3 +62,25 @@ test("a module for one store does not reach into the other's", () => {
 		}
 	}
 });
+
+// A domain's tests need its model and nothing that stores it.
+test("testing imports nothing but core", () => {
+	const files = [
+		...new Glob("src/testing/**/*.ts").scanSync({ onlyFiles: true }),
+	];
+
+	expect(files.length).toBeGreaterThan(0);
+
+	for (const file of files) {
+		const text = readFileSync(file, "utf8");
+
+		for (const [, specifier = ""] of text.matchAll(/from "([^"]+)"/g)) {
+			expect(
+				specifier === "@lemol/framework/core" ||
+					specifier === "effect" ||
+					specifier.startsWith("./"),
+				`${file}: testing imports nothing but core, not ${specifier}`,
+			).toBe(true);
+		}
+	}
+});

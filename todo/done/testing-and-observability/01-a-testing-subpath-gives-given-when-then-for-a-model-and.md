@@ -1,6 +1,9 @@
 ---
 title: A testing subpath gives given/when/then for a model and stored events for a
   projection
+group: Testing and observability
+completed_at: 2026-12-08T14:30:22Z
+outcome: completed
 ---
 **Why.** The repository ships contract suites for drivers and nothing for a domain. `decide` and `evolve` are pure, so a spec needs no store, yet every consumer writes that harness by hand. Emmett, Axon and Rails Event Store each ship one.
 

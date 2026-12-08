@@ -2,7 +2,6 @@
 
 ## Testing and observability
 
-- [ ] [01 - A testing subpath gives given/when/then for a model and stored events for a projection](./testing-and-observability/01-a-testing-subpath-gives-given-when-then-for-a-model-and.md)
 - [ ] [02 - Every store has spans and metrics, and the reader says what holds its horizon back](./testing-and-observability/02-every-store-has-spans-and-metrics-and-the-reader-says-what.md)
 
 ## Projections and consumers

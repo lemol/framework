@@ -17,7 +17,8 @@
 		"./monolith-pg": "./src/monolith-pg/index.ts",
 		"./utils-sqlite": "./src/utils-sqlite/index.ts",
 		"./utils-pg": "./src/utils-pg/index.ts",
-		"./distributed-pg": "./src/distributed-pg/index.ts"
+		"./distributed-pg": "./src/distributed-pg/index.ts",
+		"./testing": "./src/testing/index.ts"
 	},
 	"scripts": {
 		"check": "bun run lint && bun run typecheck && bun run test && bun run test:boundaries",

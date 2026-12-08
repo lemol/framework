@@ -24,6 +24,7 @@ one small bank running each way.
 | `@lemol/framework/monolith-pg` | Command bus: one dispatch, one Postgres transaction, with idempotency keys. |
 | `@lemol/framework/utils-pg` | Subscriptions, projectors and dead letters for Postgres. |
 | `@lemol/framework/distributed-pg` | Outbox, durable command queue, process managers, partitioned projectors. |
+| `@lemol/framework/testing` | Given/when/then for a model's rules, and stored events to feed a projection. No store. |
 
 ## From basic to scale
 
@@ -102,6 +103,63 @@ const balances = defineProjection({
 `AggregateModel` — `decide`, `evolve`, schemas and a repository tag — into the
 workflow a command bus runs. It works with a synchronous repository and with an
 Effect one, so the model does not change between SQLite and Postgres.
+
+## Testing a domain
+
+`decide` and `evolve` are pure, so a domain's rules need no store to be
+tested. `@lemol/framework/testing` imports nothing but `core`, and depends on
+no test runner: a spec that does not hold throws, and any runner reports it.
+
+```ts
+import { specify, storedEvents } from "@lemol/framework/testing";
+
+// `initial` and `evolve` come with a repository's config; add `decide`.
+const account = specify({ ...accountRepositoryConfig, decide }, "acc-1");
+
+account
+	.given([{ _tag: "AccountOpened", id: "acc-1" }])
+	.when({ _tag: "Deposit", id: "acc-1", amount: 10n })
+	.thenEmits([{ _tag: "Deposited", id: "acc-1", amount: 10n }]);
+
+account
+	.given([])
+	.when({ _tag: "Deposit", id: "acc-1", amount: 10n })
+	.thenFails({ _tag: "AccountNotOpen", id: "acc-1" });
+```
+
+`given` is folded with `evolve` from `initial(id)`, then `decide` answers the
+command; leave the id out when `initial` takes none. `thenEmits` and `thenFails`
+compare structurally, and a mismatch throws a `SpecificationError` whose
+message lists expected against actual, one event a line, with `>` on the ones
+that differ:
+
+```text
+Given 1 event, when Deposit, decide produced other events than expected.
+  Expected 1 event:
+  > 0 {"_tag":"Deposited","id":"acc-1","amount":20n}
+  Actual 1 event:
+  > 0 {"_tag":"Deposited","id":"acc-1","amount":10n}
+```
+
+A projection reads `StoredEvent`s, not events. `storedEvents(source,
+aggregateId, events)` builds the rows a log would have handed it — encoded
+with the source's codec, with ids, versions and sequence numbers filled in —
+so it can be fed through `applyProjection` with no log:
+
+```ts
+const log = storedEvents(accountSource, "acc-1", [
+	{ _tag: "AccountOpened", id: "acc-1" },
+	{ _tag: "Deposited", id: "acc-1", amount: 10n },
+]);
+
+yield* Effect.forEach(log, (stored) => applyProjection(balances, stored));
+```
+
+`{ after: log }` goes on from another log, for a second aggregate in the same
+stream; `metadata` and `occurredAt` set what the store would. The database the
+handlers write to is the caller's to set up.
+[`examples/specs`](examples/specs/main.ts) specifies the bank this way and
+feeds its balances into SQLite in memory.
 
 ## Postgres
 
