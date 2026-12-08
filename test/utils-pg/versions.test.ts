@@ -14,6 +14,7 @@ import {
 } from "@lemol/framework/monolith-pg";
 import {
 	installPgSubscriptions,
+	isSubscriptionRemoved,
 	makePgProjector,
 	makePgSubscription,
 } from "@lemol/framework/utils-pg";
@@ -380,6 +381,13 @@ describe.skipIf(!pgAvailable)("a projection's versions", () => {
 
 				yield* built.retire(1);
 
+				// Not behind by the whole log, nor merely running: gone.
+				const retired = {
+					status: yield* Effect.flip(old.status),
+					lane: yield* Effect.flip(old.partitions[1]!.status),
+					parked: yield* Effect.flip(old.parked),
+				};
+
 				const own = yield* Effect.flip(built.retire(2));
 				const afterFirst = yield* names(
 					"SELECT name FROM subscription_checkpoints ORDER BY name",
@@ -396,6 +404,7 @@ describe.skipIf(!pgAvailable)("a projection's versions", () => {
 
 				return {
 					before,
+					retired,
 					own,
 					newer,
 					invalid,
@@ -417,6 +426,12 @@ describe.skipIf(!pgAvailable)("a projection's versions", () => {
 		);
 
 		expect(result.before).toHaveLength(6);
+		expect(isSubscriptionRemoved(result.retired.status)).toBe(true);
+		expect(result.retired.lane).toMatchObject({
+			subscription: "account_balances#1/3",
+		});
+		expect(isSubscriptionRemoved(result.retired.lane)).toBe(true);
+		expect(isSubscriptionRemoved(result.retired.parked)).toBe(true);
 		expect(result.afterFirst).toEqual([
 			"account_balances@2#0/3",
 			"account_balances@2#1/3",

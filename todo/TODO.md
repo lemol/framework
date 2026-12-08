@@ -4,7 +4,6 @@
 
 ## Projections and consumers
 
-- [ ] [17 - A subscription's status and lag do not count a removed checkpoint as one at the start of the log](./projections-and-consumers/17-a-subscription-s-status-and-lag-do-not-count-a-removed.md)
 - [ ] [18 - Pause and resume fail with SubscriptionRemoved when the checkpoint is gone](./projections-and-consumers/18-pause-and-resume-fail-with-subscriptionremoved-when-the.md)
 
 ## Consistency boundaries

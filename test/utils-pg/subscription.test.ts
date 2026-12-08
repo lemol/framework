@@ -23,7 +23,7 @@ import {
 	layerPgSubscription,
 	makePgSubscription,
 } from "@lemol/framework/utils-pg";
-import { Deferred, Effect, Fiber, Layer, Schedule } from "effect";
+import { Deferred, Duration, Effect, Fiber, Layer, Schedule } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import {
 	type Counter,
@@ -576,6 +576,68 @@ describe.skipIf(!pgAvailable)("makePgSubscription", () => {
 
 			expect(isSubscriptionRemoved(refused)).toBe(true);
 		});
+
+		it("measures no lag, and leaves the gauge where it was", async () => {
+			const telemetry = makeTelemetry();
+			const { config, repository, name } = scenario();
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const subscription = yield* makePgSubscription(config);
+					const checkpoints = yield* makePgCheckpoints();
+
+					yield* write(repository, 2);
+					yield* subscription.catchUp;
+
+					// Caught up: nothing is owed, and the gauge says so.
+					const caughtUp = yield* subscription.lag;
+
+					// Old enough that a lag measured from the start shows.
+					yield* Effect.sleep("50 millis");
+					yield* checkpoints.remove(name);
+
+					return {
+						caughtUp,
+						lag: yield* Effect.flip(subscription.lag),
+					};
+				}).pipe(Effect.provide(telemetry.layer)),
+			);
+
+			expect(Duration.isZero(result.caughtUp.behind)).toBe(true);
+			expect(isSubscriptionRemoved(result.lag)).toBe(true);
+			expect(
+				telemetry.value("framework_subscription_lag_seconds", {
+					subscription: name,
+				}),
+			).toBe(0);
+		});
+
+		it("reports no position and nothing parked, rather than the start of the log", async () => {
+			const { config, repository, name } = scenario();
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const subscription = yield* makePgSubscription(config);
+					const checkpoints = yield* makePgCheckpoints();
+
+					yield* write(repository, 2);
+					yield* subscription.catchUp;
+					yield* checkpoints.remove(name);
+
+					return {
+						position: yield* Effect.flip(subscription.position),
+						parked: yield* Effect.flip(subscription.parked),
+						status: yield* Effect.flip(subscription.status),
+						checkpoint: yield* checkpoints.inspect(name),
+					};
+				}),
+			);
+
+			expect(isSubscriptionRemoved(result.position)).toBe(true);
+			expect(isSubscriptionRemoved(result.parked)).toBe(true);
+			expect(isSubscriptionRemoved(result.status)).toBe(true);
+			expect(result.checkpoint).toBeUndefined();
+		});
 	});
 
 	describe("parking an aggregate", () => {
@@ -898,12 +960,23 @@ describe.skipIf(!pgAvailable)("makePgSubscription", () => {
 						subscription.retryParked(aggregateType, "a0"),
 					);
 
-					return { refused, parked: yield* subscription.parked };
+					// `parked` counts what waits up to the checkpoint, so it is
+					// refused too: the row itself is still there.
+					const parked = yield* (yield* SqlClient)<{
+						readonly aggregate_id: string;
+					}>`SELECT aggregate_id FROM subscription_parked_aggregates WHERE subscription = ${name}`;
+
+					return {
+						refused,
+						listed: yield* Effect.flip(subscription.parked),
+						parked,
+					};
 				}),
 			);
 
 			expect(isSubscriptionRemoved(result.refused)).toBe(true);
-			expect(result.parked).toHaveLength(1);
+			expect(isSubscriptionRemoved(result.listed)).toBe(true);
+			expect(result.parked).toEqual([{ aggregate_id: "a0" }]);
 		});
 
 		it("is refused where it is made without its table, having written nothing", async () => {

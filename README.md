@@ -373,7 +373,10 @@ yield* next.retire(1);
   afresh, as on a restart, makes its checkpoint again at the start and
   replays the log. One already running is not put back there: `step`,
   `drain`, `catchUp`, `retryDeadLetter` and `retryParked` fail with
-  `SubscriptionRemoved`, and `run` says so once and waits.
+  `SubscriptionRemoved`, and `run` says so once and waits. Nor is it
+  reported from there: `status`, `position`, `lag` and `parked` fail the same
+  way, so a retired version never looks behind by the whole log, and `lag`
+  leaves its gauge alone. `listPgSubscriptions` simply no longer lists it.
 - **Inline, handed over.** A version that must be consistent with the write
   is listed on the bus from the start: `projections: [balances, balancesV2]`.
   The bus skips a version after the first until it goes live, so its

@@ -59,10 +59,19 @@ export interface PartitionedProjector<E = never, R = never> {
 	readonly pause: Effect.Effect<void, DataError>;
 	/** `PgSubscription.resume`, on every partition. */
 	readonly resume: Effect.Effect<void, DataError>;
-	/** Each partition's `PgSubscription.status`, in partition order. */
-	readonly status: Effect.Effect<ReadonlyArray<SubscriptionStatus>, DataError>;
+	/**
+	 * Each partition's `PgSubscription.status`, in partition order; fails with
+	 * `SubscriptionRemoved` for the first lane whose checkpoint is gone.
+	 */
+	readonly status: Effect.Effect<
+		ReadonlyArray<SubscriptionStatus>,
+		DataError | SubscriptionRemoved
+	>;
 	/** Every partition's `PgSubscription.parked`, in partition order. */
-	readonly parked: Effect.Effect<ReadonlyArray<ParkedAggregate>, DataError>;
+	readonly parked: Effect.Effect<
+		ReadonlyArray<ParkedAggregate>,
+		DataError | SubscriptionRemoved
+	>;
 	/**
 	 * `PgSubscription.retryParked`, in the partition that parked the
 	 * aggregate; resolves to false when none did.

@@ -313,8 +313,8 @@ export interface SubscriptionStatus {
 	readonly deadLetters: number;
 	/** Aggregates it set aside, whose events wait for `retryParked`. */
 	readonly parkedAggregates: number;
-	/** When its position last moved; `undefined` when it has no checkpoint. */
-	readonly updatedAt: Date | undefined;
+	/** When its position last moved. */
+	readonly updatedAt: Date;
 }
 
 /** The checkpoint a partition keeps: `orders#2/8` is lane 2 of 8. */
@@ -388,23 +388,32 @@ export interface PgSubscription<E = never, R = never> {
 	 * Where it stands, as any instance can tell: its position, how many
 	 * events it is behind, whether it is paused, how its handler has been
 	 * failing and what it parked. Counting what it is behind scans the log past
-	 * its position, so this is for looking, not for every batch.
+	 * its position, so this is for looking, not for every batch. Fails with
+	 * `SubscriptionRemoved` once its checkpoint is gone, as do `position`,
+	 * `lag` and `parked`: none of them stands for the start of the log.
 	 */
-	readonly status: Effect.Effect<SubscriptionStatus, DataError>;
+	readonly status: Effect.Effect<
+		SubscriptionStatus,
+		DataError | SubscriptionRemoved
+	>;
 	/**
 	 * Follows the log until interrupted, surviving failures. Without its
 	 * checkpoint it handles nothing, says so once and looks again every
 	 * `pollInterval`, going on if the checkpoint is made again.
 	 */
 	readonly run: (options?: RunOptions) => Effect.Effect<never, never, R>;
-	readonly position: Effect.Effect<EventPosition, DataError>;
+	readonly position: Effect.Effect<
+		EventPosition,
+		DataError | SubscriptionRemoved
+	>;
 	/**
 	 * How far behind the log this subscription is: the age of the first event
 	 * its filter takes that it has not handled, and whether an open
 	 * transaction is holding events back. Sets the
-	 * `framework_subscription_lag_seconds` gauge.
+	 * `framework_subscription_lag_seconds` gauge; without a checkpoint it
+	 * leaves the gauge alone and fails with `SubscriptionRemoved`.
 	 */
-	readonly lag: Effect.Effect<Lag, DataError>;
+	readonly lag: Effect.Effect<Lag, DataError | SubscriptionRemoved>;
 	/**
 	 * Rewinds to the start of the log. `prepare` runs under the same lock, in
 	 * the same transaction, so no consumer can handle an event between the
@@ -427,7 +436,10 @@ export interface PgSubscription<E = never, R = never> {
 		R
 	>;
 	/** The aggregates it set aside, oldest first, with how many events wait. */
-	readonly parked: Effect.Effect<ReadonlyArray<ParkedAggregate>, DataError>;
+	readonly parked: Effect.Effect<
+		ReadonlyArray<ParkedAggregate>,
+		DataError | SubscriptionRemoved
+	>;
 	/**
 	 * Handles a parked aggregate's waiting events, in version order, in one
 	 * transaction under the checkpoint's lock, and unparks it; resolves to
@@ -589,6 +601,20 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 					rows.map((row) => aggregateKey(row.aggregate_type, row.aggregate_id)),
 				),
 		),
+	);
+
+	/**
+	 * The checkpoint's row, for what reports on it. Never the start of the log
+	 * in its place: measured from there, a retired version would look as far
+	 * behind as the log is long.
+	 */
+	const checkpoint: Effect.Effect<
+		CheckpointState,
+		DataError | SubscriptionRemoved
+	> = Effect.flatMap(checkpoints.inspect(name), (state) =>
+		state === undefined
+			? Effect.fail(subscriptionRemoved(name))
+			: Effect.succeed(state),
 	);
 
 	/** The last event a handler was given, so a failure can be pinned on it. */
@@ -905,10 +931,8 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			}),
 		);
 
-	const lag: Effect.Effect<Lag, DataError> = Effect.flatMap(
-		checkpoints.read(name),
-		lagFrom,
-	);
+	const lag: Effect.Effect<Lag, DataError | SubscriptionRemoved> =
+		Effect.flatMap(checkpoint, (state) => lagFrom(state.position));
 
 	const run = (options: RunOptions = {}): Effect.Effect<never, never, R> =>
 		Effect.gen(function* () {
@@ -1277,9 +1301,10 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 
 	const listParked: Effect.Effect<
 		ReadonlyArray<ParkedAggregate>,
-		DataError
+		DataError | SubscriptionRemoved
 	> = Effect.gen(function* () {
-		const position = yield* checkpoints.read(name);
+		// What waits is counted up to it: from the start, nothing would.
+		const { position } = yield* checkpoint;
 
 		const rows = yield* sql<ParkedAggregateRow>`
 			SELECT p.subscription, p.aggregate_type, p.aggregate_id, p.version,
@@ -1382,26 +1407,21 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 					),
 		);
 
-	const status: Effect.Effect<SubscriptionStatus, DataError> = Effect.gen(
-		function* () {
-			const state = yield* checkpoints.inspect(name);
-			const position = state?.position ?? startPosition;
-			const letters = yield* countBySubscription(sql, deadLetters, name);
-			const aggregates = yield* countBySubscription(
-				sql,
-				parkedAggregates,
-				name,
-			);
+	const status: Effect.Effect<
+		SubscriptionStatus,
+		DataError | SubscriptionRemoved
+	> = Effect.gen(function* () {
+		const state = yield* checkpoint;
+		const letters = yield* countBySubscription(sql, deadLetters, name);
+		const aggregates = yield* countBySubscription(sql, parkedAggregates, name);
 
-			return toStatus(
-				name,
-				state,
-				state?.closed ? 0 : yield* reader.backlog(position, config.filter),
-				letters.get(name) ?? 0,
-				aggregates.get(name) ?? 0,
-			);
-		},
-	).pipe(
+		return toStatus(
+			state,
+			state.closed ? 0 : yield* reader.backlog(state.position, config.filter),
+			letters.get(name) ?? 0,
+			aggregates.get(name) ?? 0,
+		);
+	}).pipe(
 		Effect.withSpan("Subscription.status", {
 			attributes: { [SpanAttributes.subscription]: name },
 		}),
@@ -1422,7 +1442,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 		status,
 		run,
 		reset,
-		position: checkpoints.read(name),
+		position: Effect.map(checkpoint, (state) => state.position),
 		lag,
 		deadLetters: listDeadLetters,
 		retryDeadLetter,
@@ -1432,22 +1452,21 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 });
 
 const toStatus = (
-	name: string,
-	state: CheckpointState | undefined,
+	state: CheckpointState,
 	behind: number,
 	deadLetters: number,
 	parkedAggregates: number,
 ): SubscriptionStatus => ({
-	name,
-	position: state?.position ?? startPosition,
-	paused: state?.paused ?? false,
-	closed: state?.closed ?? false,
+	name: state.name,
+	position: state.position,
+	paused: state.paused,
+	closed: state.closed,
 	behind,
-	failures: state?.failures ?? 0,
-	lastError: state?.lastError,
+	failures: state.failures,
+	lastError: state.lastError,
 	deadLetters,
 	parkedAggregates,
-	updatedAt: state?.updatedAt,
+	updatedAt: state.updatedAt,
 });
 
 /** Rows per subscription, of dead letters or parked aggregates: one's, or every one's. */
@@ -1480,6 +1499,8 @@ export interface ListPgSubscriptionsOptions {
  * from any instance, without knowing the subscriptions: each keeps its filter
  * with its checkpoint. One not made since 0.3.0 has said nothing of its
  * filter yet, so until it is, `behind` counts every event past its position.
+ * It lists the rows there are, so a subscription retired or removed is simply
+ * not among them.
  */
 export const listPgSubscriptions = Effect.fn("listPgSubscriptions")(function* (
 	options: ListPgSubscriptionsOptions = {},
@@ -1510,7 +1531,6 @@ export const listPgSubscriptions = Effect.fn("listPgSubscriptions")(function* (
 				: reader.backlog(state.position, state.filter),
 			(behind) =>
 				toStatus(
-					state.name,
 					state,
 					behind,
 					letters.get(state.name) ?? 0,
