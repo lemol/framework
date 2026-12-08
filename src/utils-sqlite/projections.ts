@@ -70,6 +70,16 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 	projection: Projection<E, R>,
 	options: SqliteProjectorOptions = {},
 ): Effect.fn.Return<SqliteProjector<E, R>, never, SqliteDatabase> {
+	// The checkpoint, the handover and retiring are Postgres's alone so far:
+	// here a later version would share the first one's place in the log.
+	if ((projection.version ?? 1) > 1) {
+		return yield* Effect.die(
+			new Error(
+				`Projection ${projection.name} is at version ${projection.version}; versions after the first are not supported on SQLite yet`,
+			),
+		);
+	}
+
 	const db = yield* Effect.service(SqliteDatabase);
 	const reader = new SQLiteEventStoreReader(db, options.eventsTable);
 

@@ -4,6 +4,7 @@ export * from "./position";
 export * from "./repository";
 export * from "./reader";
 export * from "./checkpoints";
+export * from "./projection-versions";
 export * from "./notifications";
 export * from "./transaction";
 export * from "./driver";

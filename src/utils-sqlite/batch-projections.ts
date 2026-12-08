@@ -79,6 +79,16 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 	never,
 	SqliteAsyncDatabase
 > {
+	// The checkpoint, the handover and retiring are Postgres's alone so far:
+	// here a later version would share the first one's place in the log.
+	if ((projection.version ?? 1) > 1) {
+		return yield* Effect.die(
+			new Error(
+				`Projection ${projection.name} is at version ${projection.version}; versions after the first are not supported on SQLite yet`,
+			),
+		);
+	}
+
 	type Services = Exclude<R, SqliteDatabase>;
 
 	const db = yield* Effect.service(SqliteAsyncDatabase);

@@ -1,4 +1,8 @@
-import type { DataError, Projection } from "@lemol/framework/core";
+import {
+	type DataError,
+	type Projection,
+	projectionVersionName,
+} from "@lemol/framework/core";
 import {
 	type PgProjector,
 	type PgProjectorOptions,
@@ -31,6 +35,10 @@ export interface PartitionedProjector<E = never, R = never> {
 	 * locked before the model is emptied, so no lane can write into the gap.
 	 */
 	readonly rebuild: Effect.Effect<number, SubscriptionError<E>, R>;
+	/** `PgProjector.goLive`, across every partition. */
+	readonly goLive: Effect.Effect<number, SubscriptionError<E>, R>;
+	/** `PgProjector.retire`: another version's checkpoints go, every partition's. */
+	readonly retire: (version: number) => Effect.Effect<void, DataError>;
 	/** Follows the log on every partition until interrupted. */
 	readonly run: (options?: RunOptions) => Effect.Effect<never, never, R>;
 }
@@ -51,6 +59,7 @@ export const makePartitionedProjector = Effect.fnUntraced(function* <E, R>(
 ): Effect.fn.Return<PartitionedProjector<E, R>, DataError, SqlClient> {
 	const count = Math.max(1, Math.floor(options.partitions));
 	const name = options.name ?? projection.name;
+	const version = projection.version ?? 1;
 
 	const partitions = yield* Effect.forEach(
 		Array.from({ length: count }, (_, index) => index),
@@ -73,6 +82,9 @@ export const makePartitionedProjector = Effect.fnUntraced(function* <E, R>(
 		total,
 	);
 
+	// Any lane hands the version over whole, and retires another's whole.
+	const first = partitions[0] as PgProjector<E, R>;
+
 	// Each reset nests inside the previous one's lock, in partition order, so
 	// the read model is emptied only once every lane is held — and two
 	// rebuilds started together queue up instead of deadlocking.
@@ -88,10 +100,12 @@ export const makePartitionedProjector = Effect.fnUntraced(function* <E, R>(
 	);
 
 	return {
-		name,
+		name: projectionVersionName(name, version),
 		partitions,
 		catchUp,
 		rebuild: Effect.andThen(reset, catchUp),
+		goLive: first.goLive,
+		retire: first.retire,
 		run: (runOptions) =>
 			Effect.forEach(partitions, (partition) => partition.run(runOptions), {
 				concurrency: "unbounded",

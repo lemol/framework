@@ -176,43 +176,56 @@ export const accountWorkflows: WorkflowRegistry<
 	},
 };
 
-export const BALANCES_TABLE_SQL = `CREATE TABLE IF NOT EXISTS account_balances (
+/** The balances model's table, under `table`. */
+export const balancesTableSql = (
+	table: string,
+) => `CREATE TABLE IF NOT EXISTS ${table} (
   id TEXT PRIMARY KEY,
   owner TEXT NOT NULL,
   balance BIGINT NOT NULL CHECK (balance >= 0),
   events INTEGER NOT NULL DEFAULT 1
 )`;
 
+export const BALANCES_TABLE_SQL = balancesTableSql("account_balances");
+
+/**
+ * A version of the balances model that writes to `table`: the shape is the
+ * same, which is what lets two versions be compared row for row.
+ */
+export const balancesProjectionOf = (table: string, version?: number) =>
+	defineProjection({
+		name: "account_balances",
+		version,
+		on: [
+			on(accountSource, {
+				AccountOpened: (event) =>
+					Effect.flatMap(
+						Effect.service(SqlClient),
+						(sql) =>
+							sql`INSERT INTO ${sql(table)} (id, owner, balance) VALUES (${event.id}, ${event.owner}, 0)`,
+					),
+				Deposited: (event) =>
+					Effect.flatMap(
+						Effect.service(SqlClient),
+						(sql) =>
+							sql`UPDATE ${sql(table)} SET balance = balance + ${event.amount}, events = events + 1 WHERE id = ${event.id}`,
+					),
+				Withdrawn: (event) =>
+					Effect.flatMap(
+						Effect.service(SqlClient),
+						(sql) =>
+							sql`UPDATE ${sql(table)} SET balance = balance - ${event.amount}, events = events + 1 WHERE id = ${event.id}`,
+					),
+			}),
+		],
+		reset: Effect.flatMap(
+			Effect.service(SqlClient),
+			(sql) => sql`TRUNCATE ${sql(table)}`,
+		),
+	});
+
 /** A read model of balances; the same definition runs inline or behind a checkpoint. */
-export const balancesProjection = defineProjection({
-	name: "account_balances",
-	on: [
-		on(accountSource, {
-			AccountOpened: (event) =>
-				Effect.flatMap(
-					Effect.service(SqlClient),
-					(sql) =>
-						sql`INSERT INTO account_balances (id, owner, balance) VALUES (${event.id}, ${event.owner}, 0)`,
-				),
-			Deposited: (event) =>
-				Effect.flatMap(
-					Effect.service(SqlClient),
-					(sql) =>
-						sql`UPDATE account_balances SET balance = balance + ${event.amount}, events = events + 1 WHERE id = ${event.id}`,
-				),
-			Withdrawn: (event) =>
-				Effect.flatMap(
-					Effect.service(SqlClient),
-					(sql) =>
-						sql`UPDATE account_balances SET balance = balance - ${event.amount}, events = events + 1 WHERE id = ${event.id}`,
-				),
-		}),
-	],
-	reset: Effect.flatMap(
-		Effect.service(SqlClient),
-		(sql) => sql`TRUNCATE account_balances`,
-	),
-});
+export const balancesProjection = balancesProjectionOf("account_balances");
 
 export interface BalanceRow {
 	readonly id: string;
@@ -221,9 +234,20 @@ export interface BalanceRow {
 	readonly events: number;
 }
 
-export const readBalances = (ids: ReadonlyArray<string>) =>
+export const readBalances = (
+	ids: ReadonlyArray<string>,
+	table = "account_balances",
+) =>
 	Effect.flatMap(
 		Effect.service(SqlClient),
 		(sql) =>
-			sql<BalanceRow>`SELECT id, owner, balance, events FROM account_balances WHERE ${sql.in("id", ids)} ORDER BY id`,
+			sql<BalanceRow>`SELECT id, owner, balance, events FROM ${sql(table)} WHERE ${sql.in("id", ids)} ORDER BY id`,
+	);
+
+/** Every row of a balances table, in order. */
+export const readAllBalances = (table: string) =>
+	Effect.flatMap(
+		Effect.service(SqlClient),
+		(sql) =>
+			sql<BalanceRow>`SELECT id, owner, balance, events FROM ${sql(table)} ORDER BY id`,
 	);

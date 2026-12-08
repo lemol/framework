@@ -103,6 +103,12 @@ describe("makeSqliteProjector", () => {
 		"SELECT id, total, events FROM totals ORDER BY id",
 	);
 
+	it("refuses a version after the first, which only Postgres keeps apart so far", async () => {
+		await expect(
+			run(makeSqliteProjector({ ...totals, version: 2 })),
+		).rejects.toThrow("not supported on SQLite yet");
+	});
+
 	it("applies each event once, a batch per transaction", async () => {
 		save("a", 0, counted("a", 1n), counted("a", 2n), counted("a", 3n));
 		save("b", 0, counted("b", 10n), counted("b", 20n));

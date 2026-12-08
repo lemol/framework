@@ -3,11 +3,22 @@ import {
 	type Projection,
 	applyProjection,
 	projectionInterest,
+	projectionVersionName,
+	storageError,
 } from "@lemol/framework/core";
-import type { EventPartition } from "@lemol/framework/eventstore-pg";
-import { Effect, Layer } from "effect";
-import type { SqlClient } from "effect/sql/SqlClient";
 import {
+	DEFAULT_CHECKPOINTS_TABLE,
+	type EventPartition,
+	type EventPosition,
+	makePgEventStoreReader,
+	makePgProjectionVersions,
+	toDataError,
+	transactional,
+} from "@lemol/framework/eventstore-pg";
+import { Effect, Layer, Option } from "effect";
+import { SqlClient } from "effect/sql/SqlClient";
+import {
+	DEFAULT_DEAD_LETTERS_TABLE,
 	type PgSubscription,
 	type RunOptions,
 	type SubscriptionError,
@@ -15,25 +26,53 @@ import {
 } from "./subscription";
 
 export interface PgProjectorOptions {
-	/** The checkpoint's name; the projection's own unless given. */
+	/**
+	 * The checkpoint's name, before the version and the partition are added to
+	 * it; the projection's own unless given.
+	 */
 	readonly name?: string | undefined;
 	readonly batchSize?: number | undefined;
 	readonly partition?: EventPartition | undefined;
 	readonly eventsTable?: string | undefined;
 	readonly checkpointsTable?: string | undefined;
 	readonly deadLettersTable?: string | undefined;
+	readonly projectionVersionsTable?: string | undefined;
 }
 
 export interface PgProjector<E = never, R = never> extends PgSubscription<
 	E,
 	R
 > {
+	/** The projection's version this projector builds; 1 unless it says. */
+	readonly version: number;
 	/**
 	 * Empties the read model and replays the whole log into it. The reset and
 	 * the rewind are one transaction; the replay then proceeds in batches, so
-	 * readers see the model fill up again rather than a single switch.
+	 * readers see the model fill up again rather than a single switch. To
+	 * change a model that is being read, build a new version beside it instead.
+	 * Refused, as `reset` is, for a version that has gone live inline.
 	 */
 	readonly rebuild: Effect.Effect<number, SubscriptionError<E>, R>;
+	/**
+	 * Hands this version to the command bus that lists it inline. It catches
+	 * up, then, holding the version's lock against every dispatch, catches up
+	 * once more and marks the version inline; from then on the bus applies it
+	 * in each dispatch and this projector does nothing. Resolves to how many
+	 * events it applied on the way, across every partition.
+	 *
+	 * Run it once every instance that writes the projection's events lists
+	 * this version inline: one that does not list it neither applies it nor
+	 * waits for the handover. For a version 2 or later only; the first is
+	 * always applied inline by a bus that lists it.
+	 */
+	readonly goLive: Effect.Effect<number, SubscriptionError<E>, R>;
+	/**
+	 * Removes what another version of the projection kept: its checkpoints,
+	 * every partition's among them, its dead letters and its state. Run it
+	 * once no instance runs that version any more. The tables it wrote are
+	 * the application's to drop.
+	 */
+	readonly retire: (version: number) => Effect.Effect<void, DataError>;
 }
 
 /**
@@ -44,33 +83,234 @@ export interface PgProjector<E = never, R = never> extends PgSubscription<
  * The same `Projection` given to a command bus instead runs inline, in the
  * command's transaction: choose per read model whether it must be consistent
  * with the write or may lag behind it.
+ *
+ * A projection with a `version` keeps its checkpoint under `name@version`, so
+ * a new version replays the log from the beginning while the old one goes on
+ * serving reads; `catchUp` says when it has reached the tip.
  */
 export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 	projection: Projection<E, R>,
 	options: PgProjectorOptions = {},
 ): Effect.fn.Return<PgProjector<E, R>, DataError, SqlClient> {
+	const sql = (yield* SqlClient).withoutTransforms();
 	const interest = projectionInterest(projection);
+	const version = projection.version ?? 1;
+	const base = options.name ?? projection.name;
+	const name = projectionVersionName(base, version);
+	// The version's state is the projection's, whatever the checkpoint is
+	// called: the bus knows the projection, not this projector's options.
+	const state = projectionVersionName(projection.name, version);
 
-	const subscription = yield* makePgSubscription<E | DataError, R>({
-		name: options.name ?? projection.name,
-		handle: (event) => applyProjection(projection, event),
-		filter: {
-			aggregateTypes: interest.aggregateTypes,
-			eventTypes: interest.eventTypes,
-			partition: options.partition,
+	const versions = yield* makePgProjectionVersions(
+		options.projectionVersionsTable,
+	);
+
+	// The first version is not handed over: a bus that lists it applies it.
+	const handsOver = version > 1;
+
+	if (handsOver) yield* versions.ensure(state);
+
+	/** Set once this process has seen the version live: it never goes back. */
+	let live = false;
+
+	const open = Effect.suspend(() =>
+		live
+			? Effect.succeed(false)
+			: Effect.map(versions.admit(state), (inline) => {
+					live = inline;
+
+					return !inline;
+				}),
+	);
+
+	const lane = (partition: EventPartition | undefined) =>
+		makePgSubscription<E | DataError, R>({
+			name,
+			handle: (event) => applyProjection(projection, event),
+			filter: {
+				aggregateTypes: interest.aggregateTypes,
+				eventTypes: interest.eventTypes,
+				partition,
+			},
+			gate: handsOver ? open : undefined,
+			batchSize: options.batchSize,
+			eventsTable: options.eventsTable,
+			checkpointsTable: options.checkpointsTable,
+			deadLettersTable: options.deadLettersTable,
+		});
+
+	const subscription = yield* lane(options.partition);
+	const inTransaction = transactional(sql, `Projector ${name} failed`);
+	const reader = yield* makePgEventStoreReader(options.eventsTable);
+
+	const checkpoints = sql(
+		options.checkpointsTable ?? DEFAULT_CHECKPOINTS_TABLE,
+	);
+
+	const deadLetters = sql(
+		options.deadLettersTable ?? DEFAULT_DEAD_LETTERS_TABLE,
+	);
+
+	/** The checkpoint and every partition's: lanes are `name#index/count`. */
+	const ofVersion = (column: string, checkpoint: string) =>
+		sql`(${sql(column)} = ${checkpoint} OR starts_with(${sql(column)}, ${`${checkpoint}#`}))`;
+
+	const notInline = handsOver
+		? Effect.flatMap(versions.admit(state), (inline) =>
+				inline
+					? Effect.fail(
+							storageError(
+								`Projection version ${state} is live inline and cannot be rebuilt; build a new version instead`,
+								undefined,
+							),
+						)
+					: Effect.void,
+			)
+		: Effect.void;
+
+	/** A model that skipped an event is wrong; the bus will not apply it later. */
+	const noDeadLetters = Effect.flatMap(
+		sql<{ readonly parked: number | string | bigint }>`
+			SELECT count(*) AS parked FROM ${deadLetters} WHERE ${ofVersion("subscription", name)}
+		`.pipe(
+			Effect.mapError(toDataError(`Failed to read dead letters of ${name}`)),
+		),
+		(rows) => {
+			const parked = Number(rows[0]?.parked ?? 0);
+
+			return parked === 0
+				? Effect.void
+				: Effect.fail(
+						storageError(
+							`Projection version ${name} has ${parked} dead letters and cannot go live; retry them first`,
+							undefined,
+						),
+					);
 		},
-		batchSize: options.batchSize,
-		eventsTable: options.eventsTable,
-		checkpointsTable: options.checkpointsTable,
-		deadLettersTable: options.deadLettersTable,
+	);
+
+	const goLive = Effect.gen(function* () {
+		if (!handsOver) {
+			return yield* Effect.fail(
+				storageError(
+					`Projection ${projection.name} is at version 1, which a bus that lists it always applies; only a later version goes live`,
+					undefined,
+				),
+			);
+		}
+
+		// Inside a caller's transaction that has written, the log would never
+		// be final past that transaction's id, and the catch-up would wait for it.
+		if (Option.isSome(yield* Effect.serviceOption(sql.transactionService))) {
+			return yield* Effect.fail(
+				storageError(
+					`Projection version ${name} goes live in a transaction of its own, not inside another`,
+					undefined,
+				),
+			);
+		}
+
+		yield* noDeadLetters;
+
+		const partition = options.partition;
+
+		// Every lane, not only this projector's own: the version goes live
+		// whole.
+		const lanes =
+			partition === undefined
+				? [subscription]
+				: yield* Effect.forEach(
+						Array.from({ length: partition.count }, (_, index) => index),
+						(index) =>
+							index === partition.index
+								? Effect.succeed(subscription)
+								: lane({ index, count: partition.count }),
+					);
+
+		const catchUp = Effect.fnUntraced(function* (target: EventPosition) {
+			let handled = 0;
+
+			for (const each of lanes) handled += yield* each.catchUpTo(target);
+
+			return handled;
+		});
+
+		// Most of the way without the lock, so dispatches wait only for the rest.
+		const before = yield* Effect.flatMap(reader.tip, catchUp);
+
+		// The lock and the target both come before anything here writes. Until
+		// then this transaction has no id: the dispatches the lock waits for
+		// are not held back by it, and every one that skipped the version is
+		// behind the target. Past its own id, once it has one, the log is
+		// never final while it is open. Each statement has to see what
+		// committed before it, hence READ COMMITTED whatever the default.
+		const after = yield* inTransaction(
+			Effect.gen(function* () {
+				yield* sql`SET TRANSACTION ISOLATION LEVEL READ COMMITTED`;
+				yield* versions.lockExclusive(state);
+
+				const handled = yield* Effect.flatMap(reader.tip, catchUp);
+
+				// No lane parks an event from here on: each waits on the lock.
+				yield* noDeadLetters;
+				yield* versions.markInline(state);
+
+				return handled;
+			}),
+		);
+
+		return before + after;
 	});
+
+	const retire = (other: number): Effect.Effect<void, DataError> =>
+		Effect.gen(function* () {
+			if (other === version) {
+				return yield* Effect.fail(
+					storageError(
+						`Projector ${name} cannot retire its own version`,
+						undefined,
+					),
+				);
+			}
+
+			if (other > version) {
+				return yield* Effect.fail(
+					storageError(
+						`Projector ${name} cannot retire version ${other}, which is newer; retire a version from one that replaces it`,
+						undefined,
+					),
+				);
+			}
+
+			const names = yield* Effect.try({
+				try: () => ({
+					checkpoint: projectionVersionName(base, other),
+					state: projectionVersionName(projection.name, other),
+				}),
+				catch: (error) => storageError(String(error), error),
+			});
+
+			yield* inTransaction(
+				Effect.gen(function* () {
+					yield* sql`DELETE FROM ${checkpoints} WHERE ${ofVersion("name", names.checkpoint)}`;
+					yield* sql`DELETE FROM ${deadLetters} WHERE ${ofVersion("subscription", names.checkpoint)}`;
+					yield* versions.remove(names.state);
+				}),
+			);
+		});
+
+	// Refused for a version the bus feeds: emptied, it would stay empty.
+	const reset = <E2 = never, R2 = never>(
+		prepare?: Effect.Effect<unknown, E2, R2>,
+	) => subscription.reset(Effect.andThen(notInline, prepare ?? Effect.void));
 
 	return {
 		...subscription,
-		rebuild: Effect.andThen(
-			subscription.reset(projection.reset),
-			subscription.catchUp,
-		),
+		version,
+		reset,
+		rebuild: Effect.andThen(reset(projection.reset), subscription.catchUp),
+		goLive,
+		retire,
 	} as PgProjector<E, R>;
 });
 

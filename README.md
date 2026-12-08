@@ -241,6 +241,68 @@ backoff, narrows down to the one event that fails, and — only if
 `deadLetterAfter` is set — parks it in `subscription_dead_letters` and moves
 on. Leave that off for read models: a model that skips an event is wrong.
 
+### Changing a read model's shape
+
+`projector.rebuild` empties the model and replays the log into it in
+batches, so whoever reads it meanwhile sees it fill up again. That suits a
+model nobody is reading. To change one that is being read, build a new version
+beside it:
+
+```ts
+// Version 1 is live and keeps serving `account_balances`.
+const balancesV2 = defineProjection({
+	name: "account_balances",
+	version: 2,
+	on: [on(accountSource, handlersWritingTo("account_balances_v2"))],
+	reset: Effect.flatMap(Effect.service(SqlClient), (sql) => sql`TRUNCATE account_balances_v2`),
+});
+
+const next = yield* makePgProjector(balancesV2);
+
+yield* next.catchUp; // from the beginning, while version 1 answers reads
+
+// The application now reads `account_balances_v2`. Then, once no instance
+// runs version 1:
+yield* next.retire(1);
+```
+
+- **A place of its own.** Version 2 keeps its checkpoint under
+  `account_balances@2`, partitions under `account_balances@2#index/count`, so
+  it replays the log from the beginning without touching version 1's.
+  Version 1 is the projection's own name: giving an existing projection a
+  version changes nothing. Its tables are the application's, and so are
+  their names.
+- **Caught up.** `catchUp` returns once the version has applied everything
+  committed before the call; `lag` says how far behind it is meanwhile. Once
+  the version has gone live inline, a step reports `closed`.
+- **Retired.** `retire(version)` removes another version's checkpoints,
+  every partition's, its dead letters and its state. Dropping its tables is
+  the application's.
+- **Inline, handed over.** A version that must be consistent with the write
+  is listed on the bus from the start: `projections: [balances, balancesV2]`.
+  The bus skips a version after the first until it goes live, so its
+  projector builds it from the log; `next.goLive` then hands it over. While a
+  version is building, each dispatch takes its lock shared before writing;
+  `goLive` takes it exclusively, catches up the rest and marks the version
+  inline in `projection_versions`. Every dispatch that skipped the version has
+  committed by then, and every later one applies it; the projector stops by
+  itself. Run `goLive` once every instance that writes the projection's events
+  lists the version: an instance that does not list it neither applies it nor
+  waits. It runs in a transaction of its own, and refuses a version with dead
+  letters, since the bus would never apply those events.
+- **What may be turned away during the switch.** A dispatch that joins a
+  transaction that has already written fails rather than wait, for that
+  transaction to run again; a subscription whose handler dispatches through
+  the bus is one, and it retries without counting the refusal toward
+  `deadLetterAfter`. The protocol reads the version's state afresh once it
+  holds the lock, which READ COMMITTED does; a dispatch in a stricter
+  transaction is turned away when its snapshot cannot be trusted. Both
+  refusals are `StorageError`s that `isProjectionVersionBusy` recognises.
+- **Postgres only, so far.** The SQLite and D1 projectors refuse a version
+  after the first.
+- **Process managers need nothing.** A command's id derives from the event
+  that caused it, so a replay cannot issue one twice.
+
 ### Distributed
 
 ```ts
@@ -286,7 +348,8 @@ const Workers = Layer.mergeAll(
   so even a rewound process cannot issue one twice.
 - **Partitions.** A subscription, projector or process manager given a
   `partition` keeps its checkpoint under `name#index/count`. The count is
-  part of the name: changing it means `rebuild`.
+  part of the name: changing it means building a new version, or `rebuild`
+  for a model nobody reads meanwhile.
 
 The queues are Effect's `PersistedQueue` on its SQL store; `layerCleanup` from
 `effect/persistence/PersistedQueue` prunes completed messages, on top of

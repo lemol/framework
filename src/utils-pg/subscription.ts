@@ -19,6 +19,7 @@ import {
 	comparePositions,
 	describeBlocker,
 	installSchema,
+	isProjectionVersionBusy,
 	makePgCheckpoints,
 	makePgEventStoreReader,
 	positionOf,
@@ -27,7 +28,16 @@ import {
 	toDataError,
 	transactional,
 } from "@lemol/framework/eventstore-pg";
-import { Cause, Clock, Duration, Effect, Layer, Pull, Schedule } from "effect";
+import {
+	Cause,
+	Clock,
+	Duration,
+	Effect,
+	Layer,
+	Option,
+	Pull,
+	Schedule,
+} from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import { type SqlError, isSqlError } from "effect/sql/SqlError";
 
@@ -70,6 +80,13 @@ export interface PgSubscriptionConfig<E, R> {
 	 */
 	readonly handle: (event: PgStoredEvent) => Effect.Effect<unknown, E, R>;
 	readonly filter?: EventFilter | undefined;
+	/**
+	 * Asked first in every batch's transaction, before the checkpoint is
+	 * claimed and before anything is written: when it resolves to false the
+	 * batch handles nothing and the step is `closed`. A projector's version
+	 * that has gone live inline closes its own subscription this way.
+	 */
+	readonly gate?: Effect.Effect<boolean, DataError> | undefined;
 	/** Events per transaction. Defaults to 100. */
 	readonly batchSize?: number | undefined;
 	/** Where a subscription with no checkpoint yet begins. Defaults to the beginning. */
@@ -89,7 +106,9 @@ export type StepOutcome =
 	/** Nothing final lies beyond the checkpoint. */
 	| { readonly status: "idle" }
 	/** Another consumer of this subscription is mid-batch. */
-	| { readonly status: "busy" };
+	| { readonly status: "busy" }
+	/** The gate is shut: something else feeds what this would. */
+	| { readonly status: "closed" };
 
 export interface RunOptions {
 	/**
@@ -157,6 +176,15 @@ export interface PgSubscription<E = never, R = never> {
 	 * waits for as long as an older transaction stays open.
 	 */
 	readonly catchUp: Effect.Effect<number, SubscriptionError<E>, R>;
+	/**
+	 * `catchUp`, to a position read earlier, such as the `tip` of the event
+	 * store's reader. Inside a transaction that has written, read the target
+	 * before the first write: the log is never final past the transaction's
+	 * own id while it is open, so a tip read later may never be reached.
+	 */
+	readonly catchUpTo: (
+		target: EventPosition,
+	) => Effect.Effect<number, SubscriptionError<E>, R>;
 	/** Follows the log until interrupted, surviving failures. */
 	readonly run: (options?: RunOptions) => Effect.Effect<never, never, R>;
 	readonly position: Effect.Effect<EventPosition, DataError>;
@@ -318,6 +346,10 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 
 			return yield* inTransaction(
 				Effect.gen(function* () {
+					if (config.gate !== undefined && !(yield* config.gate)) {
+						return [{ status: "closed" }, undefined, false] as const;
+					}
+
 					const claimed = yield* checkpoints.claim(name);
 
 					if (claimed === undefined) {
@@ -376,15 +408,18 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 	): Effect.Effect<StepOutcome, SubscriptionError<E>, R> =>
 		Effect.map(advance(batchSize), ([outcome]) => outcome);
 
-	const catchUp: Effect.Effect<number, SubscriptionError<E>, R> = Effect.gen(
-		function* () {
-			const target = yield* reader.tip;
+	const catchUpTo = (
+		target: EventPosition,
+	): Effect.Effect<number, SubscriptionError<E>, R> =>
+		Effect.gen(function* () {
 			let handled = 0;
 
 			while (true) {
 				const [outcome, final] = yield* advance(defaultBatchSize);
 
 				if (outcome.status === "processed") handled += outcome.events;
+
+				if (outcome.status === "closed") return handled;
 
 				if (final !== undefined && comparePositions(final, target) >= 0) {
 					return handled;
@@ -396,8 +431,13 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 					yield* Effect.sleep("5 millis");
 				}
 			}
-		},
-	);
+		});
+
+	const catchUp: Effect.Effect<
+		number,
+		SubscriptionError<E>,
+		R
+	> = Effect.flatMap(reader.tip, catchUpTo);
 
 	const drain: Effect.Effect<number, SubscriptionError<E>, R> = Effect.gen(
 		function* () {
@@ -411,7 +451,9 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 					continue;
 				}
 
-				if (outcome.status === "idle") return handled;
+				if (outcome.status === "idle" || outcome.status === "closed") {
+					return handled;
+				}
 
 				handled += outcome.events;
 
@@ -431,6 +473,8 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 	): Effect.fn.Return<boolean, DataError> {
 		return yield* inTransaction(
 			Effect.gen(function* () {
+				if (config.gate !== undefined && !(yield* config.gate)) return false;
+
 				const claimed = yield* checkpoints.claim(name);
 
 				if (claimed === undefined) return false;
@@ -493,6 +537,8 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			let isolating = 0;
 			/** Consecutive looks that found events held back by an open transaction. */
 			let pending = 0;
+			/** Whether the gate was shut at the last look: then there is no lag to speak of. */
+			let closed = false;
 
 			/**
 			 * Measures the lag, and what holds the log back. Once this
@@ -543,7 +589,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			while (true) {
 				const now = yield* Clock.currentTimeMillis;
 
-				if (now - sampledAt >= sampleEvery) {
+				if (!closed && now - sampledAt >= sampleEvery) {
 					sampledAt = now;
 					yield* sample;
 				}
@@ -564,6 +610,21 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 				);
 
 				if (outcome.status === "failed") {
+					// A projection version going live turned the batch away, which
+					// passes: it is no reason to suspect, let alone park, an event.
+					if (
+						Option.exists(
+							Cause.findErrorOption(outcome.cause),
+							isProjectionVersionBusy,
+						)
+					) {
+						yield* Effect.logDebug(
+							`Subscription ${name} waits for a projection version going live`,
+						);
+						yield* Effect.sleep("10 millis");
+						continue;
+					}
+
 					failures += 1;
 
 					const culprit = attempted;
@@ -615,6 +676,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 				}
 
 				failures = 0;
+				closed = outcome.status === "closed";
 
 				if (outcome.status === "processed") {
 					isolating = Math.max(0, isolating - Math.max(outcome.events, 1));
@@ -727,6 +789,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 		step,
 		drain,
 		catchUp,
+		catchUpTo,
 		run,
 		reset,
 		position: checkpoints.read(name),

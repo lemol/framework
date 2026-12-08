@@ -6,6 +6,7 @@ import type { SqlError } from "effect/sql/SqlError";
 export const DEFAULT_EVENTS_TABLE = "events";
 export const DEFAULT_SNAPSHOTS_TABLE = "snapshots";
 export const DEFAULT_CHECKPOINTS_TABLE = "subscription_checkpoints";
+export const DEFAULT_PROJECTION_VERSIONS_TABLE = "projection_versions";
 
 /**
  * Quotes a possibly schema-qualified name for use in DDL, the way the SQL
@@ -126,10 +127,27 @@ export function makePgCheckpointsTableSql(
 	];
 }
 
+/**
+ * Who feeds each version of a projection after its first: building while its
+ * projector does, inline once the command bus does.
+ */
+export function makePgProjectionVersionsTableSql(
+	tableName = DEFAULT_PROJECTION_VERSIONS_TABLE,
+): ReadonlyArray<string> {
+	return [
+		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(tableName)} (
+    name TEXT PRIMARY KEY,
+    inline_since TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`,
+	];
+}
+
 export interface PgEventStoreSchemaOptions {
 	readonly eventsTable?: string | undefined;
 	readonly snapshotsTable?: string | undefined;
 	readonly checkpointsTable?: string | undefined;
+	readonly projectionVersionsTable?: string | undefined;
 	/** Install the trigger that wakes listeners on append. Defaults to true. */
 	readonly notify?: boolean | undefined;
 }
@@ -144,6 +162,7 @@ export function makePgEventStoreSchemaSql(
 		...(options.notify === false ? [] : makePgEventsNotifySql(events)),
 		...makePgSnapshotsTableSql(options.snapshotsTable),
 		...makePgCheckpointsTableSql(options.checkpointsTable),
+		...makePgProjectionVersionsTableSql(options.projectionVersionsTable),
 	];
 }
 

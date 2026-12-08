@@ -110,9 +110,31 @@ export function projectionSource<Event extends Tagged, E = never, R = never>(
  */
 export interface Projection<E = never, R = never> {
 	readonly name: string;
+	/**
+	 * Which shape of the read model this is. A new version is built beside the
+	 * live one, from the beginning of the log and into tables of its own, and
+	 * keeps a place in the log of its own. Defaults to 1, which is what every
+	 * projection was before it had versions.
+	 */
+	readonly version?: number | undefined;
 	readonly sources: ReadonlyArray<ProjectionSource<E, R>>;
 	/** Empties the read model so a rebuild can replay the log into it. */
 	readonly reset?: Effect.Effect<unknown, E, R> | undefined;
+}
+
+/**
+ * The name a version of a projection keeps its place under. The first keeps
+ * the projection's own, so giving an existing projection a version changes
+ * nothing; a later one is `name@version`.
+ */
+export function projectionVersionName(name: string, version = 1): string {
+	if (!Number.isInteger(version) || version < 1) {
+		throw new RangeError(
+			`A projection's version is a positive integer, not ${version}`,
+		);
+	}
+
+	return version === 1 ? name : `${name}@${version}`;
 }
 
 type SourceError<S> = S extends ProjectionSource<infer E, any> ? E : never;
@@ -125,14 +147,20 @@ export function defineProjection<
 	R = never,
 >(definition: {
 	readonly name: string;
+	readonly version?: number | undefined;
 	readonly on: Sources;
 	readonly reset?: Effect.Effect<unknown, E, R>;
 }): Projection<
 	SourceError<Sources[number]> | E,
 	SourceServices<Sources[number]> | R
 > {
+	// Checked here, where a wrong version is written, and not first in a
+	// projector or a bus.
+	projectionVersionName(definition.name, definition.version);
+
 	return {
 		name: definition.name,
+		version: definition.version,
 		sources: definition.on,
 		reset: definition.reset,
 	};

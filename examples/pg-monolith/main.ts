@@ -9,8 +9,9 @@
  * Shows: a dispatch as one transaction with an inline read model, idempotent
  * dispatch, retries on concurrent writes, a second read model that follows the
  * log behind a checkpoint (woken by LISTEN/NOTIFY), read-your-writes, reading
- * the log, a rebuild, and what a transaction left open does to consumers —
- * with the metrics that show it.
+ * the log, a rebuild, a read model that changes shape with no window in which
+ * it is empty, and what a transaction left open does to consumers — with the
+ * metrics that show it.
  */
 import { defineProjection, on } from "@lemol/framework/core";
 import {
@@ -111,6 +112,61 @@ const readTurnover = Effect.flatMap(
 		}>`SELECT id, moved, movements FROM account_turnover ORDER BY id`,
 );
 
+/**
+ * Version 2 of the balances model adds a column: each account's largest
+ * deposit. It writes to tables of its own, built from the whole log while
+ * version 1 goes on answering reads.
+ */
+const BALANCES_V2_TABLE_SQL = `CREATE TABLE IF NOT EXISTS account_balances_v2 (
+  id TEXT PRIMARY KEY,
+  owner TEXT NOT NULL,
+  balance BIGINT NOT NULL,
+  movements INTEGER NOT NULL DEFAULT 0,
+  largest_deposit BIGINT NOT NULL DEFAULT 0
+)`;
+
+const balancesV2 = defineProjection({
+	name: "account_balances",
+	version: 2,
+	on: [
+		on(accountSource, {
+			AccountOpened: (event) =>
+				Effect.flatMap(
+					Effect.service(SqlClient),
+					(sql) =>
+						sql`INSERT INTO account_balances_v2 (id, owner, balance) VALUES (${event.id}, ${event.owner}, 0)`,
+				),
+			Deposited: (event) =>
+				Effect.flatMap(
+					Effect.service(SqlClient),
+					(sql) =>
+						sql`UPDATE account_balances_v2 SET balance = balance + ${event.amount}, movements = movements + 1,
+							largest_deposit = greatest(largest_deposit, ${event.amount}) WHERE id = ${event.id}`,
+				),
+			Withdrawn: (event) =>
+				Effect.flatMap(
+					Effect.service(SqlClient),
+					(sql) =>
+						sql`UPDATE account_balances_v2 SET balance = balance - ${event.amount}, movements = movements + 1 WHERE id = ${event.id}`,
+				),
+		}),
+	],
+	reset: Effect.flatMap(
+		Effect.service(SqlClient),
+		(sql) => sql`TRUNCATE account_balances_v2`,
+	),
+});
+
+const readBalancesV2 = Effect.flatMap(
+	Effect.service(SqlClient),
+	(sql) =>
+		sql<{
+			id: string;
+			balance: bigint;
+			largest_deposit: bigint;
+		}>`SELECT id, balance, largest_deposit FROM account_balances_v2 ORDER BY id`,
+);
+
 const Bus = PgCommandBus<AccountCommand, AccountError>();
 
 const App = makePgCommandBusLayer<
@@ -119,8 +175,9 @@ const App = makePgCommandBusLayer<
 	AccountRepository
 >({
 	workflows: accountWorkflows(AccountRepository),
-	// Inline: in the dispatch's transaction, never behind.
-	projections: [balances],
+	// Inline: in the dispatch's transaction, never behind. Version 2 is
+	// listed too, and skipped until it has been built and goes live.
+	projections: [balances, balancesV2],
 	// A stale write is decided again against the new state.
 	conflictRetry: Schedule.spaced("5 millis"),
 }).pipe(
@@ -135,6 +192,7 @@ const program = Effect.gen(function* () {
 	yield* installPgSubscriptions();
 	yield* installSchema([
 		BALANCES_TABLE_SQL,
+		BALANCES_V2_TABLE_SQL,
 		"CREATE TABLE IF NOT EXISTS maintenance_notes (note TEXT NOT NULL)",
 		`CREATE TABLE IF NOT EXISTS account_turnover (
 			id TEXT PRIMARY KEY,
@@ -222,7 +280,74 @@ const program = Effect.gen(function* () {
 	);
 
 	yield* say(
-		"7. A transaction left open holds every consumer back, and says so",
+		"7. A read model changes shape beside the live one, never empty meanwhile",
+	);
+
+	const nextBalances = yield* makePgProjector(balancesV2);
+	let reads = 0;
+	let empty = 0;
+
+	// The application reads version 1 throughout…
+	const reading = yield* Effect.forkChild(
+		Effect.forever(
+			Effect.map(readBalances, (rows) => {
+				reads += 1;
+
+				if (rows.length === 0) empty += 1;
+			}),
+		),
+	);
+
+	let deposited = 0;
+
+	// …while commands keep arriving, before, during and after the handover.
+	const depositing = yield* Effect.forkChild(
+		Effect.forEach(
+			Array.from({ length: 40 }, (_, n) => n),
+			(n) =>
+				Effect.andThen(
+					bus.dispatch({
+						_tag: "Deposit",
+						id: n % 2 === 0 ? "alice" : "bob",
+						amount: BigInt(1 + (n % 7)),
+					}),
+					Effect.sync(() => {
+						deposited += 1;
+					}),
+				),
+			{ concurrency: 2, discard: true },
+		),
+	);
+
+	// From the beginning of the log, behind a checkpoint of its own.
+	const built = yield* nextBalances.catchUp;
+	// The bus applies version 2 in each dispatch from here on, as it does
+	// version 1, and its projector stops. Dispatches that skipped it commit
+	// first; the ones after apply it.
+	const handedOver = yield* nextBalances.goLive;
+	const beforeHandover = deposited;
+
+	yield* Fiber.join(depositing);
+	yield* Fiber.interrupt(reading);
+
+	const switched = yield* readBalancesV2;
+
+	// The next deploy reads `account_balances_v2` and lists only version 2;
+	// then what version 1 kept goes, and its table is the application's to drop.
+	yield* nextBalances.retire(1);
+
+	yield* say(
+		`    version 2 built from ${built + handedOver} events while version 1 answered ${reads} reads, ${empty} of them empty`,
+	);
+	yield* say(
+		`    ${beforeHandover} of 40 deposits were in when it went live; the bus fed version 2 the rest`,
+	);
+	yield* say(
+		`    ${switched.map((row) => `${row.id} ${row.balance}, largest deposit ${row.largest_deposit}`).join("; ")}`,
+	);
+
+	yield* say(
+		"8. A transaction left open holds every consumer back, and says so",
 	);
 
 	const sql = yield* SqlClient;
@@ -285,9 +410,19 @@ const program = Effect.gen(function* () {
 		);
 	}
 
+	const live = yield* readBalances;
+	const next = yield* readBalancesV2;
+
 	return {
-		balances: yield* readBalances,
+		balances: live,
 		events: batch.events.length,
+		reads,
+		empty,
+		// Version 2 has the same balances, and the column version 1 lacks.
+		same:
+			next.map((row) => `${row.id}:${row.balance}`).join() ===
+				live.map((row) => `${row.id}:${row.balance}`).join() &&
+			next.every((row) => row.largest_deposit > 0n),
 		blocked: blocker?.application === "forgotten-begin" && !waiting.settled,
 		// Another session may be writing by now, the projector among them; the
 		// forgotten transaction is what must be gone.
@@ -302,12 +437,15 @@ const result = await Effect.runPromise(
 );
 
 if (
-	result.balances.map((row) => row.balance).join() !== "80,25" ||
+	result.balances.map((row) => row.balance).join() !== "158,102" ||
 	result.events !== 17 ||
+	result.reads === 0 ||
+	result.empty !== 0 ||
+	!result.same ||
 	!result.blocked ||
 	!result.cleared
 ) {
 	throw new Error(
-		`Unexpected outcome: ${formatBalances(result.balances)}, ${result.events} events, blocked ${result.blocked}, cleared ${result.cleared}`,
+		`Unexpected outcome: ${formatBalances(result.balances)}, ${result.events} events, ${result.empty} of ${result.reads} reads empty, versions alike ${result.same}, blocked ${result.blocked}, cleared ${result.cleared}`,
 	);
 }

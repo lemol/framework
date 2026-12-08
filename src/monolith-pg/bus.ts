@@ -20,10 +20,12 @@ import {
 	count,
 	countAppended,
 	isConcurrencyConflict,
+	projectionVersionName,
 	tally,
 } from "@lemol/framework/core";
 import {
 	installSchema,
+	makePgProjectionVersions,
 	quoteIdentifier,
 	toDataError,
 	transactional,
@@ -83,6 +85,12 @@ export interface PgCommandBusConfig<Command extends Tagged, Error, R> {
 	/**
 	 * Read models kept in the transaction that stores the events, so a reader
 	 * never sees one without the other.
+	 *
+	 * A version after the first is skipped until it has gone live: its
+	 * projector builds it from the log, and `goLive` hands it over. Until then
+	 * each dispatch takes the version's lock shared, before it writes, so the
+	 * handover waits for the dispatches that skipped it and every dispatch
+	 * after it applies it.
 	 */
 	readonly projections?:
 		| ReadonlyArray<Projection<DataError | SqlError, R | SqlClient>>
@@ -108,6 +116,7 @@ export interface PgCommandBusConfig<Command extends Tagged, Error, R> {
 	 */
 	readonly conflictRetry?: Schedule.Schedule<unknown> | undefined;
 	readonly idempotencyTable?: string | undefined;
+	readonly projectionVersionsTable?: string | undefined;
 }
 
 /** Scoped to a single root dispatch so concurrent dispatches cannot interleave. */
@@ -118,6 +127,8 @@ interface DispatchState<R> {
 	/** Events written, by aggregate type, to count once they commit. */
 	readonly appended: Map<string, number>;
 	readonly postCommit: Array<Effect.Effect<void, never, R>>;
+	/** Versions this dispatch leaves to their projectors, by version name. */
+	readonly skipping: Set<string>;
 }
 
 interface WritableRepository {
@@ -163,7 +174,40 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 				config.idempotencyTable ?? DEFAULT_IDEMPOTENCY_TABLE,
 			);
 
-			const projections = config.projections ?? [];
+			const projections = (config.projections ?? []).map((projection) => ({
+				projection,
+				version: projectionVersionName(projection.name, projection.version),
+				handedOver: (projection.version ?? 1) > 1,
+			}));
+
+			const versions = yield* makePgProjectionVersions(
+				config.projectionVersionsTable,
+			);
+
+			/**
+			 * Versions this process has seen go live. Going live is for good, so
+			 * these are never asked about again.
+			 */
+			const live = new Set<string>();
+
+			/**
+			 * Adds the versions still being built to `skipping`, each locked
+			 * shared for the rest of the dispatch's transaction. Asked before
+			 * anything is written.
+			 */
+			const admit = Effect.fnUntraced(function* (
+				skipping: Set<string>,
+			): Effect.fn.Return<void, DataError> {
+				for (const { version, handedOver } of projections) {
+					if (!handedOver || live.has(version)) continue;
+
+					if (yield* versions.admit(version)) {
+						live.add(version);
+					} else {
+						skipping.add(version);
+					}
+				}
+			});
 
 			const workflows = config.workflows as unknown as Record<
 				string,
@@ -191,22 +235,26 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 
 			const project = Effect.fnUntraced(function* (
 				stored: ReadonlyArray<StoredEvent>,
+				skipping: ReadonlySet<string>,
 			): Effect.fn.Return<void, DataError> {
 				for (const event of stored) {
-					for (const projection of projections) {
+					for (const { projection, version } of projections) {
+						if (skipping.has(version)) continue;
+
 						yield* applyProjection(projection, event).pipe(
 							// The layer's context holds the client beside `R`.
 							Effect.provide(context as Context.Context<R | SqlClient>),
 							Effect.catchIf(isSqlError, (error) =>
 								Effect.fail(
 									toDataError(
-										`Projection ${projection.name} failed on event ${event.eventId}`,
+										`Projection ${version} failed on event ${event.eventId}`,
 									)(error),
 								),
 							),
 							Effect.withSpan(Spans.project, {
 								attributes: {
-									[SpanAttributes.projection]: projection.name,
+									// `name@version` from the second version on.
+									[SpanAttributes.projection]: version,
 									[SpanAttributes.eventType]: event.eventType,
 								},
 							}),
@@ -254,7 +302,7 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 								metadata,
 							);
 
-							yield* project(stored);
+							yield* project(stored, state.skipping);
 						} else if (projections.length > 0) {
 							return yield* Effect.fail(
 								new WorkflowInternalError(
@@ -353,12 +401,16 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 						events: [],
 						appended: new Map(),
 						postCommit: [],
+						skipping: new Set(),
 					};
 
 					const key = options?.idempotencyKey;
 
 					const outcome = yield* transactional(sql)(
 						Effect.gen(function* () {
+							// First, while the transaction has written nothing.
+							yield* admit(state.skipping);
+
 							if (key !== undefined) {
 								const claimed = yield* claim(key);
 
