@@ -1,9 +1,16 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { defineProjection, on } from "@lemol/framework/core";
 import {
+	layerPartitionedProjector,
+	makePartitionedProjector,
+} from "@lemol/framework/distributed-pg";
+import {
+	type EventPartition,
 	type PgStoredEvent,
 	comparePositions,
 	installPgEventStore,
 	installSchema,
+	makePgCheckpoints,
 	makePgEventStoreReader,
 	makePgRepository,
 	startPosition,
@@ -11,6 +18,7 @@ import {
 import {
 	type PgSubscriptionConfig,
 	installPgSubscriptions,
+	isSubscriptionPaused,
 	layerPgSubscription,
 	makePgSubscription,
 } from "@lemol/framework/utils-pg";
@@ -19,6 +27,7 @@ import { SqlClient } from "effect/sql/SqlClient";
 import {
 	type Counter,
 	type CounterEvent,
+	CounterEventCodec,
 	counted,
 	counterConfig,
 	metadata,
@@ -77,6 +86,7 @@ describe.skipIf(!pgAvailable)("makePgSubscription", () => {
 
 		return {
 			name,
+			aggregateType,
 			config,
 			record,
 			repository: makePgRepository<string, Counter, CounterEvent>({
@@ -444,5 +454,436 @@ describe.skipIf(!pgAvailable)("makePgSubscription", () => {
 				expect(yield* handled).toHaveLength(4);
 			}),
 		);
+	});
+
+	describe("parking an aggregate", () => {
+		// Each test starts nodes of its own: their pools would add up.
+		afterEach(() => pg.closeNodes());
+
+		const parkingRun = {
+			pollInterval: "10 millis",
+			retrySchedule: Schedule.spaced("2 millis"),
+			deadLetterAfter: 2,
+			park: "aggregate",
+		} as const;
+
+		/**
+		 * Counters a0, a1 and a2, three events each, whose handler fails for a0
+		 * at the versions in `poison`. Once a0 is parked at version 2, a0 and a1
+		 * each get one more event: a1's is handled, a0's waits with the others.
+		 */
+		const parkA0 = async (
+			lanes: ReadonlyArray<EventPartition | undefined> = [undefined],
+		) => {
+			const poison = new Set([2]);
+			const base = scenario({ batchSize: 4 });
+
+			const config: PgSubscriptionConfig<unknown, SqlClient> = {
+				...base.config,
+				handle: (event) =>
+					event.aggregateId === "a0" && poison.has(event.version)
+						? Effect.fail(
+								new Error(`cannot handle a0 at version ${event.version}`),
+							)
+						: base.record(event),
+			};
+
+			const laneConfigs = lanes.map(
+				(partition): PgSubscriptionConfig<unknown, SqlClient> => ({
+					...config,
+					filter: { ...config.filter, partition },
+				}),
+			);
+
+			const amountsOf = (aggregate: string) =>
+				Effect.map(base.handled, (rows) =>
+					rows
+						.filter((row) => row.aggregate_id === aggregate)
+						.map((row) => Number(row.amount)),
+				);
+
+			const parkedIn = Effect.map(
+				Effect.forEach(laneConfigs, (lane) =>
+					Effect.flatMap(
+						makePgSubscription(lane),
+						(subscription) => subscription.parked,
+					),
+				),
+				(lists) => lists.flat(),
+			);
+
+			const node = await pg.node(
+				laneConfigs.reduce<Layer.Layer<never, unknown, SqlClient>>(
+					(layer, lane) =>
+						Layer.merge(layer, layerPgSubscription(lane, parkingRun)),
+					Layer.empty,
+				),
+			);
+
+			await pg.run(write(base.repository, 9, 3));
+			await node.run(eventually(parkedIn, (parked) => parked.length === 1));
+
+			await pg.run(
+				Effect.gen(function* () {
+					const repo = yield* base.repository;
+
+					yield* repo.save("a0", 3, [counted("a0", 10n)], metadata);
+					yield* repo.save("a1", 3, [counted("a1", 11n)], metadata);
+				}),
+			);
+
+			await node.run(
+				eventually(
+					Effect.all([amountsOf("a1"), parkedIn]),
+					([a1, parked]) => a1.length === 4 && parked[0]?.waiting === 3,
+				),
+			);
+
+			return { ...base, config, laneConfigs, poison, amountsOf, node };
+		};
+
+		it("sets a failing aggregate's events aside and lets every other aggregate go on", async () => {
+			const { config, aggregateType, amountsOf } = await parkA0();
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const subscription = yield* makePgSubscription(config);
+
+					return {
+						a0: yield* amountsOf("a0"),
+						a1: yield* amountsOf("a1"),
+						a2: yield* amountsOf("a2"),
+						parked: yield* subscription.parked,
+						deadLetters: yield* subscription.deadLetters,
+						status: yield* subscription.status,
+						step: yield* subscription.catchUp,
+					};
+				}),
+			);
+
+			// a0's first event was handled before the one that failed.
+			expect(result.a0).toEqual([1]);
+			expect(result.a1).toEqual([2, 5, 8, 11]);
+			expect(result.a2).toEqual([3, 6, 9]);
+			expect(result.parked).toHaveLength(1);
+			expect(result.parked[0]).toMatchObject({
+				aggregateType,
+				aggregateId: "a0",
+				version: 2,
+				attempts: 2,
+				waiting: 3,
+			});
+			expect(result.parked[0]?.error).toContain(
+				"cannot handle a0 at version 2",
+			);
+			// The event that failed waits with its aggregate, not as a dead letter.
+			expect(result.deadLetters).toEqual([]);
+			expect(result.status).toMatchObject({
+				behind: 0,
+				deadLetters: 0,
+				parkedAggregates: 1,
+			});
+			// A catch-up steps over a parked aggregate without trying it.
+			expect(result.step).toBe(0);
+		});
+
+		it("applies the waiting events once, in order, when retried after a fix", async () => {
+			const { config, aggregateType, amountsOf, poison, node, repository } =
+				await parkA0();
+
+			poison.clear();
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const subscription = yield* makePgSubscription(config);
+
+					return {
+						retried: yield* subscription.retryParked(aggregateType, "a0"),
+						again: yield* subscription.retryParked(aggregateType, "a0"),
+						parked: yield* subscription.parked,
+						a0: yield* amountsOf("a0"),
+					};
+				}),
+			);
+
+			expect(result).toEqual({
+				retried: true,
+				again: false,
+				parked: [],
+				a0: [1, 4, 7, 10],
+			});
+
+			// Unparked, its next event is handled like any other.
+			await pg.run(
+				Effect.flatMap(repository, (repo) =>
+					repo.save("a0", 4, [counted("a0", 12n)], metadata),
+				),
+			);
+
+			expect(
+				await node.run(eventually(amountsOf("a0"), (a0) => a0.length === 5)),
+			).toEqual([1, 4, 7, 10, 12]);
+		});
+
+		it("leaves the read model untouched and the aggregate parked when a retry fails", async () => {
+			const { config, aggregateType, amountsOf, poison } = await parkA0();
+
+			// Version 2 now passes, version 3 still fails.
+			poison.clear();
+			poison.add(3);
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const subscription = yield* makePgSubscription(config);
+					const before = yield* subscription.parked;
+
+					return {
+						retry: yield* Effect.result(
+							subscription.retryParked(aggregateType, "a0"),
+						),
+						before,
+						after: yield* subscription.parked,
+						a0: yield* amountsOf("a0"),
+					};
+				}),
+			);
+
+			expect(result.retry._tag).toBe("Failure");
+			expect(result.a0).toEqual([1]);
+			expect(result.after).toEqual(result.before);
+		});
+
+		it("applies the waiting events once when two instances retry at once", async () => {
+			const { config, aggregateType, amountsOf, poison } = await parkA0();
+			const first = await pg.node(Layer.empty);
+			const second = await pg.node(Layer.empty);
+
+			poison.clear();
+
+			const retry = Effect.flatMap(makePgSubscription(config), (subscription) =>
+				subscription.retryParked(aggregateType, "a0"),
+			);
+
+			const results = await Promise.all([first.run(retry), second.run(retry)]);
+
+			expect(results.toSorted()).toEqual([false, true]);
+			expect(await pg.run(amountsOf("a0"))).toEqual([1, 4, 7, 10]);
+		});
+
+		it("parks an aggregate in the lane that owns it", async () => {
+			const { laneConfigs, aggregateType, amountsOf, poison } = await parkA0([
+				{ index: 0, count: 2 },
+				{ index: 1, count: 2 },
+			]);
+
+			poison.clear();
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const lanes = yield* Effect.forEach(laneConfigs, makePgSubscription);
+					const parked = yield* Effect.forEach(lanes, (lane) => lane.parked);
+					const owner = parked.findIndex((list) => list.length === 1);
+					const [owning, other] = [lanes[owner], lanes[1 - owner]] as const;
+
+					if (owning === undefined || other === undefined) {
+						return yield* Effect.die("one lane parks a0");
+					}
+
+					return {
+						parked: parked.map((list) => list.length).toSorted(),
+						elsewhere: yield* other.retryParked(aggregateType, "a0"),
+						owner: yield* owning.retryParked(aggregateType, "a0"),
+						a0: yield* amountsOf("a0"),
+						a2: yield* amountsOf("a2"),
+					};
+				}),
+			);
+
+			expect(result).toEqual({
+				parked: [0, 1],
+				elsewhere: false,
+				owner: true,
+				a0: [1, 4, 7, 10],
+				a2: [3, 6, 9],
+			});
+		});
+
+		it("forgets what it parked on a reset", async () => {
+			const { config, name, poison, handled, node } = await parkA0();
+
+			poison.clear();
+
+			const parked = await pg.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+					const subscription = yield* makePgSubscription(config);
+
+					yield* subscription.reset(
+						sql`DELETE FROM handled WHERE subscription = ${name}`,
+					);
+
+					return yield* subscription.parked;
+				}),
+			);
+
+			expect(parked).toEqual([]);
+
+			const rows = await node.run(
+				eventually(handled, (rows) => rows.length === 11),
+			);
+
+			expect(rows.filter((row) => row.aggregate_id === "a0")).toHaveLength(4);
+		});
+
+		it("catches up while paused when all that is left belongs to a parked aggregate", async () => {
+			const { config, repository } = await parkA0();
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const subscription = yield* makePgSubscription(config);
+					const repo = yield* repository;
+
+					yield* subscription.pause;
+					yield* repo.save("a0", 4, [counted("a0", 12n)], metadata);
+
+					const parkedOnly = yield* subscription.catchUp;
+
+					yield* repo.save("a1", 4, [counted("a1", 13n)], metadata);
+
+					const owed = yield* Effect.flip(subscription.catchUp);
+
+					yield* subscription.resume;
+
+					return { parkedOnly, owed };
+				}),
+			);
+
+			expect(result.parkedOnly).toBe(0);
+			expect(isSubscriptionPaused(result.owed)).toBe(true);
+		});
+
+		it("refuses a retry once the checkpoint is gone, and keeps what was parked", async () => {
+			const { config, name, aggregateType } = await parkA0();
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const subscription = yield* makePgSubscription(config);
+					const checkpoints = yield* makePgCheckpoints();
+
+					yield* checkpoints.remove(name);
+
+					const refused = yield* Effect.flip(
+						subscription.retryParked(aggregateType, "a0"),
+					);
+
+					return { refused, parked: yield* subscription.parked };
+				}),
+			);
+
+			expect(result.refused).toMatchObject({
+				message: expect.stringContaining("no checkpoint"),
+			});
+			expect(result.parked).toHaveLength(1);
+		});
+
+		it("is refused where it is made without its table, having written nothing", async () => {
+			const { config, name } = scenario();
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const refused = yield* Effect.flip(
+						makePgSubscription({
+							...config,
+							parkedAggregatesTable: "no_such_table",
+						}),
+					);
+
+					return {
+						refused,
+						checkpoint: yield* (yield* makePgCheckpoints()).inspect(name),
+					};
+				}),
+			);
+
+			expect(result.refused.message).toContain("run installPgSubscriptions");
+			expect(result.checkpoint).toBeUndefined();
+		});
+
+		it("retries a partitioned projector's parked aggregate in its own lane, whatever the others do", async () => {
+			const poison = new Set([2]);
+			const { aggregateType, record, repository, handled } = scenario();
+
+			const projection = defineProjection({
+				name: `parking-${crypto.randomUUID()}`,
+				on: [
+					on(
+						{ aggregateType, events: CounterEventCodec, schemaVersion: 1 },
+						{
+							Counted: (_, stored) =>
+								stored.aggregateId === "a0" && poison.has(stored.version)
+									? Effect.fail(new Error("cannot handle a0"))
+									: record(stored as PgStoredEvent),
+						},
+					),
+				],
+			});
+
+			const options = { partitions: 2 } as const;
+
+			const node = await pg.node(
+				layerPartitionedProjector(projection, { ...options, ...parkingRun }),
+			);
+
+			// A node builds its runtime, and starts the projector, on first use.
+			await node.run(Effect.void);
+			await pg.run(write(repository, 9, 3));
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const projector = yield* makePartitionedProjector(
+						projection,
+						options,
+					);
+
+					// Parked, with versions 2 and 3 both set aside: a retry applies
+					// what waits up to the checkpoint, and the lane the rest.
+					yield* eventually(
+						projector.parked,
+						(parked) => parked.length === 1 && parked[0]?.waiting === 2,
+					);
+
+					const lanes = yield* Effect.forEach(
+						projector.partitions,
+						(lane) => lane.parked,
+					);
+
+					const other =
+						projector.partitions[
+							lanes.findIndex((parked) => parked.length === 0)
+						];
+
+					// A paused lane, and not the owner: the retry never asks it.
+					yield* other?.pause ?? Effect.die("one lane parks nothing");
+
+					poison.clear();
+
+					return {
+						retried: yield* projector.retryParked(aggregateType, "a0"),
+						missing: yield* projector.retryParked(aggregateType, "a9"),
+						parked: yield* projector.parked,
+						a0: (yield* handled)
+							.filter((row) => row.aggregate_id === "a0")
+							.map((row) => Number(row.amount)),
+					};
+				}),
+			);
+
+			expect(result).toEqual({
+				retried: true,
+				missing: false,
+				parked: [],
+				a0: [1, 4, 7],
+			});
+		}, 20_000);
 	});
 });

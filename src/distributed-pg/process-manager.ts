@@ -91,6 +91,7 @@ export interface ProcessManagerConfig<Command, E, R> {
 	readonly eventsTable?: string | undefined;
 	readonly checkpointsTable?: string | undefined;
 	readonly deadLettersTable?: string | undefined;
+	readonly parkedAggregatesTable?: string | undefined;
 }
 
 const Metadata = Schema.Struct({
@@ -149,6 +150,7 @@ export const makeProcessManager = <Command, E = never, R = never>(
 		eventsTable: config.eventsTable,
 		checkpointsTable: config.checkpointsTable,
 		deadLettersTable: config.deadLettersTable,
+		parkedAggregatesTable: config.parkedAggregatesTable,
 	});
 };
 

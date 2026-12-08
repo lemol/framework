@@ -1,5 +1,8 @@
 ---
 title: A failing event parks its aggregate, not only itself
+group: Projections and consumers
+completed_at: 2026-12-08T18:09:18Z
+outcome: completed
 ---
 **Why.** With `deadLetterAfter`, a failing event is parked and "later events of the same aggregate are then handled without it" (`src/utils-pg/subscription.ts`). That is why the README says to leave it off for read models — which leaves a read model one choice: retry for ever, and stall every other aggregate behind one bad event. Marten parks the failing identity and keeps the rest moving.
 

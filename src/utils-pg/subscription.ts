@@ -63,10 +63,40 @@ export function makePgDeadLettersTableSql(
 	];
 }
 
+export const DEFAULT_PARKED_AGGREGATES_TABLE = "subscription_parked_aggregates";
+
+/**
+ * Aggregates a subscription set aside: from `version` on, their events wait in
+ * the log, unhandled, until they are retried.
+ */
+export function makePgParkedAggregatesTableSql(
+	tableName = DEFAULT_PARKED_AGGREGATES_TABLE,
+): ReadonlyArray<string> {
+	return [
+		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(tableName)} (
+    subscription TEXT NOT NULL,
+    aggregate_type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    event_id UUID NOT NULL,
+    error TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    parked_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (subscription, aggregate_type, aggregate_id)
+  )`,
+	];
+}
+
 export const installPgSubscriptions = (
-	options: { readonly deadLettersTable?: string | undefined } = {},
+	options: {
+		readonly deadLettersTable?: string | undefined;
+		readonly parkedAggregatesTable?: string | undefined;
+	} = {},
 ): Effect.Effect<void, DataError, SqlClient> =>
-	installSchema(makePgDeadLettersTableSql(options.deadLettersTable));
+	installSchema([
+		...makePgDeadLettersTableSql(options.deadLettersTable),
+		...makePgParkedAggregatesTableSql(options.parkedAggregatesTable),
+	]);
 
 export interface PgSubscriptionConfig<E, R> {
 	/**
@@ -101,6 +131,7 @@ export interface PgSubscriptionConfig<E, R> {
 	readonly eventsTable?: string | undefined;
 	readonly checkpointsTable?: string | undefined;
 	readonly deadLettersTable?: string | undefined;
+	readonly parkedAggregatesTable?: string | undefined;
 }
 
 export type StepOutcome =
@@ -129,12 +160,25 @@ export interface RunOptions {
 	/** Delay before retrying after a failure, by consecutive attempt. */
 	readonly retrySchedule?: Schedule.Schedule<any, number> | undefined;
 	/**
-	 * Give up on an event after this many consecutive failures, record it as a
-	 * dead letter and move on. Later events of the same aggregate are then
-	 * handled without it, so leave this off — retry forever — for anything
-	 * whose correctness depends on seeing every event, such as a read model.
+	 * Give up on an event after this many consecutive failures and move on,
+	 * parking what `park` says.
 	 */
 	readonly deadLetterAfter?: number | undefined;
+	/**
+	 * What `deadLetterAfter` parks. `"event"`, the default, records the event
+	 * as a dead letter, and later events of the same aggregate are handled
+	 * without it: leave `deadLetterAfter` off for anything whose correctness
+	 * depends on seeing every event. `"aggregate"` parks the event's aggregate
+	 * instead: its events, from the one that failed, are set aside in order,
+	 * unhandled, until `retryParked`, while every other aggregate goes on. A
+	 * read model can use that, unless it joins across aggregates: what it
+	 * derives from a parked one is stale until the retry.
+	 *
+	 * Turn it on only once every instance that runs the subscription knows
+	 * it: one that does not would handle a parked aggregate's later events,
+	 * and the retry would apply them again.
+	 */
+	readonly park?: "event" | "aggregate" | undefined;
 	/**
 	 * How often to measure the subscription's lag and what holds the log back,
 	 * for the `framework_subscription_lag_seconds` and
@@ -157,6 +201,24 @@ export interface DeadLetter {
 	readonly position: EventPosition;
 	readonly error: string;
 	readonly attempts: number;
+	readonly parkedAt: Date;
+}
+
+/** An aggregate a subscription set aside, with the events that wait for it. */
+export interface ParkedAggregate {
+	readonly subscription: string;
+	readonly aggregateType: string;
+	readonly aggregateId: string;
+	/** The version of the event that failed: from there on, its events wait. */
+	readonly version: number;
+	readonly eventId: string;
+	readonly error: string;
+	readonly attempts: number;
+	/**
+	 * Its events the subscription has set aside so far, the one that failed
+	 * among them: those its filter takes, up to the checkpoint.
+	 */
+	readonly waiting: number;
 	readonly parkedAt: Date;
 }
 
@@ -223,6 +285,8 @@ export interface SubscriptionStatus {
 	readonly lastError: string | undefined;
 	/** Events it gave up on, waiting in the dead letters. */
 	readonly deadLetters: number;
+	/** Aggregates it set aside, whose events wait for `retryParked`. */
+	readonly parkedAggregates: number;
 	/** When its position last moved; `undefined` when it has no checkpoint. */
 	readonly updatedAt: Date | undefined;
 }
@@ -311,6 +375,19 @@ export interface PgSubscription<E = never, R = never> {
 	readonly retryDeadLetter: (
 		eventId: string,
 	) => Effect.Effect<boolean, SubscriptionError<E> | SubscriptionPaused, R>;
+	/** The aggregates it set aside, oldest first, with how many events wait. */
+	readonly parked: Effect.Effect<ReadonlyArray<ParkedAggregate>, DataError>;
+	/**
+	 * Handles a parked aggregate's waiting events, in version order, in one
+	 * transaction under the checkpoint's lock, and unparks it; resolves to
+	 * false when it is not parked in this subscription — with partitions, in
+	 * this lane. If one fails, nothing is applied and it stays parked.
+	 * Refused with `SubscriptionPaused` while the subscription is paused.
+	 */
+	readonly retryParked: (
+		aggregateType: string,
+		aggregateId: string,
+	) => Effect.Effect<boolean, SubscriptionError<E> | SubscriptionPaused, R>;
 }
 
 const defaultRetrySchedule = Schedule.min([
@@ -350,6 +427,22 @@ interface ParkedRow {
 	readonly version: number;
 }
 
+interface ParkedAggregateRow {
+	readonly subscription: string;
+	readonly aggregate_type: string;
+	readonly aggregate_id: string;
+	readonly version: number;
+	readonly event_id: string;
+	readonly error: string;
+	readonly attempts: number;
+	readonly waiting: number | bigint | string;
+	readonly parked_at: Date | string;
+}
+
+/** One aggregate, as a key: types and ids are text, and may hold anything. */
+const aggregateKey = (aggregateType: string, aggregateId: string) =>
+	JSON.stringify([aggregateType, aggregateId]);
+
 interface DeadLetterRow {
 	readonly subscription: string;
 	readonly event_id: string;
@@ -386,6 +479,10 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 		config.deadLettersTable ?? DEFAULT_DEAD_LETTERS_TABLE,
 	);
 
+	const parkedTable =
+		config.parkedAggregatesTable ?? DEFAULT_PARKED_AGGREGATES_TABLE;
+
+	const parkedAggregates = sql(parkedTable);
 	const events = sql(config.eventsTable ?? DEFAULT_EVENTS_TABLE);
 	const partition = config.filter?.partition;
 
@@ -399,11 +496,44 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 	const inTransaction = transactional(sql, `Subscription ${name} failed`);
 	const metric = [MetricAttributes.subscription, name] as const;
 
+	// Every batch asks it what to step over: without it, every batch would
+	// fail. Asked before anything is written, so a refusal leaves no trace.
+	const [found] = yield* sql<{ readonly found: boolean }>`
+		SELECT to_regclass(${quoteIdentifier(parkedTable)}) IS NOT NULL AS found
+	`.pipe(Effect.mapError(toDataError(`Failed to find ${parkedTable}`)));
+
+	if (!found?.found) {
+		return yield* Effect.fail(
+			storageError(
+				`Subscription ${name} needs the table ${parkedTable}: run installPgSubscriptions`,
+				undefined,
+			),
+		);
+	}
+
 	yield* checkpoints.ensure(
 		name,
 		config.startFrom === "end" ? yield* reader.horizon : startPosition,
 	);
 	yield* checkpoints.recordFilter(name, config.filter);
+
+	/** The aggregates parked here: a batch steps over their events. */
+	const parkedKeys = sql<{
+		readonly aggregate_type: string;
+		readonly aggregate_id: string;
+	}>`
+		SELECT aggregate_type, aggregate_id FROM ${parkedAggregates} WHERE subscription = ${name}
+	`.pipe(
+		Effect.mapError(
+			toDataError(`Failed to read the aggregates ${name} parked`),
+		),
+		Effect.map(
+			(rows) =>
+				new Set(
+					rows.map((row) => aggregateKey(row.aggregate_type, row.aggregate_id)),
+				),
+		),
+	);
 
 	/** The last event a handler was given, so a failure can be pinned on it. */
 	let attempted: PgStoredEvent | undefined;
@@ -447,13 +577,23 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			if (current?.paused) {
 				// It moves nothing while paused, but it may have nothing to move
 				// for, and then a catch-up is already where it was going. Nothing
-				// is stepped over here, so only the events its filter takes count.
+				// is stepped over here, so only the events its filter takes count,
+				// and of those only the ones a batch would not step over: the
+				// events of a parked aggregate wait for `retryParked` anyway.
 				const pending = yield* reader.readAll(position, {
-					limit: 1,
+					limit: defaultBatchSize,
 					filter: config.filter,
 				});
 
-				if (pending.events.length === 0) {
+				const setAside =
+					pending.events.length === 0 ? new Set<string>() : yield* parkedKeys;
+
+				const owed = pending.events.some(
+					(event) =>
+						!setAside.has(aggregateKey(event.aggregateType, event.aggregateId)),
+				);
+
+				if (!owed && (pending.events.length === 0 || pending.caughtUp)) {
 					return [
 						{ status: "paused" },
 						pending.next,
@@ -502,8 +642,20 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 						filter: config.filter,
 					});
 
+					const setAside =
+						batch.events.length === 0 ? new Set<string>() : yield* parkedKeys;
+
+					let handled = 0;
+
 					for (const event of batch.events) {
+						if (
+							setAside.has(aggregateKey(event.aggregateType, event.aggregateId))
+						) {
+							continue;
+						}
+
 						yield* handle(event);
+						handled += 1;
 					}
 
 					if (comparePositions(batch.next, claimed) > 0) {
@@ -513,7 +665,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 					return [
 						{
 							status: "processed",
-							events: batch.events.length,
+							events: handled,
 							caughtUp: batch.caughtUp,
 						},
 						batch.caughtUp ? batch.next : undefined,
@@ -613,13 +765,15 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 	);
 
 	/**
-	 * Records the event as a dead letter and steps past it — but only if it is
-	 * still the next one, since another consumer may have handled it meanwhile.
+	 * Records the event as a dead letter, or parks its aggregate, and steps
+	 * past it — but only if it is still the next one, since another consumer
+	 * may have handled it meanwhile.
 	 */
 	const park = Effect.fnUntraced(function* (
 		event: PgStoredEvent,
 		error: string,
 		attempts: number,
+		what: "event" | "aggregate",
 	): Effect.fn.Return<boolean, DataError> {
 		return yield* inTransaction(
 			Effect.gen(function* () {
@@ -635,6 +789,17 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 				});
 
 				if (batch.events[0]?.eventId !== event.eventId) return false;
+
+				if (what === "aggregate") {
+					yield* sql`
+						INSERT INTO ${parkedAggregates} (subscription, aggregate_type, aggregate_id, version, event_id, error, attempts)
+						VALUES (${name}, ${event.aggregateType}, ${event.aggregateId}, ${event.version}, ${event.eventId}::text::uuid, ${error}, ${attempts})
+						ON CONFLICT DO NOTHING
+					`;
+					yield* checkpoints.write(name, positionOf(event));
+
+					return true;
+				}
 
 				yield* sql`
 					INSERT INTO ${deadLetters} (subscription, event_id, transaction_id, global_seq, error, attempts)
@@ -809,17 +974,20 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 						options.deadLetterAfter !== undefined &&
 						failures >= options.deadLetterAfter
 					) {
+						const parks = options.park ?? "event";
+
 						const parked = yield* park(
 							culprit,
 							Cause.pretty(outcome.cause),
 							failures,
+							parks,
 						).pipe(
 							Effect.catchCause((cause) =>
 								Cause.hasInterruptsOnly(cause)
 									? Effect.failCause(cause as Cause.Cause<never>)
 									: Effect.as(
 											Effect.logWarning(
-												`Subscription ${name} could not park event ${culprit.eventId}`,
+												`Subscription ${name} could not park ${parks === "event" ? `event ${culprit.eventId}` : `aggregate ${culprit.aggregateType} ${culprit.aggregateId}`}`,
 												cause,
 											),
 											false,
@@ -828,9 +996,16 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 						);
 
 						if (parked) {
-							yield* count(Metrics.deadLetters, ...metric);
+							yield* count(
+								parks === "event"
+									? Metrics.deadLetters
+									: Metrics.parkedAggregates,
+								...metric,
+							);
 							yield* Effect.logError(
-								`Subscription ${name} parked event ${culprit.eventId} after ${failures} attempts`,
+								parks === "event"
+									? `Subscription ${name} parked event ${culprit.eventId} after ${failures} attempts`
+									: `Subscription ${name} parked aggregate ${culprit.aggregateType} ${culprit.aggregateId} at version ${culprit.version}, event ${culprit.eventId}, after ${failures} attempts: its events wait for retryParked`,
 							);
 							failures = 0;
 							continue;
@@ -895,6 +1070,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 				if (prepare) yield* prepare;
 
 				yield* sql`DELETE FROM ${deadLetters} WHERE subscription = ${name}`;
+				yield* sql`DELETE FROM ${parkedAggregates} WHERE subscription = ${name}`;
 				yield* checkpoints.write(name, startPosition);
 			}),
 		);
@@ -965,6 +1141,108 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			}),
 		);
 
+	const eventTypes = config.filter?.eventTypes;
+
+	/** Only the event types the filter takes; the rest are the aggregate's own. */
+	const takesType = eventTypes
+		? sql`AND ${sql.in("event_type", eventTypes)}`
+		: sql.literal("");
+
+	const listParked: Effect.Effect<
+		ReadonlyArray<ParkedAggregate>,
+		DataError
+	> = Effect.gen(function* () {
+		const position = yield* checkpoints.read(name);
+
+		const rows = yield* sql<ParkedAggregateRow>`
+			SELECT p.subscription, p.aggregate_type, p.aggregate_id, p.version,
+				p.event_id::text AS event_id, p.error, p.attempts, p.parked_at,
+				(
+					SELECT count(*) FROM ${events}
+					WHERE aggregate_type = p.aggregate_type AND aggregate_id = p.aggregate_id
+						AND version >= p.version
+						AND (transaction_id, global_seq) <= (${position.transactionId.toString()}::text::xid8, ${position.globalSeq}::bigint)
+						${takesType}
+				) AS waiting
+			FROM ${parkedAggregates} p WHERE p.subscription = ${name}
+			ORDER BY p.parked_at, p.aggregate_type, p.aggregate_id
+		`.pipe(
+			Effect.mapError(
+				toDataError(`Failed to read the aggregates ${name} parked`),
+			),
+		);
+
+		return rows.map((row): ParkedAggregate => ({
+			subscription: row.subscription,
+			aggregateType: row.aggregate_type,
+			aggregateId: row.aggregate_id,
+			version: row.version,
+			eventId: row.event_id,
+			error: row.error,
+			attempts: row.attempts,
+			waiting: Number(row.waiting),
+			parkedAt: new Date(row.parked_at),
+		}));
+	});
+
+	const retryParked = (
+		aggregateType: string,
+		aggregateId: string,
+	): Effect.Effect<boolean, SubscriptionError<E> | SubscriptionPaused, R> =>
+		inTransaction(
+			Effect.gen(function* () {
+				// The checkpoint's lock, as a batch takes it: no batch moves the
+				// checkpoint meanwhile, so what waits is everything up to it.
+				const position = yield* checkpoints.claimWaiting(name);
+
+				// Without one, nothing would be found waiting, and the events
+				// would be lost with the parked row.
+				if (position === undefined) {
+					return yield* Effect.fail(
+						storageError(
+							`Subscription ${name} has no checkpoint to retry ${aggregateType} ${aggregateId} against: it was retired or removed`,
+							undefined,
+						),
+					);
+				}
+
+				if ((yield* checkpoints.inspect(name))?.paused) {
+					return yield* Effect.fail(subscriptionPaused(name));
+				}
+
+				const parked = yield* sql<{ readonly version: number }>`
+					SELECT version FROM ${parkedAggregates}
+					WHERE subscription = ${name} AND aggregate_type = ${aggregateType} AND aggregate_id = ${aggregateId}
+					FOR UPDATE
+				`;
+
+				const row = parked[0];
+
+				if (!row) return false;
+
+				const stream = yield* reader.readStream(
+					aggregateType,
+					aggregateId,
+					row.version - 1,
+				);
+
+				for (const event of stream) {
+					if (comparePositions(positionOf(event), position) > 0) break;
+
+					if (eventTypes && !eventTypes.includes(event.eventType)) continue;
+
+					yield* handle(event);
+				}
+
+				yield* sql`
+					DELETE FROM ${parkedAggregates}
+					WHERE subscription = ${name} AND aggregate_type = ${aggregateType} AND aggregate_id = ${aggregateId}
+				`;
+
+				return true;
+			}),
+		);
+
 	/** Never on a checkpoint that is gone: that would bring it back at the start. */
 	const setPaused = (paused: boolean): Effect.Effect<void, DataError> =>
 		Effect.flatMap(checkpoints.setPaused(name, paused), (found) =>
@@ -982,13 +1260,19 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 		function* () {
 			const state = yield* checkpoints.inspect(name);
 			const position = state?.position ?? startPosition;
-			const parked = yield* countDeadLetters(sql, deadLetters, name);
+			const letters = yield* countBySubscription(sql, deadLetters, name);
+			const aggregates = yield* countBySubscription(
+				sql,
+				parkedAggregates,
+				name,
+			);
 
 			return toStatus(
 				name,
 				state,
 				state?.closed ? 0 : yield* reader.backlog(position, config.filter),
-				parked.get(name) ?? 0,
+				letters.get(name) ?? 0,
+				aggregates.get(name) ?? 0,
 			);
 		},
 	).pipe(
@@ -1016,6 +1300,8 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 		lag,
 		deadLetters: listDeadLetters,
 		retryDeadLetter,
+		parked: listParked,
+		retryParked,
 	};
 });
 
@@ -1024,6 +1310,7 @@ const toStatus = (
 	state: CheckpointState | undefined,
 	behind: number,
 	deadLetters: number,
+	parkedAggregates: number,
 ): SubscriptionStatus => ({
 	name,
 	position: state?.position ?? startPosition,
@@ -1033,11 +1320,12 @@ const toStatus = (
 	failures: state?.failures ?? 0,
 	lastError: state?.lastError,
 	deadLetters,
+	parkedAggregates,
 	updatedAt: state?.updatedAt,
 });
 
-/** Dead letters per subscription: one's, or every one's. */
-const countDeadLetters = (
+/** Rows per subscription, of dead letters or parked aggregates: one's, or every one's. */
+const countBySubscription = (
 	sql: SqlClient,
 	table: ReturnType<SqlClient>,
 	name?: string,
@@ -1047,7 +1335,7 @@ const countDeadLetters = (
 		${name === undefined ? sql.literal("") : sql`WHERE subscription = ${name}`}
 		GROUP BY subscription
 	`.pipe(
-		Effect.mapError(toDataError("Failed to count dead letters")),
+		Effect.mapError(toDataError("Failed to count what subscriptions parked")),
 		Effect.map(
 			(rows) =>
 				new Map(rows.map((row) => [row.subscription, Number(row.parked)])),
@@ -1058,6 +1346,7 @@ export interface ListPgSubscriptionsOptions {
 	readonly eventsTable?: string | undefined;
 	readonly checkpointsTable?: string | undefined;
 	readonly deadLettersTable?: string | undefined;
+	readonly parkedAggregatesTable?: string | undefined;
 }
 
 /**
@@ -1078,9 +1367,14 @@ export const listPgSubscriptions = Effect.fn("listPgSubscriptions")(function* (
 
 	const states = yield* checkpoints.list;
 
-	const parked = yield* countDeadLetters(
+	const letters = yield* countBySubscription(
 		sql,
 		sql(options.deadLettersTable ?? DEFAULT_DEAD_LETTERS_TABLE),
+	);
+
+	const aggregates = yield* countBySubscription(
+		sql,
+		sql(options.parkedAggregatesTable ?? DEFAULT_PARKED_AGGREGATES_TABLE),
 	);
 
 	return yield* Effect.forEach(states, (state) =>
@@ -1089,7 +1383,13 @@ export const listPgSubscriptions = Effect.fn("listPgSubscriptions")(function* (
 				? Effect.succeed(0)
 				: reader.backlog(state.position, state.filter),
 			(behind) =>
-				toStatus(state.name, state, behind, parked.get(state.name) ?? 0),
+				toStatus(
+					state.name,
+					state,
+					behind,
+					letters.get(state.name) ?? 0,
+					aggregates.get(state.name) ?? 0,
+				),
 		),
 	);
 });

@@ -359,11 +359,15 @@ describe.skipIf(!pgAvailable)("a projection's versions", () => {
 				yield* old.catchUp;
 				yield* built.catchUp;
 
-				// A dead letter in one lane of each version.
+				// A dead letter and a parked aggregate in one lane of each version.
 				for (const lane of ["account_balances#1/3", "account_balances@2#1/3"]) {
 					yield* sql`
 						INSERT INTO subscription_dead_letters (subscription, event_id, transaction_id, global_seq, error, attempts)
 						SELECT ${lane}, event_id, transaction_id, global_seq, 'failed', 3 FROM events LIMIT 1
+					`;
+					yield* sql`
+						INSERT INTO subscription_parked_aggregates (subscription, aggregate_type, aggregate_id, version, event_id, error, attempts)
+						SELECT ${lane}, aggregate_type, aggregate_id, version, event_id, 'failed', 3 FROM events LIMIT 1
 					`;
 				}
 
@@ -402,6 +406,9 @@ describe.skipIf(!pgAvailable)("a projection's versions", () => {
 					deadLetters: yield* names(
 						"SELECT subscription AS name FROM subscription_dead_letters ORDER BY subscription",
 					),
+					parkedAggregates: yield* names(
+						"SELECT subscription AS name FROM subscription_parked_aggregates ORDER BY subscription",
+					),
 					versions: yield* names(
 						"SELECT name FROM projection_versions ORDER BY name",
 					),
@@ -420,6 +427,7 @@ describe.skipIf(!pgAvailable)("a projection's versions", () => {
 			"account_balances@3#1/2",
 		]);
 		expect(result.deadLetters).toEqual([]);
+		expect(result.parkedAggregates).toEqual([]);
 		expect(result.versions).toEqual(["account_balances@3"]);
 		expect(result.own.message).toContain("cannot retire its own version");
 		expect(result.newer.message).toContain("which is newer");
@@ -624,7 +632,7 @@ describe.skipIf(!pgAvailable)("a projection's versions", () => {
 		expect(result.behind).toBe(0);
 	});
 
-	it("refuses to go live with dead letters, or inside another transaction", async () => {
+	it("refuses to go live with dead letters, parked aggregates, or inside another transaction", async () => {
 		const node = await pg.node(busLayer([live, next]));
 
 		const result = await node.run(
@@ -641,6 +649,14 @@ describe.skipIf(!pgAvailable)("a projection's versions", () => {
 				const parked = yield* Effect.flip(projector.goLive);
 
 				yield* sql`DELETE FROM subscription_dead_letters`;
+				yield* sql`
+					INSERT INTO subscription_parked_aggregates (subscription, aggregate_type, aggregate_id, version, event_id, error, attempts)
+					SELECT 'account_balances@2', aggregate_type, aggregate_id, version, event_id, 'failed', 3 FROM events LIMIT 1
+				`;
+
+				const aggregate = yield* Effect.flip(projector.goLive);
+
+				yield* sql`DELETE FROM subscription_parked_aggregates`;
 
 				const nested = yield* Effect.flip(
 					sql.withTransaction(projector.goLive),
@@ -648,6 +664,7 @@ describe.skipIf(!pgAvailable)("a projection's versions", () => {
 
 				return {
 					parked,
+					aggregate,
 					nested,
 					handed: yield* projector.goLive,
 				};
@@ -655,6 +672,7 @@ describe.skipIf(!pgAvailable)("a projection's versions", () => {
 		);
 
 		expect(result.parked.message).toContain("1 dead letters");
+		expect(result.aggregate.message).toContain("1 parked aggregates");
 		expect(result.nested.message).toContain("transaction of its own");
 		expect(result.handed).toBe(ACCOUNTS * 2);
 	});

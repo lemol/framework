@@ -148,6 +148,7 @@ describe.skipIf(!pgAvailable)("a subscription's pause and status", () => {
 					failures: 0,
 					lastError: undefined,
 					deadLetters: 0,
+					parkedAggregates: 0,
 				});
 				expect(status.position).toEqual(before);
 
@@ -320,6 +321,7 @@ describe.skipIf(!pgAvailable)("a subscription's pause and status", () => {
 			behind: 2,
 			failures: 0,
 			deadLetters: 0,
+			parkedAggregates: 0,
 		});
 	});
 
@@ -535,6 +537,7 @@ describe.skipIf(!pgAvailable)("installing over a 0.3.0 schema", () => {
 				failures: 0,
 				lastError: undefined,
 				deadLetters: 0,
+				parkedAggregates: 0,
 			}),
 		]);
 	});

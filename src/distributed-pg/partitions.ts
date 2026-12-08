@@ -5,6 +5,7 @@ import {
 } from "@lemol/framework/core";
 import { transactional } from "@lemol/framework/eventstore-pg";
 import {
+	type ParkedAggregate,
 	type PgProjector,
 	type PgProjectorOptions,
 	type RunOptions,
@@ -59,6 +60,16 @@ export interface PartitionedProjector<E = never, R = never> {
 	readonly resume: Effect.Effect<void, DataError>;
 	/** Each partition's `PgSubscription.status`, in partition order. */
 	readonly status: Effect.Effect<ReadonlyArray<SubscriptionStatus>, DataError>;
+	/** Every partition's `PgSubscription.parked`, in partition order. */
+	readonly parked: Effect.Effect<ReadonlyArray<ParkedAggregate>, DataError>;
+	/**
+	 * `PgSubscription.retryParked`, in the partition that parked the
+	 * aggregate; resolves to false when none did.
+	 */
+	readonly retryParked: (
+		aggregateType: string,
+		aggregateId: string,
+	) => Effect.Effect<boolean, SubscriptionError<E> | SubscriptionPaused, R>;
 	/** `PgProjector.retire`: another version's checkpoints go, every partition's. */
 	readonly retire: (version: number) => Effect.Effect<void, DataError>;
 	/** Follows the log on every partition until interrupted. */
@@ -145,6 +156,30 @@ export const makePartitionedProjector = Effect.fnUntraced(function* <E, R>(
 		pause: everyLane((lane) => lane.pause),
 		resume: everyLane((lane) => lane.resume),
 		status: Effect.forEach(partitions, (partition) => partition.status),
+		parked: Effect.map(
+			Effect.forEach(partitions, (partition) => partition.parked),
+			(lanes) => lanes.flat(),
+		),
+		// Only the lane that owns the aggregate can have parked it. Looking
+		// takes no lock, so neither the others' batches nor their pauses matter.
+		retryParked: (aggregateType, aggregateId) =>
+			Effect.gen(function* () {
+				for (const partition of partitions) {
+					const parked = yield* partition.parked;
+
+					if (
+						parked.some(
+							(each) =>
+								each.aggregateType === aggregateType &&
+								each.aggregateId === aggregateId,
+						)
+					) {
+						return yield* partition.retryParked(aggregateType, aggregateId);
+					}
+				}
+
+				return false;
+			}),
 		run: (runOptions) =>
 			Effect.forEach(partitions, (partition) => partition.run(runOptions), {
 				concurrency: "unbounded",

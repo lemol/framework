@@ -8,6 +8,7 @@ One small bank, four ways to run it, and one way to test it. The domain — comm
 | [`sqlite-monolith`](sqlite-monolith/main.ts) | SQLite, in memory or a file | A dispatch as one transaction, an inline read model, a cascade over two aggregates, refusals, optimistic concurrency, snapshots, reading the log, a rebuild, and a read model that changes shape beside the live one, goes live inline and retires the old version. |
 | [`pg-monolith`](pg-monolith/main.ts) | Postgres | The same, plus idempotent dispatch, retries on concurrent writes, a read model behind a checkpoint woken by `LISTEN`/`NOTIFY`, and a read model that changes shape beside the live one, goes live inline and retires the old version. |
 | [`pg-distributed`](pg-distributed/main.ts) | Postgres, three nodes | A durable command queue worked by any node, a process manager, an outbox, and a read model in partitions. |
+| [`pg-parking`](pg-parking/main.ts) | Postgres | A read model whose handler fails for one account: the account is parked, its events wait in order while the others stay up to date, and once the handler is fixed `retryParked` applies them. |
 | [`d1-worker`](d1-worker/worker.ts) | Cloudflare D1 | A Worker over HTTP: events and an inline read model in one D1 batch, a read model caught up exactly once by concurrent requests, a cron trigger. |
 | [`specs`](specs/main.ts) | None; SQLite in memory for the read model | The bank's rules as given/when/then specs, the message a broken spec gives, and a read model fed stored events with no log. |
 
@@ -18,6 +19,7 @@ is not what it promises. `bun test test/examples.test.ts` runs them all.
 bun examples/sqlite-monolith/main.ts
 bun examples/pg-monolith/main.ts
 bun examples/pg-distributed/main.ts
+bun examples/pg-parking/main.ts
 bun examples/d1-worker/main.ts
 bun examples/specs/main.ts
 ```
@@ -36,7 +38,8 @@ PG_DRIVER=bun bun examples/pg-monolith/main.ts            # Bun's built-in clien
 
 The Postgres examples use `postgres://localhost:5432/fw`, or `DATABASE_URL`.
 Each works in a schema of its own (`example_pg_monolith`,
-`example_pg_distributed`), which it drops and creates again when it starts.
+`example_pg_distributed`, `example_pg_parking`), which it drops and creates
+again when it starts.
 
 ## D1
 

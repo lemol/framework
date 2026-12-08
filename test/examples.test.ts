@@ -71,6 +71,16 @@ describe("examples", () => {
 				expect(result.output).toContain("mail delivered to: Alice, Bob");
 				expect(result.exitCode).toBe(0);
 			}, 90_000);
+
+			it(`pg-parking runs on the ${driver} driver`, async () => {
+				const result = await run("examples/pg-parking/main.ts", {
+					PG_DRIVER: driver,
+				});
+
+				expect(result.output).toContain("carol waits with 2 events");
+				expect(result.output).toContain("alice 110, bob 220, carol 100080");
+				expect(result.exitCode).toBe(0);
+			}, 60_000);
 		}
 	});
 });

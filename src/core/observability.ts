@@ -93,6 +93,11 @@ export const Metrics = {
 			"Events a subscription gave up on and parked, by subscription.",
 		incremental: true,
 	}),
+	parkedAggregates: Metric.counter("framework_subscription_parked_aggregates", {
+		description:
+			"Aggregates a subscription parked after one of their events kept failing, by subscription.",
+		incremental: true,
+	}),
 	lag: Metric.gauge("framework_subscription_lag_seconds", {
 		description:
 			"Age of the oldest committed event a subscription has not handled yet, by subscription; 0 when it has handled everything.",

@@ -239,7 +239,55 @@ What the Postgres modules guarantee:
 and process managers. `run` follows the log, retries a failing batch with
 backoff, narrows down to the one event that fails, and — only if
 `deadLetterAfter` is set — parks it in `subscription_dead_letters` and moves
-on. Leave that off for read models: a model that skips an event is wrong.
+on. Later events of the same aggregate are then handled without it, so do not
+use event parking for a read model: a model that skips an event is wrong.
+
+A read model parks the aggregate instead, so one bad event neither gets
+skipped nor holds up every other aggregate:
+
+```ts
+yield* Effect.forkScoped(
+	projector.run({ deadLetterAfter: 5, park: "aggregate" }),
+);
+
+yield* projector.parked;
+// [{ aggregateType: "Account", aggregateId: "acc-7", version: 12, waiting: 3,
+//    error: "…numeric field overflow…", attempts: 5, eventId, parkedAt, subscription }]
+
+// Once the handler is fixed and deployed:
+yield* projector.retryParked("Account", "acc-7");
+```
+
+- **Parked.** The aggregate is recorded with the subscription, in
+  `subscription_parked_aggregates`, from the version that failed. Its events
+  stay in the log: every batch steps over them, in every instance, while
+  every other aggregate goes on. `parked` lists each one with its error and
+  how many of its events wait; `status` counts them as `parkedAggregates`.
+- **Retried.** `retryParked` takes the checkpoint's lock, handles the
+  waiting events in version order in one transaction, and unparks the
+  aggregate; later events then come through the subscription as usual. If one
+  fails again, nothing is applied and the aggregate stays parked. Two
+  instances that retry at once apply the events once: the second finds it
+  unparked and resolves to false. Like `retryDeadLetter`, it is refused while
+  the subscription is paused.
+- **Partitions.** An aggregate is parked in the lane that owns it.
+  `retryParked` on a lane that does not own it resolves to false; a
+  partitioned projector's `parked` lists every lane's, and its `retryParked`
+  retries in the lane that parked it, whatever the others are doing.
+- **Reset, retire, go live.** `reset` and `rebuild` forget what was parked,
+  `retire` removes another version's, and `goLive` refuses a version with a
+  parked aggregate, since the bus would never apply its waiting events.
+- **What it does not cover.** Each aggregate's own rows stay right, but a
+  projection that joins across aggregates — totals per owner, a row that
+  reads another account's — is wrong for as long as one of them is parked.
+  Nothing retries a parked aggregate on a schedule; an operator does, once
+  the cause is fixed.
+
+`installPgSubscriptions` creates the table, and a subscription is refused
+where it is made if the table is missing: run it before deploying code that
+has it. Turn `park: "aggregate"` on only once every instance runs that code.
+An instance from before does not know what is parked: it would handle a
+parked aggregate's later events, and the retry would apply them again.
 
 A subscription is stopped and inspected from any instance, through what it
 keeps with its checkpoint, with no deploy and no word to the instances that
@@ -250,7 +298,8 @@ yield* projector.pause;
 
 yield* projector.status;
 // { name: "account_balances", position, paused: true, closed: false,
-//   behind: 12, failures: 0, lastError: undefined, deadLetters: 0, updatedAt }
+//   behind: 12, failures: 0, lastError: undefined, deadLetters: 0,
+//   parkedAggregates: 0, updatedAt }
 
 yield* listPgSubscriptions();
 // [{ name: "account_balances#0/8", … }, { name: "welcome", … }]
@@ -260,12 +309,13 @@ yield* projector.resume;
 
 - **`pause`** waits for a batch in flight; once it returns, no instance
   handles anything more. `step` then says `{ status: "paused" }`, `drain`
-  returns, `run` waits, and `retryDeadLetter` is refused. `catchUp` still
-  returns when nothing it takes is left, or its gate is shut, and otherwise
-  fails with `SubscriptionPaused` rather than wait for ever; `rebuild` fails
-  the same way before it empties anything. **`resume`** goes on from the same
-  position; a running consumer notices at the next event or within its
-  `pollInterval`. Neither brings back a checkpoint that was retired.
+  returns, `run` waits, and `retryDeadLetter` and `retryParked` are refused.
+  `catchUp` still returns when nothing it takes is left but the events of
+  parked aggregates, or its gate is shut, and otherwise fails with
+  `SubscriptionPaused` rather than wait for ever; `rebuild` fails the same way
+  before it empties anything. **`resume`** goes on from the same position; a
+  running consumer notices at the next event or within its `pollInterval`.
+  Neither brings back a checkpoint that was retired.
 - **`status`** counts the events it is behind, by its filter, and reports the
   batches that failed on any instance since one last got through, with the
   last error. One whose gate a consumer found shut, such as a projection
@@ -578,6 +628,7 @@ nothing. The names are exported from `@lemol/framework/core` as `Spans`,
 | `framework_subscription_events_handled` | counter | `subscription` | Events a consumer behind a checkpoint handled and committed. An inline projector's are not counted: they commit with the dispatch. |
 | `framework_subscription_batches_failed` | counter | `subscription` | Batches that failed; nothing a failed batch did is kept. |
 | `framework_subscription_dead_letters` | counter | `subscription` | Events a Postgres subscription parked. |
+| `framework_subscription_parked_aggregates` | counter | `subscription` | Aggregates a Postgres subscription parked. |
 | `framework_subscription_lag_seconds` | gauge | `subscription` | Age of the first event a Postgres subscription has not handled; 0 when caught up. |
 | `framework_horizon_age_seconds` | gauge | — | How long the oldest open transaction that has written has been open; 0 when none is. |
 | `framework_queue_depth` | gauge | `queue` | Messages of a Postgres queue not done yet. |

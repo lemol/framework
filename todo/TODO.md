@@ -4,7 +4,6 @@
 
 ## Projections and consumers
 
-- [ ] [05 - A failing event parks its aggregate, not only itself](./projections-and-consumers/05-a-failing-event-parks-its-aggregate-not-only-itself.md)
 - [ ] [16 - A subscription whose checkpoint was removed fails instead of spinning](./projections-and-consumers/16-a-subscription-whose-checkpoint-was-removed-fails-instead-of.md)
 
 ## Consistency boundaries

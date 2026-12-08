@@ -19,6 +19,7 @@ import { Effect, Layer, Option } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import {
 	DEFAULT_DEAD_LETTERS_TABLE,
+	DEFAULT_PARKED_AGGREGATES_TABLE,
 	type PgSubscription,
 	type RunOptions,
 	type SubscriptionError,
@@ -38,6 +39,7 @@ export interface PgProjectorOptions {
 	readonly eventsTable?: string | undefined;
 	readonly checkpointsTable?: string | undefined;
 	readonly deadLettersTable?: string | undefined;
+	readonly parkedAggregatesTable?: string | undefined;
 	readonly projectionVersionsTable?: string | undefined;
 }
 
@@ -78,9 +80,9 @@ export interface PgProjector<E = never, R = never> extends PgSubscription<
 	>;
 	/**
 	 * Removes what another version of the projection kept: its checkpoints,
-	 * every partition's among them, its dead letters and its state. Run it
-	 * once no instance runs that version any more. The tables it wrote are
-	 * the application's to drop.
+	 * every partition's among them, its dead letters, the aggregates it parked
+	 * and its state. Run it once no instance runs that version any more. The
+	 * tables it wrote are the application's to drop.
 	 */
 	readonly retire: (version: number) => Effect.Effect<void, DataError>;
 }
@@ -147,6 +149,7 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 			eventsTable: options.eventsTable,
 			checkpointsTable: options.checkpointsTable,
 			deadLettersTable: options.deadLettersTable,
+			parkedAggregatesTable: options.parkedAggregatesTable,
 		});
 
 	const subscription = yield* lane(options.partition);
@@ -159,6 +162,10 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 
 	const deadLetters = sql(
 		options.deadLettersTable ?? DEFAULT_DEAD_LETTERS_TABLE,
+	);
+
+	const parkedAggregates = sql(
+		options.parkedAggregatesTable ?? DEFAULT_PARKED_AGGREGATES_TABLE,
 	);
 
 	/** The checkpoint and every partition's: lanes are `name#index/count`. */
@@ -178,21 +185,41 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 			)
 		: Effect.void;
 
-	/** A model that skipped an event is wrong; the bus will not apply it later. */
+	/**
+	 * A model that skipped an event is wrong, and one that set an aggregate's
+	 * aside is behind on it: the bus will apply neither later.
+	 */
 	const noDeadLetters = Effect.flatMap(
-		sql<{ readonly parked: number | string | bigint }>`
-			SELECT count(*) AS parked FROM ${deadLetters} WHERE ${ofVersion("subscription", name)}
+		sql<{
+			readonly letters: number | string | bigint;
+			readonly aggregates: number | string | bigint;
+		}>`
+			SELECT
+				(SELECT count(*) FROM ${deadLetters} WHERE ${ofVersion("subscription", name)}) AS letters,
+				(SELECT count(*) FROM ${parkedAggregates} WHERE ${ofVersion("subscription", name)}) AS aggregates
 		`.pipe(
-			Effect.mapError(toDataError(`Failed to read dead letters of ${name}`)),
+			Effect.mapError(
+				toDataError(`Failed to read what projection version ${name} parked`),
+			),
 		),
 		(rows) => {
-			const parked = Number(rows[0]?.parked ?? 0);
+			const letters = Number(rows[0]?.letters ?? 0);
+			const aggregates = Number(rows[0]?.aggregates ?? 0);
 
-			return parked === 0
+			if (letters > 0) {
+				return Effect.fail(
+					storageError(
+						`Projection version ${name} has ${letters} dead letters and cannot go live; retry them first`,
+						undefined,
+					),
+				);
+			}
+
+			return aggregates === 0
 				? Effect.void
 				: Effect.fail(
 						storageError(
-							`Projection version ${name} has ${parked} dead letters and cannot go live; retry them first`,
+							`Projection version ${name} has ${aggregates} parked aggregates and cannot go live; retry them first`,
 							undefined,
 						),
 					);
@@ -304,6 +331,7 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 				Effect.gen(function* () {
 					yield* sql`DELETE FROM ${checkpoints} WHERE ${ofVersion("name", names.checkpoint)}`;
 					yield* sql`DELETE FROM ${deadLetters} WHERE ${ofVersion("subscription", names.checkpoint)}`;
+					yield* sql`DELETE FROM ${parkedAggregates} WHERE ${ofVersion("subscription", names.checkpoint)}`;
 					yield* versions.remove(names.state);
 				}),
 			);
