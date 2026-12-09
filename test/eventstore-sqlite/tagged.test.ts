@@ -617,5 +617,31 @@ describe("a SQLite tagged store's wide queries", () => {
 				close();
 			}
 		});
+
+		it(`reads each tag once when one event matches items in two chunks on ${name}`, async () => {
+			const { close, store } = await openTaggedStore(open);
+
+			try {
+				await Effect.runPromise(
+					store.appendIf([{ event: { _tag: "A", n: 1 }, tags: ["a", "b"] }]),
+				);
+
+				const misses = Array.from(
+					{ length: 499 },
+					(_, index) => ({ tags: [`miss:${index}`] }) as const,
+				);
+
+				const read = await Effect.runPromise(
+					store.query({
+						items: [{ tags: ["a"] }, ...misses, { tags: ["b"] }],
+					}),
+				);
+
+				expect(read.events).toHaveLength(1);
+				expect(read.events[0]?.tags).toEqual(["a", "b"]);
+			} finally {
+				close();
+			}
+		});
 	}
 });

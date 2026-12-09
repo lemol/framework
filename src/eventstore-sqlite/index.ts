@@ -1323,6 +1323,9 @@ export function makeSqliteTaggedEventStore<Event>(
 				// builds one compound SELECT past SQLite's branch limit.
 				const rowsBySeq = new Map<number, EventRow>();
 				const tagsBySeq = new Map<number, Array<string>>();
+				// An event matched by items in two chunks has its tag rows
+				// read once per chunk: only the first read keeps them.
+				const tagsLoaded = new Set<number>();
 
 				for (const chunk of chunkItems(eventQuery.items)) {
 					const matching = matchingGlobalSeqsSql(
@@ -1366,7 +1369,7 @@ export function makeSqliteTaggedEventStore<Event>(
 					for (const row of tagRows) {
 						const seq = toSafeInteger(row.global_seq, "global_seq");
 
-						if (!rowsBySeq.has(seq)) {
+						if (!rowsBySeq.has(seq) || tagsLoaded.has(seq)) {
 							continue;
 						}
 
@@ -1377,6 +1380,10 @@ export function makeSqliteTaggedEventStore<Event>(
 						} else {
 							tagsBySeq.set(seq, [row.tag]);
 						}
+					}
+
+					for (const row of rows) {
+						tagsLoaded.add(toSafeInteger(row.global_seq, "global_seq"));
 					}
 				}
 
