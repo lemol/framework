@@ -8,6 +8,7 @@ import {
 	Predicate,
 	Redacted,
 } from "effect";
+import { UniqueViolation, isSqlError } from "effect/sql/SqlError";
 
 /**
  * Every span a store records, by the same name on every store. An exporter
@@ -220,8 +221,6 @@ export const isFormattedFailure = (value: unknown): value is FormattedFailure =>
 
 const SQL_STATE = /^[0-9A-Z]{5}$/;
 const SQLITE_CODE = /^SQLITE_[A-Z0-9_]+$/;
-const SQLITE_UNIQUE =
-	/UNIQUE constraint failed:\s*([^\s:]+(?:\s*,\s*[^\s:]+)*)/;
 
 const sqlCodeOf = (value: unknown, depth = 0): string | undefined => {
 	if (!Predicate.isObject(value) || depth > 2) return undefined;
@@ -246,13 +245,18 @@ const sqlCodeOf = (value: unknown, depth = 0): string | undefined => {
 	return sqlCodeOf(fields.cause, depth + 1);
 };
 
-const sqlConstraintOf = (value: unknown, depth = 0): string | undefined => {
+/**
+ * A constraint name the driver itself supplied (`constraint` or
+ * `constraint_name`), without ever reparsing a message. Kept verbatim —
+ * quoted identifiers carry whitespace and punctuation — except for the
+ * driver's own placeholder for "no name".
+ */
+const constraintFieldOf = (value: unknown, depth = 0): string | undefined => {
 	if (!Predicate.isObject(value) || depth > 2) return undefined;
 
 	const fields = value as {
 		readonly constraint?: unknown;
 		readonly constraint_name?: unknown;
-		readonly message?: unknown;
 		readonly cause?: unknown;
 	};
 
@@ -264,17 +268,78 @@ const sqlConstraintOf = (value: unknown, depth = 0): string | undefined => {
 		}
 	}
 
-	const nested = sqlConstraintOf(fields.cause, depth + 1);
+	return constraintFieldOf(fields.cause, depth + 1);
+};
 
-	if (nested !== undefined) return nested;
+const SQLITE_UNIQUE_STRING_CODES = new Set([
+	"SQLITE_CONSTRAINT_UNIQUE",
+	"SQLITE_CONSTRAINT_PRIMARYKEY",
+]);
 
-	if (Predicate.isString(fields.message)) {
-		const match = fields.message.match(SQLITE_UNIQUE)?.[1]?.trim();
+const SQLITE_UNIQUE_NUMERIC_CODES = new Set([2067, 1555]);
 
-		if (match) return match;
+const SQLITE_UNIQUE_PREFIX = "UNIQUE constraint failed:";
+
+const sqliteNumericCodeOf = (value: object): number | undefined => {
+	const fields = value as {
+		readonly errcode?: unknown;
+		readonly errno?: unknown;
+	};
+
+	for (const candidate of [fields.errcode, fields.errno]) {
+		if (typeof candidate === "number" && Number.isInteger(candidate)) {
+			return candidate;
+		}
 	}
 
 	return undefined;
+};
+
+/**
+ * Whether the error is a driver-verified SQLite uniqueness failure: the
+ * extended code says unique (2067) or primary key (1555), the way
+ * `uniqueConstraintOf` reads it. `bun:sqlite` reports the code by name and
+ * the extended result in `errno`; `node:sqlite` reports `ERR_SQLITE_ERROR`
+ * with the extended result in `errcode`. Anything else — a trigger's
+ * `RAISE(ABORT, ...)` (1811), a PG-shaped code on a plain error — is not
+ * one, even when its message repeats the unique-violation wording.
+ */
+const isVerifiedSqliteUnique = (value: unknown): value is object => {
+	if (!Predicate.isObject(value)) return false;
+
+	const fields = value as { readonly code?: unknown };
+
+	if (
+		Predicate.isString(fields.code) &&
+		SQLITE_UNIQUE_STRING_CODES.has(fields.code)
+	) {
+		return true;
+	}
+
+	const numeric = sqliteNumericCodeOf(value);
+
+	return numeric !== undefined && SQLITE_UNIQUE_NUMERIC_CODES.has(numeric);
+};
+
+/**
+ * The constraint a verified SQLite failure names: everything after the
+ * `UNIQUE constraint failed:` prefix, verbatim. The driver spells quoted
+ * identifiers without their quotes but with their whitespace and punctuation
+ * intact (`customer table.customer email`, `customers2.email:primary`), and
+ * a compound unique lists every column (`pair.a, pair.b`).
+ */
+const sqliteConstraintFromMessage = (value: object): string | undefined => {
+	const message = (value as { readonly message?: unknown }).message;
+
+	if (!Predicate.isString(message)) return undefined;
+
+	const index = message.indexOf(SQLITE_UNIQUE_PREFIX);
+
+	if (index === -1) return undefined;
+
+	const trimmed = message.slice(index + SQLITE_UNIQUE_PREFIX.length).trim();
+
+	return trimmed.length > 0 ? trimmed : undefined;
 };
 
 const classNameOf = (value: object): string => {
@@ -289,12 +354,6 @@ const classNameOf = (value: object): string => {
 	return "Object";
 };
 
-const SAFE_FRAMEWORK_MESSAGE_TAGS = new Set([
-	"LifecycleMigrationRequired",
-	"SubscriptionRemoved",
-	"SubscriptionPaused",
-]);
-
 const formatSafeValue = (value: unknown, depth = 0): string => {
 	if (value === null) return "null";
 
@@ -302,10 +361,25 @@ const formatSafeValue = (value: unknown, depth = 0): string => {
 
 	if (isFormattedFailure(value)) return value.message;
 
-	if (Predicate.isTagged(value, "SqlError")) {
-		const reason = (value as { readonly reason?: unknown }).reason;
+	// A real driver error only: `isSqlError` checks the Effect symbol, while a
+	// plain object carrying `_tag: "SqlError"` does not have it and falls
+	// through to its tag below, without its message.
+	if (isSqlError(value)) {
+		const reason = value.reason;
+
+		if (reason instanceof UniqueViolation) {
+			const code = sqlCodeOf(reason) ?? "23505";
+			const constraint =
+				constraintFieldOf(reason) ??
+				(isVerifiedSqliteUnique(reason.cause)
+					? sqliteConstraintFromMessage(reason.cause)
+					: undefined);
+
+			return ["SqlError", code, constraint].filter(Boolean).join(" ");
+		}
+
 		const code = sqlCodeOf(reason);
-		const constraint = sqlConstraintOf(reason);
+		const constraint = constraintFieldOf(reason);
 
 		if (code !== undefined || constraint !== undefined) {
 			return ["SqlError", code, constraint].filter(Boolean).join(" ");
@@ -326,10 +400,30 @@ const formatSafeValue = (value: unknown, depth = 0): string => {
 			readonly cause?: unknown;
 		};
 
-		const code = sqlCodeOf(fields.cause);
-		const constraint = Predicate.isString(fields.constraint)
-			? fields.constraint
-			: sqlConstraintOf(fields.cause);
+		const cause = fields.cause;
+
+		const verified =
+			(cause !== undefined &&
+				isSqlError(cause) &&
+				cause.reason instanceof UniqueViolation) ||
+			isVerifiedSqliteUnique(cause);
+
+		if (!verified) return "ConstraintViolation";
+
+		const code = isSqlError(cause)
+			? (sqlCodeOf(cause.reason) ?? "23505")
+			: sqlCodeOf(cause);
+
+		const constraint =
+			Predicate.isString(fields.constraint) &&
+			fields.constraint.trim().length > 0 &&
+			fields.constraint.trim() !== "unknown"
+				? fields.constraint.trim()
+				: isSqlError(cause)
+					? constraintFieldOf(cause.reason)
+					: Predicate.isObject(cause)
+						? sqliteConstraintFromMessage(cause)
+						: undefined;
 
 		return ["ConstraintViolation", code, constraint].filter(Boolean).join(" ");
 	}
@@ -357,26 +451,24 @@ const formatSafeValue = (value: unknown, depth = 0): string => {
 
 	const tag = (value as { readonly _tag?: unknown })._tag;
 
-	if (Predicate.isString(tag)) {
-		if (SAFE_FRAMEWORK_MESSAGE_TAGS.has(tag)) {
-			const message = (value as { readonly message?: unknown }).message;
+	// Framework states carry static diagnostics: the tag alone, never the
+	// message. The subscription name interpolated into `SubscriptionRemoved`
+	// (and `SubscriptionPaused`) is dropped under safe, and an application
+	// object reusing one of these tags keeps only the tag as well.
+	if (Predicate.isString(tag)) return tag;
 
-			if (Predicate.isString(message) && message.length > 0) {
-				return `${tag}: ${message}`;
-			}
+	// A raw driver error behind a framework wrapper (for example a SQLite
+	// primary-key failure inside a `StorageError`) may still name its
+	// constraint, but only when the extended code verifies it as a uniqueness
+	// failure. Anything else — including a PG-shaped code on a plain error —
+	// keeps only its class name.
+	if (isVerifiedSqliteUnique(value) && Predicate.isObject(value)) {
+		const code = sqlCodeOf(value);
+		const constraint = sqliteConstraintFromMessage(value);
+
+		if (code !== undefined || constraint !== undefined) {
+			return [classNameOf(value), code, constraint].filter(Boolean).join(" ");
 		}
-
-		return tag;
-	}
-
-	const rawSqlCode = sqlCodeOf(value);
-
-	if (rawSqlCode !== undefined) {
-		const constraint = sqlConstraintOf(value);
-
-		return [classNameOf(value), rawSqlCode, constraint]
-			.filter(Boolean)
-			.join(" ");
 	}
 
 	return classNameOf(value);

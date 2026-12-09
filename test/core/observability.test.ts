@@ -135,6 +135,132 @@ describe("formatFailure", () => {
 		);
 	});
 
+	it("never reparses a trigger ABORT message that repeats the unique wording", () => {
+		const email = "ada@example.org";
+		const bunTrigger = Object.assign(
+			new Error(`UNIQUE constraint failed: ${email}`),
+			{ code: "SQLITE_CONSTRAINT_TRIGGER", errno: 1811 },
+		);
+
+		const nodeTrigger = Object.assign(
+			new Error(`UNIQUE constraint failed: ${email}`),
+			{ code: "ERR_SQLITE_ERROR", errcode: 1811 },
+		);
+
+		for (const trigger of [bunTrigger, nodeTrigger]) {
+			const text = formatFailure(
+				Cause.fail(storageError("Statement failed", trigger)),
+				"safe",
+			);
+
+			expect(text).toBe("StorageError: Error");
+			expect(text).not.toContain(email);
+		}
+	});
+
+	it("does not trust a PG-shaped code on a plain error under safe", () => {
+		const email = "ada@example.org";
+		const plain = Object.assign(
+			new Error(
+				`UNIQUE constraint failed: customers.email (Key (email)=(${email}) already exists)`,
+			),
+			{ code: "23505", constraint: "customers_email_key" },
+		);
+
+		const text = formatFailure(Cause.fail(plain), "safe");
+
+		expect(text).toBe("Error");
+		expect(text).not.toContain(email);
+		expect(text).not.toContain("23505");
+		expect(text).not.toContain("customers_email_key");
+	});
+
+	it("keeps quoted SQLite identifiers with whitespace and punctuation intact", () => {
+		const bunQuoted = Object.assign(
+			new Error("UNIQUE constraint failed: customer table.customer email"),
+			{ code: "SQLITE_CONSTRAINT_UNIQUE", errno: 2067 },
+		);
+
+		const nodeQuoted = Object.assign(
+			new Error("UNIQUE constraint failed: customers2.email:primary"),
+			{ code: "ERR_SQLITE_ERROR", errcode: 2067 },
+		);
+
+		const bunText = formatFailure(
+			Cause.fail(
+				constraintViolation("customer table.customer email", bunQuoted),
+			),
+			"safe",
+		);
+
+		const nodeText = formatFailure(
+			Cause.fail(constraintViolation("customers2.email:primary", nodeQuoted)),
+			"safe",
+		);
+
+		expect(bunText).toContain("customer table.customer email");
+		expect(nodeText).toContain("customers2.email:primary");
+		expect(bunText).not.toContain("ada@example.org");
+		expect(nodeText).not.toContain("ada@example.org");
+
+		for (const raw of [bunQuoted, nodeQuoted]) {
+			const wrapped = formatFailure(
+				Cause.fail(storageError("Statement failed", raw)),
+				"safe",
+			);
+
+			expect(wrapped).toContain(
+				raw.message.slice("UNIQUE constraint failed: ".length),
+			);
+		}
+	});
+
+	it("keeps a driver-supplied PG constraint with whitespace and quotes intact", () => {
+		const raw = Object.assign(
+			new Error(
+				'duplicate key value violates unique constraint ""customer table"."customer email""',
+			),
+			{
+				code: "23505",
+				constraint: '"customer table"."customer email"',
+				detail: 'Key ("customer email")=(ada@example.org) already exists.',
+			},
+		);
+
+		const error = new SqlError({
+			reason: new UniqueViolation({
+				cause: raw,
+				message: raw.message,
+				operation: "execute",
+				constraint: '"customer table"."customer email"',
+			}),
+		});
+
+		const text = formatFailure(Cause.fail(error), "safe");
+
+		expect(text).toContain('"customer table"."customer email"');
+		expect(text).not.toContain("ada@example.org");
+	});
+
+	it("does not trust a message because of a string _tag", () => {
+		const spoofed = {
+			_tag: "SqlError",
+			reason: {
+				_tag: "UniqueViolation",
+				constraint: "customers_email_key",
+				cause: Object.assign(new Error("boom ada@example.org"), {
+					code: "23505",
+				}),
+			},
+		};
+
+		const text = formatFailure(Cause.fail(spoofed), "safe");
+
+		expect(text).toBe("SqlError");
+		expect(text).not.toContain("ada@example.org");
+		expect(text).not.toContain("customers_email_key");
+	});
+
 	it("unwraps StorageError cause safely without keeping driver or user messages", () => {
 		const wrapped = storageError(
 			"Failed to save for ada@example.org",
@@ -159,13 +285,28 @@ describe("formatFailure", () => {
 		expect(text).not.toContain("ada@example.org");
 	});
 
-	it("keeps framework-authored messages that carry no values", () => {
+	it("keeps framework states as static diagnostics without their messages", () => {
 		expect(
 			formatFailure(Cause.fail(lifecycleMigrationRequired()), "safe"),
-		).toContain("LifecycleMigrationRequired:");
+		).toBe("LifecycleMigrationRequired");
 		expect(
 			formatFailure(Cause.fail(subscriptionRemoved("billing")), "safe"),
-		).toContain("SubscriptionRemoved:");
+		).toBe("SubscriptionRemoved");
+		expect(
+			formatFailure(Cause.fail(subscriptionRemoved("ada@example.org")), "safe"),
+		).toBe("SubscriptionRemoved");
+	});
+
+	it("keeps only the tag of an application object reusing a framework tag", () => {
+		const spoofed = {
+			_tag: "SubscriptionPaused",
+			message: "no such customer ada@example.org",
+		};
+
+		const text = formatFailure(Cause.fail(spoofed), "safe");
+
+		expect(text).toBe("SubscriptionPaused");
+		expect(text).not.toContain("ada@example.org");
 	});
 
 	it("omits message on SerializationError under safe", () => {

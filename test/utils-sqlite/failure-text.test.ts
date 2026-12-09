@@ -230,6 +230,89 @@ describe.each(sqliteDrivers)("failureText on %s", (_name, open) => {
 		expect(fullWarn?.cause).toContain(email);
 	});
 
+	it("leaves a trigger ABORT value out of safe text and logs", async () => {
+		const handle = open();
+
+		for (const statement of makeSqliteEventStoreSchemaSql()) {
+			handle.db.exec(statement);
+		}
+
+		handle.db.exec(
+			"CREATE TABLE customers (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE)",
+		);
+		handle.db.exec(
+			"CREATE TRIGGER customers_trigger_abort BEFORE INSERT ON customers BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: ' || NEW.email); END",
+		);
+
+		const email = "ada@example.org";
+		const repo = new SQLiteRepository(handle.db, {
+			...customerConfig,
+			tableName: "events",
+		});
+
+		repo.save(
+			"cus-1",
+			0,
+			[
+				new CustomerRegistered({
+					_tag: "CustomerRegistered",
+					id: "cus-1",
+					email,
+				}),
+			],
+			metadata,
+		);
+
+		const triggerProjection = defineProjection({
+			name: "customers_trigger",
+			on: [
+				on(customerSource, {
+					CustomerRegistered: (event) =>
+						execute(
+							"INSERT INTO customers (id, email) VALUES (?, ?)",
+							event.id,
+							event.email,
+						),
+				}),
+			],
+		});
+
+		const telemetry = makeTelemetry();
+
+		await Effect.runPromise(
+			Effect.scoped(
+				Effect.gen(function* () {
+					const projector = yield* makeSqliteProjector(triggerProjection);
+
+					yield* Effect.forkScoped(
+						projector.run({
+							pollInterval: "5 millis",
+							failureText: "safe",
+						}),
+					);
+
+					yield* eventually(
+						Effect.sync(() =>
+							telemetry.logs.some((log) => log.level === "Warn"),
+						),
+						Boolean,
+					);
+				}),
+			).pipe(
+				Effect.provideService(SqliteDatabase, handle.db),
+				Effect.provide(telemetry.layer),
+			),
+		);
+
+		handle.close();
+
+		const warn = telemetry.logs.find((log) => log.level === "Warn");
+
+		expect(warn?.message).toContain("StorageError");
+		expect(warn?.message).not.toContain(email);
+		expect(warn?.cause).not.toContain(email);
+	});
+
 	it("sanitizes unique-constraint logs on async SQLite batch projector under safe", async () => {
 		const handle = setUp();
 		const email = "ada@example.org";
