@@ -4,7 +4,6 @@
 
 ## Projections and consumers
 
-- [ ] [25 - A partitioned goLive refuses a lane whose checkpoint is gone instead of making it again](./projections-and-consumers/25-a-partitioned-golive-refuses-a-lane-whose-checkpoint-is-gone.md)
 - [ ] [20 - Upgrading does not stop every Postgres consumer until the parked-aggregates table exists](./projections-and-consumers/20-upgrading-does-not-stop-every-postgres-consumer-until-the.md)
 - [ ] [21 - A paused subscription owed nothing past a full page of parked events still catches up](./projections-and-consumers/21-a-paused-subscription-owed-nothing-past-a-full-page-of.md)
 - [ ] [22 - A lag warning names a transaction only when it holds the subscription's events back](./projections-and-consumers/22-a-lag-warning-names-a-transaction-only-when-it-holds-the.md)

@@ -1,6 +1,9 @@
 ---
 title: A partitioned goLive refuses a lane whose checkpoint is gone instead of making
   it again
+group: Projections and consumers
+completed_at: 2026-12-09T00:29:19Z
+outcome: completed
 ---
 **Why.** A partitioned projector's `goLive` makes the checkpoints of lanes that are gone again, at the start of the log. `goLive` builds every lane but its own with `lane(...)`, which is `makePgSubscription`, and that calls `checkpoints.ensure`. With one lane's checkpoint removed, that lane replays its events and applies every aggregate in it twice. With the version retired, lanes 1 and up are made again before lane 0 fails with `SubscriptionRemoved`, leaving checkpoints that an old instance's `run` picks up and replays into retired tables. Found in review of task 18.
 

@@ -376,11 +376,11 @@ yield* next.retire(1);
   replays the log. One already running is not put back there: `step`,
   `drain`, `catchUp`, `retryDeadLetter` and `retryParked` fail with
   `SubscriptionRemoved`, and `run` says so once and waits; so do `pause`,
-  `resume` and `rebuild`, which makes nothing again. A bare `reset` does make
-  the checkpoint again, at the start: that is how a removed subscription is
-  brought back on purpose. A partitioned `rebuild` started together with
-  `retire` may instead fail with a Postgres deadlock, as a `DataError`. Nor is it
-  reported from there: `status`, `position`, `lag` and `parked` fail the same
+  `resume`, `rebuild` and `goLive`, which make nothing again. A bare `reset`
+  does make the checkpoint again, at the start: that is how a removed
+  subscription is brought back on purpose. A partitioned `rebuild` or
+  `goLive` started together with `retire` may instead fail with a Postgres
+  deadlock, as a `DataError`. Nor is it reported from there: `status`, `position`, `lag` and `parked` fail the same
   way, so a retired version never looks behind by the whole log, and `lag`
   leaves its gauge alone. `listPgSubscriptions` simply no longer lists it.
 - **Inline, handed over.** A version that must be consistent with the write

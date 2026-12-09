@@ -504,6 +504,79 @@ describe.skipIf(!pgAvailable)("a projection's versions", () => {
 		}
 	});
 
+	it("will not make a lane's checkpoint again going live, removed or retired", async () => {
+		const node = await pg.node(busLayer([]));
+
+		const result = await node.run(
+			Effect.gen(function* () {
+				const sql = yield* SqlClient;
+				const versions = yield* makePgProjectionVersions();
+
+				const positions = Effect.map(
+					sql<{
+						readonly name: string;
+						readonly global_seq: string;
+					}>`SELECT name, global_seq::text FROM subscription_checkpoints ORDER BY name`,
+					(rows) => rows.map((row) => `${row.name} ${row.global_seq}`),
+				);
+
+				yield* open;
+
+				const lanes = yield* makePartitionedProjector(next, { partitions: 3 });
+
+				yield* lanes.catchUp;
+
+				// Every lane is behind, so one that stepped would show it.
+				yield* deposits(8);
+				yield* sql`DELETE FROM subscription_checkpoints WHERE name = 'account_balances@2#1/3'`;
+
+				const before = yield* positions;
+				const removed = yield* Effect.flip(lanes.goLive);
+				const afterRemoved = yield* positions;
+				const inline = yield* versions.isInline("account_balances@2");
+
+				const third = yield* makePartitionedProjector(
+					balancesProjectionOf(THIRD, 3),
+					{ partitions: 2 },
+				);
+
+				yield* third.catchUp;
+				yield* third.retire(2);
+
+				return {
+					before,
+					removed,
+					afterRemoved,
+					inline,
+					retired: yield* Effect.flip(lanes.goLive),
+					checkpoints: yield* names(
+						"SELECT name FROM subscription_checkpoints ORDER BY name",
+					),
+				};
+			}),
+		);
+
+		expect(isSubscriptionRemoved(result.removed)).toBe(true);
+		expect(result.removed).toMatchObject({
+			subscription: "account_balances@2#1/3",
+		});
+		expect(result.afterRemoved).toEqual(result.before);
+		expect(
+			result.afterRemoved.some((each) =>
+				each.startsWith("account_balances@2#1/3"),
+			),
+		).toBe(false);
+		expect(result.inline).toBe(false);
+		expect(isSubscriptionRemoved(result.retired)).toBe(true);
+		expect(result.retired).toMatchObject({
+			subscription: "account_balances@2#0/3",
+		});
+		expect(result.checkpoints).toEqual([
+			"account_balances@3#0/2",
+			"account_balances@3#1/2",
+		]);
+	});
+
 	it("waits for a dispatch that skipped the version, and applies it in every one after", async () => {
 		const node = await pg.node(busLayer([live, next]));
 

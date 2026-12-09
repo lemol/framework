@@ -297,7 +297,7 @@ export const isSubscriptionRemoved = (
  * Takes each one's checkpoint lock, in their order, for the rest of the
  * caller's transaction, and fails with `SubscriptionRemoved` for the first
  * whose checkpoint is gone. It makes none again: a rebuild runs it before its
- * reset, which would. A `retire` that comes after waits for the caller to
+ * reset, and `goLive` before it makes its lanes, either of which would. A `retire` that comes after waits for the caller to
  * commit; one that deletes several rows at once may take them in another
  * order and end in a deadlock, which Postgres resolves by failing one of
  * the two.

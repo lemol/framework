@@ -56,7 +56,12 @@ export interface PartitionedProjector<E = never, R = never> {
 		SubscriptionError<E> | SubscriptionPaused | SubscriptionRemoved,
 		R
 	>;
-	/** `PgProjector.goLive`, across every partition. */
+	/**
+	 * `PgProjector.goLive`, across every partition. Refused with
+	 * `SubscriptionRemoved` once any lane's checkpoint is gone, and makes none
+	 * again; started together with `retire`, it may fail with a deadlock, as
+	 * `rebuild` may.
+	 */
 	readonly goLive: Effect.Effect<
 		number,
 		SubscriptionError<E> | SubscriptionPaused | SubscriptionRemoved,

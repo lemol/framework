@@ -30,6 +30,7 @@ import {
 	type SubscriptionPaused,
 	type SubscriptionRemoved,
 	makePgSubscription,
+	partitionName,
 	refusePaused,
 	refuseRemoved,
 } from "./subscription";
@@ -80,7 +81,9 @@ export interface PgProjector<E = never, R = never> extends PgSubscription<
 	 * Run it once every instance that writes the projection's events lists
 	 * this version inline: one that does not list it neither applies it nor
 	 * waits for the handover. For a version 2 or later only; the first is
-	 * always applied inline by a bus that lists it.
+	 * always applied inline by a bus that lists it. Refused with
+	 * `SubscriptionRemoved` before anything moves once any lane's checkpoint
+	 * is gone, which it never makes again.
 	 */
 	readonly goLive: Effect.Effect<
 		number,
@@ -260,20 +263,30 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 
 		yield* noDeadLetters;
 
-		const partition = options.partition;
+		const lanesOf = options.partition?.count ?? 1;
+		const own = options.partition?.index ?? 0;
+		const indexes = Array.from({ length: lanesOf }, (_, index) => index);
 
 		// Every lane, not only this projector's own: the version goes live
-		// whole.
-		const lanes =
-			partition === undefined
-				? [subscription]
-				: yield* Effect.forEach(
-						Array.from({ length: partition.count }, (_, index) => index),
-						(index) =>
-							index === partition.index
-								? Effect.succeed(subscription)
-								: lane({ index, count: partition.count }),
-					);
+		// whole. Each is held, in partition order, before any is made, which
+		// would make a missing checkpoint again at the start of the log.
+		const lanes = yield* inTransaction(
+			Effect.andThen(
+				refuseRemoved(
+					checkpointStore,
+					indexes.map((index) =>
+						index === own
+							? subscription
+							: { name: partitionName(name, index, lanesOf) },
+					),
+				),
+				Effect.forEach(indexes, (index) =>
+					index === own
+						? Effect.succeed(subscription)
+						: lane({ index, count: lanesOf }),
+				),
+			),
+		);
 
 		/** What each lane handled, by its name. */
 		const catchUp = Effect.fnUntraced(function* (target: EventPosition) {
