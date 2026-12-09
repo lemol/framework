@@ -92,7 +92,9 @@ export function makePgParkedAggregatesTableSql(
  * Fails, naming what makes it, when the parked-aggregates table is missing.
  * A store whose migrations made only the dead letters, before there were
  * parked aggregates, lacks it: refusing where a subscription is made says so
- * at deploy, where a batch failing on it would only retry.
+ * at deploy, where a batch failing on it would only retry. Such a store also
+ * lacks the checkpoint columns and the projection versions that came with
+ * it, so the message names everything the upgrade needs, not only this.
  */
 const requireParkedAggregates = (
 	sql: SqlClient,
@@ -108,7 +110,7 @@ const requireParkedAggregates = (
 				? Effect.void
 				: Effect.fail(
 						storageError(
-							`${who} needs the table ${table}: run installPgSubscriptions, or makePgParkedAggregatesTableSql in your migrations`,
+							`${who} needs the table ${table}, and a store made before it lacks checkpoint columns and projection versions too: run installPgEventStore and installPgSubscriptions, or add migrations from makePgCheckpointsTableSql, makePgProjectionVersionsTableSql and makePgParkedAggregatesTableSql`,
 							undefined,
 						),
 					),

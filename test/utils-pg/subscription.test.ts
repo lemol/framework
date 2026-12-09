@@ -11,8 +11,13 @@ import {
 	installPgEventStore,
 	installSchema,
 	makePgCheckpoints,
+	makePgCheckpointsTableSql,
 	makePgEventStoreReader,
+	makePgEventsNotifySql,
+	makePgEventsTableSql,
+	makePgProjectionVersionsTableSql,
 	makePgRepository,
+	makePgSnapshotsTableSql,
 	startPosition,
 } from "@lemol/framework/eventstore-pg";
 import {
@@ -22,8 +27,8 @@ import {
 	isSubscriptionRemoved,
 	layerPgSubscription,
 	listPgSubscriptions,
-	makePgDeadLettersTableSql,
 	makePgParkedAggregatesTableSql,
+	makePgProjector,
 	makePgSubscription,
 } from "@lemol/framework/utils-pg";
 import { Deferred, Duration, Effect, Fiber, Layer, Schedule } from "effect";
@@ -1080,7 +1085,7 @@ describe.skipIf(!pgAvailable)("makePgSubscription", () => {
 				}),
 			);
 
-			expect(result.refused.message).toContain("run installPgSubscriptions");
+			expect(result.refused.message).toContain("installPgSubscriptions");
 			expect(result.checkpoint).toBeUndefined();
 		});
 
@@ -1163,82 +1168,186 @@ describe.skipIf(!pgAvailable)("makePgSubscription", () => {
 	});
 });
 
-describe.skipIf(!pgAvailable)(
-	"upgrading a store without the parked-aggregates table",
-	() => {
-		let pg: PgFixture;
+describe.skipIf(!pgAvailable)("upgrading a 0.3.0 store", () => {
+	const fixtures: Array<PgFixture> = [];
 
-		beforeAll(async () => {
-			pg = await makePgFixture();
-			// What an application that writes its own migrations had: the event
-			// store, and the dead letters from `makePgDeadLettersTableSql`.
-			await pg.run(installPgEventStore());
-			await pg.run(installSchema(makePgDeadLettersTableSql()));
+	/**
+	 * A store as 0.3.0 installed it, plus the dead letters from
+	 * `makePgDeadLettersTableSql`: what an application that writes its own
+	 * migrations had. The events, its trigger, the snapshots and the dead
+	 * letters are unchanged since; the checkpoints are written out as 0.3.0
+	 * made them, with a consumer that had read up to somewhere.
+	 */
+	const store030 = async () => {
+		const pg = await makePgFixture();
+
+		fixtures.push(pg);
+
+		await pg.run(
+			installSchema([
+				...makePgEventsTableSql(),
+				...makePgEventsNotifySql(),
+				...makePgSnapshotsTableSql(),
+				`CREATE TABLE IF NOT EXISTS "subscription_checkpoints" (
+    name TEXT PRIMARY KEY,
+    transaction_id XID8 NOT NULL DEFAULT '0',
+    global_seq BIGINT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`,
+				`INSERT INTO subscription_checkpoints (name) VALUES ('before')`,
+				`CREATE TABLE IF NOT EXISTS "subscription_dead_letters" (
+    subscription TEXT NOT NULL,
+    event_id UUID NOT NULL,
+    transaction_id XID8 NOT NULL,
+    global_seq BIGINT NOT NULL,
+    error TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    parked_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (subscription, event_id)
+  )`,
+			]),
+		);
+
+		return pg;
+	};
+
+	afterAll(() => Promise.all(fixtures.map((pg) => pg.teardown())));
+
+	const checkpointNames = Effect.flatMap(Effect.service(SqlClient), (sql) =>
+		Effect.map(
+			sql<{
+				readonly name: string;
+			}>`SELECT name FROM subscription_checkpoints ORDER BY name`,
+			(rows) => rows.map((row) => row.name),
+		),
+	);
+
+	/** Records what it handles in `seen`, by version and aggregate. */
+	const counterProjection = (
+		aggregateType: string,
+		version: number,
+		seen: Array<string>,
+	) =>
+		defineProjection({
+			name: `projection-${aggregateType}`,
+			version,
+			on: [
+				on(
+					{ aggregateType, events: CounterEventCodec, schemaVersion: 1 },
+					{
+						Counted: (_, stored) =>
+							Effect.sync(() => seen.push(`v${version} ${stored.aggregateId}`)),
+					},
+				),
+			],
 		});
 
-		afterAll(() => pg.teardown());
+	/**
+	 * A subscription, a projector, a second version of a projection and the
+	 * listing, each handling or listing one event of a fresh aggregate type.
+	 */
+	const consumers = Effect.gen(function* () {
+		const aggregateType = `Counter-${crypto.randomUUID()}`;
+		const seen: Array<string> = [];
 
-		it("refuses a subscription and the listing, naming the table and what makes it", async () => {
-			const name = `sub-${crypto.randomUUID()}`;
-
-			const result = await pg.run(
-				Effect.gen(function* () {
-					const refused = yield* Effect.flip(
-						makePgSubscription({ name, handle: () => Effect.void }),
-					);
-
-					return {
-						refused,
-						listed: yield* Effect.flip(listPgSubscriptions()),
-						checkpoint: yield* (yield* makePgCheckpoints()).inspect(name),
-					};
-				}),
-			);
-
-			for (const error of [result.refused, result.listed]) {
-				expect(error.message).toContain("subscription_parked_aggregates");
-				expect(error.message).toContain("makePgParkedAggregatesTableSql");
-				expect(error.message).toContain("installPgSubscriptions");
-			}
-
-			expect(result.checkpoint).toBeUndefined();
+		const repository = yield* makePgRepository<string, Counter, CounterEvent>({
+			...counterConfig,
+			aggregateType,
 		});
 
-		it("runs once the table made by makePgParkedAggregatesTableSql is there", async () => {
-			const name = `sub-${crypto.randomUUID()}`;
-			const aggregateType = `Counter-${crypto.randomUUID()}`;
+		yield* repository.save("a0", 0, [counted("a0", 1n)], metadata);
 
-			await pg.run(installSchema(makePgParkedAggregatesTableSql()));
-
-			const handled = await pg.run(
-				Effect.gen(function* () {
-					const repository = yield* makePgRepository<
-						string,
-						Counter,
-						CounterEvent
-					>({ ...counterConfig, aggregateType });
-
-					yield* repository.save("a0", 0, [counted("a0", 1n)], metadata);
-
-					const seen: Array<string> = [];
-
-					const subscription = yield* makePgSubscription({
-						name,
-						filter: { aggregateTypes: [aggregateType] },
-						handle: (event) => Effect.sync(() => seen.push(event.aggregateId)),
-					});
-
-					yield* subscription.catchUp;
-
-					return {
-						seen,
-						listed: (yield* listPgSubscriptions()).map((status) => status.name),
-					};
-				}),
-			);
-
-			expect(handled.seen).toEqual(["a0"]);
-			expect(handled.listed).toContain(name);
+		const subscription = yield* makePgSubscription({
+			name: `sub-${aggregateType}`,
+			filter: { aggregateTypes: [aggregateType] },
+			handle: (event) =>
+				Effect.sync(() => seen.push(`subscription ${event.aggregateId}`)),
 		});
-	},
-);
+
+		const first = yield* makePgProjector(
+			counterProjection(aggregateType, 1, seen),
+		);
+
+		const second = yield* makePgProjector(
+			counterProjection(aggregateType, 2, seen),
+		);
+
+		yield* subscription.catchUp;
+		yield* first.catchUp;
+		yield* second.catchUp;
+
+		return {
+			seen,
+			listed: (yield* listPgSubscriptions()).map((status) => status.name),
+		};
+	});
+
+	it("refuses a subscription, a projector and the listing, naming the table and what makes it, having written nothing", async () => {
+		const pg = await store030();
+		const name = `sub-${crypto.randomUUID()}`;
+
+		const result = await pg.run(
+			Effect.gen(function* () {
+				return {
+					refused: [
+						yield* Effect.flip(
+							makePgSubscription({ name, handle: () => Effect.void }),
+						),
+						yield* Effect.flip(makePgProjector(counterProjection(name, 1, []))),
+						yield* Effect.flip(listPgSubscriptions()),
+					],
+					checkpoints: yield* checkpointNames,
+				};
+			}),
+		);
+
+		// Everything the upgrade needs, not only this table: with it alone the
+		// next failure is a checkpoint column.
+		for (const error of result.refused) {
+			expect(error.message).toContain("subscription_parked_aggregates");
+			expect(error.message).toContain("installPgEventStore");
+			expect(error.message).toContain("installPgSubscriptions");
+			expect(error.message).toContain("makePgCheckpointsTableSql");
+			expect(error.message).toContain("makePgProjectionVersionsTableSql");
+			expect(error.message).toContain("makePgParkedAggregatesTableSql");
+		}
+
+		expect(result.checkpoints).toEqual(["before"]);
+	});
+
+	it("runs every consumer once the README's migrations are added", async () => {
+		const pg = await store030();
+
+		// "Upgrading past 0.3.0": three new migrations, one per function.
+		await pg.run(installSchema(makePgCheckpointsTableSql()));
+		await pg.run(installSchema(makePgProjectionVersionsTableSql()));
+		await pg.run(installSchema(makePgParkedAggregatesTableSql()));
+
+		const result = await pg.run(consumers);
+
+		expect(result.seen.toSorted()).toEqual([
+			"subscription a0",
+			"v1 a0",
+			"v2 a0",
+		]);
+		expect(result.listed).toContain("before");
+		expect(result.listed).toHaveLength(4);
+	});
+
+	it("runs every consumer once installPgEventStore and installPgSubscriptions have run", async () => {
+		const pg = await store030();
+
+		await pg.run(installPgEventStore());
+		await pg.run(installPgSubscriptions());
+
+		const result = await pg.run(consumers);
+
+		expect(result.seen.toSorted()).toEqual([
+			"subscription a0",
+			"v1 a0",
+			"v2 a0",
+		]);
+		expect(result.listed).toContain("before");
+		expect(result.listed).toHaveLength(4);
+	});
+});

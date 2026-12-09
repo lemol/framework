@@ -283,13 +283,16 @@ yield* projector.retryParked("Account", "acc-7");
   Nothing retries a parked aggregate on a schedule; an operator does, once
   the cause is fixed.
 
-`installPgSubscriptions` creates the table, and a subscription is refused
-where it is made if the table is missing: run it before deploying code that
-has it. So is `listPgSubscriptions`, and so are a projector and a process
-manager, which are subscriptions. Every subscription needs the table, whether
-or not it parks aggregates: it steps over what is parked. Turn `park: "aggregate"` on only once every instance runs that code.
+`installPgSubscriptions` creates the table; run it before deploying code that
+parks. Turn `park: "aggregate"` on only once every instance runs that code.
 An instance from before does not know what is parked: it would handle a
 parked aggregate's later events, and the retry would apply them again.
+
+Every subscription needs the table, whether or not it parks aggregates: it
+steps over what is parked. Without it a subscription is refused where it is
+made, having written nothing, and so are a projector and a process manager,
+which are subscriptions; `listPgSubscriptions` fails the same way. The
+message names the table and what makes it (see "Upgrading past 0.3.0").
 
 A subscription is stopped and inspected from any instance, through what it
 keeps with its checkpoint, with no deploy and no word to the instances that
@@ -749,10 +752,21 @@ bun add "git+ssh://git@github.com/lemol/framework.git#framework@0.3.0"
 
 ### Upgrading past 0.3.0
 
-Postgres subscriptions need a table 0.3.0 did not have,
-`subscription_parked_aggregates`. `installPgSubscriptions` creates it. An
-application that writes its own migrations from `makePgDeadLettersTableSql`
-adds one from `makePgParkedAggregatesTableSql`, and runs it before deploying:
-without the table every subscription, projector and process manager is
-refused where it is made, with a message naming the table and both functions,
-and `listPgSubscriptions` fails the same way.
+A Postgres store made by 0.3.0 lacks what later subscriptions and projectors
+read. An application that installs its schema at startup runs
+`installPgEventStore` and then `installPgSubscriptions`, as before, and they
+add it, keeping every row. One that writes its own migrations adds three new
+ones, and runs them before deploying; a migration that already ran is not
+run again, so editing an old one changes nothing:
+
+- `makePgCheckpointsTableSql`: the checkpoints' new columns (`paused`,
+  `failures`, `last_error`, `filter`, `closed`). Without them a subscription
+  fails where it is made, recording its filter, and so does the listing.
+- `makePgProjectionVersionsTableSql`: `projection_versions`, which a
+  projector for a version after the first fails without, where it is made.
+- `makePgParkedAggregatesTableSql`: `subscription_parked_aggregates`.
+  Without it every subscription, projector and process manager is refused
+  where it is made, and `listPgSubscriptions` fails, with a message naming
+  the table and all of the above. It is checked first, so a store missing
+  everything gets that message, except from a later version's projector,
+  which needs `projection_versions` before it makes its subscription.
