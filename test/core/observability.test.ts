@@ -160,20 +160,47 @@ describe("formatFailure", () => {
 	});
 
 	it("keeps framework-authored messages that carry no values", () => {
-		const decode = serializationError(
-			'Failed to decode CustomerRegistered (event e-1): Expected string at ["name"]',
-			undefined,
-		);
-
-		expect(formatFailure(Cause.fail(decode), "safe")).toBe(
-			'SerializationError: Failed to decode CustomerRegistered (event e-1): Expected string at ["name"]',
-		);
 		expect(
 			formatFailure(Cause.fail(lifecycleMigrationRequired()), "safe"),
 		).toContain("LifecycleMigrationRequired:");
 		expect(
 			formatFailure(Cause.fail(subscriptionRemoved("billing")), "safe"),
 		).toContain("SubscriptionRemoved:");
+	});
+
+	it("omits message on SerializationError under safe", () => {
+		const encodeFailure = serializationError(
+			"Failed to encode CustomerRegistered for aggregate cus-ada@example.org: Expected string",
+			undefined,
+		);
+
+		const text = formatFailure(Cause.fail(encodeFailure), "safe");
+
+		expect(text).toBe("SerializationError");
+		expect(text).not.toContain("cus-ada@example.org");
+	});
+
+	it("omits message on SchemaError under safe", () => {
+		const email = Schema.String.pipe(
+			Schema.check(
+				Schema.makeFilter((value) =>
+					value.endsWith("@good.example")
+						? undefined
+						: `invalid address ${value}`,
+				),
+			),
+		);
+
+		const result = Schema.decodeUnknownExit(email)("ada@example.org");
+
+		expect(result._tag).toBe("Failure");
+
+		if (result._tag === "Failure") {
+			const text = formatFailure(result.cause, "safe");
+
+			expect(text).toBe("SchemaError");
+			expect(text).not.toContain("ada@example.org");
+		}
 	});
 
 	it("omits aggregateId from ConcurrencyConflict and StreamDeleted under safe", () => {

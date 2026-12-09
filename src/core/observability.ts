@@ -290,12 +290,9 @@ const classNameOf = (value: object): string => {
 };
 
 const SAFE_FRAMEWORK_MESSAGE_TAGS = new Set([
-	"SerializationError",
 	"LifecycleMigrationRequired",
 	"SubscriptionRemoved",
 	"SubscriptionPaused",
-	"ProjectionVersionBusy",
-	"SchemaError",
 ]);
 
 const formatSafeValue = (value: unknown, depth = 0): string => {

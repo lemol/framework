@@ -578,9 +578,9 @@ yield* Effect.forkScoped(
   `effect_queue.last_failure` and the logs.
 - **`"safe"`** keeps only what cannot hold a value: the error's `_tag` (not
   the `message` of an application-declared tagged error), framework messages
-  that carry no values (such as schema decode paths), a SQL error's SQLSTATE
-  or SQLite code and constraint name without its detail (for example
-  `SqlError 23505 customers_email_key` or
+  that carry no values (such as subscription-state or migration errors), a SQL
+  error's SQLSTATE or SQLite code and constraint name without its detail (for
+  example `SqlError 23505 customers_email_key` or
   `ConstraintViolation 23505 customers_email_key`), and for anything else its
   class name (`Error`, `TypeError`).
 - **`(cause) => string`** formats the failure however the application chooses.
