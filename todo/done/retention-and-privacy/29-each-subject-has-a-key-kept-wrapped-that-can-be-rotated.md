@@ -1,6 +1,9 @@
 ---
 title: Each subject has a key, kept wrapped, that can be rotated, expired and
   destroyed for good
+group: Retention and privacy
+completed_at: 2026-12-09T17:03:19Z
+outcome: completed
 ---
 **Why.** Erasing by destroying a key is only as good as the key's handling, and the payload transform leaves that to the application. Each part is easy to get subtly wrong: a cache that keeps a destroyed key usable on another instance; a backup of the key table that outlives the erasure; a key minted again for a subject who was forgotten. Losing a key by accident is the opposite failure, and regulators count it as a breach of availability (EDPB Guidelines 9/2022). PCI DSS asks that the key that wraps be kept apart from the keys it wraps (3.6.1) and that keys have a lifetime and an end (3.7.4, 3.7.5).
 
@@ -59,3 +62,13 @@ Extend `examples/pg-forget/main.ts` to take its keys from this, and rotate the m
 
 **Out of scope.** A client for any key management service; hardware security modules; splitting a key among several holders.
 
+## Comments
+
+### @agent at 2026-12-09 17:03:19 +00:00
+
+Done in 3 slices (split by the splitter, split#1):
+- privacy-pg         Postgres wrapped-key store and notify  landed 20d1d8e
+- privacy-sqlite-d1  SQLite and D1 wrapped-key stores       landed 2cd681d
+- example-docs       Example integration and erasure docs   this change
+
+run 01M9DRZ6NRRFT35DHX8ADEK9NQ
