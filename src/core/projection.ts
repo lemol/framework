@@ -14,6 +14,7 @@ import type {
 	Protection,
 	ProtectionServices,
 	SyncProtection,
+	SyncProtectionServices,
 } from "./protection";
 import { refuseProtectWithPayload } from "./protection";
 import { type StoredEvent, decodeStoredEvent } from "./stored";
@@ -224,16 +225,6 @@ export function projectionSource<
 	handlers: ProjectionHandlers<Event, E, R>,
 	options: ProjectionSourceOptions = {},
 ): ProjectionSource<E, R, Mode> {
-	const byTag = handlers as Readonly<
-		Record<
-			string,
-			| ((event: Event, stored: StoredEvent) => Effect.Effect<unknown, E, R>)
-			| undefined
-		>
-	>;
-
-	const upcasters = source.upcasters ?? {};
-
 	refuseProtectWithPayload(source);
 
 	// Walked once, here: a declaration it cannot stand behind is refused when
@@ -258,6 +249,135 @@ export function projectionSource<
 				);
 
 	const hasTransform = bound !== undefined || source.payload !== undefined;
+
+	return projectionSourceFromTransform(
+		source,
+		handlers,
+		options,
+		transform,
+		hasTransform,
+	);
+}
+
+/**
+ * `projectionSource` through a protection's synchronous face, for a store
+ * that reads inside a synchronous transaction — SQLite — and cannot wait
+ * for the effectful one. Without a protection it lifts the source's
+ * payload, as `projectionSource` does. A protection whose cipher has no
+ * synchronous face binds without one, and is refused here, when the
+ * projection is made, instead of failing its first event: such a
+ * projection belongs on a store that can wait for it, built with
+ * `projectionSource`.
+ */
+export function projectionSourceSync<
+	Event extends Tagged,
+	const Source extends EventSource<Event>,
+	E = never,
+	R = never,
+>(
+	source: EventSource<Event> & Source,
+	handlers: ProjectionHandlers<Event, E, R>,
+	options: ProjectionSourceOptions = {},
+): ProjectionSource<E, R | SyncProtectionServices<Source>, "sync"> {
+	refuseProtectWithPayload(source);
+
+	// Walked once, here: a declaration it cannot stand behind is refused when
+	// the projection is made.
+	const bound = source.protect?.bind({
+		aggregateType: source.aggregateType,
+		events: source.events,
+		subject: source.subject,
+	});
+
+	type Services = R | SyncProtectionServices<Source>;
+
+	const face =
+		bound === undefined
+			? undefined
+			: (
+					bound as {
+						readonly syncTransform?:
+							| Effect.Effect<SyncPayloadDecoder, never, Services>
+							| undefined;
+					}
+				).syncTransform;
+
+	if (bound !== undefined && face === undefined) {
+		throw new Error(
+			`${source.aggregateType} states a protection without a synchronous face: build this projection with projectionSource, for a store that can wait for its effectful one`,
+		);
+	}
+
+	const transform: Effect.Effect<PayloadDecoder | undefined, never, Services> =
+		face === undefined
+			? Effect.succeed(
+					source.payload === undefined
+						? undefined
+						: effectPayloadDecoder(source.payload),
+				)
+			: Effect.map(face, (sync) => effectPayloadDecoder(sync));
+
+	const hasTransform = bound !== undefined || source.payload !== undefined;
+
+	return projectionSourceFromTransform<Event, E, Services, "sync">(
+		source as EventSource<Event, "sync">,
+		handlers,
+		options,
+		transform,
+		hasTransform,
+	);
+}
+
+/**
+ * `on`, through a protection's synchronous face: see
+ * `projectionSourceSync`.
+ */
+export function onSync<
+	Event extends Tagged,
+	const Source extends EventSource<Event>,
+	Handlers extends ProjectionHandlers<Event, any, any>,
+>(
+	source: EventSource<Event> & Source,
+	handlers: Handlers & Record<Exclude<keyof Handlers, Event["_tag"]>, never>,
+	options?: ProjectionSourceOptions,
+): ProjectionSource<
+	HandlerError<Handlers[keyof Handlers]>,
+	HandlerServices<Handlers[keyof Handlers]> | SyncProtectionServices<Source>,
+	"sync"
+> {
+	return projectionSourceSync<
+		Event,
+		Source,
+		HandlerError<Handlers[keyof Handlers]>,
+		HandlerServices<Handlers[keyof Handlers]>
+	>(source, handlers, options);
+}
+
+/**
+ * `projectionSource` and `projectionSourceSync`, below the face: handlers,
+ * erased labels and the page-ahead `prepare` are the same either way.
+ */
+function projectionSourceFromTransform<
+	Event extends Tagged,
+	E,
+	R,
+	Mode extends PayloadMode,
+>(
+	source: EventSource<Event, Mode>,
+	handlers: ProjectionHandlers<Event, E, R>,
+	options: ProjectionSourceOptions,
+	transform: Effect.Effect<PayloadDecoder | undefined, never, R>,
+	hasTransform: boolean,
+): ProjectionSource<E, R, Mode> {
+	const byTag = handlers as Readonly<
+		Record<
+			string,
+			| ((event: Event, stored: StoredEvent) => Effect.Effect<unknown, E, R>)
+			| undefined
+		>
+	>;
+
+	const upcasters = source.upcasters ?? {};
 
 	/**
 	 * The handler is given the event as stored, its payload as written, with

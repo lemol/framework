@@ -32,6 +32,7 @@ import {
 	type TaggedEvent,
 	type TaggedEventStore,
 	type TaggedSequencedEvent,
+	type DecodedPayload,
 	type UpcasterRegistry,
 	aggregateIdFormatterOf,
 	aggregateSpanAttributes,
@@ -238,10 +239,26 @@ export function makeSQLiteRepository<
 		snapshots: config.snapshots?.codec,
 	});
 
+	if (bound !== undefined && !("syncTransform" in bound)) {
+		throw new Error(
+			`${config.aggregateType} states a protection without a synchronous face: a synchronous SQLite repository cannot wait for its effectful one`,
+		);
+	}
+
 	return Effect.gen(function* () {
 		const db = yield* SqliteDatabase;
 		const payload =
-			bound === undefined ? config.payload : yield* bound.syncTransform;
+			bound === undefined
+				? config.payload
+				: yield* (
+						bound as {
+							readonly syncTransform: Effect.Effect<
+								SyncPayloadTransform,
+								never,
+								R
+							>;
+						}
+					).syncTransform;
 
 		return new SQLiteRepository(db, { ...config, protect: undefined, payload });
 	});
@@ -470,6 +487,14 @@ export class SQLiteRepository<
 		private readonly db: SqliteDatabase,
 		private readonly config: SQLiteRepositoryConfig<Id, State, Event>,
 	) {
+		refuseProtectWithPayload(config);
+
+		if (config.protect !== undefined) {
+			throw new Error(
+				`${config.aggregateType} states protect: bind it with makeSQLiteRepository before constructing a repository, so declared fields are never stored in the clear`,
+			);
+		}
+
 		this.upcasters = config.upcasters ?? {};
 		// The store's policy, read once: what is in context when a load runs
 		// does not change it.
@@ -493,11 +518,11 @@ export class SQLiteRepository<
 
 		if (tombstoned.success) return Result.fail(streamDeleted(id));
 
-		const seed = this.readSnapshot(id);
+		const seed = this.readSnapshotRow(id);
 
 		if (Result.isFailure(seed)) return Result.fail(seed.failure);
 
-		const { state: baseState, version: baseVersion } = seed.success;
+		const snapshotRow = seed.success;
 
 		const rows = Result.try({
 			try: () =>
@@ -507,7 +532,7 @@ export class SQLiteRepository<
            ORDER BY ${this.config.tableName}.version ASC`,
 					this.config.aggregateType,
 					id,
-					baseVersion,
+					snapshotRow?.version ?? 0,
 				) as ReadonlyArray<EventRow>,
 			catch: (err): DataError =>
 				storageError(`Failed to read events for aggregate ${id}`, err),
@@ -515,35 +540,37 @@ export class SQLiteRepository<
 
 		if (Result.isFailure(rows)) return Result.fail(rows.failure);
 
-		let state = baseState;
-		let version = baseVersion;
+		let state: State;
+		let version: number;
 
 		const payloads = this.config.payload;
-		const storedEvents =
-			payloads?.decodeMany === undefined
-				? undefined
-				: rows.success.map(toStoredEvent);
 
-		const decodedPayloads =
-			storedEvents === undefined || storedEvents.length === 0
-				? undefined
-				: payloads?.decodeMany?.(
-						storedEvents.map((stored) => ({
-							payload: stored.payload,
-							context: eventPayloadContext(stored),
-						})),
-					);
+		let storedEvents: ReadonlyArray<StoredEvent> | undefined;
+		let decodedPayloads: ReadonlyArray<DecodedPayload> | undefined;
 
 		if (
-			decodedPayloads !== undefined &&
-			decodedPayloads.length !== rows.success.length
+			payloads?.decodeMany !== undefined &&
+			(snapshotRow !== undefined || rows.success.length > 0)
 		) {
-			return Result.fail(
-				storageError(
-					"decodeMany returned the wrong number of payloads",
-					undefined,
-				),
-			);
+			const seedAndTail = this.decodeSeedAndTail(id, snapshotRow, rows.success);
+
+			if (Result.isFailure(seedAndTail)) {
+				return Result.fail(seedAndTail.failure);
+			}
+
+			state = seedAndTail.success.state;
+			version = seedAndTail.success.version;
+			storedEvents = seedAndTail.success.storedEvents;
+			decodedPayloads = seedAndTail.success.decodedTail;
+		} else {
+			const seedAlone = this.decodeSeedAlone(id, snapshotRow);
+
+			if (Result.isFailure(seedAlone)) return Result.fail(seedAlone.failure);
+
+			state = seedAlone.success.state;
+			version = seedAlone.success.version;
+			storedEvents = undefined;
+			decodedPayloads = undefined;
 		}
 
 		for (const [index, row] of rows.success.entries()) {
@@ -810,13 +837,16 @@ export class SQLiteRepository<
 		return runSqliteTransaction(this.db, body, "immediate");
 	}
 
-	private readSnapshot(
+	private readSnapshotRow(
 		id: Id,
-	): Result.Result<{ state: State; version: number }, DataError> {
+	): Result.Result<
+		{ readonly raw: Schema.Json; readonly version: number } | undefined,
+		DataError
+	> {
 		const snapshots = this.config.snapshots;
 
 		if (!snapshots) {
-			return Result.succeed({ state: this.config.initial(id), version: 0 });
+			return Result.succeed(undefined);
 		}
 
 		const row = Result.try({
@@ -839,7 +869,7 @@ export class SQLiteRepository<
 		if (Result.isFailure(row)) return Result.fail(row.failure);
 
 		if (!row.success) {
-			return Result.succeed({ state: this.config.initial(id), version: 0 });
+			return Result.succeed(undefined);
 		}
 
 		// A snapshot is a cache, so a stale schema version is discarded rather than
@@ -848,19 +878,39 @@ export class SQLiteRepository<
 			toSafeInteger(row.success.schema_version, "schema_version") !==
 			snapshots.schemaVersion
 		) {
+			return Result.succeed(undefined);
+		}
+
+		return Result.succeed({
+			raw: JSON.parse(row.success.payload) as Schema.Json,
+			version: toSafeInteger(row.success.version, "version"),
+		});
+	}
+
+	private decodeSeedAlone(
+		id: Id,
+		snapshotRow:
+			| { readonly raw: Schema.Json; readonly version: number }
+			| undefined,
+	): Result.Result<
+		{ readonly state: State; readonly version: number },
+		DataError
+	> {
+		const snapshots = this.config.snapshots;
+
+		if (snapshotRow === undefined || snapshots === undefined) {
 			return Result.succeed({ state: this.config.initial(id), version: 0 });
 		}
 
-		const raw = JSON.parse(row.success.payload) as Schema.Json;
 		const readable = readablePayload(
 			this.config.payload === undefined
-				? raw
-				: this.config.payload.decode(raw, {
+				? snapshotRow.raw
+				: this.config.payload.decode(snapshotRow.raw, {
 						kind: "snapshot",
 						aggregateType: this.config.aggregateType,
 						aggregateId: id,
 						schemaVersion: snapshots.schemaVersion,
-						version: toSafeInteger(row.success.version, "version"),
+						version: snapshotRow.version,
 					}),
 		);
 
@@ -883,7 +933,108 @@ export class SQLiteRepository<
 
 		return Result.succeed({
 			state: decoded.success,
-			version: toSafeInteger(row.success.version, "version"),
+			version: snapshotRow.version,
+		});
+	}
+
+	/**
+	 * One decode plan for a load's snapshot and its tail, so a key they name
+	 * opens once. The sharing ends with this load: a key destroyed
+	 * afterwards still opens forgotten on the next one.
+	 */
+	private decodeSeedAndTail(
+		id: Id,
+		snapshotRow:
+			| { readonly raw: Schema.Json; readonly version: number }
+			| undefined,
+		eventRows: ReadonlyArray<EventRow>,
+	): Result.Result<
+		{
+			readonly state: State;
+			readonly version: number;
+			readonly storedEvents: ReadonlyArray<StoredEvent>;
+			readonly decodedTail: ReadonlyArray<DecodedPayload>;
+		},
+		DataError
+	> {
+		const snapshots = this.config.snapshots;
+		const decodeMany = this.config.payload?.decodeMany as unknown as (
+			entries: ReadonlyArray<{
+				readonly payload: Schema.Json;
+				readonly context: PayloadContext;
+			}>,
+		) => ReadonlyArray<DecodedPayload>;
+
+		const storedEvents = eventRows.map(toStoredEvent);
+		const entries: Array<{
+			readonly payload: Schema.Json;
+			readonly context: PayloadContext;
+		}> = [];
+
+		if (snapshotRow !== undefined && snapshots !== undefined) {
+			entries.push({
+				payload: snapshotRow.raw,
+				context: {
+					kind: "snapshot",
+					aggregateType: this.config.aggregateType,
+					aggregateId: id,
+					schemaVersion: snapshots.schemaVersion,
+					version: snapshotRow.version,
+				},
+			});
+		}
+
+		for (const stored of storedEvents) {
+			entries.push({
+				payload: stored.payload,
+				context: eventPayloadContext(stored),
+			});
+		}
+
+		// A transform's synchronous decode throws its failure; the
+		// transaction around the load turns it into one, as for one decode.
+		const decoded = decodeMany(entries);
+
+		if (decoded.length !== entries.length) {
+			return Result.fail(
+				storageError(
+					"decodeMany returned the wrong number of payloads",
+					undefined,
+				),
+			);
+		}
+
+		if (snapshotRow === undefined || snapshots === undefined) {
+			return Result.succeed({
+				state: this.config.initial(id),
+				version: 0,
+				storedEvents,
+				decodedTail: decoded,
+			});
+		}
+
+		const readable = readablePayload(decoded[0]!);
+
+		if (readable === undefined) {
+			return Result.fail(subjectForgotten(this.config.aggregateType, id));
+		}
+
+		const seed = Schema.decodeUnknownResult(snapshots.codec)(readable.payload);
+
+		if (Result.isFailure(seed)) {
+			return Result.fail(
+				serializationError(
+					`Failed to decode snapshot for aggregate ${id}: ${seed.failure.message}`,
+					seed.failure,
+				),
+			);
+		}
+
+		return Result.succeed({
+			state: seed.success,
+			version: snapshotRow.version,
+			storedEvents,
+			decodedTail: decoded.slice(1),
 		});
 	}
 

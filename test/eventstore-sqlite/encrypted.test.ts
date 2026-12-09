@@ -1,20 +1,37 @@
 import { expect, it } from "bun:test";
-import { CommandBus, decideWorkflow, on } from "@lemol/framework/core";
+import {
+	CommandBus,
+	type DataError,
+	type SyncProtection,
+	decideWorkflow,
+	defineProjection,
+	onSync,
+	projectionSourceSync,
+} from "@lemol/framework/core";
 import {
 	SQLiteEventStoreReader,
+	SQLiteRepository,
 	SqliteDatabase,
 	makeEventsTableSql,
+	makeProjectionCheckpointsTableSql,
 	makeSnapshotsTableSql,
 	makeSqliteTombstonesTableSql,
 	makeSQLiteRepository,
 } from "@lemol/framework/eventstore-sqlite";
 import { makeCommandBusLayer } from "@lemol/framework/monolith-sqlite";
-import { SubjectKeys, encrypted } from "@lemol/framework/privacy";
+import {
+	SubjectKeys,
+	SyncSubjectKeys,
+	encrypted,
+	protectedValuePrefix,
+	webCryptoFieldCipher,
+} from "@lemol/framework/privacy";
 import {
 	installSqliteSubjectKeys,
 	layerSqliteSubjectKeys,
 } from "@lemol/framework/privacy-sqlite";
-import { Context, Effect, Layer, Result, Schema } from "effect";
+import { makeSqliteProjector } from "@lemol/framework/utils-sqlite";
+import { Context, Effect, Exit, Layer, Result, Schema } from "effect";
 import {
 	customerSource,
 	CustomerState,
@@ -95,6 +112,29 @@ for (const [name, open] of sqliteDrivers) {
 					}),
 				).toThrow("states both protect and payload");
 
+				expect(
+					() =>
+						new SQLiteRepository<string, Customer, CustomerEvent>(handle.db, {
+							...customerSource,
+							tableName: "events",
+							protect: encrypted() as unknown as SyncProtection<never, never>,
+							evolve: evolveCustomer,
+							initial: initialCustomer,
+						}),
+				).toThrow("bind it with makeSQLiteRepository");
+
+				expect(() =>
+					makeSQLiteRepository({
+						...customerSource,
+						tableName: "events",
+						protect: encrypted({
+							cipher: webCryptoFieldCipher(),
+						}) as unknown as SyncProtection<SubjectKeys, SyncSubjectKeys>,
+						evolve: evolveCustomer,
+						initial: initialCustomer,
+					}),
+				).toThrow("without a synchronous face");
+
 				const keys = yield* SubjectKeys;
 				const busLayer = makeCommandBusLayer<
 					Register,
@@ -106,11 +146,28 @@ for (const [name, open] of sqliteDrivers) {
 					},
 					transactionalListeners: [
 						() =>
-							Effect.fail({
-								_tag: "StorageError" as const,
-								message: "refuse",
-								cause: undefined,
-							}),
+							Effect.flatMap(
+								Effect.sync(() => ({
+									key: handle.db.get(
+										"SELECT * FROM subject_keys WHERE subject = ?",
+										"dispatch",
+									),
+									event: handle.db.get(
+										"SELECT * FROM events WHERE aggregate_id = ?",
+										"dispatch",
+									),
+								})),
+								({ key, event }) => {
+									expect(key).toBeTruthy();
+									expect(event).toBeTruthy();
+
+									return Effect.fail({
+										_tag: "StorageError" as const,
+										message: "refuse",
+										cause: undefined,
+									});
+								},
+							),
 					],
 				}).pipe(Layer.provide(Layer.succeed(Repo, repo)));
 
@@ -121,6 +178,12 @@ for (const [name, open] of sqliteDrivers) {
 				);
 
 				expect(Result.isFailure(dispatch)).toBe(true);
+
+				if (Result.isFailure(dispatch)) {
+					expect(dispatch.failure._tag).toBe("StorageError");
+					expect(dispatch.failure.message).toContain("refuse");
+				}
+
 				expect(
 					handle.db.get(
 						"SELECT * FROM subject_keys WHERE subject = ?",
@@ -185,15 +248,101 @@ for (const [name, open] of sqliteDrivers) {
 				);
 				Result.getOrThrow(repo.load("a"));
 				Result.getOrThrow(repo.load("b"));
-				expect(
-					JSON.stringify(
+
+				const storedPayloadTexts = (): Array<string> =>
+					(
 						handle.db.all(
 							"SELECT payload FROM events UNION ALL SELECT payload FROM snapshots",
-						),
-					),
-				).not.toContain("Alice");
+						) as Array<{ payload: string }>
+					).map((row) => row.payload);
+
+				const storedStrings = (value: unknown): Array<string> => {
+					if (typeof value === "string") return [value];
+
+					if (Array.isArray(value)) return value.flatMap(storedStrings);
+
+					if (typeof value === "object" && value !== null) {
+						return Object.values(value).flatMap(storedStrings);
+					}
+
+					return [];
+				};
+
+				const atRest = JSON.stringify(storedPayloadTexts());
+
+				for (const secret of [
+					"Alice",
+					"alice@example.com",
+					"Bob",
+					"bob@example.com",
+					"meeting",
+					"2026-01-02",
+				]) {
+					expect(atRest).not.toContain(secret);
+				}
+
+				const registerRow = JSON.parse(
+					(
+						handle.db.get(
+							"SELECT payload FROM events WHERE aggregate_id = ? AND version = 1",
+							"a",
+						) as { payload: string }
+					).payload,
+				) as { name: string; email: string; since: string };
+
+				expect(registerRow.name.startsWith(protectedValuePrefix)).toBe(true);
+				expect(registerRow.email.startsWith(protectedValuePrefix)).toBe(true);
+				expect(registerRow.since.startsWith(protectedValuePrefix)).toBe(true);
+
+				const referralRow = JSON.parse(
+					(
+						handle.db.get(
+							"SELECT payload FROM events WHERE aggregate_id = ? AND version = 2",
+							"b",
+						) as { payload: string }
+					).payload,
+				) as { note: string; referrerName: string };
+
+				expect(referralRow.note.startsWith(protectedValuePrefix)).toBe(true);
+				expect(referralRow.referrerName.startsWith(protectedValuePrefix)).toBe(
+					true,
+				);
+
+				const snapshotRow = JSON.parse(
+					(
+						handle.db.get(
+							"SELECT payload FROM snapshots WHERE aggregate_id = ?",
+							"b",
+						) as { payload: string }
+					).payload,
+				) as { name: string; email: string; referrerName: string };
+
+				expect(snapshotRow.name.startsWith(protectedValuePrefix)).toBe(true);
+				expect(snapshotRow.email.startsWith(protectedValuePrefix)).toBe(true);
+				expect(snapshotRow.referrerName.startsWith(protectedValuePrefix)).toBe(
+					true,
+				);
+
+				const cleartext = new Set([
+					"CustomerRegistered",
+					"EmailChanged",
+					"CustomerReferred",
+					"CustomerDeactivated",
+					"a",
+					"b",
+					"",
+				]);
+
+				for (const text of storedPayloadTexts()) {
+					for (const value of storedStrings(JSON.parse(text))) {
+						if (cleartext.has(value)) continue;
+
+						expect(value.startsWith(protectedValuePrefix)).toBe(true);
+					}
+				}
+
 				const seen: string[] = [];
-				const projection = on(
+				const projection = onSync(
 					{ ...customerSource, protect: encrypted() },
 					{
 						CustomerRegistered: (event) =>
@@ -207,10 +356,39 @@ for (const [name, open] of sqliteDrivers) {
 					new SQLiteEventStoreReader(handle.db).readAll(0),
 				);
 
-				const context = yield* Effect.context<SubjectKeys>();
+				const context = yield* Effect.context<SyncSubjectKeys>();
 
 				Effect.runSync(Effect.provide(projection.apply(stored[0]!), context));
 				expect(seen).toEqual(["Alice"]);
+
+				// The type already refuses this wiring: the context below is
+				// cast so the failure is observed at runtime instead, where a
+				// missing synchronous service fails the run rather than
+				// reading through the wrong face.
+				const withoutSyncKeys = Effect.runSyncExit(
+					Effect.provide(
+						projection.apply(stored[0]!) as unknown as Effect.Effect<
+							boolean,
+							DataError,
+							SubjectKeys
+						>,
+						Context.make(SubjectKeys, yield* SubjectKeys),
+					),
+				);
+
+				expect(Exit.isFailure(withoutSyncKeys)).toBe(true);
+
+				expect(() =>
+					projectionSourceSync(
+						{
+							...customerSource,
+							protect: encrypted({ cipher: webCryptoFieldCipher() }),
+						},
+						{
+							CustomerRegistered: () => Effect.void,
+						},
+					),
+				).toThrow("without a synchronous face");
 				Result.getOrThrow(
 					repo.save(
 						"a",
@@ -241,7 +419,7 @@ for (const [name, open] of sqliteDrivers) {
 					"erased@invalid.example",
 				);
 				const erased: string[][] = [];
-				const referrals = on(
+				const referrals = onSync(
 					{ ...customerSource, protect: encrypted() },
 					{
 						CustomerReferred: (event, stored) =>
@@ -263,6 +441,87 @@ for (const [name, open] of sqliteDrivers) {
 				);
 				expect(erased).toEqual([["referrerName"]]);
 				expect(Result.getOrThrow(repo.load("a")).state.name).toBe("");
+
+				const replacement = handle.db.get(
+					"SELECT CAST(version AS TEXT) AS version, payload FROM snapshots WHERE aggregate_id = ? ORDER BY version DESC LIMIT 1",
+					"a",
+				) as { version: string; payload: string };
+
+				expect(replacement.version).toBe("2");
+
+				const replaced = JSON.parse(replacement.payload) as {
+					name: string;
+					email: string;
+				};
+
+				expect(replaced.name).toBe("");
+				expect(replaced.email).toBe("erased@invalid.example");
+
+				handle.db.exec(makeProjectionCheckpointsTableSql());
+
+				const rebuiltNames: Array<{
+					name: string;
+					erased: ReadonlyArray<string>;
+				}> = [];
+
+				const rebuiltReferrals: Array<{
+					note: string;
+					referrerName: string;
+					erased: ReadonlyArray<string>;
+				}> = [];
+
+				const directory = defineProjection({
+					name: "directory",
+					on: [
+						onSync(
+							{ ...customerSource, protect: encrypted() },
+							{
+								CustomerRegistered: (event, stored) =>
+									Effect.sync(() => {
+										rebuiltNames.push({
+											name: event.name,
+											erased: [...(stored.erased ?? [])],
+										});
+									}),
+								CustomerReferred: (event, stored) =>
+									Effect.sync(() => {
+										rebuiltReferrals.push({
+											note: event.note,
+											referrerName: event.referrerName,
+											erased: [...(stored.erased ?? [])],
+										});
+									}),
+							},
+						),
+					],
+					reset: Effect.sync(() => {
+						rebuiltNames.length = 0;
+						rebuiltReferrals.length = 0;
+					}),
+				});
+
+				const directoryProjector = yield* makeSqliteProjector(directory);
+				const stepped = yield* directoryProjector.rebuild;
+
+				expect(stepped).toBe(4);
+				expect(rebuiltNames).toEqual([
+					{ name: "", erased: ["name", "email", "registeredAt"] },
+					{ name: "Bob", erased: [] },
+				]);
+				expect(rebuiltReferrals).toEqual([
+					{
+						note: "meeting",
+						referrerName: "",
+						erased: ["referrerName"],
+					},
+				]);
+
+				handle.db.run("DELETE FROM events WHERE aggregate_id = ?", "a");
+				const fromSnapshot = Result.getOrThrow(repo.load("a"));
+
+				expect(fromSnapshot.version).toBe(2);
+				expect(fromSnapshot.state.name).toBe("");
+				expect(fromSnapshot.state.email).toBe("erased@invalid.example");
 				const refusal = repo.save(
 					"a",
 					2,
@@ -280,13 +539,11 @@ for (const [name, open] of sqliteDrivers) {
 				handle.db.run("DELETE FROM snapshots WHERE aggregate_id = ?", "a");
 				expect(Result.getOrThrow(repo.load("a")).state.name).toBe("");
 				expect(
-					JSON.stringify(
-						handle.db.get(
-							"SELECT payload FROM snapshots WHERE aggregate_id = ?",
-							"a",
-						),
+					handle.db.get(
+						"SELECT payload FROM snapshots WHERE aggregate_id = ?",
+						"a",
 					),
-				).not.toContain("Alice");
+				).toBeFalsy();
 				handle.db.run("DELETE FROM snapshots WHERE aggregate_id = ?", "b");
 				const raw = handle.db.get(
 					"SELECT payload FROM events WHERE aggregate_id = ?",
@@ -372,6 +629,62 @@ for (const [name, open] of sqliteDrivers) {
 						"SerializationError",
 					);
 				}
+
+				let opens = 0;
+				const countingLayer = Layer.provideMerge(
+					Layer.effect(
+						SyncSubjectKeys,
+						Effect.map(Effect.service(SyncSubjectKeys), (inner) => ({
+							keyFor: inner.keyFor,
+							open: (keyId: string, version: number) => {
+								opens++;
+
+								return inner.open(keyId, version);
+							},
+						})),
+					),
+					layer,
+				);
+
+				const counted = yield* makeSQLiteRepository({
+					...customerSource,
+					tableName: "events",
+					protect: encrypted(),
+					evolve: evolveCustomer,
+					initial: initialCustomer,
+					snapshots: {
+						tableName: "snapshots",
+						codec: CustomerState,
+						schemaVersion: 1,
+						every: 1,
+					},
+				}).pipe(Effect.provide(countingLayer));
+
+				Result.getOrThrow(
+					counted.save(
+						"e",
+						0,
+						[registered("e", "Erin", "erin@example.com")],
+						metadata,
+					),
+				);
+				Result.getOrThrow(counted.load("e"));
+				Result.getOrThrow(
+					counted.save(
+						"e",
+						1,
+						[{ _tag: "EmailChanged", id: "e", email: "erin+2@example.com" }],
+						metadata,
+					),
+				);
+				opens = 0;
+
+				const reread = Result.getOrThrow(counted.load("e"));
+
+				expect(opens).toBe(1);
+				expect(reread.version).toBe(2);
+				expect(reread.state.name).toBe("Erin");
+				expect(reread.state.email).toBe("erin+2@example.com");
 			}).pipe(Effect.provide(layer)),
 		);
 		handle.close();

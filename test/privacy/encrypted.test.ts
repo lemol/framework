@@ -6,13 +6,17 @@ import {
 	type PayloadTransform,
 	PersonalDeclarationError,
 	type SnapshotPayloadContext,
+	type StoredEvent,
 	isForgotten,
 	on,
 	personal,
+	projectionSourceSync,
 	readablePayload,
 } from "@lemol/framework/core";
 import {
+	type EncryptedOptions,
 	type FieldCipher,
+	type SubjectKey,
 	SubjectKeys,
 	SyncSubjectKeys,
 	defaultFieldCipher,
@@ -42,14 +46,19 @@ const keysLayer = () =>
 const run = <A, E>(effect: Effect.Effect<A, E, SubjectKeys>): Promise<A> =>
 	Effect.runPromise(Effect.provide(effect, keysLayer()));
 
-const bound = (options?: Parameters<typeof encrypted>[0]) =>
-	encrypted(options).bind({
-		...customerSource,
-		snapshots: CustomerState,
-	});
+const target = {
+	...customerSource,
+	snapshots: CustomerState,
+};
 
-const transformOf = (options?: Parameters<typeof encrypted>[0]) =>
-	bound(options).transform;
+const bound = (options?: EncryptedOptions) =>
+	options?.cipher === undefined
+		? encrypted().bind(target)
+		: encrypted({ cipher: options.cipher }).bind(target);
+
+const syncBound = () => encrypted().bind(target);
+
+const transformOf = (options?: EncryptedOptions) => bound(options).transform;
 
 const eventContext = (
 	aggregateId: string,
@@ -570,6 +579,75 @@ describe("encrypted()", () => {
 		).toThrow("states both protect and payload");
 	});
 
+	it("refuses a synchronous projection over an asynchronous-only cipher", () => {
+		expect(() =>
+			projectionSourceSync(
+				{
+					...customerSource,
+					protect: encrypted({ cipher: webCryptoFieldCipher() }),
+				},
+				{
+					CustomerRegistered: () => Effect.void,
+				},
+			),
+		).toThrow("without a synchronous face");
+	});
+
+	it("reads through the effectful face when the cipher is asynchronous-only, even with synchronous keys in scope", async () => {
+		const protection = encrypted({ cipher: webCryptoFieldCipher() });
+		const json = encodeEvent(["cus-1", "Alice", "alice@example.com"]);
+		const context = eventContext("cus-1", "e-1");
+		const seen: Array<string> = [];
+		const syncKeys = {
+			keyFor: (): SubjectKey => {
+				throw new Error("the synchronous face must not run");
+			},
+			open: (): Uint8Array => {
+				throw new Error("the synchronous face must not run");
+			},
+		};
+
+		await run(
+			Effect.gen(function* () {
+				const transform = yield* protection.bind({
+					aggregateType: "Customer",
+					events: CustomerEventCodec,
+					subject: "id",
+				}).transform;
+
+				const encoded = yield* sealed(transform, json, context);
+				const projection = on(
+					{ ...customerSource, protect: protection },
+					{
+						CustomerRegistered: (event) =>
+							Effect.sync(() => {
+								seen.push(event.name);
+							}),
+					},
+				);
+
+				const stored: StoredEvent = {
+					globalSeq: 1,
+					eventId: "e-1",
+					aggregateType: "Customer",
+					aggregateId: "cus-1",
+					version: 1,
+					eventType: "CustomerRegistered",
+					schemaVersion: 1,
+					payload: encoded,
+					metadata: {},
+					occurredAt: new Date("2026-01-02T03:04:05.000Z"),
+				};
+
+				return yield* projection
+					.apply(stored)
+					.pipe(Effect.provideService(SyncSubjectKeys, syncKeys));
+			}),
+		);
+
+		expect(seen).toEqual(["Alice"]);
+	});
+
 	it("seals a declared field whose own value a transformation encodes", async () => {
 		const Event = Schema.TaggedStruct("E", {
 			id: Schema.String,
@@ -656,7 +734,7 @@ it("offers a synchronous transform with one key open per load", () => {
 	const key = new Uint8Array(32);
 	let opens = 0;
 	const transform = Effect.runSync(
-		Effect.provideService(bound().syncTransform, SyncSubjectKeys, {
+		Effect.provideService(syncBound().syncTransform, SyncSubjectKeys, {
 			keyFor: () => ({ keyId: "key", version: 1, key }),
 			open: () => {
 				opens++;

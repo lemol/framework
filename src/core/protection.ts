@@ -56,6 +56,18 @@ export type ProtectionServices<S> = S extends {
 	: never;
 
 /**
+ * What a source's synchronous protection requires: the synchronous face
+ * (`S`), for a projection or a repository that reads it inside a
+ * synchronous transaction and cannot wait for the effectful one. Sources
+ * without a synchronous protection need nothing extra.
+ */
+export type SyncProtectionServices<S> = S extends {
+	readonly protect: SyncProtection<any, infer SyncServices>;
+}
+	? SyncServices
+	: never;
+
+/**
  * Refuses a config that states both a protection and a hand-written
  * transform: one payload goes through one of them.
  */

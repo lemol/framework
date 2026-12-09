@@ -122,8 +122,24 @@ const attempt = <A>(
 				: new FieldCipherError(message, { cause }),
 	});
 
+/**
+ * A cipher with the synchronous face: `sealSync` and `openSync` present, as
+ * `node:crypto` is. Only one of these can back a synchronous SQLite
+ * transaction or projection.
+ */
+export type SyncFieldCipher = FieldCipher & {
+	readonly sealSync: NonNullable<FieldCipher["sealSync"]>;
+	readonly openSync: NonNullable<FieldCipher["openSync"]>;
+};
+
+/** Whether the cipher carries the synchronous face. */
+export const isSyncFieldCipher = (
+	cipher: FieldCipher,
+): cipher is SyncFieldCipher =>
+	cipher.sealSync !== undefined && cipher.openSync !== undefined;
+
 /** Synchronous and asynchronous, over a `node:crypto` module. */
-export const nodeFieldCipher = (nodeCrypto: NodeCrypto): FieldCipher => {
+export const nodeFieldCipher = (nodeCrypto: NodeCrypto): SyncFieldCipher => {
 	const sealSync = (
 		key: Uint8Array,
 		plaintext: Uint8Array,

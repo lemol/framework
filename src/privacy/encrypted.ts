@@ -5,9 +5,9 @@ import {
 	type PayloadEntry,
 	type PayloadTransform,
 	type PersonalSubject,
+	type Protection,
 	type SyncProtection,
 	type SyncPayloadTransform,
-	effectPayloadTransform,
 	type ProtectionTarget,
 	PersonalDeclarationError,
 	aggregateSubject,
@@ -18,11 +18,13 @@ import {
 	serializationError,
 	storageError,
 } from "@lemol/framework/core";
-import { Effect, Option, Predicate, Result, Schema } from "effect";
+import { Effect, Predicate, Result, Schema } from "effect";
 import {
 	type FieldCipher,
 	type FieldCipherError,
+	type SyncFieldCipher,
 	defaultFieldCipher,
+	isSyncFieldCipher,
 } from "./cipher";
 import {
 	type SubjectKey,
@@ -334,99 +336,109 @@ export interface EncryptedOptions {
  * What stays in the clear: the aggregate's id, the event's type, its
  * metadata, its tags, and every undeclared field.
  */
-export const encrypted = (
+/**
+ * A cipher with the synchronous face builds a synchronous protection, for a
+ * synchronous SQLite transaction or projection; an asynchronous-only cipher
+ * builds an effectful one, which a synchronous store must refuse. The
+ * default cipher is synchronous where `node:crypto` exists.
+ */
+export function encrypted(options?: {
+	readonly cipher?: SyncFieldCipher | undefined;
+}): SyncProtection<SubjectKeys, SyncSubjectKeys>;
+export function encrypted(options: {
+	readonly cipher: FieldCipher;
+}): Protection<SubjectKeys>;
+export function encrypted(
 	options: EncryptedOptions = {},
-): SyncProtection<SubjectKeys, SyncSubjectKeys> => ({
-	_tag: "Protection",
-	bind: (target: ProtectionTarget) => {
-		const events = planOf(target.events, target.subject ?? aggregateSubject);
-		const snapshots =
-			target.snapshots === undefined
+): SyncProtection<SubjectKeys, SyncSubjectKeys> | Protection<SubjectKeys> {
+	const requested = options.cipher ?? defaultFieldCipher();
+	const syncCapable = isSyncFieldCipher(requested);
+
+	return {
+		_tag: "Protection",
+		bind: (target: ProtectionTarget) => {
+			const events = planOf(target.events, target.subject ?? aggregateSubject);
+			const snapshots =
+				target.snapshots === undefined
+					? undefined
+					: planOf(target.snapshots, aggregateSubject);
+
+			const cipher = requested;
+
+			const syncTransform = !syncCapable
 				? undefined
-				: planOf(target.snapshots, aggregateSubject);
+				: Effect.map(Effect.service(SyncSubjectKeys), (keys) => {
+						const syncCipher = cipher as SyncFieldCipher;
+						const effectKeys = {
+							keyFor: (subject: string) =>
+								Effect.try({
+									try: () => keys.keyFor(subject),
+									catch: (error) =>
+										error as SubjectForgotten | KeyWrapError | DataError,
+								}),
+							open: (id: string, version: number) =>
+								Effect.try({
+									try: () => keys.open(id, version),
+									catch: (error) =>
+										error as SubjectForgotten | KeyWrapError | DataError,
+								}),
+						};
 
-		const cipher = options.cipher ?? defaultFieldCipher();
+						const effectCipher: FieldCipher = {
+							...cipher,
+							seal: (key, data, aad) =>
+								Effect.try({
+									try: () => syncCipher.sealSync!(key, data, aad),
+									catch: (error) => error as FieldCipherError,
+								}),
+							open: (key, data, aad) =>
+								Effect.try({
+									try: () => syncCipher.openSync!(key, data, aad),
+									catch: (error) => error as FieldCipherError,
+								}),
+						};
 
-		const syncTransform = Effect.map(
-			Effect.service(SyncSubjectKeys),
-			(keys) => {
-				if (cipher.sealSync === undefined || cipher.openSync === undefined) {
-					throw new Error(
-						"Synchronous protection requires a synchronous cipher",
-					);
-				}
+						const transform = makeTransform(
+							effectKeys,
+							effectCipher,
+							events,
+							snapshots,
+						);
 
-				const syncCipher = cipher;
-				const effectKeys = {
-					keyFor: (subject: string) =>
-						Effect.try({
-							try: () => keys.keyFor(subject),
-							catch: (error) =>
-								error as SubjectForgotten | KeyWrapError | DataError,
-						}),
-					open: (id: string, version: number) =>
-						Effect.try({
-							try: () => keys.open(id, version),
-							catch: (error) =>
-								error as SubjectForgotten | KeyWrapError | DataError,
-						}),
-				};
+						const run = <A>(effect: Effect.Effect<A, DataError>): A => {
+							const result = Effect.runSync(Effect.result(effect));
 
-				const effectCipher: FieldCipher = {
-					...cipher,
-					seal: (key, data, aad) =>
-						Effect.try({
-							try: () => syncCipher.sealSync!(key, data, aad),
-							catch: (error) => error as FieldCipherError,
-						}),
-					open: (key, data, aad) =>
-						Effect.try({
-							try: () => syncCipher.openSync!(key, data, aad),
-							catch: (error) => error as FieldCipherError,
-						}),
-				};
+							if (Result.isFailure(result)) throw result.failure;
 
-				const transform = makeTransform(
-					effectKeys,
-					effectCipher,
-					events,
-					snapshots,
-				);
+							return result.success;
+						};
 
-				const run = <A>(effect: Effect.Effect<A, DataError>): A => {
-					const result = Effect.runSync(Effect.result(effect));
+						return {
+							encode: (payload, context) =>
+								run(transform.encode(payload, context)),
+							decode: (payload, context) =>
+								run(transform.decode(payload, context)),
+							decodeMany: (entries) => run(transform.decodeMany!(entries)),
+						} satisfies SyncPayloadTransform;
+					});
 
-					if (Result.isFailure(result)) throw result.failure;
+			const transform = Effect.map(Effect.service(SubjectKeys), (keys) =>
+				makeTransform(keys, cipher, events, snapshots),
+			);
 
-					return result.success;
-				};
+			// The effectful face, whatever the cipher: an effect projection with
+			// an asynchronous-only cipher keeps working even when synchronous
+			// keys are in scope. The synchronous face is `syncTransform`, which a
+			// synchronous store or projection selects itself; it is absent here
+			// when the cipher cannot back it.
+			const projectionTransform = transform;
 
-				return {
-					encode: (payload, context) => run(transform.encode(payload, context)),
-					decode: (payload, context) => run(transform.decode(payload, context)),
-					decodeMany: (entries) => run(transform.decodeMany!(entries)),
-				} satisfies SyncPayloadTransform;
-			},
-		);
-
-		const transform = Effect.map(Effect.service(SubjectKeys), (keys) =>
-			makeTransform(keys, cipher, events, snapshots),
-		);
-
-		const projectionTransform = Effect.flatMap(
-			Effect.serviceOption(SyncSubjectKeys),
-			(keys) =>
-				Option.isSome(keys)
-					? Effect.map(
-							Effect.provideService(syncTransform, SyncSubjectKeys, keys.value),
-							effectPayloadTransform,
-						)
-					: transform,
-		);
-
-		return { transform, syncTransform, projectionTransform };
-	},
-});
+			return syncTransform === undefined
+				? { transform, projectionTransform }
+				: { transform, syncTransform, projectionTransform };
+		},
+	};
+}
 
 const makeTransform = (
 	keys: Pick<SubjectKeys, "keyFor" | "open">,

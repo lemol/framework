@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import {
 	defineProjection,
 	emptyMetadata,
-	on,
+	onSync,
 	personal,
 } from "@lemol/framework/core";
 import {
@@ -48,7 +48,7 @@ const source = {
 const directory = defineProjection({
 	name: "directory",
 	on: [
-		on(
+		onSync(
 			source,
 			{
 				Registered: (event) =>

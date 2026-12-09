@@ -185,11 +185,34 @@ export interface SyncPayloadDecoder {
 		| undefined;
 }
 
+const dataTags: ReadonlySet<unknown> = new Set([
+	"ConcurrencyConflict",
+	"SerializationError",
+	"StorageError",
+	"ConstraintViolation",
+	"StreamDeleted",
+	"LifecycleMigrationRequired",
+	"SubjectForgotten",
+]);
+
+const isDataError = (error: unknown): error is DataError =>
+	typeof error === "object" &&
+	error !== null &&
+	"_tag" in error &&
+	dataTags.has((error as { readonly _tag: unknown })._tag);
+
 const lift = <A>(
 	run: () => A | Effect.Effect<A, DataError>,
 ): Effect.Effect<A, DataError> =>
 	Effect.flatMap(
-		Effect.try({ try: run, catch: (error) => error as DataError }),
+		Effect.try({
+			try: run,
+			catch: (error) => {
+				if (isDataError(error)) return error;
+
+				throw error;
+			},
+		}),
 		(value) => (Effect.isEffect(value) ? value : Effect.succeed(value)),
 	);
 
