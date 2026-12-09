@@ -415,20 +415,24 @@ describe.skipIf(!pgAvailable)("tagged events on Postgres", () => {
 
 	it("returns the stored row with each appended tagged event", async () => {
 		const { store, reader } = await isolated();
-		const appended = await pg.run(
-			store.appendIf([tagged(1, "x")], undefined, metadata),
-		);
+		const input = [tagged(3, "x"), tagged(1, "x"), tagged(2, "x")];
+		const appended = await pg.run(store.appendIf(input, undefined, metadata));
 
 		const rows = await pg.run(reader.query({ items: [{ tags: ["x"] }] }));
 
-		const {
-			tags: _tags,
-			recordedAt: _recordedAt,
-			transactionId: _transactionId,
-			...stored
-		} = rows.events[0]!;
+		const stored = rows.events.map(
+			({
+				tags: _tags,
+				recordedAt: _recordedAt,
+				transactionId: _transactionId,
+				...row
+			}) => row,
+		);
 
-		expect(appended[0]?.stored).toEqual(stored);
+		expect(appended.map((item) => item.event)).toEqual(
+			input.map((item) => item.event),
+		);
+		expect(appended.map((item) => item.stored)).toEqual(stored);
 	});
 
 	it("files a tagged event as a stream of its own, and a repository's events with no tags", async () => {
