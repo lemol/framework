@@ -7,6 +7,7 @@ import {
 	makeCommandQueue,
 	makePartitionedProjector,
 	makeProcessManager,
+	processCommandId,
 	react,
 } from "@lemol/framework/distributed-pg";
 import {
@@ -19,7 +20,7 @@ import {
 	makePgCommandBusLayer,
 } from "@lemol/framework/monolith-pg";
 import { installPgSubscriptions } from "@lemol/framework/utils-pg";
-import { Effect, Layer, Schedule } from "effect";
+import { type Duration, Effect, Layer, Schedule } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import {
 	AccountCommand,
@@ -195,6 +196,220 @@ describe.skipIf(!pgAvailable)("distributed-pg processes", () => {
 
 			expect(result.outcome._tag).toBe("Failure");
 			expect(result.queued).toEqual([]);
+		});
+
+		it("schedules a delayed command once, even when rewound, and it can be cancelled by its name", async () => {
+			const node = await pg.node(WriteSide);
+
+			const result = await node.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+					const queue = yield* commands;
+
+					const manager = yield* makeProcessManager({
+						name: "timeouts",
+						queue,
+						on: [
+							react(accountSource, {
+								AccountOpened: (event) => [
+									{ _tag: "Deposit", id: event.id, amount: 1n } as const,
+									{
+										command: {
+											_tag: "Withdraw",
+											id: event.id,
+											amount: 1n,
+										} as const,
+										after: "30 minutes",
+										id: `unfunded:${event.id}`,
+									},
+									{
+										command: {
+											_tag: "Deposit",
+											id: event.id,
+											amount: 2n,
+										} as const,
+										after: "1 hour",
+									},
+								],
+							}),
+						],
+					});
+
+					yield* dispatch({ _tag: "OpenAccount", id: "acc-0", owner: "O" });
+
+					const handled = yield* manager.catchUp;
+
+					// Rewinding replays the same event into the same ids.
+					yield* manager.reset();
+
+					const replayed = yield* manager.catchUp;
+
+					const scheduled = yield* sql<{
+						id: string;
+						element: string;
+						deliver_at: Date;
+					}>`SELECT id, element, deliver_at FROM effect_queue_scheduled ORDER BY deliver_at`;
+
+					const queued = yield* sql<{
+						id: string;
+					}>`SELECT id FROM effect_queue ORDER BY sequence`;
+
+					const opened = yield* sql<{
+						event_id: string;
+						occurred_at: Date;
+						correlation: string;
+					}>`SELECT event_id::text AS event_id, occurred_at, metadata->>'correlationId' AS correlation FROM events WHERE event_type = 'AccountOpened'`;
+
+					// The caller names the timeout it withdraws, knowing only the account.
+					const cancelled = yield* queue.cancel(
+						processCommandId("timeouts", "unfunded:acc-0"),
+					);
+
+					const again = yield* queue.cancel(
+						processCommandId("timeouts", "unfunded:acc-0"),
+					);
+
+					const states = yield* sql<{
+						id: string;
+						state: string;
+					}>`SELECT id, state FROM effect_queue_scheduled ORDER BY deliver_at`;
+
+					return {
+						handled,
+						replayed,
+						scheduled,
+						queued,
+						opened: opened[0],
+						cancelled,
+						again,
+						states,
+					};
+				}),
+			);
+
+			const eventId = result.opened?.event_id;
+			const occurredAt = new Date(result.opened?.occurred_at ?? 0).getTime();
+
+			expect(result.handled).toBe(1);
+			expect(result.replayed).toBe(1);
+			expect(result.queued.map((row) => row.id)).toEqual([
+				`timeouts:${eventId}:0.0`,
+			]);
+			expect(result.scheduled.map((row) => row.id)).toEqual([
+				"timeouts:unfunded:acc-0",
+				`timeouts:${eventId}:0.2`,
+			]);
+			// Due a delay after the event occurred, not after it was handled.
+			expect(
+				result.scheduled.map((row) => new Date(row.deliver_at).getTime()),
+			).toEqual([occurredAt + 30 * 60_000, occurredAt + 60 * 60_000]);
+			expect(JSON.parse(result.scheduled[0]?.element ?? "{}")).toMatchObject({
+				command: { _tag: "Withdraw", id: "acc-0", amount: "1" },
+				correlationId: result.opened?.correlation,
+				causationId: eventId,
+			});
+			expect(result.cancelled).toBe(true);
+			expect(result.again).toBe(false);
+			expect(result.states).toEqual([
+				{ id: "timeouts:unfunded:acc-0", state: "cancelled" },
+				{ id: `timeouts:${eventId}:0.2`, state: "pending" },
+			]);
+		});
+
+		it("schedules nothing when the batch that decided it fails", async () => {
+			const node = await pg.node(WriteSide);
+
+			const result = await node.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+					const queue = yield* commands;
+
+					const manager = yield* makeProcessManager({
+						name: "fragile",
+						queue,
+						on: [
+							react<AccountEvent, AccountCommand, { readonly _tag: "Broken" }>(
+								accountSource,
+								{
+									AccountOpened: (event) => [
+										{
+											command: { _tag: "Deposit", id: event.id, amount: 10n },
+											after: "1 minute",
+											id: `late:${event.id}`,
+										},
+									],
+									Deposited: () => Effect.fail({ _tag: "Broken" } as const),
+								},
+							),
+						],
+					});
+
+					yield* dispatch({ _tag: "OpenAccount", id: "acc-0", owner: "O" });
+					yield* dispatch({ _tag: "Deposit", id: "acc-0", amount: 1n });
+
+					const outcome = yield* Effect.result(manager.catchUp);
+
+					return {
+						outcome,
+						scheduled: yield* sql`SELECT id FROM effect_queue_scheduled`,
+						queued: yield* sql`SELECT id FROM effect_queue`,
+					};
+				}),
+			);
+
+			expect(result.outcome._tag).toBe("Failure");
+			expect(result.scheduled).toEqual([]);
+			expect(result.queued).toEqual([]);
+		});
+
+		it("fails the batch, as a storage error, on a delay that is not a finite duration", async () => {
+			const node = await pg.node(WriteSide);
+
+			const result = await node.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+					const queue = yield* commands;
+
+					const manager = yield* makeProcessManager({
+						name: "vague",
+						queue,
+						on: [
+							react(accountSource, {
+								AccountOpened: (event) => [
+									{
+										command: {
+											_tag: "Deposit",
+											id: event.id,
+											amount: 1n,
+										} as const,
+										after: (event.owner === "A"
+											? "soon"
+											: Infinity) as Duration.Input,
+									},
+								],
+							}),
+						],
+					});
+
+					yield* dispatch({ _tag: "OpenAccount", id: "acc-0", owner: "A" });
+
+					const soon = yield* Effect.flip(manager.catchUp);
+
+					yield* sql`DELETE FROM events`;
+					yield* manager.reset();
+					yield* dispatch({ _tag: "OpenAccount", id: "acc-1", owner: "B" });
+
+					const never = yield* Effect.flip(manager.catchUp);
+
+					return {
+						errors: [soon._tag, never._tag],
+						scheduled: yield* sql`SELECT id FROM effect_queue_scheduled`,
+					};
+				}),
+			);
+
+			expect(result.errors).toEqual(["StorageError", "StorageError"]);
+			expect(result.scheduled).toEqual([]);
 		});
 
 		it("runs a process to completion across nodes", async () => {

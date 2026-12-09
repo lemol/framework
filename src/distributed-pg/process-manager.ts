@@ -8,6 +8,7 @@ import {
 	applyProjection,
 	projectionSource,
 	projectionInterest,
+	storageError,
 } from "@lemol/framework/core";
 import type { EventPartition } from "@lemol/framework/eventstore-pg";
 import {
@@ -15,26 +16,68 @@ import {
 	type RunOptions,
 	makePgSubscription,
 } from "@lemol/framework/utils-pg";
-import { Effect, Layer, Option, Schema } from "effect";
+import { Duration, Effect, Layer, Option, Schema } from "effect";
 import type { SqlClient } from "effect/sql/SqlClient";
 import type { CommandQueue } from "./commands";
 
+/**
+ * A command a reaction issues for later: it waits in the schedule table until
+ * `after` has passed since the event occurred, and until then `cancel` can
+ * withdraw it.
+ */
+export interface DelayedCommand<Command> {
+	readonly command: Command;
+	/** Measured from the event's `occurredAt`, so a replay lands on the same time. */
+	readonly after: Duration.Input;
+	/**
+	 * Names the command, to cancel it by: its id becomes
+	 * `processCommandId(<process name>, id)`. Derive it from the event — an
+	 * order's id, say — so a replay names the same command; a second one with
+	 * the same name is dropped. Without it the command has the id every
+	 * command a process issues has, `<name>:<eventId>:<reaction>.<position>`.
+	 */
+	readonly id?: string | undefined;
+}
+
+/** What a reaction answers an event with: a command for now, or one for later. */
+export type ReactionCommand<Command> = Command | DelayedCommand<Command>;
+
 type Emit<Command> = (
 	stored: StoredEvent,
-	commands: ReadonlyArray<Command>,
+	commands: ReadonlyArray<ReactionCommand<Command>>,
 ) => Effect.Effect<void, DataError>;
 
 /**
  * Keyed by event tag: what the process decides to do next when it sees the
  * event. A handler answers with commands — none is a fine answer — either
- * directly or as an effect when deciding takes a lookup.
+ * directly or as an effect when deciding takes a lookup. An answer of the
+ * shape `{ command, after }` schedules the command for later; a command is
+ * told from it by its `_tag`.
  */
 export type ReactionHandlers<Event extends Tagged, Command, E, R> = {
 	readonly [T in Event["_tag"]]?: (
 		event: Extract<Event, { readonly _tag: T }>,
 		stored: StoredEvent,
-	) => ReadonlyArray<Command> | Effect.Effect<ReadonlyArray<Command>, E, R>;
+	) =>
+		| ReadonlyArray<ReactionCommand<Command>>
+		| Effect.Effect<ReadonlyArray<ReactionCommand<Command>>, E, R>;
 };
+
+/**
+ * The id a process manager gives a delayed command it named: what
+ * `CommandQueue.cancel` takes to withdraw it.
+ */
+export const processCommandId = (process: string, id: string): string =>
+	`${process}:${id}`;
+
+const isDelayed = <Command>(
+	answer: ReactionCommand<Command>,
+): answer is DelayedCommand<Command> =>
+	typeof answer === "object" &&
+	answer !== null &&
+	!("_tag" in answer) &&
+	"command" in answer &&
+	"after" in answer;
 
 /** One source with its handlers, waiting to be told where commands go. */
 export type Reaction<Command, E = never, R = never> = (
@@ -52,8 +95,8 @@ export function react<Event extends Tagged, Command, E = never, R = never>(
 					event: Event,
 					stored: StoredEvent,
 			  ) =>
-					| ReadonlyArray<Command>
-					| Effect.Effect<ReadonlyArray<Command>, E, R>)
+					| ReadonlyArray<ReactionCommand<Command>>
+					| Effect.Effect<ReadonlyArray<ReactionCommand<Command>>, E, R>)
 			| undefined
 		>
 	>;
@@ -109,7 +152,8 @@ const decodeMetadata = Schema.decodeUnknownOption(Metadata);
  * so an event is answered exactly once however the process is interrupted, and
  * each command's id derives from the event that caused it, so even a rewound
  * process cannot issue one twice. Commands carry the event's correlation id
- * and name the event as their cause.
+ * and name the event as their cause. A delayed command is scheduled in the
+ * same transaction, under the same rules.
  */
 export const makeProcessManager = <Command, E = never, R = never>(
 	config: ProcessManagerConfig<Command, E, R>,
@@ -122,13 +166,40 @@ export const makeProcessManager = <Command, E = never, R = never>(
 
 				return Effect.forEach(
 					commands,
-					(command, position) =>
-						config.queue.enqueue(command, {
+					(answer, position) => {
+						const options = {
 							id: `${config.name}:${stored.eventId}:${index}.${position}`,
 							correlationId: metadata?.correlationId,
 							causationId: stored.eventId,
 							actor: metadata?.actor ?? undefined,
-						}),
+						};
+
+						if (!isDelayed(answer)) {
+							return config.queue.enqueue(answer, options);
+						}
+
+						const after = Duration.fromInput(answer.after);
+
+						if (Option.isNone(after) || !Duration.isFinite(after.value)) {
+							return Effect.fail(
+								storageError(
+									`${config.name} answered ${stored.eventId} with a delay that is not a finite duration: ${String(answer.after)}`,
+									undefined,
+								),
+							);
+						}
+
+						return config.queue.enqueue(answer.command, {
+							...options,
+							id:
+								answer.id === undefined
+									? options.id
+									: processCommandId(config.name, answer.id),
+							deliverAt: new Date(
+								stored.occurredAt.getTime() + Duration.toMillis(after.value),
+							),
+						});
+					},
 					{ discard: true },
 				);
 			}),
