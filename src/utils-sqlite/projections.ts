@@ -5,10 +5,13 @@ import {
 	type Projection,
 	SpanAttributes,
 	Spans,
+	type SubscriptionRemoved,
 	applyProjection,
 	count,
+	isSubscriptionRemoved,
 	projectionVersionName,
 	storageError,
+	subscriptionRemoved,
 } from "@lemol/framework/core";
 import {
 	SQLiteEventStoreReader,
@@ -52,20 +55,38 @@ export interface SqliteProjector<E = never, R = never> {
 	 * Applies every event after the checkpoint, a batch per transaction, and
 	 * resolves to how many log entries it stepped over. The read model's writes
 	 * and the checkpoint commit together, so each event is applied exactly once.
+	 * Fails with `SubscriptionRemoved` once its checkpoint is gone, writing
+	 * nothing.
 	 */
-	readonly catchUp: Effect.Effect<number, E | DataError, R>;
+	readonly catchUp: Effect.Effect<
+		number,
+		E | DataError | SubscriptionRemoved,
+		R
+	>;
 	/**
 	 * Empties the read model and replays the whole log into it. To change a
 	 * model that is being read, build a new version beside it instead. Refused
-	 * for a version that has gone live inline.
+	 * for a version that has gone live inline, and with `SubscriptionRemoved`
+	 * once its checkpoint is gone, before anything is emptied or written.
 	 */
-	readonly rebuild: Effect.Effect<number, E | DataError, R>;
-	/** Catches up at an interval until interrupted, surviving failures. */
+	readonly rebuild: Effect.Effect<
+		number,
+		E | DataError | SubscriptionRemoved,
+		R
+	>;
+	/**
+	 * Catches up at an interval until interrupted, surviving failures. Without
+	 * its checkpoint it handles nothing, says so once and looks again every
+	 * `pollInterval`, going on if the checkpoint is made again.
+	 */
 	readonly run: (options?: {
 		readonly pollInterval?: Duration.Input | undefined;
 	}) => Effect.Effect<never, never, R>;
-	/** The sequence number of the last log entry stepped over. */
-	readonly position: Effect.Effect<number, DataError>;
+	/**
+	 * The sequence number of the last log entry stepped over. Fails with
+	 * `SubscriptionRemoved` once its checkpoint is gone.
+	 */
+	readonly position: Effect.Effect<number, DataError | SubscriptionRemoved>;
 	/**
 	 * For a command bus's `transactionalListeners`: catches up inside the
 	 * dispatch's own transaction, so the read model commits with the events and
@@ -87,14 +108,19 @@ export interface SqliteProjector<E = never, R = never> {
 	 * the same `name`. It runs in transactions of its own, each holding the
 	 * write lock from its start, and is refused inside another. For a version
 	 * 2 or later only; the first is always applied by a bus that lists it.
+	 * Refused with `SubscriptionRemoved` once its checkpoint is gone.
 	 */
-	readonly goLive: Effect.Effect<number, E | DataError, R>;
+	readonly goLive: Effect.Effect<
+		number,
+		E | DataError | SubscriptionRemoved,
+		R
+	>;
 	/**
 	 * Removes what another version of the projection kept: its checkpoint and
 	 * its state. Run it once no instance runs that version any more, nor lists
-	 * it inline: a bus that still lists it would find no checkpoint, and replay
-	 * the whole log into its tables in its next dispatch. The tables it wrote
-	 * are the application's to drop.
+	 * it inline: a projector made afresh makes its checkpoint again at the
+	 * start, and a bus that still lists it fails its next dispatch. The tables
+	 * it wrote are the application's to drop.
 	 */
 	readonly retire: (version: number) => Effect.Effect<void, DataError>;
 }
@@ -161,6 +187,8 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		);
 	}
 
+	yield* Effect.fromResult(checkpoints.ensure(name));
+
 	/** Runs an effect to completion inside the open transaction. */
 	const runNow = <A>(
 		effect: Effect.Effect<A, E | DataError, R>,
@@ -196,40 +224,47 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 
 	const batch = (
 		context: Context.Context<R>,
-	): Result.Result<Stepped, E | DataError> =>
-		runSqliteTransaction(db, (): Result.Result<Stepped, E | DataError> => {
-			const from = checkpoints.read(name);
+	): Result.Result<Stepped, E | DataError | SubscriptionRemoved> =>
+		runSqliteTransaction(
+			db,
+			(): Result.Result<Stepped, E | DataError | SubscriptionRemoved> => {
+				const from = checkpoints.read(name);
 
-			if (Result.isFailure(from)) return Result.fail(from.failure);
+				if (Result.isFailure(from)) return Result.fail(from.failure);
 
-			const rows = reader.readAll(from.success, batchSize);
+				if (from.success === undefined) {
+					return Result.fail(subscriptionRemoved(name));
+				}
 
-			if (Result.isFailure(rows)) return Result.fail(rows.failure);
+				const rows = reader.readAll(from.success, batchSize);
 
-			let handled = 0;
+				if (Result.isFailure(rows)) return Result.fail(rows.failure);
 
-			for (const stored of rows.success) {
-				const applied = runNow(
-					applyProjection(projection, stored),
-					context,
-					`apply event ${stored.eventId}`,
-				);
+				let handled = 0;
 
-				if (Result.isFailure(applied)) return Result.fail(applied.failure);
+				for (const stored of rows.success) {
+					const applied = runNow(
+						applyProjection(projection, stored),
+						context,
+						`apply event ${stored.eventId}`,
+					);
 
-				if (applied.success) handled += 1;
-			}
+					if (Result.isFailure(applied)) return Result.fail(applied.failure);
 
-			const last = rows.success.at(-1);
+					if (applied.success) handled += 1;
+				}
 
-			if (last) {
-				const written = checkpoints.write(name, last.globalSeq);
+				const last = rows.success.at(-1);
 
-				if (Result.isFailure(written)) return Result.fail(written.failure);
-			}
+				if (last) {
+					const written = checkpoints.write(name, last.globalSeq);
 
-			return Result.succeed({ stepped: rows.success.length, handled });
-		});
+					if (Result.isFailure(written)) return Result.fail(written.failure);
+				}
+
+				return Result.succeed({ stepped: rows.success.length, handled });
+			},
+		);
 
 	/**
 	 * One batch, in a span that the handlers' own spans sit under. Inside a
@@ -241,7 +276,7 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 	const step = (
 		inline: boolean,
 		locked = false,
-	): Effect.Effect<Stepped, E | DataError, R> =>
+	): Effect.Effect<Stepped, E | DataError | SubscriptionRemoved, R> =>
 		Effect.gen(function* () {
 			const context = yield* Effect.context<R>();
 
@@ -263,7 +298,9 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 			return stepped;
 		}).pipe(
 			Effect.tapCause((cause) =>
-				inline || Cause.hasInterruptsOnly(cause)
+				inline ||
+				Cause.hasInterruptsOnly(cause) ||
+				Option.exists(Cause.findErrorOption(cause), isSubscriptionRemoved)
 					? Effect.void
 					: count(Metrics.batchesFailed, ...metric),
 			),
@@ -276,7 +313,7 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 	const steps = (
 		inline: boolean,
 		locked = false,
-	): Effect.Effect<Stepped, E | DataError, R> =>
+	): Effect.Effect<Stepped, E | DataError | SubscriptionRemoved, R> =>
 		Effect.gen(function* () {
 			let total = 0;
 			let handled = 0;
@@ -291,10 +328,8 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 			}
 		});
 
-	const catchUp: Effect.Effect<number, E | DataError, R> = Effect.map(
-		steps(false),
-		(done) => done.stepped,
-	);
+	const catchUp: Effect.Effect<number, E | DataError | SubscriptionRemoved, R> =
+		Effect.map(steps(false), (done) => done.stepped);
 
 	const applied = (): Result.Result<boolean, DataError> => {
 		if (live) return Result.succeed(true);
@@ -306,44 +341,54 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		return inline;
 	};
 
-	const rebuild: Effect.Effect<number, E | DataError, R> = Effect.gen(
-		function* () {
+	const rebuild: Effect.Effect<number, E | DataError | SubscriptionRemoved, R> =
+		Effect.gen(function* () {
 			const context = yield* Effect.context<R>();
 
 			yield* Effect.fromResult(
-				runSqliteTransaction(db, (): Result.Result<void, E | DataError> => {
-					// Read in the transaction that empties it: emptied once the bus
-					// feeds it, it would stay empty.
-					const inline = handsOver ? applied() : Result.succeed(false);
+				runSqliteTransaction(
+					db,
+					(): Result.Result<void, E | DataError | SubscriptionRemoved> => {
+						const current = checkpoints.read(name);
 
-					if (Result.isFailure(inline)) return Result.fail(inline.failure);
+						if (Result.isFailure(current)) return Result.fail(current.failure);
 
-					if (inline.success) {
-						return Result.fail(
-							storageError(
-								`Projection version ${name} is live inline and cannot be rebuilt; build a new version instead`,
-								undefined,
-							),
-						);
-					}
+						if (current.success === undefined) {
+							return Result.fail(subscriptionRemoved(name));
+						}
 
-					if (projection.reset) {
-						const cleared = runNow(
-							Effect.asVoid(projection.reset),
-							context,
-							"reset its read model",
-						);
+						// Read in the transaction that empties it: emptied once the bus
+						// feeds it, it would stay empty.
+						const inline = handsOver ? applied() : Result.succeed(false);
 
-						if (Result.isFailure(cleared)) return cleared;
-					}
+						if (Result.isFailure(inline)) return Result.fail(inline.failure);
 
-					return checkpoints.write(name, 0);
-				}),
+						if (inline.success) {
+							return Result.fail(
+								storageError(
+									`Projection version ${name} is live inline and cannot be rebuilt; build a new version instead`,
+									undefined,
+								),
+							);
+						}
+
+						if (projection.reset) {
+							const cleared = runNow(
+								Effect.asVoid(projection.reset),
+								context,
+								"reset its read model",
+							);
+
+							if (Result.isFailure(cleared)) return cleared;
+						}
+
+						return checkpoints.write(name, 0);
+					},
+				),
 			);
 
 			return yield* catchUp;
-		},
-	);
+		});
 
 	/**
 	 * The rest of the log and the mark, in one transaction that holds the write
@@ -351,10 +396,10 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 	 */
 	const handOver = (
 		context: Context.Context<R>,
-	): Result.Result<Stepped, E | DataError> =>
+	): Result.Result<Stepped, E | DataError | SubscriptionRemoved> =>
 		runSqliteImmediateTransaction(
 			db,
-			(): Result.Result<Stepped, E | DataError> => {
+			(): Result.Result<Stepped, E | DataError | SubscriptionRemoved> => {
 				let stepped = 0;
 				let handled = 0;
 
@@ -377,8 +422,8 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 			},
 		);
 
-	const goLive: Effect.Effect<number, E | DataError, R> = Effect.gen(
-		function* () {
+	const goLive: Effect.Effect<number, E | DataError | SubscriptionRemoved, R> =
+		Effect.gen(function* () {
 			if (!handsOver) {
 				return yield* Effect.fail(
 					storageError(
@@ -405,7 +450,8 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 					}),
 				),
 				Effect.tapCause((cause) =>
-					Cause.hasInterruptsOnly(cause)
+					Cause.hasInterruptsOnly(cause) ||
+					Option.exists(Cause.findErrorOption(cause), isSubscriptionRemoved)
 						? Effect.void
 						: count(Metrics.batchesFailed, ...metric),
 				),
@@ -419,8 +465,7 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 			live = true;
 
 			return before.handled + after.handled;
-		},
-	);
+		});
 
 	const retire = (other: number): Effect.Effect<void, DataError> =>
 		Effect.gen(function* () {
@@ -459,6 +504,9 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		});
 
 	const inline = steps(true).pipe(
+		Effect.catchIf(isSubscriptionRemoved, (error) =>
+			Effect.fail(storageError(error.message, error)),
+		),
 		Effect.tap((done) =>
 			Effect.annotateCurrentSpan(SpanAttributes.eventCount, done.handled),
 		),
@@ -475,7 +523,13 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		rebuild,
 		goLive,
 		retire,
-		position: Effect.suspend(() => Effect.fromResult(checkpoints.read(name))),
+		position: Effect.suspend(() =>
+			Effect.flatMap(Effect.fromResult(checkpoints.read(name)), (seq) =>
+				seq === undefined
+					? Effect.fail(subscriptionRemoved(name))
+					: Effect.succeed(seq),
+			),
+		),
 		// Read in the dispatch's transaction, after its events are written: it
 		// holds the one write lock SQLite has, so `goLive` is wholly before it
 		// or wholly after.
@@ -488,16 +542,57 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 				return applies.success ? inline : Effect.void;
 			}),
 		run: (runOptions) =>
-			catchUp.pipe(
-				Effect.catchCause((cause) =>
-					Cause.hasInterruptsOnly(cause)
-						? Effect.failCause(cause as Cause.Cause<never>)
-						: Effect.logWarning(`Projection ${name} failed`, cause),
-				),
-				Effect.andThen(Effect.sleep(runOptions?.pollInterval ?? "1 second")),
-				Effect.forever,
+			Effect.gen(function* () {
+				const pollInterval = runOptions?.pollInterval ?? "1 second";
+				let removed = false;
+
+				while (true) {
+					const outcome = yield* catchUp.pipe(
+						Effect.as({ status: "ok" } as const),
+						Effect.catchCause((cause) =>
+							Cause.hasInterruptsOnly(cause)
+								? Effect.failCause(cause as Cause.Cause<never>)
+								: Effect.succeed({ status: "failed", cause } as const),
+						),
+					);
+
+					if (
+						outcome.status === "failed" &&
+						Option.exists(
+							Cause.findErrorOption(outcome.cause),
+							isSubscriptionRemoved,
+						)
+					) {
+						if (!removed) {
+							removed = true;
+							yield* Effect.logWarning(
+								`Projection ${name} has no checkpoint: it was retired or removed, and handles nothing until the checkpoint is made again`,
+							);
+						}
+
+						yield* Effect.sleep(pollInterval);
+						continue;
+					}
+
+					if (removed) {
+						removed = false;
+						yield* Effect.logInfo(
+							`Projection ${name} has its checkpoint again`,
+						);
+					}
+
+					if (outcome.status === "failed") {
+						yield* Effect.logWarning(
+							`Projection ${name} failed`,
+							outcome.cause,
+						);
+					}
+
+					yield* Effect.sleep(pollInterval);
+				}
+			}).pipe(
 				Effect.annotateLogs({ module: "@lemol/framework/utils-sqlite" }),
-			),
+			) as Effect.Effect<never, never, R>,
 	};
 });
 

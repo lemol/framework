@@ -425,14 +425,19 @@ yield* next.retire(1);
   `projection_versions`; a database whose schema predates it needs
   `makeProjectionVersionsTableSql` run once. A projector for a later version
   is refused where it is made if the table is missing.
-- **Retiring, on SQLite.** The bus applies a version by catching up its
-  checkpoint, so `retire` it only once no instance lists it inline: a bus
-  that still did would find no checkpoint, and replay the whole log into the
-  version's tables in its next dispatch.
+- **Retiring, on SQLite.** Retire a version once no instance runs it or lists
+  it inline: a projector made afresh makes its checkpoint again at the start,
+  and a bus that still lists it fails its next dispatch. Once a version's
+  checkpoint is gone, a projector already holding it refuses `catchUp`,
+  `rebuild`, `position` and `goLive` with `SubscriptionRemoved` without
+  writing anything, and `run` says so once and waits until the checkpoint is
+  made again — with `SQLiteProjectionCheckpoints.ensure` or `write`, or a
+  fresh projector.
 - **On D1.** `makeSqliteBatchProjector` builds a version beside the live one
-  and retires the old one the same way. It has no `goLive`: the batch bus
-  keeps no projection inline. Once the new version has caught up, reads move
-  to it.
+  and retires the old one the same way: `catchUp`, `rebuild` and `position`
+  fail with `SubscriptionRemoved` once its checkpoint is gone, and `run` says
+  so once and waits. It has no `goLive`: the batch bus keeps no projection
+  inline. Once the new version has caught up, reads move to it.
 - **Process managers need nothing.** A command's id derives from the event
   that caused it, so a replay cannot issue one twice.
 

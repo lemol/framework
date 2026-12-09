@@ -196,6 +196,34 @@ describe.each(asyncSqliteDrivers)(
 			expect(await Effect.runPromise(checkpoints.read("totals"))).toBe(5);
 		});
 
+		it("refuses a batch when the checkpoint was removed since it was read", async () => {
+			const checkpoints = new AsyncSQLiteProjectionCheckpoints(db);
+
+			expect(
+				await Effect.runPromise(checkpoints.read("totals")),
+			).toBeUndefined();
+
+			await db.batch([checkpoints.writeStatement("totals", 4)]);
+			await db.batch([checkpoints.removeStatement("totals")]);
+
+			const removed = await db
+				.batch([
+					checkpoints.guardStatement("totals", 4),
+					{ sql: "INSERT INTO totals (id, total, events) VALUES ('x', 1, 1)" },
+					checkpoints.writeStatement("totals", 5),
+				])
+				.then(
+					() => "committed",
+					() => "refused",
+				);
+
+			expect(removed).toBe("refused");
+			expect(await readTotals()).toEqual([]);
+			expect(
+				await Effect.runPromise(checkpoints.read("totals")),
+			).toBeUndefined();
+		});
+
 		it("rebuilds the read model from the whole log", async () => {
 			await save("a", 0, counted("a", 5n), { _tag: "Reset", id: "a" });
 			await save("a", 2, counted("a", 7n));

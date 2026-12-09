@@ -863,7 +863,8 @@ export class SQLiteProjectionCheckpoints {
 		private readonly tableName = "projection_checkpoints",
 	) {}
 
-	read(name: string): RepositoryResult<number> {
+	/** The saved sequence number, or `undefined` when there is no row. */
+	read(name: string): RepositoryResult<number | undefined> {
 		return Result.try({
 			try: () => {
 				const row = this.db.get(
@@ -871,13 +872,36 @@ export class SQLiteProjectionCheckpoints {
 					name,
 				) as { global_seq: number | bigint | string } | undefined;
 
-				return row ? toSafeInteger(row.global_seq, "global_seq") : 0;
+				return row ? toSafeInteger(row.global_seq, "global_seq") : undefined;
 			},
 			catch: (err): DataError =>
 				storageError(`Failed to read checkpoint ${name}`, err),
 		});
 	}
 
+	/**
+	 * Creates the row at `start` unless one exists; never moves an existing one.
+	 * A projector calls this when made afresh, and a caller can use it (or
+	 * `write`) to bring a removed checkpoint back on purpose.
+	 */
+	ensure(name: string, start = 0): RepositoryResult<void> {
+		return Result.try({
+			try: () =>
+				this.db.run(
+					`INSERT INTO ${this.tableName} (name, global_seq) VALUES (?, ?)
+           ON CONFLICT (name) DO NOTHING`,
+					name,
+					start,
+				),
+			catch: (err): DataError =>
+				storageError(`Failed to create checkpoint ${name}`, err),
+		});
+	}
+
+	/**
+	 * Moves the checkpoint, creating the row when it is missing: this is how a
+	 * removed checkpoint is brought back on purpose.
+	 */
 	write(name: string, globalSeq: number): RepositoryResult<void> {
 		return Result.try({
 			try: () =>
@@ -1010,7 +1034,8 @@ export class AsyncSQLiteProjectionCheckpoints {
 		private readonly tableName = "projection_checkpoints",
 	) {}
 
-	read(name: string): Effect.Effect<number, DataError> {
+	/** The saved sequence number, or `undefined` when there is no row. */
+	read(name: string): Effect.Effect<number | undefined, DataError> {
 		return Effect.tryPromise({
 			try: async () => {
 				const row = await this.db.get<{
@@ -1020,7 +1045,7 @@ export class AsyncSQLiteProjectionCheckpoints {
 					name,
 				);
 
-				return row ? toSafeInteger(row.global_seq, "global_seq") : 0;
+				return row ? toSafeInteger(row.global_seq, "global_seq") : undefined;
 			},
 			catch: (err): DataError =>
 				storageError(`Failed to read checkpoint ${name}`, err),
@@ -1028,15 +1053,41 @@ export class AsyncSQLiteProjectionCheckpoints {
 	}
 
 	/**
-	 * A statement to put first in a batch that was built from the checkpoint
-	 * being at `expected`. If it has moved since, the statement breaks the
-	 * table's primary key, and the whole batch is undone with it.
+	 * Creates the row at `start` unless one exists; never moves an existing one.
+	 * A projector calls this when made afresh, and a caller can use it (or
+	 * `writeStatement`) to bring a removed checkpoint back on purpose.
 	 */
-	guardStatement(name: string, expected: number): BatchStatement {
+	ensure(name: string, start = 0): Effect.Effect<void, DataError> {
+		return Effect.tryPromise({
+			try: () => this.db.batch([this.ensureStatement(name, start)]),
+			catch: (err): DataError =>
+				storageError(`Failed to create checkpoint ${name}`, err),
+		}).pipe(Effect.asVoid);
+	}
+
+	ensureStatement(name: string, start = 0): BatchStatement {
 		return {
-			sql: `INSERT INTO ${this.tableName} (name, global_seq) SELECT name, global_seq FROM ${this.tableName} WHERE name = ? AND global_seq <> ?`,
-			params: [name, expected],
+			sql: `INSERT INTO ${this.tableName} (name, global_seq) VALUES (?, ?) ON CONFLICT (name) DO NOTHING`,
+			params: [name, start],
 		};
+	}
+
+	/**
+	 * A statement to put first in a batch that relies on the checkpoint still
+	 * being present — and, when `expected` is given, still at that position. If
+	 * it has moved or been removed since, the statement breaks a constraint and
+	 * the whole batch is undone with it.
+	 */
+	guardStatement(name: string, expected?: number): BatchStatement {
+		return expected === undefined
+			? {
+					sql: `INSERT INTO ${this.tableName} (name, global_seq) SELECT ?, NULL WHERE NOT EXISTS (SELECT 1 FROM ${this.tableName} WHERE name = ?)`,
+					params: [name, name],
+				}
+			: {
+					sql: `INSERT INTO ${this.tableName} (name, global_seq) SELECT ?, NULL WHERE NOT EXISTS (SELECT 1 FROM ${this.tableName} WHERE name = ? AND global_seq = ?)`,
+					params: [name, name, expected],
+				};
 	}
 
 	removeStatement(name: string): BatchStatement {
@@ -1046,7 +1097,11 @@ export class AsyncSQLiteProjectionCheckpoints {
 		};
 	}
 
-	/** A statement that sets the checkpoint, to put last in the same batch. */
+	/**
+	 * A statement that sets the checkpoint, to put last in the same batch.
+	 * Creates the row when it is missing: this is how a removed checkpoint is
+	 * brought back on purpose.
+	 */
 	writeStatement(name: string, globalSeq: number): BatchStatement {
 		return {
 			sql: `INSERT INTO ${this.tableName} (name, global_seq) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET global_seq = excluded.global_seq`,

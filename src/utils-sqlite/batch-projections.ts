@@ -6,11 +6,14 @@ import {
 	type Projection,
 	SpanAttributes,
 	Spans,
+	type SubscriptionRemoved,
 	applyProjection,
 	constraintViolation,
 	count,
+	isSubscriptionRemoved,
 	projectionVersionName,
 	storageError,
+	subscriptionRemoved,
 } from "@lemol/framework/core";
 import {
 	AsyncSQLiteEventStoreReader,
@@ -19,7 +22,7 @@ import {
 	SqliteDatabase,
 	uniqueConstraintOf,
 } from "@lemol/framework/eventstore-sqlite";
-import { Cause, type Duration, Effect, Layer } from "effect";
+import { Cause, type Duration, Effect, Layer, Option } from "effect";
 import type { SqliteProjectorOptions } from "./projections";
 
 export interface SqliteBatchProjector<E = never, R = never> {
@@ -31,24 +34,43 @@ export interface SqliteBatchProjector<E = never, R = never> {
 	 * Applies every event after the checkpoint, a batch at a time, and resolves
 	 * to how many log entries it stepped over. The read model's writes and the
 	 * checkpoint commit together, and a batch built from a checkpoint that has
-	 * since moved is refused whole, so each event is applied exactly once
-	 * however many callers catch up at the same time.
+	 * since moved or been removed is refused whole, so each event is applied
+	 * exactly once however many callers catch up at the same time. Fails with
+	 * `SubscriptionRemoved` once its checkpoint is gone, writing nothing.
 	 */
-	readonly catchUp: Effect.Effect<number, E | DataError, R>;
+	readonly catchUp: Effect.Effect<
+		number,
+		E | DataError | SubscriptionRemoved,
+		R
+	>;
 	/**
 	 * Empties the read model and replays the whole log into it. To change a
-	 * model that is being read, build a new version beside it instead.
+	 * model that is being read, build a new version beside it instead. Fails
+	 * with `SubscriptionRemoved` once its checkpoint is gone, before anything is
+	 * emptied or written.
 	 */
-	readonly rebuild: Effect.Effect<number, E | DataError, R>;
-	/** Catches up at an interval until interrupted, surviving failures. */
+	readonly rebuild: Effect.Effect<
+		number,
+		E | DataError | SubscriptionRemoved,
+		R
+	>;
+	/**
+	 * Catches up at an interval until interrupted, surviving failures. Without
+	 * its checkpoint it handles nothing, says so once and looks again every
+	 * `pollInterval`, going on if the checkpoint is made again.
+	 */
 	readonly run: (options?: {
 		readonly pollInterval?: Duration.Input | undefined;
 	}) => Effect.Effect<never, never, R>;
-	/** The sequence number of the last log entry stepped over. */
-	readonly position: Effect.Effect<number, DataError>;
+	/**
+	 * The sequence number of the last log entry stepped over. Fails with
+	 * `SubscriptionRemoved` once its checkpoint is gone.
+	 */
+	readonly position: Effect.Effect<number, DataError | SubscriptionRemoved>;
 	/**
 	 * Removes what another version of the projection kept: its checkpoint.
-	 * Run it once no instance runs that version any more. The tables it wrote
+	 * Run it once no instance runs that version any more: a projector made
+	 * afresh makes its checkpoint again at the start. The tables it wrote
 	 * are the application's to drop.
 	 */
 	readonly retire: (version: number) => Effect.Effect<void, DataError>;
@@ -94,7 +116,7 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 	options: SqliteProjectorOptions = {},
 ): Effect.fn.Return<
 	SqliteBatchProjector<E, Exclude<R, SqliteDatabase>>,
-	never,
+	DataError,
 	SqliteAsyncDatabase
 > {
 	type Services = Exclude<R, SqliteDatabase>;
@@ -109,9 +131,19 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 
 	const version = projection.version ?? 1;
 	const base = options.name ?? projection.name;
-	const name = projectionVersionName(base, version);
+	const name = yield* Effect.try({
+		try: () => projectionVersionName(base, version),
+		catch: (error) =>
+			storageError(
+				`Invalid version ${version} for projection ${projection.name}`,
+				error,
+			),
+	});
+
 	const batchSize = options.batchSize ?? 500;
 	const metric = [MetricAttributes.subscription, name] as const;
+
+	yield* checkpoints.ensure(name);
 
 	const collect = <A>(
 		effect: Effect.Effect<A, E | DataError, R>,
@@ -136,90 +168,126 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 		});
 
 	/** How many entries it stepped over, or nothing if another caller got there first. */
-	const step: Effect.Effect<number | undefined, E | DataError, Services> =
-		Effect.gen(function* () {
-			const from = yield* checkpoints.read(name);
-			const rows = yield* reader.readAll(from, batchSize);
-			const last = rows.at(-1);
+	const step: Effect.Effect<
+		number | undefined,
+		E | DataError | SubscriptionRemoved,
+		Services
+	> = Effect.gen(function* () {
+		const from = yield* checkpoints.read(name);
 
-			if (last === undefined) return 0;
+		if (from === undefined) {
+			return yield* Effect.fail(subscriptionRemoved(name));
+		}
 
-			const statements = [checkpoints.guardStatement(name, from)];
-			let handled = 0;
+		const rows = yield* reader.readAll(from, batchSize);
+		const last = rows.at(-1);
 
-			for (const stored of rows) {
-				if (yield* collect(applyProjection(projection, stored), statements)) {
-					handled += 1;
-				}
+		if (last === undefined) return 0;
+
+		const statements = [checkpoints.guardStatement(name, from)];
+		let handled = 0;
+
+		for (const stored of rows) {
+			if (yield* collect(applyProjection(projection, stored), statements)) {
+				handled += 1;
 			}
+		}
 
-			statements.push(checkpoints.writeStatement(name, last.globalSeq));
+		statements.push(checkpoints.writeStatement(name, last.globalSeq));
 
-			const stepped = yield* commit(statements).pipe(
-				Effect.as<number | undefined>(rows.length),
-				// Whatever the driver calls the guard's failure, it shows in the
-				// checkpoint: if that moved, the batch was refused, not broken.
-				Effect.catch((error) =>
-					Effect.flatMap(checkpoints.read(name), (now) =>
-						now === from ? Effect.fail(error) : Effect.succeed(undefined),
-					),
-				),
-			);
-
-			if (stepped !== undefined) {
-				yield* Effect.annotateCurrentSpan(SpanAttributes.eventCount, handled);
-				yield* count(Metrics.eventsHandled, ...metric, handled);
-			}
-
-			return stepped;
-		}).pipe(
-			Effect.tap((stepped) =>
-				Effect.annotateCurrentSpan(
-					SpanAttributes.outcome,
-					stepped === undefined ? "busy" : stepped === 0 ? "idle" : "processed",
+		const stepped = yield* commit(statements).pipe(
+			Effect.as<number | undefined>(rows.length),
+			// Whatever the driver calls the guard's failure, it shows in the
+			// checkpoint: if it is gone the version was retired; if it moved,
+			// the batch was refused, not broken.
+			Effect.catch((error) =>
+				Effect.flatMap(
+					checkpoints.read(name),
+					(now): Effect.Effect<undefined, DataError | SubscriptionRemoved> =>
+						now === undefined
+							? Effect.fail(subscriptionRemoved(name))
+							: now === from
+								? Effect.fail(error)
+								: Effect.succeed(undefined),
 				),
 			),
-			Effect.tapCause((cause) =>
-				Cause.hasInterruptsOnly(cause)
-					? Effect.void
-					: count(Metrics.batchesFailed, ...metric),
-			),
-			Effect.withSpan(Spans.step, {
-				attributes: { [SpanAttributes.subscription]: name },
-			}),
 		);
 
-	const catchUp: Effect.Effect<number, E | DataError, Services> = Effect.gen(
-		function* () {
-			let total = 0;
+		if (stepped !== undefined) {
+			yield* Effect.annotateCurrentSpan(SpanAttributes.eventCount, handled);
+			yield* count(Metrics.eventsHandled, ...metric, handled);
+		}
 
-			while (true) {
-				const stepped = yield* step;
-
-				if (stepped === undefined) continue;
-
-				total += stepped;
-
-				if (stepped < batchSize) return total;
-			}
-		},
+		return stepped;
+	}).pipe(
+		Effect.tap((stepped) =>
+			Effect.annotateCurrentSpan(
+				SpanAttributes.outcome,
+				stepped === undefined ? "busy" : stepped === 0 ? "idle" : "processed",
+			),
+		),
+		Effect.tapCause((cause) =>
+			Cause.hasInterruptsOnly(cause) ||
+			Option.exists(Cause.findErrorOption(cause), isSubscriptionRemoved)
+				? Effect.void
+				: count(Metrics.batchesFailed, ...metric),
+		),
+		Effect.withSpan(Spans.step, {
+			attributes: { [SpanAttributes.subscription]: name },
+		}),
 	);
 
-	const rebuild: Effect.Effect<number, E | DataError, Services> = Effect.gen(
-		function* () {
-			const statements: Array<BatchStatement> = [];
+	const catchUp: Effect.Effect<
+		number,
+		E | DataError | SubscriptionRemoved,
+		Services
+	> = Effect.gen(function* () {
+		let total = 0;
 
-			if (projection.reset) {
-				yield* collect(Effect.asVoid(projection.reset), statements);
-			}
+		while (true) {
+			const stepped = yield* step;
 
-			statements.push(checkpoints.writeStatement(name, 0));
+			if (stepped === undefined) continue;
 
-			yield* commit(statements);
+			total += stepped;
 
-			return yield* catchUp;
-		},
-	);
+			if (stepped < batchSize) return total;
+		}
+	});
+
+	const rebuild: Effect.Effect<
+		number,
+		E | DataError | SubscriptionRemoved,
+		Services
+	> = Effect.gen(function* () {
+		if ((yield* checkpoints.read(name)) === undefined) {
+			return yield* Effect.fail(subscriptionRemoved(name));
+		}
+
+		const statements: Array<BatchStatement> = [
+			checkpoints.guardStatement(name),
+		];
+
+		if (projection.reset) {
+			yield* collect(Effect.asVoid(projection.reset), statements);
+		}
+
+		statements.push(checkpoints.writeStatement(name, 0));
+
+		yield* commit(statements).pipe(
+			Effect.catch((error) =>
+				Effect.flatMap(
+					checkpoints.read(name),
+					(now): Effect.Effect<never, DataError | SubscriptionRemoved> =>
+						now === undefined
+							? Effect.fail(subscriptionRemoved(name))
+							: Effect.fail(error),
+				),
+			),
+		);
+
+		return yield* catchUp;
+	});
 
 	const retire = (other: number): Effect.Effect<void, DataError> =>
 		Effect.gen(function* () {
@@ -255,18 +323,65 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 		catchUp,
 		rebuild,
 		retire,
-		position: Effect.suspend(() => checkpoints.read(name)),
+		position: Effect.flatMap(
+			Effect.suspend(() => checkpoints.read(name)),
+			(seq) =>
+				seq === undefined
+					? Effect.fail(subscriptionRemoved(name))
+					: Effect.succeed(seq),
+		),
 		run: (runOptions) =>
-			catchUp.pipe(
-				Effect.catchCause((cause) =>
-					Cause.hasInterruptsOnly(cause)
-						? Effect.failCause(cause as Cause.Cause<never>)
-						: Effect.logWarning(`Projection ${name} failed`, cause),
-				),
-				Effect.andThen(Effect.sleep(runOptions?.pollInterval ?? "1 second")),
-				Effect.forever,
+			Effect.gen(function* () {
+				const pollInterval = runOptions?.pollInterval ?? "1 second";
+				let removed = false;
+
+				while (true) {
+					const outcome = yield* catchUp.pipe(
+						Effect.as({ status: "ok" } as const),
+						Effect.catchCause((cause) =>
+							Cause.hasInterruptsOnly(cause)
+								? Effect.failCause(cause as Cause.Cause<never>)
+								: Effect.succeed({ status: "failed", cause } as const),
+						),
+					);
+
+					if (
+						outcome.status === "failed" &&
+						Option.exists(
+							Cause.findErrorOption(outcome.cause),
+							isSubscriptionRemoved,
+						)
+					) {
+						if (!removed) {
+							removed = true;
+							yield* Effect.logWarning(
+								`Projection ${name} has no checkpoint: it was retired or removed, and handles nothing until the checkpoint is made again`,
+							);
+						}
+
+						yield* Effect.sleep(pollInterval);
+						continue;
+					}
+
+					if (removed) {
+						removed = false;
+						yield* Effect.logInfo(
+							`Projection ${name} has its checkpoint again`,
+						);
+					}
+
+					if (outcome.status === "failed") {
+						yield* Effect.logWarning(
+							`Projection ${name} failed`,
+							outcome.cause,
+						);
+					}
+
+					yield* Effect.sleep(pollInterval);
+				}
+			}).pipe(
 				Effect.annotateLogs({ module: "@lemol/framework/utils-sqlite" }),
-			),
+			) as Effect.Effect<never, never, Services>,
 	};
 });
 
@@ -278,7 +393,7 @@ export const layerSqliteBatchProjector = <E, R>(
 	},
 ): Layer.Layer<
 	never,
-	never,
+	DataError,
 	Exclude<R, SqliteDatabase> | SqliteAsyncDatabase
 > =>
 	Layer.effectDiscard(

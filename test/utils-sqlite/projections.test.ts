@@ -405,7 +405,7 @@ describe("makeSqliteProjector", () => {
 			expect(result.outcome._tag).toBe("Failure");
 			expect(result.rows).toEqual([]);
 			expect(result.events).toEqual([]);
-			expect(result.checkpoints).toEqual([]);
+			expect(result.checkpoints).toEqual([{ name: "totals", global_seq: 0n }]);
 		});
 	});
 });

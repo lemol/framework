@@ -4,6 +4,8 @@ import {
 	createDefineWorkflow,
 	emptyMetadata,
 	eventHandler,
+	isSubscriptionRemoved,
+	subscriptionRemoved,
 } from "@lemol/framework/core";
 
 describe("@lemol/framework/core", () => {
@@ -18,6 +20,7 @@ describe("@lemol/framework/core", () => {
 			aggregateId: "ledger-1",
 			expectedVersion: 4,
 		});
+		expect(isSubscriptionRemoved(subscriptionRemoved("totals"))).toBe(true);
 		expect(typeof createDefineWorkflow).toBe("function");
 		expect(typeof eventHandler).toBe("function");
 	});

@@ -330,8 +330,8 @@ const program = Effect.gen(function* () {
 
 	// The next deploy reads `account_balances_v2` and lists only version 2.
 	// Then, and not before, what version 1 kept goes: a bus that still listed
-	// it would find no checkpoint and replay the whole log into it. Its table
-	// is the application's to drop.
+	// it would fail its next dispatch with no checkpoint. Its table is the
+	// application's to drop.
 	yield* nextBalances.retire(1);
 
 	return { rebuilt, live, switched, empty };

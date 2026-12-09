@@ -1,4 +1,4 @@
-import { Effect, Result, type Schema } from "effect";
+import { Effect, Predicate, Result, type Schema } from "effect";
 import type { Tagged } from "./event";
 import { type StoredEvent, decodeStoredEvent } from "./stored";
 import type { DataError, UpcasterRegistry } from "./types";
@@ -201,3 +201,29 @@ export function applyProjection<E, R>(
 		(handled) => handled.some(Boolean),
 	);
 }
+
+/**
+ * What a subscription or projector fails with once its checkpoint is gone, as
+ * `retire` and `remove` take it. One already made never makes it again: at the
+ * start, it would replay the whole log into a version that was retired. One
+ * made afresh, as on a restart, does, so retire a version only once no
+ * instance runs it.
+ */
+export interface SubscriptionRemoved {
+	readonly _tag: "SubscriptionRemoved";
+	readonly message: string;
+	readonly subscription: string;
+}
+
+export const subscriptionRemoved = (
+	subscription: string,
+): SubscriptionRemoved => ({
+	_tag: "SubscriptionRemoved",
+	message: `Subscription ${subscription} has no checkpoint: it was retired or removed`,
+	subscription,
+});
+
+export const isSubscriptionRemoved = (
+	error: unknown,
+): error is SubscriptionRemoved =>
+	Predicate.isTagged(error, "SubscriptionRemoved");

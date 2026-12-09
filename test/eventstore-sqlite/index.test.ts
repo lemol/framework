@@ -446,7 +446,7 @@ describe("upcast", () => {
 });
 
 describe("SQLiteProjectionCheckpoints", () => {
-	it("defaults to zero and upserts on write", () => {
+	it("tells a missing checkpoint from zero, upserts on write, and removes it", () => {
 		const raw = new Database(":memory:");
 
 		raw.exec(makeProjectionCheckpointsTableSql());
@@ -454,11 +454,16 @@ describe("SQLiteProjectionCheckpoints", () => {
 			makeBunSqliteDatabase(raw),
 		);
 
+		expect(Result.getOrThrow(checkpoints.read("ledger"))).toBeUndefined();
+		Result.getOrThrow(checkpoints.ensure("ledger"));
 		expect(Result.getOrThrow(checkpoints.read("ledger"))).toBe(0);
 		Result.getOrThrow(checkpoints.write("ledger", 12));
+		Result.getOrThrow(checkpoints.ensure("ledger"));
 		expect(Result.getOrThrow(checkpoints.read("ledger"))).toBe(12);
 		Result.getOrThrow(checkpoints.write("ledger", 30));
 		expect(Result.getOrThrow(checkpoints.read("ledger"))).toBe(30);
+		Result.getOrThrow(checkpoints.remove("ledger"));
+		expect(Result.getOrThrow(checkpoints.read("ledger"))).toBeUndefined();
 		raw.close();
 	});
 });

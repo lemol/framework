@@ -9,9 +9,15 @@ import {
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CommandBus, type EventListener } from "@lemol/framework/core";
+import {
+	CommandBus,
+	type EventListener,
+	isSubscriptionRemoved,
+} from "@lemol/framework/core";
 import {
 	type AsyncSQLiteRepository,
+	AsyncSQLiteProjectionCheckpoints,
+	SQLiteProjectionCheckpoints,
 	SQLiteProjectionVersions,
 	SQLiteRepository,
 	SqliteAsyncDatabase,
@@ -34,7 +40,9 @@ import {
 	counterWorkflows,
 	metadata,
 } from "../support/counter";
+import { eventually } from "../support/eventually";
 import { asyncSqliteDrivers, closeD1, sqliteDrivers } from "../support/sqlite";
+import { makeTelemetry } from "../support/telemetry";
 import {
 	LIVE,
 	NEXT,
@@ -661,6 +669,140 @@ describe.each(sqliteDrivers)(
 			expect(result.newer.message).toContain("which is newer");
 			expect(result.invalid.message).toContain("positive integer");
 		});
+
+		it("refuses catchUp, rebuild, position and goLive once retired, leaving its checkpoint gone and its tables untouched", async () => {
+			const plain = node([]);
+			const telemetry = makeTelemetry();
+
+			const result = await plain.runPromise(
+				Effect.gen(function* () {
+					yield* opening;
+
+					const old = yield* makeSqliteProjector(live);
+					const built = yield* makeSqliteProjector(next);
+
+					yield* old.catchUp;
+					yield* built.catchUp;
+
+					const next3 = yield* makeSqliteProjector(third);
+
+					yield* next3.catchUp;
+
+					yield* built.retire(1);
+					yield* next3.retire(2);
+
+					// More events arrive after retirement.
+					yield* add("acc-0", 5n);
+
+					const v1Before = yield* readTotals(LIVE);
+					const v2Before = yield* readTotals(NEXT);
+
+					const caughtUp = yield* Effect.flip(old.catchUp);
+					const rebuilt = yield* Effect.flip(old.rebuild);
+					const pos = yield* Effect.flip(old.position);
+					const goneLive = yield* Effect.flip(built.goLive);
+
+					return {
+						caughtUp,
+						rebuilt,
+						pos,
+						goneLive,
+						v1Before,
+						v1After: yield* readTotals(LIVE),
+						v2Before,
+						v2After: yield* readTotals(NEXT),
+						checkpoints: yield* names(
+							"SELECT name FROM projection_checkpoints ORDER BY name",
+						),
+						versions: yield* names(
+							"SELECT name FROM projection_versions ORDER BY name",
+						),
+					};
+				}).pipe(Effect.provide(telemetry.layer)),
+			);
+
+			await plain.dispose();
+
+			expect(isSubscriptionRemoved(result.caughtUp)).toBe(true);
+			expect(result.caughtUp).toMatchObject({ subscription: "totals" });
+			expect(isSubscriptionRemoved(result.rebuilt)).toBe(true);
+			expect(result.rebuilt).toMatchObject({ subscription: "totals" });
+			expect(isSubscriptionRemoved(result.pos)).toBe(true);
+			expect(result.pos).toMatchObject({ subscription: "totals" });
+			expect(isSubscriptionRemoved(result.goneLive)).toBe(true);
+			expect(result.goneLive).toMatchObject({ subscription: "totals@2" });
+			expect(result.v1After).toEqual(result.v1Before);
+			expect(result.v2After).toEqual(result.v2Before);
+			expect(result.checkpoints).toEqual(["totals@3"]);
+			expect(result.versions).toEqual([]);
+			expect(
+				telemetry.value("framework_subscription_batches_failed", {
+					subscription: "totals",
+				}),
+			).toBe(0);
+			expect(
+				telemetry.value("framework_subscription_batches_failed", {
+					subscription: "totals@2",
+				}),
+			).toBe(0);
+		});
+
+		it("makes a running retired projector wait, saying so once, without writing a checkpoint", async () => {
+			const plain = node([]);
+			const telemetry = makeTelemetry();
+
+			const result = await plain.runPromise(
+				Effect.gen(function* () {
+					const old = yield* makeSqliteProjector(live);
+					const built = yield* makeSqliteProjector(next);
+
+					const running = yield* Effect.forkChild(
+						old.run({ pollInterval: "10 millis" }),
+					);
+
+					yield* opening;
+					yield* eventually(
+						readTotals(LIVE),
+						(rows) => rows.length === ACCOUNTS,
+					);
+
+					const position = yield* old.position;
+
+					yield* built.retire(1);
+					yield* add("acc-0", 7n);
+					yield* Effect.sleep("80 millis");
+
+					const whileGone = {
+						checkpoints: yield* names(
+							"SELECT name FROM projection_checkpoints ORDER BY name",
+						),
+						rows: yield* readTotals(LIVE),
+					};
+
+					// Put back where it was: it notices and goes on from there.
+					yield* Effect.fromResult(
+						new SQLiteProjectionCheckpoints(db).write("totals", position),
+					);
+					yield* eventually(readTotals(LIVE), (rows) => sum(rows) === 47);
+					yield* Fiber.interrupt(running);
+
+					return whileGone;
+				}).pipe(Effect.provide(telemetry.layer)),
+			);
+
+			await plain.dispose();
+
+			expect(result.checkpoints).toEqual(["totals@2"]);
+			expect(sum(result.rows)).toBe(40);
+			expect(
+				telemetry.logs.filter((log) => log.message.includes("no checkpoint")),
+			).toHaveLength(1);
+			expect(
+				telemetry.logs.filter((log) =>
+					log.message.includes("has its checkpoint again"),
+				),
+			).toHaveLength(1);
+		});
 	},
 );
 
@@ -857,6 +999,111 @@ describe.each(asyncSqliteDrivers)(
 			expect(result.own.message).toContain("cannot retire its own version");
 			expect(result.newer.message).toContain("which is newer");
 			expect(result.invalid.message).toContain("positive integer");
+		});
+
+		it("refuses catchUp, rebuild and position once retired, leaving its checkpoint gone and its tables untouched", async () => {
+			const telemetry = makeTelemetry();
+
+			const result = await run(
+				Effect.gen(function* () {
+					yield* opening;
+
+					const old = yield* makeSqliteBatchProjector(live);
+					const built = yield* makeSqliteBatchProjector(next);
+
+					yield* old.catchUp;
+					yield* built.catchUp;
+					yield* built.retire(1);
+
+					yield* add("acc-0", 5n);
+
+					const before = yield* readTotals(LIVE);
+					const caughtUp = yield* Effect.flip(old.catchUp);
+					const rebuilt = yield* Effect.flip(old.rebuild);
+					const pos = yield* Effect.flip(old.position);
+
+					return {
+						caughtUp,
+						rebuilt,
+						pos,
+						before,
+						after: yield* readTotals(LIVE),
+						checkpoints: yield* names(
+							"SELECT name FROM projection_checkpoints ORDER BY name",
+						),
+					};
+				}).pipe(Effect.provide(telemetry.layer)),
+			);
+
+			expect(isSubscriptionRemoved(result.caughtUp)).toBe(true);
+			expect(result.caughtUp).toMatchObject({ subscription: "totals" });
+			expect(isSubscriptionRemoved(result.rebuilt)).toBe(true);
+			expect(result.rebuilt).toMatchObject({ subscription: "totals" });
+			expect(isSubscriptionRemoved(result.pos)).toBe(true);
+			expect(result.pos).toMatchObject({ subscription: "totals" });
+			expect(result.after).toEqual(result.before);
+			expect(result.checkpoints).toEqual(["totals@2"]);
+			expect(
+				telemetry.value("framework_subscription_batches_failed", {
+					subscription: "totals",
+				}),
+			).toBe(0);
+		});
+
+		it("makes a running retired batch projector wait, saying so once, without writing a checkpoint", async () => {
+			const telemetry = makeTelemetry();
+
+			const result = await run(
+				Effect.gen(function* () {
+					const old = yield* makeSqliteBatchProjector(live);
+					const built = yield* makeSqliteBatchProjector(next);
+
+					const running = yield* Effect.forkChild(
+						old.run({ pollInterval: "10 millis" }),
+					);
+
+					yield* opening;
+					yield* eventually(
+						readTotals(LIVE),
+						(rows) => rows.length === ACCOUNTS,
+					);
+
+					const position = yield* old.position;
+
+					yield* built.retire(1);
+					yield* add("acc-0", 7n);
+					yield* Effect.sleep("80 millis");
+
+					const whileGone = {
+						checkpoints: yield* names(
+							"SELECT name FROM projection_checkpoints ORDER BY name",
+						),
+						rows: yield* readTotals(LIVE),
+					};
+
+					// Put back where it was: it notices and goes on from there.
+					const checkpoints = new AsyncSQLiteProjectionCheckpoints(db);
+
+					yield* Effect.promise(() =>
+						db.batch([checkpoints.writeStatement("totals", position)]),
+					);
+					yield* eventually(readTotals(LIVE), (rows) => sum(rows) === 47);
+					yield* Fiber.interrupt(running);
+
+					return whileGone;
+				}).pipe(Effect.provide(telemetry.layer)),
+			);
+
+			expect(result.checkpoints).toEqual(["totals@2"]);
+			expect(sum(result.rows)).toBe(40);
+			expect(
+				telemetry.logs.filter((log) => log.message.includes("no checkpoint")),
+			).toHaveLength(1);
+			expect(
+				telemetry.logs.filter((log) =>
+					log.message.includes("has its checkpoint again"),
+				),
+			).toHaveLength(1);
 		});
 	},
 );
