@@ -357,7 +357,9 @@ export class SQLiteRepository<
 	}
 
 	load(id: Id): RepositoryResult<Aggregate<Id, State>> {
-		return this.transaction(() => this.loadInTransaction(id));
+		return this.config.payload === undefined
+			? this.loadInTransaction(id)
+			: runSqliteTransaction(this.db, () => this.loadInTransaction(id));
 	}
 
 	private loadInTransaction(id: Id): RepositoryResult<Aggregate<Id, State>> {

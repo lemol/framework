@@ -1,5 +1,8 @@
 import { Database } from "bun:sqlite";
 import { expect, it } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { forgotten, emptyMetadata } from "@lemol/framework/core";
 import { Effect, Result, Schema } from "effect";
 import {
@@ -9,7 +12,62 @@ import {
 	makeSnapshotsTableSql,
 } from "../../src/eventstore-sqlite";
 import { makeBunSqliteDatabase } from "../../src/eventstore-sqlite/bun-sqlite";
+import { makeNodeSqliteDatabase } from "../../src/eventstore-sqlite/node-sqlite";
 import { sqliteDrivers } from "../support/sqlite";
+
+for (const name of ["bun:sqlite", "node:sqlite"] as const) {
+	for (const transformed of [false, true]) {
+		it(`loads during a concurrent writer on ${name} with payload ${transformed}`, () => {
+			const dir = mkdtempSync(join(process.env.TMPDIR!, "framework-load-"));
+			const path = join(dir, "events.db");
+
+			const holder = new Database(path);
+			const raw =
+				name === "bun:sqlite" ? new Database(path) : new DatabaseSync(path);
+
+			const db =
+				raw instanceof Database
+					? makeBunSqliteDatabase(raw)
+					: makeNodeSqliteDatabase(raw);
+
+			try {
+				holder.exec("PRAGMA journal_mode = WAL");
+				db.exec("PRAGMA busy_timeout = 50");
+				db.exec(makeEventsTableSql());
+				db.exec(makeSqliteTombstonesTableSql());
+				const repo = new SQLiteRepository(db, {
+					tableName: "events",
+					aggregateType: "Counter",
+					events: Schema.toCodecJson(
+						Schema.TaggedStruct("Added", { value: Schema.Number }),
+					),
+					schemaVersion: 1,
+					initial: (_id: string) => 0,
+					evolve: (state, event) => state + event.value,
+					...(transformed
+						? {
+								payload: {
+									encode: (value: Schema.Json) => value,
+									decode: (value: Schema.Json) => value,
+								},
+							}
+						: {}),
+				});
+
+				Result.getOrThrow(
+					repo.save("a", 0, [{ _tag: "Added", value: 1 }], emptyMetadata),
+				);
+				holder.exec("BEGIN IMMEDIATE");
+				expect(Result.getOrThrow(repo.load("a")).state).toBe(1);
+			} finally {
+				holder.exec("ROLLBACK");
+				raw.close();
+				holder.close();
+				rmSync(dir, { recursive: true, force: true });
+			}
+		});
+	}
+}
 
 for (const [name, open] of sqliteDrivers) {
 	it(`forgets events and snapshots without affecting other aggregates on ${name}`, () => {
