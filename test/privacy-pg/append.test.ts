@@ -121,7 +121,7 @@ const outcome = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
 		),
 	);
 
-describe.skipIf(!pgAvailable).each(pgDrivers)(
+describe.skipIf(!pgAvailable).each([...pgDrivers])(
 	"subject keys at append time on Postgres through %s",
 	(driver) => {
 		let pg: PgFixture;

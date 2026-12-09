@@ -18,7 +18,7 @@ import { wrapLayer } from "../support/subject-keys-suite";
  * The races the contract suite cannot pin down by timing alone: one side's
  * transaction is held open while the other runs.
  */
-describe.skipIf(!pgAvailable).each(pgDrivers)(
+describe.skipIf(!pgAvailable).each([...pgDrivers])(
 	"wrapped-key races on Postgres through %s",
 	(driver) => {
 		let pg: PgFixture;
