@@ -87,8 +87,32 @@ describe.skipIf(!pgAvailable)("makePgCommandBusLayer", () => {
 		const error = await pg.run(Effect.scoped(Effect.flip(Layer.build(layer))));
 
 		expect(error._tag).toBe("StorageError");
-		expect(error.message).toContain("account_balances");
-		expect(error.message).toContain("0");
+		expect(error.message).toBe(
+			"Invalid version 0 for projection account_balances",
+		);
+	});
+
+	it("reads an invalid projection version only once", async () => {
+		let reads = 0;
+		const projection = {
+			...balancesProjection,
+			get version() {
+				if (reads++ > 0) throw new Error("version read twice");
+
+				return 0;
+			},
+		};
+
+		const layer = makePgCommandBusLayer<AccountCommand, AccountError, Services>(
+			{ workflows: accountWorkflows, projections: [projection] },
+		).pipe(Layer.provideMerge(AccountRepositoryLive));
+
+		const error = await pg.run(Effect.scoped(Effect.flip(Layer.build(layer))));
+
+		expect(error._tag).toBe("StorageError");
+		expect(error.message).toBe(
+			"Invalid version 0 for projection account_balances",
+		);
 	});
 
 	it("stores events and keeps an inline projection in the same transaction", async () => {

@@ -109,8 +109,7 @@ describe("makeSqliteProjector", () => {
 		);
 
 		expect(error._tag).toBe("StorageError");
-		expect(error.message).toContain("totals");
-		expect(error.message).toContain("0");
+		expect(error.message).toBe("Invalid version 0 for projection totals");
 	});
 
 	it("applies each event once, a batch per transaction", async () => {

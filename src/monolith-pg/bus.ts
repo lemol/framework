@@ -177,22 +177,23 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 
 			const projections = yield* Effect.forEach(
 				config.projections ?? [],
-				(projection) =>
-					Effect.try({
+				(projection) => {
+					const name = projection.name;
+					const version = projection.version;
+
+					return Effect.try({
 						try: () => ({
 							projection,
-							version: projectionVersionName(
-								projection.name,
-								projection.version,
-							),
-							handedOver: (projection.version ?? 1) > 1,
+							version: projectionVersionName(name, version),
+							handedOver: (version ?? 1) > 1,
 						}),
 						catch: (error) =>
 							storageError(
-								`Invalid version ${projection.version} for projection ${projection.name}`,
+								`Invalid version ${version} for projection ${name}`,
 								error,
 							),
-					}),
+					});
+				},
 			);
 
 			const versions = yield* makePgProjectionVersions(

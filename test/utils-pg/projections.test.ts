@@ -92,8 +92,9 @@ describe.skipIf(!pgAvailable)("makePgProjector", () => {
 		);
 
 		expect(error._tag).toBe("StorageError");
-		expect(error.message).toContain("account_balances");
-		expect(error.message).toContain("0");
+		expect(error.message).toBe(
+			"Invalid version 0 for projection account_balances",
+		);
 	});
 
 	it("builds a read model from the log, exactly once however often it runs", async () => {
