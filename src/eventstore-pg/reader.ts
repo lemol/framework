@@ -120,6 +120,16 @@ export interface PgEventStoreReader {
 		filter?: EventFilter,
 	) => Effect.Effect<Lag, DataError>;
 	/**
+	 * Measures a consumer's lag and what holds the horizon back from the same
+	 * snapshot, so the blocker cannot come from a newer transaction that started
+	 * after the consumer's next unhandled event was already free. Sets the
+	 * `framework_horizon_age_seconds` gauge to the blocker's age, or to 0.
+	 */
+	readonly sampleLag: (
+		after: EventPosition,
+		filter?: EventFilter,
+	) => Effect.Effect<LagSample, DataError>;
+	/**
 	 * How many committed events past `after` the filter takes, final or not:
 	 * what a consumer there has yet to handle. It counts them, so it costs a
 	 * scan of everything past `after`; it is for looking, not for every batch.
@@ -145,6 +155,11 @@ export interface Lag {
 	 * by an open transaction. Always true when nothing is unhandled.
 	 */
 	readonly settled: boolean;
+}
+
+export interface LagSample {
+	readonly lag: Lag;
+	readonly blocker: HorizonBlocker | undefined;
 }
 
 /**
@@ -217,6 +232,17 @@ interface BlockerRow {
 	readonly age: string | null;
 }
 
+interface SampleLagRow extends LagRow, BlockerRow {}
+
+const toLag = (row: LagRow | undefined): Lag => {
+	const seconds = row?.behind == null ? 0 : Number(row.behind);
+
+	return {
+		behind: Duration.millis(Math.max(0, Math.round(seconds * 1000))),
+		settled: row?.first_tx == null || BigInt(row.first_tx) < BigInt(row.xmin),
+	};
+};
+
 const optional = (value: string | null): string | undefined =>
 	value === null || value === "" ? undefined : value;
 
@@ -243,6 +269,16 @@ const SNAPSHOT_CTE = `
 		FROM pg_current_snapshot() AS s
 	)`;
 
+const BLOCKER_LATERAL = `
+	LEFT JOIN LATERAL (
+		SELECT backend_xid::text AS xid, pid, state, application_name,
+			datname::text AS datname, usename::text AS usename, xact_start
+		FROM pg_stat_activity
+		WHERE backend_xid IS NOT NULL AND pid <> pg_backend_pid()
+		ORDER BY age(backend_xid) DESC
+		LIMIT 1
+	) a ON true`;
+
 const DEFAULT_LIMIT = 1000;
 
 export const makePgEventStoreReader = Effect.fnUntraced(function* (
@@ -253,6 +289,7 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 	const columns = sql.literal(EVENT_COLUMNS);
 
 	const snapshot = sql.literal(SNAPSHOT_CTE);
+	const blockerLateral = sql.literal(BLOCKER_LATERAL);
 
 	/** Past `after`, and taken by the filter. */
 	const clausesOf = (
@@ -440,13 +477,7 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 			) e ON true
 		`.pipe(Effect.mapError(toDataError("Failed to read a consumer's lag")));
 
-		const row = rows[0];
-		const seconds = row?.behind == null ? 0 : Number(row.behind);
-
-		return {
-			behind: Duration.millis(Math.max(0, Math.round(seconds * 1000))),
-			settled: row?.first_tx == null || BigInt(row.first_tx) < BigInt(row.xmin),
-		};
+		return toLag(rows[0]);
 	});
 
 	const backlog = Effect.fn("EventStoreReader.backlog")(function* (
@@ -466,32 +497,11 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 	/** When this reader first saw the horizon held by a transaction it cannot see. */
 	let heldSince: { readonly xmin: string; readonly at: number } | undefined;
 
-	const horizonBlocker = Effect.gen(function* () {
-		// A transaction gets an id when it first writes, and the oldest id still
-		// running is the horizon. The snapshot cannot be asked for it: until
-		// something commits after it, its xmin equals its xmax and the open
-		// transaction does not show — though it already holds back whatever
-		// commits next. The sessions can, as far as the role sees them.
-		const rows = yield* sql<BlockerRow>`
-			${snapshot}
-			SELECT snap.xmin::text AS xmin, snap.xmax::text AS xmax, a.xid, a.pid,
-				a.state, a.application_name, a.datname, a.usename,
-				EXTRACT(EPOCH FROM clock_timestamp() - a.xact_start)::text AS age
-			FROM snap
-			LEFT JOIN LATERAL (
-				SELECT backend_xid::text AS xid, pid, state, application_name,
-					datname::text AS datname, usename::text AS usename, xact_start
-				FROM pg_stat_activity
-				WHERE backend_xid IS NOT NULL AND pid <> pg_backend_pid()
-				ORDER BY age(backend_xid) DESC
-				LIMIT 1
-			) a ON true
-		`.pipe(
-			Effect.mapError(toDataError("Failed to read what holds the log back")),
-		);
-
-		const row = rows[0];
+	const decodeBlocker = Effect.fnUntraced(function* (
+		row: BlockerRow | undefined,
+	): Effect.fn.Return<HorizonBlocker | undefined> {
 		const now = yield* Clock.currentTimeMillis;
+
 		const none = Effect.gen(function* () {
 			heldSince = undefined;
 			yield* setSeconds(Metrics.horizonAge, Duration.zero);
@@ -549,6 +559,56 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 			database: optional(row.datname),
 			user: optional(row.usename),
 		} satisfies HorizonBlocker;
+	});
+
+	const sampleLag = Effect.fn("EventStoreReader.sampleLag")(function* (
+		after: EventPosition,
+		filter?: EventFilter,
+	): Effect.fn.Return<LagSample, DataError> {
+		// Lag and blocker come from one snapshot so a transaction that started
+		// after the first unhandled event committed cannot be named as its blocker.
+		const rows = yield* sql<SampleLagRow>`
+			${snapshot}
+			SELECT snap.xmin::text AS xmin, snap.xmax::text AS xmax,
+				e.transaction_id::text AS first_tx, e.behind,
+				a.xid, a.pid, a.state, a.application_name, a.datname, a.usename,
+				EXTRACT(EPOCH FROM clock_timestamp() - a.xact_start)::text AS age
+			FROM snap
+			LEFT JOIN LATERAL (
+				SELECT ev.transaction_id,
+					EXTRACT(EPOCH FROM clock_timestamp() - ev.recorded_at)::text AS behind
+				FROM ${table} AS ev
+				WHERE ${sql.and(clausesOf(after, filter))}
+				ORDER BY ev.transaction_id ASC, ev.global_seq ASC
+				LIMIT 1
+			) e ON true
+			${blockerLateral}
+		`.pipe(Effect.mapError(toDataError("Failed to read a consumer's lag")));
+
+		const row = rows[0];
+		const blocker = yield* decodeBlocker(row);
+
+		return { lag: toLag(row), blocker };
+	});
+
+	const horizonBlocker = Effect.gen(function* () {
+		// A transaction gets an id when it first writes, and the oldest id still
+		// running is the horizon. The snapshot cannot be asked for it: until
+		// something commits after it, its xmin equals its xmax and the open
+		// transaction does not show — though it already holds back whatever
+		// commits next. The sessions can, as far as the role sees them.
+		const rows = yield* sql<BlockerRow>`
+			${snapshot}
+			SELECT snap.xmin::text AS xmin, snap.xmax::text AS xmax, a.xid, a.pid,
+				a.state, a.application_name, a.datname, a.usename,
+				EXTRACT(EPOCH FROM clock_timestamp() - a.xact_start)::text AS age
+			FROM snap
+			${blockerLateral}
+		`.pipe(
+			Effect.mapError(toDataError("Failed to read what holds the log back")),
+		);
+
+		return yield* decodeBlocker(rows[0]);
 	}).pipe(Effect.withSpan("EventStoreReader.horizonBlocker"));
 
 	return {
@@ -558,6 +618,7 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 		horizon,
 		tip,
 		lag,
+		sampleLag,
 		backlog,
 		horizonBlocker,
 	};

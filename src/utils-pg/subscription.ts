@@ -1102,8 +1102,17 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 				// inline is: its checkpoint stopped where the bus took over.
 				if (state.closed) return yield* noLag;
 
-				const measured = yield* lagFrom(state.position);
-				const blocker = yield* reader.horizonBlocker;
+				const { lag: measured, blocker } = yield* reader
+					.sampleLag(state.position, config.filter)
+					.pipe(
+						Effect.tap(({ lag: observed }) =>
+							setSeconds(Metrics.lag, observed.behind, metric),
+						),
+						Effect.withSpan("Subscription.lag", {
+							attributes: { [SpanAttributes.subscription]: name },
+						}),
+					);
+
 				const now = yield* Clock.currentTimeMillis;
 
 				if (paused || measured.settled || Duration.isZero(measured.behind)) {

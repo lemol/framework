@@ -27,37 +27,76 @@ interface Holder {
  * Opens a transaction on a connection of its own, writes in it — which is
  * what gives it an id — and leaves it open until released.
  */
-const holdTransaction = Effect.gen(function* () {
-	const sql = yield* SqlClient;
-	const started = yield* Deferred.make<{ pid: number; xid: string }>();
-	const release = yield* Deferred.make<void>();
+const holdTransactionWith = (application: string) =>
+	Effect.gen(function* () {
+		const sql = yield* SqlClient;
+		const started = yield* Deferred.make<{ pid: number; xid: string }>();
+		const release = yield* Deferred.make<void>();
 
-	const fiber = yield* Effect.forkChild(
-		sql.withTransaction(
-			Effect.gen(function* () {
-				yield* sql`SELECT set_config('application_name', 'horizon-holder', true)`;
+		const fiber = yield* Effect.forkChild(
+			sql.withTransaction(
+				Effect.gen(function* () {
+					yield* sql`SELECT set_config('application_name', ${application}, true)`;
 
-				const rows = yield* sql<{ pid: number; xid: string }>`
-					SELECT pg_backend_pid() AS pid, pg_current_xact_id()::text AS xid
-				`;
+					const rows = yield* sql<{ pid: number; xid: string }>`
+						SELECT pg_backend_pid() AS pid, pg_current_xact_id()::text AS xid
+					`;
 
-				yield* Deferred.succeed(started, rows[0]!);
-				yield* Deferred.await(release);
-			}),
-		),
-	);
+					yield* Deferred.succeed(started, rows[0]!);
+					yield* Deferred.await(release);
+				}),
+			),
+		);
 
-	const { pid, xid } = yield* Deferred.await(started);
+		const { pid, xid } = yield* Deferred.await(started);
 
-	return {
-		pid: Number(pid),
-		transactionId: BigInt(xid),
-		release: Effect.andThen(
-			Deferred.succeed(release, undefined),
-			Effect.orDie(Fiber.join(fiber)),
-		),
-	} satisfies Holder;
-});
+		return {
+			pid: Number(pid),
+			transactionId: BigInt(xid),
+			release: Effect.andThen(
+				Deferred.succeed(release, undefined),
+				Effect.orDie(Fiber.join(fiber)),
+			),
+		} satisfies Holder;
+	});
+
+const holdTransaction = holdTransactionWith("horizon-holder");
+
+/**
+ * Wraps `SqlClient` so `afterLagQuery` runs right after any statement that
+ * selects the first unhandled transaction id (`first_tx`).
+ */
+const interceptLagQuery = (
+	client: SqlClient,
+	afterLagQuery: Effect.Effect<void>,
+): SqlClient =>
+	new Proxy(client, {
+		apply(target, thisArg, args) {
+			const result = Reflect.apply(target, thisArg, args);
+			const first = args[0];
+
+			if (
+				Array.isArray(first) &&
+				first.join(" ").includes("first_tx") &&
+				Effect.isEffect(result)
+			) {
+				return Effect.tap(
+					result as Effect.Effect<unknown>,
+					() => afterLagQuery,
+				);
+			}
+
+			return result;
+		},
+		get(target, prop) {
+			if (prop === "withoutTransforms") {
+				return () =>
+					interceptLagQuery(target.withoutTransforms(), afterLagQuery);
+			}
+
+			return Reflect.get(target, prop, target);
+		},
+	});
 
 describe.skipIf(!pgAvailable)("what holds the log back", () => {
 	let pg: PgFixture;
@@ -302,5 +341,108 @@ describe.skipIf(!pgAvailable)("what holds the log back", () => {
 		expect(seen.behind.settled).toBe(true);
 		expect(seen.caughtUp.settled).toBe(true);
 		expect(telemetry.logs.filter((log) => log.level === "Warn")).toEqual([]);
+	});
+
+	it("does not name a newer transaction when the original blocker commits mid-sample", async () => {
+		const telemetry = makeTelemetry();
+		const aggregateType = `Counter-${crypto.randomUUID()}`;
+		const name = `swap-${crypto.randomUUID()}`;
+
+		const seen = await pg.run(
+			Effect.scoped(
+				Effect.gen(function* () {
+					const rawSql = yield* SqlClient;
+
+					const repository = yield* makePgRepository({
+						...counterConfig,
+						aggregateType,
+					});
+
+					const swapped = yield* Deferred.make<Holder>();
+					let running = false;
+					let samples = 0;
+					let holder: Holder | undefined;
+					let replacement: Holder | undefined;
+
+					const wrappedSql = interceptLagQuery(
+						rawSql,
+						Effect.gen(function* () {
+							if (!running) return;
+
+							samples += 1;
+
+							if (samples !== 2 || holder === undefined) return;
+
+							replacement = yield* holdTransactionWith("newer-writer").pipe(
+								Effect.provideService(SqlClient, rawSql),
+							);
+
+							yield* holder.release;
+							holder = undefined;
+
+							yield* Deferred.succeed(swapped, replacement);
+						}),
+					);
+
+					const subscription = yield* makePgSubscription({
+						name,
+						filter: { aggregateTypes: [aggregateType] },
+						handle: () => Effect.void,
+					}).pipe(Effect.provideService(SqlClient, wrappedSql));
+
+					yield* repository.append("a", 0, [counted("a", 1n)], metadata);
+					yield* subscription.catchUp;
+
+					holder = yield* holdTransaction;
+
+					return yield* Effect.gen(function* () {
+						yield* repository.append("a", 1, [counted("a", 2n)], metadata);
+
+						yield* eventually(
+							subscription.lag,
+							(lag) => !lag.settled && Duration.toMillis(lag.behind) > 0,
+						);
+
+						running = true;
+
+						yield* Effect.forkScoped(
+							subscription.run({
+								pollInterval: "20 millis",
+								sampleInterval: "80 millis",
+								unsettledWarningAfter: "60 millis",
+							}),
+						);
+
+						const newer = yield* Deferred.await(swapped);
+
+						// Let at least one more sample run while the newer transaction is open.
+						yield* eventually(
+							subscription.lag,
+							(lag) => lag.settled && Duration.toMillis(lag.behind) === 0,
+						);
+
+						return { newer };
+					}).pipe(
+						Effect.ensuring(
+							Effect.gen(function* () {
+								if (holder !== undefined) yield* holder.release;
+
+								if (replacement !== undefined) yield* replacement.release;
+							}),
+						),
+					);
+				}),
+			).pipe(Effect.provide(telemetry.layer)),
+		);
+
+		const warnings = telemetry.logs.filter((log) => log.level === "Warn");
+
+		for (const warning of warnings) {
+			expect(warning.message).not.toContain(
+				`transaction ${seen.newer.transactionId}`,
+			);
+			expect(warning.message).not.toContain(`pid ${seen.newer.pid}`);
+			expect(warning.message).not.toContain("newer-writer");
+		}
 	});
 });
