@@ -5,32 +5,25 @@
  *   bun examples/pg-forget/main.ts
  *   PG_DRIVER=bun bun examples/pg-forget/main.ts
  *
- * Shows: a WebCrypto AES-GCM payload transform backed by `SubjectKeys` and
+ * Shows: declared fields stored encrypted under their customer's key with one
+ * line of wiring, `protect: encrypted()`, backed by `SubjectKeys` and
  * `layerPgSubjectKeys`. Two customers register and update their emails, each
- * getting an encrypted snapshot and a row in a read model. Halfway through,
+ * getting a snapshot and a row in a read model; the events and snapshots
+ * tables never hold a name or an email. Halfway through,
  * `rewrapSubjectKeys` rotates the master key from `master-1` to `master-2`
  * without touching any event, and a fresh runtime holding only `master-2`
- * continues reading both customers. Destroying one customer's key makes both
- * its events and its snapshot unreadable (`SubjectForgotten`) and refuses new
- * mints via the erasure fence, while the other customer is untouched.
- * Rebuilding the read model skips the forgotten customer's events and leaves
- * only the remaining customer behind.
+ * reads both customers. Destroying one customer's key makes its declared
+ * fields read as their erased values — its load still succeeds — while the
+ * other customer is untouched. A rebuild of the read model, which skips
+ * events with erased fields, leaves only the remaining customer.
  */
 import { randomBytes } from "node:crypto";
 import {
 	type AggregateModel,
-	type DataError,
-	type Forgotten,
-	type PayloadContext,
-	type PayloadTransform,
 	decideWorkflow,
 	defineProjection,
-	forgotten,
-	isSubjectForgotten,
 	on,
 	personal,
-	serializationError,
-	storageError,
 } from "@lemol/framework/core";
 import {
 	type PgRepository,
@@ -45,8 +38,8 @@ import {
 } from "@lemol/framework/monolith-pg";
 import {
 	KeyWrap,
-	type SubjectKey,
 	SubjectKeys,
+	encrypted,
 	layerLocalKeyWrap,
 	rewrapSubjectKeys,
 } from "@lemol/framework/privacy";
@@ -86,22 +79,25 @@ const ChangeEmail = Schema.TaggedStruct("ChangeEmail", {
 const CustomerCommand = Schema.Union([RegisterCustomer, ChangeEmail]);
 type CustomerCommand = Schema.Schema.Type<typeof CustomerCommand>;
 
+const name = personal(Schema.String, { category: "name", erased: "" });
+const email = personal(Schema.String, {
+	category: "contact",
+	erased: "erased@invalid.example",
+});
+
 const CustomerRegistered = Schema.TaggedStruct("CustomerRegistered", {
 	id: Schema.String,
-	name: personal(Schema.String, { category: "name", erased: "" }),
-	email: personal(Schema.String, { category: "contact", erased: "" }),
+	name,
+	email,
 });
 
 const EmailChanged = Schema.TaggedStruct("EmailChanged", {
 	id: Schema.String,
-	email: personal(Schema.String, { category: "contact", erased: "" }),
+	email,
 });
 
 const CustomerEvent = Schema.Union([CustomerRegistered, EmailChanged]);
 type CustomerEvent = Schema.Schema.Type<typeof CustomerEvent>;
-
-const CustomerEventCodec: Schema.Codec<CustomerEvent, Schema.Json> =
-	Schema.toCodecJson(CustomerEvent);
 
 interface Customer {
 	readonly id: string;
@@ -110,15 +106,15 @@ interface Customer {
 	readonly email: string;
 }
 
-const CustomerSnapshot: Schema.Codec<Customer, Schema.Json> =
-	Schema.toCodecJson(
-		Schema.Struct({
-			id: Schema.String,
-			registered: Schema.Boolean,
-			name: Schema.String,
-			email: Schema.String,
-		}),
-	);
+// The snapshot declares the same fields, so it is sealed the same way.
+const CustomerState: Schema.Codec<Customer, Schema.Json> = Schema.toCodecJson(
+	Schema.Struct({
+		id: Schema.String,
+		registered: Schema.Boolean,
+		name,
+		email,
+	}),
+);
 
 type CustomerError =
 	| { readonly _tag: "CustomerAlreadyRegistered"; readonly id: string }
@@ -169,14 +165,29 @@ const decideCustomer = (
 		: Result.fail({ _tag: "CustomerNotFound", id: state.id });
 };
 
+// The source states its subject once, and how its declared fields are kept.
+const customerSource = {
+	aggregateType: "Customer",
+	events: Schema.toCodecJson(CustomerEvent),
+	schemaVersion: 1,
+	subject: "id",
+	protect: encrypted(),
+} as const;
+
 type CustomerRepository = PgRepository<string, Customer, CustomerEvent>;
 
 const CustomerRepository = Context.Service<CustomerRepository>(
 	"examples/CustomerRepository",
 );
 
-const CustomerPayload = Context.Service<PayloadTransform>(
-	"examples/CustomerPayload",
+const CustomerRepositoryLive = Layer.effect(
+	CustomerRepository,
+	makePgRepository({
+		...customerSource,
+		evolve: evolveCustomer,
+		initial: initialCustomer,
+		snapshots: { codec: CustomerState, schemaVersion: 1, every: 2 },
+	}),
 );
 
 const DIRECTORY_TABLE_SQL = `CREATE TABLE IF NOT EXISTS customer_directory (
@@ -185,190 +196,15 @@ const DIRECTORY_TABLE_SQL = `CREATE TABLE IF NOT EXISTS customer_directory (
   email TEXT NOT NULL
 )`;
 
-const EncryptedPayload = Schema.Struct({
-	alg: Schema.Literal("AES-256-GCM"),
-	keyId: Schema.String,
-	version: Schema.Number,
-	iv: Schema.String,
-	ct: Schema.String,
-});
-
-type EncryptedPayload = Schema.Schema.Type<typeof EncryptedPayload>;
-
 const sqlClient = Effect.service(SqlClient);
 
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
-
-const toBase64 = (bytes: Uint8Array): string =>
-	Buffer.from(bytes).toString("base64");
-
-const toArrayBufferView = (bytes: Uint8Array): Uint8Array<ArrayBuffer> => {
-	const copy = new Uint8Array(new ArrayBuffer(bytes.byteLength));
-
-	copy.set(bytes);
-
-	return copy;
-};
-
-const fromBase64 = (value: string): Uint8Array<ArrayBuffer> =>
-	toArrayBufferView(Buffer.from(value, "base64"));
-
-/** Bind ciphertext to its event or snapshot so it cannot be transplanted. */
-const additionalDataOf = (context: PayloadContext): Uint8Array<ArrayBuffer> => {
-	const text =
-		context.kind === "event"
-			? `${context.aggregateType}:${context.aggregateId}:${context.eventId}`
-			: `${context.aggregateType}:${context.aggregateId}:snapshot:${context.version}`;
-
-	return toArrayBufferView(encoder.encode(text));
-};
-
-const importAesKey = (rawKey: Uint8Array): Promise<CryptoKey> =>
-	crypto.subtle.importKey(
-		"raw",
-		toArrayBufferView(rawKey),
-		{ name: "AES-GCM" },
-		false,
-		["encrypt", "decrypt"],
-	);
-
-const encryptJson = async (
-	json: Schema.Json,
-	subjectKey: SubjectKey,
-	context: PayloadContext,
-): Promise<Schema.Json> => {
-	const key = await importAesKey(subjectKey.key);
-	const iv = crypto.getRandomValues(new Uint8Array(12));
-	const plaintext = encoder.encode(JSON.stringify(json));
-	const ciphertext = await crypto.subtle.encrypt(
-		{ name: "AES-GCM", iv, additionalData: additionalDataOf(context) },
-		key,
-		plaintext,
-	);
-
-	return {
-		alg: "AES-256-GCM",
-		keyId: subjectKey.keyId,
-		version: subjectKey.version,
-		iv: toBase64(iv),
-		ct: toBase64(new Uint8Array(ciphertext)),
-	};
-};
-
-const decryptJson = async (
-	envelope: EncryptedPayload,
-	rawKey: Uint8Array,
-	context: PayloadContext,
-): Promise<Schema.Json> => {
-	const key = await importAesKey(rawKey);
-	const plaintext = await crypto.subtle.decrypt(
-		{
-			name: "AES-GCM",
-			iv: fromBase64(envelope.iv),
-			additionalData: additionalDataOf(context),
-		},
-		key,
-		fromBase64(envelope.ct),
-	);
-
-	return JSON.parse(decoder.decode(plaintext)) as Schema.Json;
-};
-
-/**
- * WebCrypto AES-GCM transform backed by `SubjectKeys`.
- *
- * `encode` runs inside the append's transaction, so a new customer's wrapped
- * key commits with its first event or rolls back with it. Snapshots never mint
- * a key: if the subject is not active, `encode` answers `forgotten` so a load
- * that races a forgetting cannot write a readable snapshot.
- */
-const makeAesGcmTransform = Effect.fnUntraced(function* () {
-	const keys = yield* SubjectKeys;
-
-	const seal = (
-		json: Schema.Json,
-		subjectKey: SubjectKey,
-		context: PayloadContext,
-	): Effect.Effect<Schema.Json, DataError> =>
-		Effect.tryPromise({
-			try: () => encryptJson(json, subjectKey, context),
-			catch: (error) => serializationError("Failed to encrypt payload", error),
-		});
-
-	const open = (
-		payload: Schema.Json,
-		context: PayloadContext,
-	): Effect.Effect<Schema.Json | Forgotten, DataError> =>
-		Effect.gen(function* () {
-			const envelope = yield* Schema.decodeUnknownEffect(EncryptedPayload)(
-				payload,
-			).pipe(
-				Effect.mapError((error) =>
-					serializationError("Payload is not an AES-GCM envelope", error),
-				),
-			);
-
-			const rawKey = yield* keys.open(envelope.keyId, envelope.version);
-
-			return yield* Effect.tryPromise({
-				try: () => decryptJson(envelope, rawKey, context),
-				catch: (error) =>
-					serializationError("Failed to decrypt payload", error),
-			});
-		}).pipe(
-			Effect.catchTag("SubjectForgotten", () => Effect.succeed(forgotten)),
-			Effect.catchTag("KeyWrapError", (error) =>
-				Effect.fail(storageError("Failed to unwrap subject key", error)),
-			),
-		);
-
-	const transform: PayloadTransform = {
-		encode: (json, context) =>
-			Effect.gen(function* () {
-				if (context.kind === "snapshot") {
-					const status = yield* keys.status(context.aggregateId);
-
-					if (status.state !== "active") return forgotten;
-
-					const rawKey = yield* keys.open(status.keyId, status.version);
-
-					return yield* seal(
-						json,
-						{ keyId: status.keyId, version: status.version, key: rawKey },
-						context,
-					);
-				}
-
-				const subjectKey = yield* keys.keyFor(context.aggregateId);
-
-				return yield* seal(json, subjectKey, context);
-			}).pipe(
-				Effect.catchTag("SubjectForgotten", () => Effect.succeed(forgotten)),
-				Effect.catchTag("KeyWrapError", (error) =>
-					Effect.fail(storageError("Failed to unwrap subject key", error)),
-				),
-			),
-		decode: open,
-	};
-
-	return transform;
-});
-
-const customerSource = (payload: PayloadTransform) =>
-	({
-		aggregateType: "Customer",
-		events: CustomerEventCodec,
-		schemaVersion: 1,
-		subject: "id",
-		payload,
-	}) as const;
-
-const makeDirectoryProjection = (payload: PayloadTransform) =>
-	defineProjection({
-		name: "customer_directory",
-		on: [
-			on(customerSource(payload), {
+// Reads through the same protection; an event with erased fields is skipped.
+const directory = defineProjection({
+	name: "customer_directory",
+	on: [
+		on(
+			customerSource,
+			{
 				CustomerRegistered: (event) =>
 					Effect.flatMap(
 						sqlClient,
@@ -381,10 +217,12 @@ const makeDirectoryProjection = (payload: PayloadTransform) =>
 						(sql) =>
 							sql`UPDATE customer_directory SET email = ${event.email} WHERE id = ${event.id}`,
 					),
-			}),
-		],
-		reset: Effect.flatMap(sqlClient, (sql) => sql`TRUNCATE customer_directory`),
-	});
+			},
+			{ erased: "skip" },
+		),
+	],
+	reset: Effect.flatMap(sqlClient, (sql) => sql`TRUNCATE customer_directory`),
+});
 
 const readDirectory = Effect.flatMap(
 	sqlClient,
@@ -413,7 +251,7 @@ const model: AggregateModel<
 	CustomerRepository
 > = {
 	commands: CustomerCommand,
-	events: CustomerEventCodec,
+	events: customerSource.events,
 	evolve: evolveCustomer,
 	decide: decideCustomer,
 	repositoryService: CustomerRepository,
@@ -429,20 +267,6 @@ const workflows = {
 };
 
 const Bus = PgCommandBus<CustomerCommand, CustomerError>();
-
-const PayloadLive = Layer.effect(CustomerPayload, makeAesGcmTransform());
-
-const CustomerRepositoryLive = Layer.effect(
-	CustomerRepository,
-	Effect.flatMap(Effect.service(CustomerPayload), (payload) =>
-		makePgRepository<string, Customer, CustomerEvent>({
-			...customerSource(payload),
-			evolve: evolveCustomer,
-			initial: initialCustomer,
-			snapshots: { codec: CustomerSnapshot, schemaVersion: 1, every: 2 },
-		}),
-	),
-);
 
 const masterKey1 = randomBytes(32).toString("base64");
 const masterKey2 = randomBytes(32).toString("base64");
@@ -463,7 +287,6 @@ const makeAppLayer = (wrap: Layer.Layer<KeyWrap>) =>
 		projections: [],
 	}).pipe(
 		Layer.provideMerge(CustomerRepositoryLive),
-		Layer.provideMerge(PayloadLive),
 		Layer.provideMerge(
 			layerPgSubjectKeys({ cacheFor: "30 seconds" }).pipe(
 				Layer.provideMerge(wrap),
@@ -471,16 +294,22 @@ const makeAppLayer = (wrap: Layer.Layer<KeyWrap>) =>
 		),
 	);
 
+const holdsPlaintext = (rows: ReadonlyArray<{ readonly payload: string }>) =>
+	rows.some(
+		(row) =>
+			row.payload.includes("Alice") ||
+			row.payload.includes("Bob") ||
+			row.payload.includes("example.com"),
+	);
+
 const phaseBeforeRotation = Effect.gen(function* () {
 	const sql = yield* SqlClient;
 	const bus = yield* Effect.service(Bus);
 	const customers = yield* Effect.service(CustomerRepository);
-	const payload = yield* Effect.service(CustomerPayload);
-	const directory = makeDirectoryProjection(payload);
 	const projector = yield* makePgProjector(directory);
 
 	yield* say(
-		"1. Two customers, encrypted with AES-GCM under SubjectKeys (master-1)",
+		"1. Two customers, their names and emails sealed under SubjectKeys (master-1)",
 	);
 	yield* bus.dispatch({
 		_tag: "RegisterCustomer",
@@ -505,7 +334,7 @@ const phaseBeforeRotation = Effect.gen(function* () {
 		email: "bob+2@example.com",
 	});
 
-	// Loading after 2 events writes an encrypted snapshot for each customer.
+	// Loading after 2 events writes a sealed snapshot for each customer.
 	const aliceBefore = yield* customers.load("cust-1");
 	const bobBefore = yield* customers.load("cust-2");
 
@@ -515,31 +344,21 @@ const phaseBeforeRotation = Effect.gen(function* () {
 
 	yield* say(`    directory: ${formatDirectory(directoryBefore)}`);
 
-	const rawEventsBefore = yield* sql<{ readonly payload: string }>`
+	const rawEvents = yield* sql<{ readonly payload: string }>`
 		SELECT payload::text AS payload FROM events ORDER BY global_seq
 	`;
 
-	const rawSnapshotsBefore = yield* sql<{ readonly payload: string }>`
+	const rawSnapshots = yield* sql<{ readonly payload: string }>`
 		SELECT payload::text AS payload FROM snapshots ORDER BY aggregate_id
 	`;
 
 	const plaintextInStore =
-		rawEventsBefore.some(
-			(row) =>
-				row.payload.includes("Alice") ||
-				row.payload.includes("Bob") ||
-				row.payload.includes("example.com"),
-		) ||
-		rawSnapshotsBefore.some(
-			(row) =>
-				row.payload.includes("Alice") ||
-				row.payload.includes("Bob") ||
-				row.payload.includes("example.com"),
-		);
+		holdsPlaintext(rawEvents) || holdsPlaintext(rawSnapshots);
 
 	yield* say(
-		`    ${rawEventsBefore.length} events, ${rawSnapshotsBefore.length} snapshots, plaintext in store: ${plaintextInStore}`,
+		`    ${rawEvents.length} events, ${rawSnapshots.length} snapshots, plaintext in store: ${plaintextInStore}`,
 	);
+	yield* say(`    a stored name: ${JSON.parse(rawEvents[0]!.payload).name}`);
 
 	yield* say("2. Rotate master key without rewriting any event");
 
@@ -559,8 +378,8 @@ const phaseBeforeRotation = Effect.gen(function* () {
 		aliceBefore: `${aliceBefore.state.name}:${aliceBefore.state.email}`,
 		bobBefore: `${bobBefore.state.name}:${bobBefore.state.email}`,
 		plaintextInStore,
-		eventCountBefore: rawEventsBefore.length,
-		snapshotCountBefore: rawSnapshotsBefore.length,
+		eventCountBefore: rawEvents.length,
+		snapshotCountBefore: rawSnapshots.length,
 		directoryBeforeCount: directoryBefore.length,
 		rewrappedCount: rotation.rewrapped,
 		allOnMaster2:
@@ -573,19 +392,13 @@ const phaseAfterRotation = Effect.gen(function* () {
 	const sql = yield* SqlClient;
 	const bus = yield* Effect.service(Bus);
 	const customers = yield* Effect.service(CustomerRepository);
-	const payload = yield* Effect.service(CustomerPayload);
 	const keys = yield* SubjectKeys;
-	const directory = makeDirectoryProjection(payload);
 	const projector = yield* makePgProjector(directory);
 
 	// A second view of the same table without snapshots, so we can check that
-	// the forgotten customer's events themselves are unreadable too.
-	const customersEventsOnly = yield* makePgRepository<
-		string,
-		Customer,
-		CustomerEvent
-	>({
-		...customerSource(payload),
+	// the forgotten customer's events themselves read as erased too.
+	const customersEventsOnly = yield* makePgRepository({
+		...customerSource,
 		evolve: evolveCustomer,
 		initial: initialCustomer,
 	});
@@ -610,34 +423,34 @@ const phaseAfterRotation = Effect.gen(function* () {
 	);
 
 	yield* say(
-		"4. cust-1's snapshot, events and new mints fail with SubjectForgotten; cust-2 is intact",
+		"4. cust-1 loads with its erased values, a write about it is refused; cust-2 is intact",
 	);
 
-	const snapshotLoad = yield* Effect.result(customers.load("cust-1"));
-	const eventsLoad = yield* Effect.result(customersEventsOnly.load("cust-1"));
-	const remintAttempt = yield* Effect.result(keys.keyFor("cust-1"));
+	const fromSnapshot = yield* customers.load("cust-1");
+	const fromEvents = yield* customersEventsOnly.load("cust-1");
+	const write = yield* Effect.result(
+		bus.dispatch({
+			_tag: "ChangeEmail",
+			id: "cust-1",
+			email: "alice+3@example.com",
+		}),
+	);
+
 	const bobAfterForget = yield* customers.load("cust-2");
 
-	const snapshotError = Result.isFailure(snapshotLoad)
-		? snapshotLoad.failure
-		: undefined;
-
-	const eventsError = Result.isFailure(eventsLoad)
-		? eventsLoad.failure
-		: undefined;
-
-	const remintError = Result.isFailure(remintAttempt)
-		? remintAttempt.failure
+	const writeError = Result.isFailure(write)
+		? (write.failure as { readonly _tag?: string })._tag
 		: undefined;
 
 	yield* say(
-		`    cust-1 unreadable: snapshot ${snapshotError?._tag}, events ${eventsError?._tag}, remint ${remintError?._tag}`,
+		`    cust-1 loads erased: (${fromSnapshot.state.name}, ${fromSnapshot.state.email}) from its snapshot, (${fromEvents.state.name}, ${fromEvents.state.email}) from its events`,
 	);
+	yield* say(`    a new email for cust-1 is refused: ${writeError}`);
 	yield* say(
 		`    cust-2 intact: ${bobAfterForget.state.name} (${bobAfterForget.state.email}) at v${bobAfterForget.version}`,
 	);
 
-	yield* say("5. Rebuild omits cust-1 and keeps cust-2");
+	yield* say("5. Rebuild skips cust-1's erased events and keeps cust-2");
 	yield* bus.dispatch({
 		_tag: "ChangeEmail",
 		id: "cust-2",
@@ -650,11 +463,10 @@ const phaseAfterRotation = Effect.gen(function* () {
 		SELECT count(*)::text AS count FROM events
 	`;
 
-	const snapshotCountAfter = yield* sql<{ readonly count: string }>`
-		SELECT count(*)::text AS count FROM snapshots
-	`;
-
 	yield* say(`    rebuilt directory: ${formatDirectory(directoryAfter)}`);
+
+	const erased = (customer: Customer) =>
+		customer.name === "" && customer.email === "erased@invalid.example";
 
 	return {
 		openedUnderMaster2:
@@ -664,17 +476,14 @@ const phaseAfterRotation = Effect.gen(function* () {
 		directoryStillHasAlice: directoryStillHasCopy.some(
 			(row) => row.id === "cust-1",
 		),
-		snapshotForgotten:
-			isSubjectForgotten(snapshotError) && snapshotError.eventId === undefined,
-		eventsForgotten:
-			isSubjectForgotten(eventsError) && eventsError.eventId !== undefined,
-		remintForgotten: remintError?._tag === "SubjectForgotten",
+		snapshotErased: erased(fromSnapshot.state) && fromSnapshot.version === 2,
+		eventsErased: erased(fromEvents.state) && fromEvents.version === 2,
+		writeForgotten: writeError === "SubjectForgotten",
 		bobIntact:
 			bobAfterForget.state.name === "Bob" &&
 			bobAfterForget.state.email === "bob+2@example.com" &&
 			bobAfterForget.version === 2,
 		eventCountAfter: Number(eventCountAfter[0]?.count ?? 0),
-		snapshotCountAfter: Number(snapshotCountAfter[0]?.count ?? 0),
 		directoryAfter: formatDirectory(directoryAfter),
 	};
 });
@@ -715,12 +524,11 @@ if (
 	!result.openedUnderMaster2 ||
 	!result.cust1Destroyed ||
 	!result.directoryStillHasAlice ||
-	!result.snapshotForgotten ||
-	!result.eventsForgotten ||
-	!result.remintForgotten ||
+	!result.snapshotErased ||
+	!result.eventsErased ||
+	!result.writeForgotten ||
 	!result.bobIntact ||
 	result.eventCountAfter !== 5 ||
-	result.snapshotCountAfter !== 2 ||
 	result.directoryAfter !== "cust-2 (Bob, bob+new@example.com)"
 ) {
 	throw new Error(`Unexpected outcome: ${JSON.stringify(result)}`);

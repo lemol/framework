@@ -22,6 +22,7 @@ import {
 	type PayloadContext,
 	type Forgotten,
 	isForgotten,
+	readablePayload,
 	subjectForgotten,
 	eventPayloadContext,
 	decodePayloads,
@@ -508,14 +509,15 @@ export class SQLiteRepository<
 
 		for (const [index, row] of rows.success.entries()) {
 			const stored = storedEvents?.[index] ?? toStoredEvent(row);
-			const payload =
+			const readable = readablePayload(
 				payloads === undefined
 					? stored.payload
 					: decodedPayloads === undefined
 						? payloads.decode(stored.payload, eventPayloadContext(stored))
-						: decodedPayloads[index]!;
+						: decodedPayloads[index]!,
+			);
 
-			if (isForgotten(payload)) {
+			if (readable === undefined) {
 				return Result.fail(
 					subjectForgotten(
 						stored.aggregateType,
@@ -529,7 +531,7 @@ export class SQLiteRepository<
 				this.config.events,
 				this.config.schemaVersion,
 				this.upcasters,
-				{ ...stored, payload },
+				{ ...stored, payload: readable.payload },
 			);
 
 			if (Result.isFailure(decoded)) return Result.fail(decoded.failure);
@@ -811,7 +813,7 @@ export class SQLiteRepository<
 		}
 
 		const raw = JSON.parse(row.success.payload) as Schema.Json;
-		const payload =
+		const readable = readablePayload(
 			this.config.payload === undefined
 				? raw
 				: this.config.payload.decode(raw, {
@@ -820,13 +822,16 @@ export class SQLiteRepository<
 						aggregateId: id,
 						schemaVersion: snapshots.schemaVersion,
 						version: toSafeInteger(row.success.version, "version"),
-					});
+					}),
+		);
 
-		if (isForgotten(payload)) {
+		if (readable === undefined) {
 			return Result.fail(subjectForgotten(this.config.aggregateType, id));
 		}
 
-		const decoded = Schema.decodeUnknownResult(snapshots.codec)(payload);
+		const decoded = Schema.decodeUnknownResult(snapshots.codec)(
+			readable.payload,
+		);
 
 		if (Result.isFailure(decoded)) {
 			return Result.fail(
@@ -1435,7 +1440,7 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 
 			const version = toSafeInteger(row.version, "version");
 			const raw = JSON.parse(row.payload) as Schema.Json;
-			const payload =
+			const readable = readablePayload(
 				config.payload === undefined
 					? raw
 					: yield* config.payload.decode(raw, {
@@ -1444,13 +1449,16 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 							aggregateId: id,
 							schemaVersion: snapshots.schemaVersion,
 							version,
-						});
+						}),
+			);
 
-			if (isForgotten(payload)) {
+			if (readable === undefined) {
 				return yield* Effect.fail(subjectForgotten(config.aggregateType, id));
 			}
 
-			const decoded = Schema.decodeUnknownResult(snapshots.codec)(payload);
+			const decoded = Schema.decodeUnknownResult(snapshots.codec)(
+				readable.payload,
+			);
 
 			if (Result.isFailure(decoded)) {
 				return yield* Effect.fail(
@@ -2320,7 +2328,7 @@ export function makeSqliteTaggedEventStore<Event>(
 
 					for (const [index, row] of orderedRows.entries()) {
 						const stored = storedEvents?.[index] ?? toStoredEvent(row);
-						const payload =
+						const readable = readablePayload(
 							config.payload === undefined
 								? stored.payload
 								: transformed === undefined
@@ -2328,15 +2336,16 @@ export function makeSqliteTaggedEventStore<Event>(
 											stored.payload,
 											eventPayloadContext(stored),
 										)
-									: transformed[index]!;
+									: transformed[index]!,
+						);
 
-						if (isForgotten(payload)) continue;
+						if (readable === undefined) continue;
 
 						const decoded = decodeStoredEvent(
 							config.events,
 							config.schemaVersion,
 							upcasters,
-							{ ...stored, payload },
+							{ ...stored, payload: readable.payload },
 						);
 
 						if (Result.isFailure(decoded)) {

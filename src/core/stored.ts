@@ -20,6 +20,12 @@ export interface StoredEvent {
 	readonly payload: Schema.Json;
 	readonly metadata: Schema.Json;
 	readonly occurredAt: Date;
+	/**
+	 * The labels of the fields that read as erased once the payload was
+	 * decoded: their key is gone and they hold their erased value. Absent when
+	 * none did, and on an event not yet decoded.
+	 */
+	readonly erased?: ReadonlyArray<string> | undefined;
 }
 
 /** One parameterised statement of a batch a store commits atomically. */

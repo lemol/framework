@@ -172,8 +172,12 @@ describe("examples", () => {
 				expect(result.output).toContain(
 					"rewrapped 2 keys from master-1 to master-2",
 				);
+				expect(result.output).toContain("plaintext in store: false");
 				expect(result.output).toContain(
-					"cust-1 unreadable: snapshot SubjectForgotten, events SubjectForgotten",
+					"cust-1 loads erased: (, erased@invalid.example) from its snapshot, (, erased@invalid.example) from its events",
+				);
+				expect(result.output).toContain(
+					"a new email for cust-1 is refused: SubjectForgotten",
 				);
 				expect(result.output).toContain(
 					"rebuilt directory: cust-2 (Bob, bob+new@example.com)",

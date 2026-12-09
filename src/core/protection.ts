@@ -1,0 +1,62 @@
+import type { Effect, Schema } from "effect";
+import type { PayloadTransform } from "./payload";
+import type { PersonalSubject } from "./personal";
+
+/**
+ * What a protection is built over: a source's declarations. The events'
+ * codec and the subject the source states once, and the snapshot codec when
+ * the repository keeps snapshots.
+ */
+export interface ProtectionTarget {
+	readonly aggregateType: string;
+	readonly events: Schema.Top;
+	readonly subject?: PersonalSubject | undefined;
+	readonly snapshots?: Schema.Top | undefined;
+}
+
+/** A protection bound to one source: its declarations walked once. */
+export interface BoundProtection<R = never> {
+	/**
+	 * The transform, made with the services it needs. A store or a projection
+	 * runs it where it needs the transform, so what it requires is theirs to
+	 * provide: a missing key service is a type error, not ciphertext handed to
+	 * `evolve`.
+	 */
+	readonly transform: Effect.Effect<PayloadTransform, never, R>;
+}
+
+/**
+ * How a source's declared fields are protected at rest, as a repository's
+ * `protect` takes it: `encrypted()` in `privacy`. Opt-in, per source: a
+ * source without it stores what it stores, declared fields included.
+ *
+ * `bind` walks the declarations and refuses what it cannot stand behind, as
+ * `personalFields` does, when the repository or the projection is made.
+ */
+export interface Protection<R = never> {
+	readonly _tag: "Protection";
+	readonly bind: (target: ProtectionTarget) => BoundProtection<R>;
+}
+
+/** What a source's protection requires, read off its type. */
+export type ProtectionServices<S> = S extends {
+	readonly protect: Protection<infer R>;
+}
+	? R
+	: never;
+
+/**
+ * Refuses a config that states both a protection and a hand-written
+ * transform: one payload goes through one of them.
+ */
+export const refuseProtectWithPayload = (config: {
+	readonly aggregateType: string;
+	readonly payload?: unknown;
+	readonly protect?: unknown;
+}): void => {
+	if (config.protect !== undefined && config.payload !== undefined) {
+		throw new Error(
+			`${config.aggregateType} states both protect and payload: a payload goes through one of them`,
+		);
+	}
+};

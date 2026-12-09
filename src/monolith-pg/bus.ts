@@ -316,6 +316,7 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 					applying,
 					({ projection, version }) =>
 						prepareProjection(projection, stored).pipe(
+							Effect.provide(context as Context.Context<R | SqlClient>),
 							Effect.map((apply) => ({ apply, version })),
 						),
 				);

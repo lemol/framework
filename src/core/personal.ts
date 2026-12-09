@@ -178,6 +178,15 @@ export interface PersonalField {
 	readonly label: string;
 }
 
+/**
+ * A declared field with the schema it was declared on, as a protection reads
+ * it: the schema encodes the field's erased value the way the codec encodes
+ * the field.
+ */
+export interface DeclaredPersonalField extends PersonalField {
+	readonly schema: Schema.Top;
+}
+
 /** What personalFields needs from a source: the subject it states. */
 export interface PersonalFieldsOptions {
 	readonly subject?: PersonalSubject | undefined;
@@ -360,7 +369,7 @@ const collectField = (
 	leaf: string,
 	declaration: PersonalOptions<unknown>,
 	state: WalkState,
-	fields: Array<PersonalField>,
+	fields: Array<DeclaredPersonalField>,
 ): void => {
 	const subject = declaration.subject ?? state.sourceSubject;
 
@@ -415,6 +424,7 @@ const collectField = (
 		subject,
 		erased: declaration.erased,
 		label: resolvePersonalLabel(declaration, path === "" ? state.event : leaf),
+		schema: Schema.make(ast),
 	});
 };
 
@@ -423,7 +433,7 @@ const walkChildren = (
 	path: string,
 	leaf: string,
 	state: WalkState,
-	fields: Array<PersonalField>,
+	fields: Array<DeclaredPersonalField>,
 ): void => {
 	switch (ast._tag) {
 		case "Objects": {
@@ -577,7 +587,7 @@ const walkNode = (
 	path: string,
 	leaf: string,
 	state: WalkState,
-	fields: Array<PersonalField>,
+	fields: Array<DeclaredPersonalField>,
 ): void => {
 	const declaration = readDeclaration(ast);
 
@@ -631,8 +641,17 @@ const walkNode = (
 export const personalFields = (
 	codec: Schema.Top,
 	options?: PersonalFieldsOptions | undefined,
-): ReadonlyArray<PersonalField> => {
-	const fields: Array<PersonalField> = [];
+): ReadonlyArray<PersonalField> =>
+	declaredPersonalFields(codec, options).map(
+		({ schema: _schema, ...field }) => field,
+	);
+
+/** `personalFields`, with the schema each field was declared on. */
+export const declaredPersonalFields = (
+	codec: Schema.Top,
+	options?: PersonalFieldsOptions | undefined,
+): ReadonlyArray<DeclaredPersonalField> => {
+	const fields: Array<DeclaredPersonalField> = [];
 	const root = codec.ast;
 	const resolved = peekSuspend(root);
 	const tag = literalTagOf(resolved);

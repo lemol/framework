@@ -3,6 +3,7 @@ export * from "./workflow";
 export * from "./event";
 export * from "./stored";
 export * from "./payload";
+export * from "./protection";
 export * from "./bus";
 export * from "./projection";
 export * from "./observability";

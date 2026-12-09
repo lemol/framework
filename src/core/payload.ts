@@ -44,6 +44,65 @@ export type Forgotten = typeof forgotten;
 export const isForgotten = (value: unknown): value is Forgotten =>
 	value === forgotten;
 
+export const erasedFieldsTag: unique symbol = Symbol.for(
+	"@lemol/framework/core/ErasedFields",
+);
+
+/**
+ * A payload some of whose fields read as erased: their key is gone, and the
+ * transform put each field's erased value in its place. `erased` names their
+ * labels, so a handler can tell an erased `""` from a real one.
+ */
+export interface ErasedFields {
+	readonly _tag: typeof erasedFieldsTag;
+	readonly payload: Schema.Json;
+	readonly erased: ReadonlyArray<string>;
+}
+
+/** What a transform's `decode` answers. */
+export type DecodedPayload = Schema.Json | Forgotten | ErasedFields;
+
+/** The payload, marked with the labels that read as erased, if any did. */
+export const erasedPayload = (
+	payload: Schema.Json,
+	erased: ReadonlyArray<string>,
+): Schema.Json | ErasedFields =>
+	erased.length === 0
+		? payload
+		: { _tag: erasedFieldsTag, payload, erased: [...new Set(erased)] };
+
+export const isErasedFields = (value: unknown): value is ErasedFields =>
+	(value as { readonly _tag?: unknown } | null)?._tag === erasedFieldsTag;
+
+/**
+ * What a decoder answered, as a payload and the labels erased in it, or
+ * `undefined` where the subject is forgotten.
+ */
+export const readablePayload = (
+	decoded: DecodedPayload,
+):
+	| { readonly payload: Schema.Json; readonly erased: ReadonlyArray<string> }
+	| undefined => {
+	if (isForgotten(decoded)) return undefined;
+
+	if (isErasedFields(decoded)) {
+		return { payload: decoded.payload, erased: decoded.erased };
+	}
+
+	return { payload: decoded, erased: [] };
+};
+
+/**
+ * The stored event with its payload decoded: `erased` is set only when some
+ * label read as erased, so an event with none is as it was.
+ */
+export const withDecodedPayload = <S extends StoredEvent>(
+	stored: S,
+	payload: Schema.Json,
+	erased: ReadonlyArray<string>,
+): S =>
+	erased.length === 0 ? { ...stored, payload } : { ...stored, payload, erased };
+
 /** One event's payload, as `decodeMany` is given it. */
 export interface PayloadEntry {
 	readonly payload: Schema.Json;
@@ -64,14 +123,18 @@ export interface PayloadEntry {
  * client when the transform is made; the transaction travels with the effect.
  *
  * A snapshot is written by a load, so its `encode` must not make what it
- * seals with: a load that raced the subject's forgetting would make it
- * readable again. Seal with what is there, and answer `forgotten` when it is
- * gone: the snapshot is not written and the load fails with
- * `SubjectForgotten`. An event's `encode` that answers `forgotten` refuses
- * the append the same way.
+ * seals with unless the key store refuses a key to a forgotten subject
+ * atomically, as `SubjectKeys` does: a load that raced the subject's
+ * forgetting would make it readable again. Seal with what is there, and
+ * answer `forgotten` when it is gone: the snapshot is not written and the
+ * load fails with `SubjectForgotten`. An event's `encode` that answers
+ * `forgotten` refuses the append the same way.
  *
- * A transform that erases field by field never answers `forgotten`: it hands
- * back a payload with the erased values in place, and nothing fails.
+ * A transform that erases field by field, as `encrypted()` does, answers
+ * `forgotten` only to refuse an event that would write a forgotten subject's
+ * field. Reading, it hands back the payload with the erased values in place
+ * and their labels beside it (`erasedPayload`), and nothing fails; a
+ * snapshot it writes holds the erased values in the clear.
  */
 export interface PayloadTransform extends PayloadDecoder {
 	readonly encode: (
@@ -89,7 +152,7 @@ export interface PayloadDecoder {
 	readonly decode: (
 		payload: Schema.Json,
 		context: PayloadContext,
-	) => Effect.Effect<Schema.Json | Forgotten, DataError>;
+	) => Effect.Effect<DecodedPayload, DataError>;
 	/**
 	 * Every event of a load or of a reader's page at once, so a transform
 	 * that looks something up does so with one query. Answers in the order
@@ -99,7 +162,7 @@ export interface PayloadDecoder {
 	readonly decodeMany?:
 		| ((
 				entries: ReadonlyArray<PayloadEntry>,
-		  ) => Effect.Effect<ReadonlyArray<Schema.Json | Forgotten>, DataError>)
+		  ) => Effect.Effect<ReadonlyArray<DecodedPayload>, DataError>)
 		| undefined;
 }
 
@@ -116,11 +179,9 @@ export interface SyncPayloadDecoder {
 	readonly decode: (
 		payload: Schema.Json,
 		context: PayloadContext,
-	) => Schema.Json | Forgotten;
+	) => DecodedPayload;
 	readonly decodeMany?:
-		| ((
-				entries: ReadonlyArray<PayloadEntry>,
-		  ) => ReadonlyArray<Schema.Json | Forgotten>)
+		| ((entries: ReadonlyArray<PayloadEntry>) => ReadonlyArray<DecodedPayload>)
 		| undefined;
 }
 
@@ -216,7 +277,7 @@ export const decodePayloads = <S extends StoredEvent>(
 	}));
 
 	const decoded: Effect.Effect<
-		ReadonlyArray<Schema.Json | Forgotten>,
+		ReadonlyArray<DecodedPayload>,
 		DataError
 	> = transform.decodeMany === undefined
 		? Effect.forEach(entries, (entry) =>
@@ -235,9 +296,11 @@ export const decodePayloads = <S extends StoredEvent>(
 
 	return Effect.map(decoded, (payloads) =>
 		events.map((stored, index) => {
-			const payload = payloads[index] as Schema.Json | Forgotten;
+			const readable = readablePayload(payloads[index] as DecodedPayload);
 
-			return isForgotten(payload) ? undefined : { ...stored, payload };
+			return readable === undefined
+				? undefined
+				: withDecodedPayload(stored, readable.payload, readable.erased);
 		}),
 	);
 };

@@ -6,6 +6,8 @@ import {
 	SpanAttributes,
 	Spans,
 	type PayloadTransform,
+	type PersonalSubject,
+	type Protection,
 	type UpcasterRegistry,
 	aggregateIdFormatterOf,
 	aggregateSpanAttributes,
@@ -15,7 +17,8 @@ import {
 	decodeStoredEvent,
 	encodePayload,
 	eventTypeOf,
-	isForgotten,
+	readablePayload,
+	refuseProtectWithPayload,
 	serializationError,
 	storageError,
 	streamDeleted,
@@ -53,7 +56,12 @@ export interface PgSnapshotConfig<State> {
 	readonly every: number;
 }
 
-export interface PgRepositoryConfig<Id extends string, State, Event> {
+export interface PgRepositoryConfig<
+	Id extends string,
+	State,
+	Event,
+	R = never,
+> {
 	readonly tableName?: string | undefined;
 	readonly aggregateType: string;
 	readonly events: Schema.Codec<Event, Schema.Json>;
@@ -67,6 +75,15 @@ export interface PgRepositoryConfig<Id extends string, State, Event> {
 	 * the events or not at all.
 	 */
 	readonly payload?: PayloadTransform | undefined;
+	/**
+	 * Protects the declared fields of the events, and of the snapshot codec,
+	 * at rest: `encrypted()` in `privacy`. Built over the declarations when
+	 * the repository is made, and needs what it needs, `SubjectKeys` for
+	 * `encrypted()`. Not beside `payload`.
+	 */
+	readonly protect?: Protection<R> | undefined;
+	/** The subject the source states once, as `personalFields` reads it. */
+	readonly subject?: PersonalSubject | undefined;
 	readonly evolve: (state: State, event: Event) => State;
 	readonly initial: (id: Id) => State;
 	/** Which instant the event happened at; the clock's now when omitted. */
@@ -138,12 +155,37 @@ interface PendingEvent {
 	readonly occurred_at: string;
 }
 
-export const makePgRepository = Effect.fnUntraced(function* <
+/**
+ * A repository over the events table. With `protect`, its transform is made
+ * here, over the source's declarations and the snapshot codec's, and the
+ * repository needs what the protection needs.
+ */
+export const makePgRepository = <Id extends string, State, Event, R = never>(
+	config: PgRepositoryConfig<Id, State, Event, R>,
+): Effect.Effect<PgRepository<Id, State, Event>, never, SqlClient | R> =>
+	Effect.suspend(() => {
+		refuseProtectWithPayload(config);
+
+		if (config.protect === undefined) return makeRepository(config);
+
+		const bound = config.protect.bind({
+			aggregateType: config.aggregateType,
+			events: config.events,
+			subject: config.subject,
+			snapshots: config.snapshots?.codec,
+		});
+
+		return Effect.flatMap(bound.transform, (payload) =>
+			makeRepository({ ...config, payload }),
+		);
+	});
+
+const makeRepository = Effect.fnUntraced(function* <
 	Id extends string,
 	State,
 	Event,
 >(
-	config: PgRepositoryConfig<Id, State, Event>,
+	config: PgRepositoryConfig<Id, State, Event, any>,
 ): Effect.fn.Return<PgRepository<Id, State, Event>, never, SqlClient> {
 	const client = yield* SqlClient;
 	// The store's policy, read once: what is in context when a load runs
@@ -286,7 +328,7 @@ export const makePgRepository = Effect.fnUntraced(function* <
 
 		// The snapshot holds decoded state, so it went through the transform
 		// as the events did: a forgotten subject's is no more readable.
-		const payload =
+		const readable = readablePayload(
 			transform === undefined
 				? stored
 				: yield* transform.decode(stored, {
@@ -295,13 +337,16 @@ export const makePgRepository = Effect.fnUntraced(function* <
 						aggregateId: id,
 						schemaVersion: snapshots.schemaVersion,
 						version,
-					});
+					}),
+		);
 
-		if (isForgotten(payload)) {
+		if (readable === undefined) {
 			return yield* Effect.fail(subjectForgotten(aggregateType, id));
 		}
 
-		const decoded = Schema.decodeUnknownResult(snapshots.codec)(payload);
+		const decoded = Schema.decodeUnknownResult(snapshots.codec)(
+			readable.payload,
+		);
 
 		if (Result.isFailure(decoded)) {
 			return yield* Effect.fail(

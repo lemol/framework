@@ -1,0 +1,555 @@
+import {
+	type DataError,
+	type DecodedPayload,
+	type PayloadContext,
+	type PayloadEntry,
+	type PayloadTransform,
+	type PersonalSubject,
+	type Protection,
+	type ProtectionTarget,
+	PersonalDeclarationError,
+	aggregateSubject,
+	declaredPersonalFields,
+	erasedPayload,
+	forgotten,
+	isAggregateSubject,
+	serializationError,
+	storageError,
+} from "@lemol/framework/core";
+import { Effect, Predicate, Schema } from "effect";
+import {
+	type FieldCipher,
+	type FieldCipherError,
+	defaultFieldCipher,
+} from "./cipher";
+import { type SubjectKey, SubjectKeys } from "./keys";
+import type { KeyWrapError } from "./keywrap";
+import {
+	type ProtectedValue,
+	associatedDataOf,
+	bytesJson,
+	formatProtectedValue,
+	isWritableKeyId,
+	jsonBytes,
+	parseProtectedValue,
+	protectedValuePrefix,
+	textSegment,
+} from "./protected-value";
+
+/** One step of a declared field's path: a key, then as many `[]` as it has. */
+interface Step {
+	readonly name: string;
+	readonly each: number;
+}
+
+/** A declared field, ready to be sealed. */
+interface PlannedField {
+	readonly steps: ReadonlyArray<Step>;
+	readonly label: string;
+	readonly labelSegment: string;
+	readonly subject: PersonalSubject;
+	readonly erased: Schema.Json;
+	readonly erasedSegment: string;
+}
+
+interface Plan {
+	readonly byEvent: ReadonlyMap<string, ReadonlyArray<PlannedField>>;
+	readonly all: ReadonlyArray<PlannedField>;
+}
+
+/** Splits a walker's path on its unescaped dots, keeping `[]` markers apart. */
+const stepsOf = (path: string): ReadonlyArray<Step> => {
+	const names: Array<string> = [];
+	let current = "";
+
+	for (let index = 0; index < path.length; index++) {
+		const char = path[index]!;
+
+		if (char === "\\" && index + 1 < path.length) {
+			current += path[index + 1];
+			index++;
+		} else if (char === ".") {
+			names.push(current);
+			current = "";
+		} else {
+			current += char;
+		}
+	}
+
+	names.push(current);
+
+	return names.map((name) => {
+		let each = 0;
+		let bare = name;
+
+		while (bare.endsWith("[]")) {
+			bare = bare.slice(0, -2);
+			each++;
+		}
+
+		return { name: bare, each };
+	});
+};
+
+const planOf = (codec: Schema.Top, subject: PersonalSubject): Plan => {
+	const byEvent = new Map<string, Array<PlannedField>>();
+	const all: Array<PlannedField> = [];
+
+	for (const field of declaredPersonalFields(codec, { subject })) {
+		if (field.path === "") {
+			throw new PersonalDeclarationError(
+				field.event,
+				field.path,
+				"a whole event cannot be protected; declare its fields",
+			);
+		}
+
+		const erased = (() => {
+			try {
+				return Schema.encodeUnknownSync(
+					Schema.toCodecJson(field.schema as Schema.Codec<unknown, unknown>),
+				)(field.erased) as Schema.Json;
+			} catch {
+				throw new PersonalDeclarationError(
+					field.event,
+					field.path,
+					"declared erased value cannot be encoded as JSON",
+				);
+			}
+		})();
+
+		const planned: PlannedField = {
+			steps: stepsOf(field.path),
+			label: field.label,
+			labelSegment: textSegment(field.label),
+			subject: field.subject,
+			erased,
+			erasedSegment: textSegment(JSON.stringify(erased)),
+		};
+
+		all.push(planned);
+		byEvent.set(field.event, [...(byEvent.get(field.event) ?? []), planned]);
+	}
+
+	return { byEvent, all };
+};
+
+type Location = ReadonlyArray<string | number>;
+
+const fieldsFor = (
+	plan: Plan,
+	payload: Schema.Json,
+): ReadonlyArray<PlannedField> => {
+	const tag = Predicate.isObject(payload)
+		? (payload as { readonly _tag?: unknown })._tag
+		: undefined;
+
+	return typeof tag === "string" ? (plan.byEvent.get(tag) ?? []) : plan.all;
+};
+
+const childOf = (value: Schema.Json, name: string): Schema.Json | undefined => {
+	if (Array.isArray(value)) {
+		return /^(0|[1-9][0-9]*)$/.test(name) ? value[Number(name)] : undefined;
+	}
+
+	if (Predicate.isObject(value) && Object.hasOwn(value, name)) {
+		return (value as Record<string, Schema.Json>)[name];
+	}
+
+	return undefined;
+};
+
+/** Every place the field's path reaches in this payload, with its value. */
+const locate = (
+	payload: Schema.Json,
+	steps: ReadonlyArray<Step>,
+): ReadonlyArray<{ readonly at: Location; readonly value: Schema.Json }> => {
+	const found: Array<{ readonly at: Location; readonly value: Schema.Json }> =
+		[];
+
+	const expand = (
+		value: Schema.Json,
+		each: number,
+		at: Location,
+		next: (value: Schema.Json, at: Location) => void,
+	): void => {
+		if (each === 0) {
+			next(value, at);
+
+			return;
+		}
+
+		if (!Array.isArray(value)) return;
+
+		value.forEach((element, index) => {
+			expand(element, each - 1, [...at, index], next);
+		});
+	};
+
+	const visit = (value: Schema.Json, index: number, at: Location): void => {
+		if (index === steps.length) {
+			found.push({ at, value });
+
+			return;
+		}
+
+		const step = steps[index]!;
+		const child = childOf(value, step.name);
+
+		if (child === undefined) return;
+
+		const name = Array.isArray(value) ? Number(step.name) : step.name;
+
+		expand(child, step.each, [...at, name], (each, where) =>
+			visit(each, index + 1, where),
+		);
+	};
+
+	visit(payload, 0, []);
+
+	return found;
+};
+
+/** Every string in the payload that starts as a protected value does. */
+const protectedStrings = (
+	payload: Schema.Json,
+): ReadonlyArray<{ readonly at: Location; readonly text: string }> => {
+	const found: Array<{ readonly at: Location; readonly text: string }> = [];
+
+	const visit = (value: Schema.Json, at: Location): void => {
+		if (typeof value === "string") {
+			if (value.startsWith(protectedValuePrefix)) {
+				found.push({ at, text: value });
+			}
+
+			return;
+		}
+
+		if (Array.isArray(value)) {
+			value.forEach((element, index) => visit(element, [...at, index]));
+
+			return;
+		}
+
+		if (Predicate.isObject(value)) {
+			for (const [key, element] of Object.entries(value)) {
+				visit(element as Schema.Json, [...at, key]);
+			}
+		}
+	};
+
+	visit(payload, []);
+
+	return found;
+};
+
+/** Writes into a copy made for the purpose: a payload is never changed in place. */
+const setAt = (
+	root: Schema.Json,
+	at: Location,
+	value: Schema.Json,
+): Schema.Json => {
+	if (at.length === 0) return value;
+
+	let parent = root as Record<string | number, Schema.Json>;
+
+	for (const key of at.slice(0, -1)) {
+		parent = parent[key] as Record<string | number, Schema.Json>;
+	}
+
+	parent[at.at(-1)!] = value;
+
+	return root;
+};
+
+const describe = (context: PayloadContext): string =>
+	context.kind === "event"
+		? `event ${context.eventId} of ${context.aggregateType}`
+		: `the snapshot of ${context.aggregateType} at version ${context.version}`;
+
+const subjectOf = (
+	field: PlannedField,
+	payload: Schema.Json,
+	context: PayloadContext,
+): string | undefined => {
+	if (isAggregateSubject(field.subject)) return context.aggregateId;
+
+	const value = Predicate.isObject(payload)
+		? (payload as Record<string, unknown>)[field.subject]
+		: undefined;
+
+	return typeof value === "string" && value !== "" ? value : undefined;
+};
+
+const keyWrapFailed = (error: KeyWrapError): DataError =>
+	storageError("Failed to unwrap a subject key", error);
+
+const cipherFailed =
+	(label: string, context: PayloadContext) =>
+	(error: FieldCipherError): DataError =>
+		serializationError(
+			`Protected field ${label} of ${describe(context)} failed to authenticate`,
+			error,
+		);
+
+export interface EncryptedOptions {
+	/** The cipher; `defaultFieldCipher()` when omitted. */
+	readonly cipher?: FieldCipher | undefined;
+}
+
+/**
+ * Each declared field stored encrypted under its subject's key, and read as
+ * its erased value once that key is destroyed: a repository's `protect`.
+ *
+ * Writing, after the codec, replaces each declared field's JSON with a
+ * string that describes itself — see `ProtectedValue` — sealed with
+ * AES-256-GCM under the key `SubjectKeys` holds for the field's subject. An
+ * event that writes a forgotten subject's field is refused with
+ * `SubjectForgotten`; a snapshot writes that field's erased value in the
+ * clear. A string in the payload that reads as a protected value and was not
+ * sealed here is refused, so a value someone typed cannot make a stream
+ * unreadable.
+ *
+ * Reading, before the upcasters, opens every protected value wherever it is,
+ * with no schema: a field an upcaster since moved reads the same. A value
+ * whose key is gone becomes the erased value it carries, and its label is
+ * reported; a value that fails to authenticate is an error, never an
+ * erasure. A page opens each key it names once.
+ *
+ * What stays in the clear: the aggregate's id, the event's type, its
+ * metadata, its tags, and every undeclared field.
+ */
+export const encrypted = (
+	options: EncryptedOptions = {},
+): Protection<SubjectKeys> => ({
+	_tag: "Protection",
+	bind: (target: ProtectionTarget) => {
+		const events = planOf(target.events, target.subject ?? aggregateSubject);
+		const snapshots =
+			target.snapshots === undefined
+				? undefined
+				: planOf(target.snapshots, aggregateSubject);
+
+		const cipher = options.cipher ?? defaultFieldCipher();
+
+		return {
+			transform: Effect.map(Effect.service(SubjectKeys), (keys) =>
+				makeTransform(keys, cipher, events, snapshots),
+			),
+		};
+	},
+});
+
+const makeTransform = (
+	keys: SubjectKeys,
+	cipher: FieldCipher,
+	events: Plan,
+	snapshots: Plan | undefined,
+): PayloadTransform => {
+	const encode: PayloadTransform["encode"] = (payload, context) =>
+		Effect.gen(function* () {
+			if (protectedStrings(payload).length > 0) {
+				return yield* Effect.fail(
+					serializationError(
+						`${describe(context)} holds a string that reads as a protected value, and was not sealed here`,
+						undefined,
+					),
+				);
+			}
+
+			const plan = context.kind === "event" ? events : snapshots;
+
+			if (plan === undefined) return payload;
+
+			const located = fieldsFor(plan, payload).flatMap((field) =>
+				locate(payload, field.steps).map((each) => ({ field, ...each })),
+			);
+
+			if (located.length === 0) return payload;
+
+			const keyBySubject = new Map<string, SubjectKey | undefined>();
+
+			for (const { field } of located) {
+				const subject = subjectOf(field, payload, context);
+
+				if (subject === undefined) {
+					return yield* Effect.fail(
+						serializationError(
+							`Protected field ${field.label} of ${describe(context)} names a subject field that holds no id`,
+							undefined,
+						),
+					);
+				}
+
+				if (keyBySubject.has(subject)) continue;
+
+				const key = yield* keys.keyFor(subject).pipe(
+					Effect.map((key): SubjectKey | undefined => key),
+					Effect.catchTag("SubjectForgotten", () => Effect.succeed(undefined)),
+					Effect.catchTag("KeyWrapError", (error) =>
+						Effect.fail(keyWrapFailed(error)),
+					),
+				);
+
+				// No key to write under, and minting one would resurrect the
+				// subject: the event is refused.
+				if (key === undefined && context.kind === "event") return forgotten;
+
+				if (key !== undefined && !isWritableKeyId(key.keyId)) {
+					return yield* Effect.fail(
+						storageError(
+							"A subject key's id holds characters a protected value cannot carry",
+							undefined,
+						),
+					);
+				}
+
+				keyBySubject.set(subject, key);
+			}
+
+			let out = structuredClone(payload);
+
+			for (const { field, at, value } of located) {
+				const key = keyBySubject.get(subjectOf(field, payload, context)!);
+
+				if (key === undefined) {
+					out = setAt(out, at, field.erased);
+
+					continue;
+				}
+
+				const header = {
+					keyId: key.keyId,
+					version: key.version,
+					labelSegment: field.labelSegment,
+					erasedSegment: field.erasedSegment,
+				};
+
+				const sealed = yield* cipher
+					.seal(
+						key.key,
+						jsonBytes(value),
+						associatedDataOf(header, at, context),
+					)
+					.pipe(
+						Effect.mapError((error) =>
+							serializationError(
+								`Failed to seal protected field ${field.label} of ${describe(context)}`,
+								error,
+							),
+						),
+					);
+
+				out = setAt(out, at, formatProtectedValue({ ...header, ...sealed }));
+			}
+
+			return out;
+		});
+
+	const decodeMany = (
+		entries: ReadonlyArray<
+			| PayloadEntry
+			| { readonly payload: Schema.Json; readonly context: PayloadContext }
+		>,
+	): Effect.Effect<ReadonlyArray<DecodedPayload>, DataError> =>
+		Effect.gen(function* () {
+			const parsed: Array<
+				ReadonlyArray<{ readonly at: Location; readonly value: ProtectedValue }>
+			> = [];
+
+			for (const entry of entries) {
+				const values: Array<{
+					readonly at: Location;
+					readonly value: ProtectedValue;
+				}> = [];
+
+				for (const { at, text } of protectedStrings(entry.payload)) {
+					const value = parseProtectedValue(text);
+
+					if (typeof value === "string") {
+						return yield* Effect.fail(
+							serializationError(
+								`A protected value in ${describe(entry.context)} is malformed: ${value}`,
+								undefined,
+							),
+						);
+					}
+
+					values.push({ at, value });
+				}
+
+				parsed.push(values);
+			}
+
+			// Each key the page names, opened once; undefined once it is gone.
+			const opened = new Map<string, Uint8Array | undefined>();
+
+			for (const values of parsed) {
+				for (const { value } of values) {
+					const name = `${value.keyId}:${value.version}`;
+
+					if (opened.has(name)) continue;
+
+					opened.set(
+						name,
+						yield* keys.open(value.keyId, value.version).pipe(
+							Effect.map((key): Uint8Array | undefined => key),
+							Effect.catchTag("SubjectForgotten", () =>
+								Effect.succeed(undefined),
+							),
+							Effect.catchTag("KeyWrapError", (error) =>
+								Effect.fail(keyWrapFailed(error)),
+							),
+						),
+					);
+				}
+			}
+
+			const decoded: Array<DecodedPayload> = [];
+
+			for (const [index, entry] of entries.entries()) {
+				const values = parsed[index]!;
+
+				if (values.length === 0) {
+					decoded.push(entry.payload);
+
+					continue;
+				}
+
+				let out = structuredClone(entry.payload);
+				const erased: Array<string> = [];
+
+				for (const { at, value } of values) {
+					const key = opened.get(`${value.keyId}:${value.version}`);
+
+					if (key === undefined) {
+						out = setAt(out, at, value.erased);
+						erased.push(value.label);
+
+						continue;
+					}
+
+					const plaintext = yield* cipher
+						.open(
+							key,
+							{ nonce: value.nonce, ciphertext: value.ciphertext },
+							associatedDataOf(value, at, entry.context),
+						)
+						.pipe(Effect.mapError(cipherFailed(value.label, entry.context)));
+
+					out = setAt(out, at, bytesJson(plaintext));
+				}
+
+				decoded.push(erasedPayload(out, erased));
+			}
+
+			return decoded;
+		});
+
+	return {
+		encode,
+		decode: (payload, context) =>
+			Effect.map(decodeMany([{ payload, context }]), (decoded) => decoded[0]!),
+		decodeMany,
+	};
+};

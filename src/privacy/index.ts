@@ -43,3 +43,6 @@
 export * from "./keywrap";
 export * from "./store";
 export * from "./keys";
+export * from "./cipher";
+export * from "./protected-value";
+export * from "./encrypted";

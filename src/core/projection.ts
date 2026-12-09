@@ -7,8 +7,11 @@ import {
 	effectPayloadDecoder,
 	decodePayloads,
 	eventPayloadContext,
-	isForgotten,
+	readablePayload,
 } from "./payload";
+import type { PersonalSubject } from "./personal";
+import type { Protection, ProtectionServices } from "./protection";
+import { refuseProtectWithPayload } from "./protection";
 import { type StoredEvent, decodeStoredEvent } from "./stored";
 import type { DataError, UpcasterRegistry } from "./types";
 
@@ -36,6 +39,24 @@ export interface EventSource<
 		| ((Mode extends "sync" ? SyncPayloadDecoder : PayloadDecoder) &
 				SourceEncode)
 		| undefined;
+	/**
+	 * How the source's declared fields are protected: `encrypted()` in
+	 * `privacy`. A projection reads through it, and needs what it needs. Not
+	 * beside `payload`.
+	 */
+	readonly protect?: Protection<any> | undefined;
+	/** The subject the source states once, as `personalFields` reads it. */
+	readonly subject?: PersonalSubject | undefined;
+}
+
+/** How one projection source treats what it reads. */
+export interface ProjectionSourceOptions {
+	/**
+	 * An event some of whose fields read as erased: `"apply"` (the default)
+	 * hands it to its handler with the erased values in place and their labels
+	 * in `stored.erased`; `"skip"` runs no handler for it.
+	 */
+	readonly erased?: "apply" | "skip" | undefined;
 }
 
 /**
@@ -90,7 +111,7 @@ export interface ProjectionSource<
 	readonly prepare?:
 		| ((
 				page: ReadonlyArray<StoredEvent>,
-		  ) => Effect.Effect<ApplyStored<E, R>, DataError>)
+		  ) => Effect.Effect<ApplyStored<E, R>, DataError, R>)
 		| undefined;
 }
 
@@ -112,15 +133,17 @@ type HandlerServices<Handler> = Handler extends (
  * requirements without anyone writing them down. A key that is no event of
  * the source is an error, which is what catches a misspelt tag.
  */
-type SourceMode<S> = S extends { readonly payload: infer P }
-	? P extends SyncPayloadDecoder | undefined
-		? "sync"
-		: "effect"
-	: S extends { readonly payload?: infer P }
+type SourceMode<S> = S extends { readonly protect: Protection<any> }
+	? "effect"
+	: S extends { readonly payload: infer P }
 		? P extends SyncPayloadDecoder | undefined
 			? "sync"
-			: PayloadMode
-		: "sync";
+			: "effect"
+		: S extends { readonly payload?: infer P }
+			? P extends SyncPayloadDecoder | undefined
+				? "sync"
+				: PayloadMode
+			: "sync";
 
 export function on<
 	Event extends Tagged,
@@ -129,34 +152,48 @@ export function on<
 >(
 	source: EventSource<Event> & Source,
 	handlers: Handlers & Record<Exclude<keyof Handlers, Event["_tag"]>, never>,
+	options?: ProjectionSourceOptions,
 ): ProjectionSource<
 	HandlerError<Handlers[keyof Handlers]>,
-	HandlerServices<Handlers[keyof Handlers]>,
+	HandlerServices<Handlers[keyof Handlers]> | ProtectionServices<Source>,
 	SourceMode<Source>
 > {
 	return projectionSource<
 		Event,
 		HandlerError<Handlers[keyof Handlers]>,
 		HandlerServices<Handlers[keyof Handlers]>
-	>(source, handlers) as ProjectionSource<
+	>(source, handlers, options) as ProjectionSource<
 		HandlerError<Handlers[keyof Handlers]>,
-		HandlerServices<Handlers[keyof Handlers]>,
+		HandlerServices<Handlers[keyof Handlers]> | ProtectionServices<Source>,
 		SourceMode<Source>
 	>;
 }
 
 /** `on`, with the error and the services stated instead of inferred. */
+export function projectionSource<
+	Event extends Tagged,
+	E = never,
+	R = never,
+	P = never,
+>(
+	source: EventSource<Event, "effect"> & { readonly protect: Protection<P> },
+	handlers: ProjectionHandlers<Event, E, R>,
+	options?: ProjectionSourceOptions,
+): ProjectionSource<E, R | P, "effect">;
 export function projectionSource<Event extends Tagged, E = never, R = never>(
 	source: EventSource<Event, "sync">,
 	handlers: ProjectionHandlers<Event, E, R>,
+	options?: ProjectionSourceOptions,
 ): ProjectionSource<E, R, "sync">;
 export function projectionSource<Event extends Tagged, E = never, R = never>(
 	source: EventSource<Event, "effect"> & { readonly payload: PayloadDecoder },
 	handlers: ProjectionHandlers<Event, E, R>,
+	options?: ProjectionSourceOptions,
 ): ProjectionSource<E, R, "effect">;
 export function projectionSource<Event extends Tagged, E = never, R = never>(
 	source: EventSource<Event>,
 	handlers: ProjectionHandlers<Event, E, R>,
+	options?: ProjectionSourceOptions,
 ): ProjectionSource<E, R>;
 export function projectionSource<
 	Event extends Tagged,
@@ -166,6 +203,7 @@ export function projectionSource<
 >(
 	source: EventSource<Event, Mode>,
 	handlers: ProjectionHandlers<Event, E, R>,
+	options: ProjectionSourceOptions = {},
 ): ProjectionSource<E, R, Mode> {
 	const byTag = handlers as Readonly<
 		Record<
@@ -176,19 +214,44 @@ export function projectionSource<
 	>;
 
 	const upcasters = source.upcasters ?? {};
-	const transform =
-		source.payload === undefined
-			? undefined
-			: effectPayloadDecoder(source.payload);
 
-	/** The handler is given the event as stored, its payload as written. */
+	refuseProtectWithPayload(source);
+
+	// Walked once, here: a declaration it cannot stand behind is refused when
+	// the projection is made.
+	const bound = source.protect?.bind({
+		aggregateType: source.aggregateType,
+		events: source.events,
+		subject: source.subject,
+	});
+
+	const transform: Effect.Effect<PayloadDecoder | undefined, never, R> =
+		bound !== undefined
+			? (bound.transform as Effect.Effect<PayloadDecoder, never, R>)
+			: Effect.succeed(
+					source.payload === undefined
+						? undefined
+						: effectPayloadDecoder(source.payload),
+				);
+
+	const hasTransform = bound !== undefined || source.payload !== undefined;
+
+	/**
+	 * The handler is given the event as stored, its payload as written, with
+	 * the labels that read as erased in `erased`.
+	 */
 	const run = (
 		stored: StoredEvent,
 		payload: Schema.Json,
+		erased: ReadonlyArray<string>,
 	): Effect.Effect<boolean, E | DataError, R> => {
 		const handler = byTag[stored.eventType];
 
 		if (handler === undefined) return Effect.succeed(false);
+
+		if (erased.length > 0 && options.erased === "skip") {
+			return Effect.succeed(false);
+		}
 
 		const decoded = decodeStoredEvent(
 			source.events,
@@ -199,34 +262,45 @@ export function projectionSource<
 
 		if (Result.isFailure(decoded)) return Effect.fail(decoded.failure);
 
-		return Effect.as(handler(decoded.success, stored), true);
+		const given = erased.length === 0 ? stored : { ...stored, erased };
+
+		return Effect.as(handler(decoded.success, given), true);
 	};
 
 	const apply: ApplyStored<E, R> = (stored) => {
 		// Skipped before it is decoded, as without a transform.
 		if (byTag[stored.eventType] === undefined) return Effect.succeed(false);
 
-		if (transform === undefined) return run(stored, stored.payload);
+		if (!hasTransform) return run(stored, stored.payload, []);
 
-		return Effect.flatMap(
-			transform.decode(stored.payload, eventPayloadContext(stored)),
-			(payload) =>
-				isForgotten(payload) ? Effect.succeed(false) : run(stored, payload),
+		return Effect.flatMap(transform, (decoder) =>
+			decoder === undefined
+				? run(stored, stored.payload, [])
+				: Effect.flatMap(
+						decoder.decode(stored.payload, eventPayloadContext(stored)),
+						(decoded) => {
+							const readable = readablePayload(decoded);
+
+							return readable === undefined
+								? Effect.succeed(false)
+								: run(stored, readable.payload, readable.erased);
+						},
+					),
 		);
 	};
 
-	const prepare =
-		transform === undefined
-			? undefined
-			: (page: ReadonlyArray<StoredEvent>) => {
-					const wanted = page.filter(
-						(stored) =>
-							stored.aggregateType === source.aggregateType &&
-							byTag[stored.eventType] !== undefined,
-					);
+	const prepare = !hasTransform
+		? undefined
+		: (page: ReadonlyArray<StoredEvent>) => {
+				const wanted = page.filter(
+					(stored) =>
+						stored.aggregateType === source.aggregateType &&
+						byTag[stored.eventType] !== undefined,
+				);
 
-					return Effect.map(
-						decodePayloads(transform, wanted),
+				return Effect.flatMap(transform, (decoder) =>
+					Effect.map(
+						decodePayloads(decoder, wanted),
 						(decoded): ApplyStored<E, R> => {
 							const byId = new Map(
 								wanted.map((stored, index) => [stored.eventId, decoded[index]]),
@@ -239,11 +313,12 @@ export function projectionSource<
 
 								return readable === undefined
 									? Effect.succeed(false)
-									: run(stored, readable.payload);
+									: run(stored, readable.payload, readable.erased ?? []);
 							};
 						},
-					);
-				};
+					),
+				);
+			};
 
 	return {
 		aggregateType: source.aggregateType,
@@ -383,7 +458,7 @@ export function applyProjection<E, R>(
 export const prepareProjection = <E, R>(
 	projection: Projection<E, R>,
 	page: ReadonlyArray<StoredEvent>,
-): Effect.Effect<ApplyStored<E, R>, DataError> => {
+): Effect.Effect<ApplyStored<E, R>, DataError, R> => {
 	if (projection.sources.every((source) => source.prepare === undefined)) {
 		return Effect.succeed((stored) => applyProjection(projection, stored));
 	}

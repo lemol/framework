@@ -192,7 +192,8 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 		let handled = 0;
 		// A source with a payload transform decodes the page with one
 		// `decodeMany`, before any handler runs.
-		const apply = yield* prepareProjection(projection, rows);
+		// Decoding writes nothing: what it records is dropped.
+		const apply = yield* collect(prepareProjection(projection, rows), []);
 
 		for (const stored of rows) {
 			if (yield* collect(apply(stored), statements)) {
