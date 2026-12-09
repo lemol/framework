@@ -81,6 +81,149 @@ describe.each(asyncSqliteDrivers)(
 			expect(all.map((event) => event.aggregateId)).toEqual(["a", "a", "b"]);
 		});
 
+		it("migrates an existing log without changing positions or checkpoints", async () => {
+			await db.exec("DROP TABLE events");
+			await db.exec(
+				makeEventsTableSql().replace(
+					"    archived INTEGER NOT NULL DEFAULT 0,\n",
+					"",
+				),
+			);
+			await db.exec(
+				"CREATE TABLE projection_checkpoints (name TEXT PRIMARY KEY, global_seq INTEGER NOT NULL)",
+			);
+			await db.exec("INSERT INTO projection_checkpoints VALUES ('p', 1)");
+			await db.exec(
+				`INSERT INTO events (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at) VALUES ('one', 'Counter', 'a', 1, 'Counted', 1, '{}', '{}', '2020-01-01'), ('two', 'Counter', 'b', 1, 'Counted', 1, '{}', '{}', '2020-01-01')`,
+			);
+
+			await run(repository.archive("a"));
+			const rows = await db.all<{ event_id: string; global_seq: number }>(
+				"SELECT event_id, CAST(global_seq AS TEXT) AS global_seq FROM events ORDER BY global_seq",
+			);
+
+			const checkpoints = await db.all<{ global_seq: number }>(
+				"SELECT CAST(global_seq AS TEXT) AS global_seq FROM projection_checkpoints WHERE name = 'p'",
+			);
+
+			expect(rows.map((row) => [row.event_id, String(row.global_seq)])).toEqual(
+				[
+					["one", "1"],
+					["two", "2"],
+				],
+			);
+			expect(String(checkpoints[0]?.global_seq)).toBe("1");
+		});
+
+		it("reports migration errors instead of ignoring them", async () => {
+			const broken: SqliteAsyncDatabase = {
+				...db,
+				exec: async (sql) => {
+					if (sql.startsWith("ALTER TABLE")) {
+						throw new Error("migration denied");
+					}
+
+					return db.exec(sql);
+				},
+			};
+
+			const migrating = new AsyncSQLiteRepository(broken, {
+				...counterConfig,
+				tableName: "events",
+			});
+
+			const result = await Effect.runPromise(
+				Effect.result(migrating.save("a", 0, [counted("a", 1n)], metadata)),
+			);
+
+			expect(result._tag).toBe("Failure");
+		});
+
+		it("refuses an append when tombstoned before its batch", async () => {
+			let intercepted = false;
+			const racingDb: SqliteAsyncDatabase = {
+				...db,
+				batch: async (statements) => {
+					if (
+						!intercepted &&
+						statements.some((statement) =>
+							statement.sql.includes("INSERT INTO events\n"),
+						)
+					) {
+						intercepted = true;
+						await run(repository.tombstone("a"));
+					}
+
+					return db.batch(statements);
+				},
+			};
+
+			const racing = new AsyncSQLiteRepository(racingDb, {
+				...counterConfig,
+				tableName: "events",
+			});
+
+			const result = await Effect.runPromise(
+				Effect.result(racing.save("a", 0, [counted("a", 1n)], metadata)),
+			);
+
+			expect(intercepted).toBe(true);
+			expect(result._tag).toBe("Failure");
+
+			if (result._tag === "Failure") {
+				expect(result.failure._tag).toBe("StreamDeleted");
+			}
+
+			expect(
+				await db.all("SELECT * FROM events WHERE aggregate_id = ?", "a"),
+			).toHaveLength(0);
+		});
+
+		it("does not recreate a snapshot when tombstoned during load", async () => {
+			await run(repository.save("a", 0, [counted("a", 1n)], metadata));
+
+			const originalBatch = db.batch.bind(db);
+			let intercepted = false;
+			const racingDb: SqliteAsyncDatabase = {
+				...db,
+				batch: async (statements) => {
+					if (
+						!intercepted &&
+						statements.some((statement) =>
+							statement.sql.includes(
+								"INSERT OR REPLACE INTO counter_snapshots",
+							),
+						)
+					) {
+						intercepted = true;
+						await run(repository.tombstone("a"));
+					}
+
+					return originalBatch(statements);
+				},
+			};
+
+			const racing = new AsyncSQLiteRepository(racingDb, {
+				...counterConfig,
+				tableName: "events",
+				snapshots: {
+					tableName: "counter_snapshots",
+					codec: CounterSnapshot,
+					schemaVersion: 1,
+					every: 1,
+				},
+			});
+
+			await Effect.runPromise(Effect.result(racing.load("a")));
+			expect(intercepted).toBe(true);
+			expect(
+				await db.all(
+					"SELECT * FROM counter_snapshots WHERE aggregate_id = ?",
+					"a",
+				),
+			).toHaveLength(0);
+		});
+
 		it("tombstone deletes events and snapshot, refuses load and append", async () => {
 			await run(
 				repository.save("a", 0, [counted("a", 1n), counted("a", 2n)], metadata),

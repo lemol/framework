@@ -1117,19 +1117,20 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 					),
 			});
 
-			yield* Effect.tryPromise(() =>
-				db.exec(
-					`ALTER TABLE ${table} ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`,
+			yield* Effect.tryPromise({
+				try: () =>
+					db.exec(
+						`ALTER TABLE ${table} ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`,
+					),
+				catch: (err) => err,
+			}).pipe(
+				Effect.catch((err) =>
+					/duplicate column/i.test((err as Error)?.message ?? "")
+						? Effect.void
+						: Effect.fail(
+								storageError(`Failed to add the archive flag to ${table}`, err),
+							),
 				),
-			).pipe(
-				Effect.catchIf(
-					(err) => !/duplicate column/i.test((err as Error)?.message ?? ""),
-					(err) =>
-						Effect.fail(
-							storageError(`Failed to add the archive flag to ${table}`, err),
-						),
-				),
-				Effect.ignore,
 			);
 
 			yield* Effect.tryPromise({
@@ -1208,8 +1209,14 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 		state: State,
 	): Effect.Effect<void, DataError> {
 		const db = this.db;
+		const ensureLifecycleSchema = this.ensureLifecycleSchema();
+		const isTombstoned = this.isTombstoned.bind(this);
+		const aggregateType = this.config.aggregateType;
+		const tombstones = tombstonesTableName(this.config.tableName);
 
 		return Effect.gen(function* () {
+			yield* ensureLifecycleSchema;
+
 			const encoded = Schema.encodeResult(snapshots.codec)(state);
 
 			if (Result.isFailure(encoded)) {
@@ -1224,6 +1231,7 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 			yield* Effect.tryPromise({
 				try: () =>
 					db.batch([
+						tombstoneGuardStatement(tombstones, aggregateType, id),
 						{
 							sql: `INSERT OR REPLACE INTO ${snapshots.tableName}
                      (aggregate_id, version, schema_version, payload, created_at)
@@ -1239,7 +1247,13 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 					]),
 				catch: (err): DataError =>
 					storageError(`Failed to write snapshot for aggregate ${id}`, err),
-			});
+			}).pipe(
+				Effect.catch((failure) =>
+					Effect.flatMap(isTombstoned(id), (deleted) =>
+						deleted ? Effect.fail(streamDeleted(id)) : Effect.fail(failure),
+					),
+				),
+			);
 		});
 	}
 }
