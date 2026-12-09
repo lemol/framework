@@ -134,10 +134,18 @@ const attempt = <A>(run: () => A): A => {
 	}
 };
 
+const drain = (cursor: SqlStorageCursorLike): void => {
+	while (!cursor.next().done) {}
+};
+
 const firstRow = (cursor: SqlStorageCursorLike): unknown => {
 	const step = cursor.next();
 
-	return step.done ? undefined : assertSafeRow(step.value);
+	if (step.done) return undefined;
+
+	if (cursor.rowsWritten > 0) drain(cursor);
+
+	return assertSafeRow(step.value);
 };
 
 const allRows = (cursor: SqlStorageCursorLike): ReadonlyArray<unknown> =>
@@ -146,11 +154,12 @@ const allRows = (cursor: SqlStorageCursorLike): ReadonlyArray<unknown> =>
 /**
  * Open transaction depth per `DurableObjectStorage`, shared across all
  * framework wrappers over the same storage. Cloudflare's `DurableObjectStorage`
- * does not expose whether a raw `storage.transactionSync` call is currently
- * active (and forbids raw `BEGIN`/`SAVEPOINT` SQL), so callers should open
- * transactions through `SqliteDatabase.transaction` / `runSqliteTransaction`
- * rather than nesting framework immediate transactions inside a raw
- * `storage.transactionSync`.
+ * does not expose whether a raw `storage.transactionSync` or
+ * `storage.transaction` call is currently active (and forbids raw
+ * `BEGIN`/`SAVEPOINT` SQL), so callers should open transactions through
+ * `SqliteDatabase.transaction` / `runSqliteTransaction` rather than nesting
+ * framework immediate transactions inside a raw `storage.transactionSync` or
+ * `storage.transaction`.
  */
 const transactionDepths = new WeakMap<DurableObjectStorageLike, number>();
 
@@ -193,7 +202,7 @@ export function makeDurableObjectDatabase(
 		get: (sql, ...params) => attempt(() => firstRow(exec(sql, params))),
 		run: (sql, ...params) => {
 			attempt(() => {
-				exec(sql, params);
+				drain(exec(sql, params));
 			});
 		},
 		transaction:
@@ -203,7 +212,7 @@ export function makeDurableObjectDatabase(
 		isTransaction: () => (transactionDepths.get(storage) ?? 0) > 0,
 		exec: (sql) => {
 			attempt(() => {
-				exec(sql);
+				drain(exec(sql));
 			});
 		},
 	};
@@ -227,7 +236,7 @@ export function makeDurableObjectAsyncDatabase(
 			attempt(() => firstRow(exec(sql, params))) as T | undefined,
 		exec: async (sql) => {
 			attempt(() => {
-				exec(sql);
+				drain(exec(sql));
 			});
 		},
 		batch: async (
@@ -241,7 +250,7 @@ export function makeDurableObjectAsyncDatabase(
 						storage.sql.exec("SELECT total_changes() AS total"),
 					) as { readonly total?: number } | undefined;
 
-					exec(statement.sql, statement.params ?? []);
+					drain(exec(statement.sql, statement.params ?? []));
 
 					const afterRow = firstRow(
 						storage.sql.exec(

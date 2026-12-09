@@ -139,6 +139,62 @@ describe("the event store on Cloudflare Durable Object", () => {
 		expect(result.counts).toEqual([1, 0, 0, 0, 1, 1]);
 	});
 
+	it("drains multi-row RETURNING write cursors in get, run, and batch so later transactions succeed", async () => {
+		const handle = await openDurableObject();
+		const result = await handle.call<{
+			readonly syncGetRow: unknown;
+			readonly afterSyncGet: ReadonlyArray<unknown>;
+			readonly asyncGetRow: unknown;
+			readonly afterAsyncGet: ReadonlyArray<unknown>;
+			readonly afterRun: ReadonlyArray<unknown>;
+			readonly batchReturningCounts: ReadonlyArray<number>;
+			readonly afterBatch: ReadonlyArray<unknown>;
+			readonly followUpCounts: ReadonlyArray<number>;
+			readonly deleteGetRow: unknown;
+			readonly remainingScratch: ReadonlyArray<unknown>;
+			readonly logSteps: ReadonlyArray<string>;
+		}>("/check/returning-cursor");
+
+		expect(result.syncGetRow).toEqual({ id: 1, label: "a-sg" });
+		expect(result.afterSyncGet).toEqual([
+			{ id: 1, label: "a-sg" },
+			{ id: 2, label: "b-sg" },
+			{ id: 3, label: "c-sg" },
+		]);
+		expect(result.asyncGetRow).toEqual({ id: 1, label: "a-sg-ag" });
+		expect(result.afterAsyncGet).toEqual([
+			{ id: 1, label: "a-sg-ag" },
+			{ id: 2, label: "b-sg-ag" },
+			{ id: 3, label: "c-sg-ag" },
+		]);
+		expect(result.afterRun).toEqual([
+			{ id: 1, label: "a-sg-ag-run" },
+			{ id: 2, label: "b-sg-ag-run" },
+			{ id: 3, label: "c-sg-ag-run" },
+		]);
+		expect(result.batchReturningCounts).toEqual([3, 1]);
+		expect(result.afterBatch).toEqual([
+			{ id: 1, label: "a-sg-ag-run-batch" },
+			{ id: 2, label: "b-sg-ag-run-batch" },
+			{ id: 3, label: "c-sg-ag-run-batch" },
+		]);
+		expect(result.followUpCounts).toEqual([1, 1, 1, 1]);
+		expect(result.deleteGetRow).toEqual({ id: 1 });
+		expect(result.remainingScratch).toEqual([]);
+		expect(result.logSteps).toEqual([
+			"tx-after-sync-get",
+			"batch-after-sync-get",
+			"tx-after-async-get",
+			"batch-after-async-get",
+			"tx-after-run",
+			"batch-after-run",
+			"in-batch",
+			"tx-after-batch",
+			"batch-after-batch",
+			"tx-after-delete-get",
+		]);
+	});
+
 	it("runs the synchronous command bus, an inline projector that reads before writing, and tagged appends", async () => {
 		const handle = await openDurableObject();
 		const result = await handle.call<{

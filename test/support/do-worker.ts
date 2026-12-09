@@ -358,6 +358,108 @@ export class TestSqlDO extends DurableObject {
 				});
 			}
 
+			if (pathname === "/check/returning-cursor") {
+				db.exec(
+					"CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)",
+				);
+				db.exec(
+					"CREATE TABLE log (id INTEGER PRIMARY KEY AUTOINCREMENT, step TEXT NOT NULL)",
+				);
+				db.exec("CREATE TABLE scratch (id INTEGER PRIMARY KEY)");
+				db.run("INSERT INTO items (id, label) VALUES (1, 'a')");
+				db.run("INSERT INTO items (id, label) VALUES (2, 'b')");
+				db.run("INSERT INTO items (id, label) VALUES (3, 'c')");
+				db.run("INSERT INTO scratch (id) VALUES (1), (2), (3)");
+
+				const syncGetRow = db.get(
+					"UPDATE items SET label = label || '-sg' RETURNING id, label",
+				);
+
+				db.transaction(() => {
+					db.run("INSERT INTO log (step) VALUES ('tx-after-sync-get')");
+				})();
+
+				const batchAfterSyncGet = await asyncDb.batch([
+					{ sql: "INSERT INTO log (step) VALUES ('batch-after-sync-get')" },
+				]);
+
+				const afterSyncGet = db.all("SELECT id, label FROM items ORDER BY id");
+
+				const asyncGetRow = await asyncDb.get(
+					"UPDATE items SET label = label || '-ag' RETURNING id, label",
+				);
+
+				db.transaction(() => {
+					db.run("INSERT INTO log (step) VALUES ('tx-after-async-get')");
+				})();
+
+				const batchAfterAsyncGet = await asyncDb.batch([
+					{ sql: "INSERT INTO log (step) VALUES ('batch-after-async-get')" },
+				]);
+
+				const afterAsyncGet = db.all("SELECT id, label FROM items ORDER BY id");
+
+				db.run("UPDATE items SET label = label || '-run' RETURNING id, label");
+
+				db.transaction(() => {
+					db.run("INSERT INTO log (step) VALUES ('tx-after-run')");
+				})();
+
+				const batchAfterRun = await asyncDb.batch([
+					{ sql: "INSERT INTO log (step) VALUES ('batch-after-run')" },
+				]);
+
+				const afterRun = db.all("SELECT id, label FROM items ORDER BY id");
+
+				const batchReturning = await asyncDb.batch([
+					{
+						sql: "UPDATE items SET label = label || '-batch' RETURNING id, label",
+					},
+					{ sql: "INSERT INTO log (step) VALUES ('in-batch')" },
+				]);
+
+				db.transaction(() => {
+					db.run("INSERT INTO log (step) VALUES ('tx-after-batch')");
+				})();
+
+				const batchAfterBatch = await asyncDb.batch([
+					{ sql: "INSERT INTO log (step) VALUES ('batch-after-batch')" },
+				]);
+
+				const afterBatch = db.all("SELECT id, label FROM items ORDER BY id");
+
+				const deleteGetRow = db.get("DELETE FROM scratch RETURNING id");
+
+				db.transaction(() => {
+					db.run("INSERT INTO log (step) VALUES ('tx-after-delete-get')");
+				})();
+
+				const remainingScratch = db.all("SELECT id FROM scratch ORDER BY id");
+
+				return Response.json({
+					syncGetRow,
+					afterSyncGet,
+					asyncGetRow,
+					afterAsyncGet,
+					afterRun,
+					batchReturningCounts: batchReturning.map((r) => r.affectedRows),
+					afterBatch,
+					followUpCounts: [
+						...batchAfterSyncGet,
+						...batchAfterAsyncGet,
+						...batchAfterRun,
+						...batchAfterBatch,
+					].map((r) => r.affectedRows),
+					deleteGetRow,
+					remainingScratch,
+					logSteps: (
+						db.all("SELECT step FROM log ORDER BY id") as ReadonlyArray<{
+							readonly step: string;
+						}>
+					).map((row) => row.step),
+				});
+			}
+
 			if (pathname === "/check/transactions") {
 				db.exec(
 					"CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT UNIQUE)",

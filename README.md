@@ -969,8 +969,9 @@ repository, `makeCommandBusLayer`, `makeSqliteProjector`, and
   inline read models commit or roll back together. Open transaction state is
   shared per `storage` across all framework wrappers; open transactions through
   `SqliteDatabase.transaction` / `runSqliteTransaction` rather than nesting
-  framework immediate transactions inside a raw `storage.transactionSync` call
-  (which `DurableObjectStorage` does not expose to the driver).
+  framework immediate transactions inside a raw `storage.transactionSync` or
+  `storage.transaction` call (which `DurableObjectStorage` does not expose to
+  the driver).
 - **Projections that read before they write.** Because the transaction stays
   open, inline projection handlers can `query` current state before `execute` —
   what D1's batch-only projector cannot do. [`examples/do-worker`](examples/do-worker/worker.ts)
