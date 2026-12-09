@@ -95,6 +95,50 @@ export interface PayloadTransform {
 		| undefined;
 }
 
+/** A transform that completes synchronously inside a SQLite transaction. */
+export interface SyncPayloadTransform {
+	readonly encode: (
+		payload: Schema.Json,
+		context: PayloadContext,
+	) => Schema.Json | Forgotten;
+	readonly decode: (
+		payload: Schema.Json,
+		context: PayloadContext,
+	) => Schema.Json | Forgotten;
+	readonly decodeMany?:
+		| ((
+				entries: ReadonlyArray<PayloadEntry>,
+		  ) => ReadonlyArray<Schema.Json | Forgotten>)
+		| undefined;
+}
+
+/** Lift synchronous callbacks lazily, so they run where the effect runs. */
+export const effectPayloadTransform = (
+	transform: PayloadTransform | SyncPayloadTransform,
+): PayloadTransform => {
+	const lift = <A>(
+		run: () => A | Effect.Effect<A, DataError>,
+	): Effect.Effect<A, DataError> =>
+		Effect.suspend(() => {
+			const value = run();
+
+			return Effect.isEffect(value) ? value : Effect.succeed(value);
+		});
+
+	return {
+		encode: (payload, context) =>
+			lift(() => transform.encode(payload, context)),
+		decode: (payload, context) =>
+			lift(() => transform.decode(payload, context)),
+		...(transform.decodeMany === undefined
+			? {}
+			: {
+					decodeMany: (entries: ReadonlyArray<PayloadEntry>) =>
+						lift(() => transform.decodeMany!(entries)),
+				}),
+	};
+};
+
 /**
  * The payload's subject was forgotten: its events, or its snapshot, can no
  * longer be read. Nothing was rewritten; the key that read them is gone.

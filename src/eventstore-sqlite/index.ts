@@ -15,6 +15,10 @@ import {
 	type RepositoryResult,
 	type SequencedEvent,
 	type StoredEvent,
+	type SyncPayloadTransform,
+	isForgotten,
+	subjectForgotten,
+	eventPayloadContext,
 	type TaggedEvent,
 	type TaggedEventStore,
 	type TaggedSequencedEvent,
@@ -102,6 +106,9 @@ export interface SnapshotConfig<State> {
 	readonly every: number;
 }
 
+/** Synchronous callbacks run while the SQLite transaction is open. */
+export type SqlitePayloadTransform = SyncPayloadTransform;
+
 export interface SQLiteRepositoryConfig<Id extends string, State, Event> {
 	readonly tableName: string;
 	readonly aggregateType: string;
@@ -118,6 +125,7 @@ export interface SQLiteRepositoryConfig<Id extends string, State, Event> {
 	 */
 	readonly occurredAt?: (event: Event) => Date;
 	readonly snapshots?: SnapshotConfig<State>;
+	readonly payload?: SqlitePayloadTransform;
 }
 
 export function makeSQLiteRepository<Id extends string, State, Event>(
@@ -349,6 +357,10 @@ export class SQLiteRepository<
 	}
 
 	load(id: Id): RepositoryResult<Aggregate<Id, State>> {
+		return this.transaction(() => this.loadInTransaction(id));
+	}
+
+	private loadInTransaction(id: Id): RepositoryResult<Aggregate<Id, State>> {
 		const tombstoned = this.isTombstoned(id);
 
 		if (Result.isFailure(tombstoned)) return Result.fail(tombstoned.failure);
@@ -380,13 +392,53 @@ export class SQLiteRepository<
 		let state = baseState;
 		let version = baseVersion;
 
-		for (const row of rows.success) {
-			const stored = toStoredEvent(row);
+		const storedEvents = rows.success.map(toStoredEvent);
+		const payloads = this.config.payload;
+		const decodedPayloads =
+			storedEvents.length === 0
+				? undefined
+				: payloads?.decodeMany?.(
+						storedEvents.map((stored) => ({
+							payload: stored.payload,
+							context: eventPayloadContext(stored),
+						})),
+					);
+
+		if (
+			decodedPayloads !== undefined &&
+			decodedPayloads.length !== storedEvents.length
+		) {
+			return Result.fail(
+				storageError(
+					"decodeMany returned the wrong number of payloads",
+					undefined,
+				),
+			);
+		}
+
+		for (const [index, stored] of storedEvents.entries()) {
+			const payload =
+				payloads === undefined
+					? stored.payload
+					: decodedPayloads === undefined
+						? payloads.decode(stored.payload, eventPayloadContext(stored))
+						: decodedPayloads[index]!;
+
+			if (isForgotten(payload)) {
+				return Result.fail(
+					subjectForgotten(
+						stored.aggregateType,
+						stored.aggregateId,
+						stored.eventId,
+					),
+				);
+			}
+
 			const decoded = decodeStoredEvent(
 				this.config.events,
 				this.config.schemaVersion,
 				this.upcasters,
-				stored,
+				{ ...stored, payload },
 			);
 
 			if (Result.isFailure(decoded)) return Result.fail(decoded.failure);
@@ -571,19 +623,38 @@ export class SQLiteRepository<
 				);
 			}
 
+			const eventId = crypto.randomUUID();
+			const payload =
+				this.config.payload === undefined
+					? encoded.success
+					: this.config.payload.encode(encoded.success, {
+							kind: "event",
+							aggregateType: this.config.aggregateType,
+							aggregateId: id,
+							eventType: eventTypeOf(event),
+							schemaVersion: this.config.schemaVersion,
+							eventId,
+						});
+
+			if (isForgotten(payload)) {
+				return Result.fail(
+					subjectForgotten(this.config.aggregateType, id, eventId),
+				);
+			}
+
 			const written = Result.try({
 				try: () =>
 					this.db.run(
 						`INSERT INTO ${this.config.tableName}
                (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-						crypto.randomUUID(),
+						eventId,
 						this.config.aggregateType,
 						id,
 						version,
 						eventTypeOf(event),
 						this.config.schemaVersion,
-						JSON.stringify(encoded.success),
+						JSON.stringify(payload),
 						metadataJson,
 						(
 							this.config.occurredAt?.(event) ?? occurredAtOf(event)
@@ -648,9 +719,23 @@ export class SQLiteRepository<
 			return Result.succeed({ state: this.config.initial(id), version: 0 });
 		}
 
-		const decoded = Schema.decodeUnknownResult(snapshots.codec)(
-			JSON.parse(row.success.payload),
-		);
+		const raw = JSON.parse(row.success.payload) as Schema.Json;
+		const payload =
+			this.config.payload === undefined
+				? raw
+				: this.config.payload.decode(raw, {
+						kind: "snapshot",
+						aggregateType: this.config.aggregateType,
+						aggregateId: id,
+						schemaVersion: snapshots.schemaVersion,
+						version: toSafeInteger(row.success.version, "version"),
+					});
+
+		if (isForgotten(payload)) {
+			return Result.fail(subjectForgotten(this.config.aggregateType, id));
+		}
+
+		const decoded = Schema.decodeUnknownResult(snapshots.codec)(payload);
 
 		if (Result.isFailure(decoded)) {
 			return Result.fail(
@@ -684,6 +769,21 @@ export class SQLiteRepository<
 			);
 		}
 
+		const payload =
+			this.config.payload === undefined
+				? encoded.success
+				: this.config.payload.encode(encoded.success, {
+						kind: "snapshot",
+						aggregateType: this.config.aggregateType,
+						aggregateId: id,
+						schemaVersion: snapshots.schemaVersion,
+						version,
+					});
+
+		if (isForgotten(payload)) {
+			return Result.fail(subjectForgotten(this.config.aggregateType, id));
+		}
+
 		return Result.try({
 			try: () =>
 				this.db.run(
@@ -693,7 +793,7 @@ export class SQLiteRepository<
 					id,
 					version,
 					snapshots.schemaVersion,
-					JSON.stringify(encoded.success),
+					JSON.stringify(payload),
 					new Date().toISOString(),
 				),
 			catch: (err): DataError =>
@@ -735,7 +835,7 @@ export interface AsyncSQLiteRepositoryConfig<
 	Id extends string,
 	State,
 	Event,
-> extends SQLiteRepositoryConfig<Id, State, Event> {}
+> extends Omit<SQLiteRepositoryConfig<Id, State, Event>, "payload"> {}
 
 export class AsyncSQLiteRepository<Id extends string, State, Event> {
 	private readonly upcasters: UpcasterRegistry;
@@ -1691,6 +1791,7 @@ export type { SqliteTaggedStatement, SqliteTaggedTables } from "./tagged-query";
 export { matchingGlobalSeqsSql, taggedConditionSql } from "./tagged-query";
 
 export interface SqliteTaggedEventStoreConfig<Event> {
+	readonly payload?: SqlitePayloadTransform | undefined;
 	readonly tableName?: string | undefined;
 	/**
 	 * What the events are filed under in the log, each as a stream of its own:
@@ -1842,119 +1943,165 @@ export function makeSqliteTaggedEventStore<Event>(
 			eventQuery: EventQuery,
 			after = 0,
 		): Effect.Effect<QueryResult<Event, number>, DataError> =>
-			Effect.gen(function* () {
-				const tip = yield* Effect.try({
-					try: () => readTip(),
-					catch: (err): DataError =>
-						storageError("Failed to query the event log", err),
-				});
-
-				// Through the match itself, so the parameters stay the query's
-				// however many events it takes: one `?` per match overflows
-				// the driver's variable count on a long-lived tag. Items run
-				// in bounded groups under the same tip, so a wide query never
-				// builds one compound SELECT past SQLite's branch limit or
-				// one chunk past the driver's variable count.
-				const rowsBySeq = new Map<number, EventRow>();
-				const tagsBySeq = new Map<number, Array<string>>();
-				// An event matched by items in two chunks has its tag rows
-				// read once per chunk: only the first read keeps them.
-				const tagsLoaded = new Set<number>();
-
-				for (const chunk of chunkItems(eventQuery.items)) {
-					const matching = matchingGlobalSeqsSql(
-						tables,
-						{ items: [...chunk] },
-						after,
-						tip,
-					);
-
-					const rows = yield* Effect.try({
-						try: () =>
-							db.all(
-								`SELECT ${EVENT_COLUMNS} FROM ${tableName} WHERE global_seq IN (${matching.sql}) ORDER BY ${tableName}.global_seq ASC`,
-								...matching.params,
-							) as ReadonlyArray<EventRow>,
+			Effect.suspend(() => {
+				const read = Effect.gen(function* () {
+					const tip = yield* Effect.try({
+						try: () => readTip(),
 						catch: (err): DataError =>
 							storageError("Failed to query the event log", err),
 					});
 
-					for (const row of rows) {
-						rowsBySeq.set(toSafeInteger(row.global_seq, "global_seq"), row);
-					}
+					// Through the match itself, so the parameters stay the query's
+					// however many events it takes: one `?` per match overflows
+					// the driver's variable count on a long-lived tag. Items run
+					// in bounded groups under the same tip, so a wide query never
+					// builds one compound SELECT past SQLite's branch limit or
+					// one chunk past the driver's variable count.
+					const rowsBySeq = new Map<number, EventRow>();
+					const tagsBySeq = new Map<number, Array<string>>();
+					// An event matched by items in two chunks has its tag rows
+					// read once per chunk: only the first read keeps them.
+					const tagsLoaded = new Set<number>();
 
-					if (rows.length === 0) {
-						continue;
-					}
+					for (const chunk of chunkItems(eventQuery.items)) {
+						const matching = matchingGlobalSeqsSql(
+							tables,
+							{ items: [...chunk] },
+							after,
+							tip,
+						);
 
-					const tagRows = yield* Effect.try({
-						try: () =>
-							db.all(
-								`SELECT CAST(global_seq AS TEXT) AS global_seq, tag FROM ${tagsTable} WHERE global_seq IN (${matching.sql}) ORDER BY global_seq ASC, tag ASC`,
-								...matching.params,
-							) as ReadonlyArray<{
-								global_seq: number | bigint | string;
-								tag: string;
-							}>,
-						catch: (err): DataError =>
-							storageError("Failed to query the event log", err),
-					});
+						const rows = yield* Effect.try({
+							try: () =>
+								db.all(
+									`SELECT ${EVENT_COLUMNS} FROM ${tableName} WHERE global_seq IN (${matching.sql}) ORDER BY ${tableName}.global_seq ASC`,
+									...matching.params,
+								) as ReadonlyArray<EventRow>,
+							catch: (err): DataError =>
+								storageError("Failed to query the event log", err),
+						});
 
-					for (const row of tagRows) {
-						const seq = toSafeInteger(row.global_seq, "global_seq");
+						for (const row of rows) {
+							rowsBySeq.set(toSafeInteger(row.global_seq, "global_seq"), row);
+						}
 
-						if (!rowsBySeq.has(seq) || tagsLoaded.has(seq)) {
+						if (rows.length === 0) {
 							continue;
 						}
 
-						const tags = tagsBySeq.get(seq);
+						const tagRows = yield* Effect.try({
+							try: () =>
+								db.all(
+									`SELECT CAST(global_seq AS TEXT) AS global_seq, tag FROM ${tagsTable} WHERE global_seq IN (${matching.sql}) ORDER BY global_seq ASC, tag ASC`,
+									...matching.params,
+								) as ReadonlyArray<{
+									global_seq: number | bigint | string;
+									tag: string;
+								}>,
+							catch: (err): DataError =>
+								storageError("Failed to query the event log", err),
+						});
 
-						if (tags) {
-							tags.push(row.tag);
-						} else {
-							tagsBySeq.set(seq, [row.tag]);
+						for (const row of tagRows) {
+							const seq = toSafeInteger(row.global_seq, "global_seq");
+
+							if (!rowsBySeq.has(seq) || tagsLoaded.has(seq)) {
+								continue;
+							}
+
+							const tags = tagsBySeq.get(seq);
+
+							if (tags) {
+								tags.push(row.tag);
+							} else {
+								tagsBySeq.set(seq, [row.tag]);
+							}
+						}
+
+						for (const row of rows) {
+							tagsLoaded.add(toSafeInteger(row.global_seq, "global_seq"));
 						}
 					}
 
-					for (const row of rows) {
-						tagsLoaded.add(toSafeInteger(row.global_seq, "global_seq"));
+					if (rowsBySeq.size === 0) {
+						return { events: [], position: Math.max(after, tip) };
 					}
-				}
 
-				if (rowsBySeq.size === 0) {
-					return { events: [], position: Math.max(after, tip) };
-				}
+					const events: Array<SequencedEvent<Event, number>> = [];
 
-				const events: Array<SequencedEvent<Event, number>> = [];
+					const storedEvents = [...rowsBySeq.values()]
+						.toSorted(
+							(a, b) =>
+								toSafeInteger(a.global_seq, "global_seq") -
+								toSafeInteger(b.global_seq, "global_seq"),
+						)
+						.map(toStoredEvent);
 
-				for (const row of [...rowsBySeq.values()].toSorted(
-					(a, b) =>
-						toSafeInteger(a.global_seq, "global_seq") -
-						toSafeInteger(b.global_seq, "global_seq"),
-				)) {
-					const stored = toStoredEvent(row);
-					const decoded = decodeStoredEvent(
-						config.events,
-						config.schemaVersion,
-						upcasters,
-						stored,
+					const transformed = config.payload?.decodeMany?.(
+						storedEvents.map((stored) => ({
+							payload: stored.payload,
+							context: eventPayloadContext(stored),
+						})),
 					);
 
-					if (Result.isFailure(decoded)) {
-						return yield* Effect.fail(decoded.failure);
+					if (
+						transformed !== undefined &&
+						transformed.length !== storedEvents.length
+					) {
+						return yield* Effect.fail(
+							storageError(
+								"decodeMany returned the wrong number of payloads",
+								undefined,
+							),
+						);
 					}
 
-					// The same canonical order `appendIf` stores: SQLite's
-					// `ORDER BY tag` follows UTF-8 bytes while `appendIf`
-					// sorts UTF-16 code units, so re-sort here.
-					events.push({
-						event: decoded.success,
-						tags: [...(tagsBySeq.get(stored.globalSeq) ?? [])].toSorted(),
-						position: stored.globalSeq,
-					});
-				}
+					for (const [index, stored] of storedEvents.entries()) {
+						const payload =
+							config.payload === undefined
+								? stored.payload
+								: transformed === undefined
+									? config.payload.decode(
+											stored.payload,
+											eventPayloadContext(stored),
+										)
+									: transformed[index]!;
 
-				return { events, position: Math.max(after, tip) };
+						if (isForgotten(payload)) continue;
+
+						const decoded = decodeStoredEvent(
+							config.events,
+							config.schemaVersion,
+							upcasters,
+							{ ...stored, payload },
+						);
+
+						if (Result.isFailure(decoded)) {
+							return yield* Effect.fail(decoded.failure);
+						}
+
+						// The same canonical order `appendIf` stores: SQLite's
+						// `ORDER BY tag` follows UTF-8 bytes while `appendIf`
+						// sorts UTF-16 code units, so re-sort here.
+						events.push({
+							event: decoded.success,
+							tags: [...(tagsBySeq.get(stored.globalSeq) ?? [])].toSorted(),
+							position: stored.globalSeq,
+						});
+					}
+
+					return { events, position: Math.max(after, tip) };
+				});
+
+				if (config.payload === undefined) return read;
+
+				const result = runSqliteTransaction(db, () =>
+					Effect.runSync(Effect.result(read)),
+				);
+
+				return Result.isFailure(result)
+					? Effect.fail(result.failure)
+					: Effect.succeed(result.success);
 			});
 
 		const appendIf = (
@@ -2055,6 +2202,24 @@ export function makeSqliteTaggedEventStore<Event>(
 					const sequenced: Array<TaggedSequencedEvent<Event, number>> = [];
 
 					for (const each of pending) {
+						const payload =
+							config.payload === undefined
+								? each.payload
+								: config.payload.encode(each.payload, {
+										kind: "event",
+										aggregateType,
+										aggregateId: each.event_id,
+										eventType: each.event_type,
+										schemaVersion: config.schemaVersion,
+										eventId: each.event_id,
+									});
+
+						if (isForgotten(payload)) {
+							return Result.fail(
+								subjectForgotten(aggregateType, each.event_id, each.event_id),
+							);
+						}
+
 						const seq = Result.try({
 							try: () => {
 								db.run(
@@ -2066,7 +2231,7 @@ export function makeSqliteTaggedEventStore<Event>(
 									each.event_id,
 									each.event_type,
 									config.schemaVersion,
-									JSON.stringify(each.payload),
+									JSON.stringify(payload),
 									JSON.stringify(metadata),
 									each.occurred_at,
 								);
@@ -2112,7 +2277,7 @@ export function makeSqliteTaggedEventStore<Event>(
 								version: 1,
 								eventType: each.event_type,
 								schemaVersion: config.schemaVersion,
-								payload: each.payload,
+								payload,
 								metadata: JSON.parse(JSON.stringify(metadata)) as Schema.Json,
 								occurredAt: new Date(each.occurred_at),
 							},
@@ -2149,9 +2314,10 @@ export function makeSqliteTaggedEventStore<Event>(
 	});
 }
 
-export interface SqliteAsyncTaggedEventStoreConfig<
-	Event,
-> extends SqliteTaggedEventStoreConfig<Event> {
+export interface SqliteAsyncTaggedEventStoreConfig<Event> extends Omit<
+	SqliteTaggedEventStoreConfig<Event>,
+	"payload"
+> {
 	/**
 	 * Bound parameters in one statement. The guards and the reads run in
 	 * bounded groups of the condition's items under it; one item cannot be

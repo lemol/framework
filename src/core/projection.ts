@@ -2,6 +2,8 @@ import { Effect, Predicate, Result, type Schema } from "effect";
 import type { Tagged } from "./event";
 import {
 	type PayloadTransform,
+	type SyncPayloadTransform,
+	effectPayloadTransform,
 	decodePayloads,
 	eventPayloadContext,
 	isForgotten,
@@ -22,7 +24,7 @@ export interface EventSource<Event extends Tagged> {
 	 * Rewrites each payload on its way in and out, before the upcasters: see
 	 * `PayloadTransform`. A projection skips an event it answers is forgotten.
 	 */
-	readonly payload?: PayloadTransform | undefined;
+	readonly payload?: PayloadTransform | SyncPayloadTransform | undefined;
 }
 
 /**
@@ -109,7 +111,10 @@ export function projectionSource<Event extends Tagged, E = never, R = never>(
 	>;
 
 	const upcasters = source.upcasters ?? {};
-	const transform = source.payload;
+	const transform =
+		source.payload === undefined
+			? undefined
+			: effectPayloadTransform(source.payload);
 
 	/** The handler is given the event as stored, its payload as written. */
 	const run = (

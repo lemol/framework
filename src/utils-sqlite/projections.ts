@@ -6,7 +6,7 @@ import {
 	SpanAttributes,
 	Spans,
 	type SubscriptionRemoved,
-	applyProjection,
+	prepareProjection,
 	count,
 	isSubscriptionRemoved,
 	projectionVersionName,
@@ -250,11 +250,19 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 
 				if (Result.isFailure(rows)) return Result.fail(rows.failure);
 
+				const prepared = runNow(
+					prepareProjection(projection, rows.success),
+					context,
+					"prepare projection page",
+				);
+
+				if (Result.isFailure(prepared)) return Result.fail(prepared.failure);
+
 				let handled = 0;
 
 				for (const stored of rows.success) {
 					const applied = runNow(
-						applyProjection(projection, stored),
+						prepared.success(stored),
 						context,
 						`apply event ${stored.eventId}`,
 					);
