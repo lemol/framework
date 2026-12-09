@@ -1,4 +1,8 @@
-import { type FailureText, formatFailure } from "@lemol/framework/core";
+import {
+	type FailureText,
+	formatFailure,
+	formattedFailure,
+} from "@lemol/framework/core";
 import {
 	Cause,
 	Context,
@@ -18,6 +22,80 @@ import { DEFAULT_QUEUE_TABLE } from "./scheduled";
 
 const CLEANUP_BATCH_SIZE = 1000;
 const DEAD_LETTER_TAG = "~effect/persistence/PersistedQueue/DeadLetter";
+
+const PgQueueStoreSymbol = Symbol.for(
+	"@lemol/framework/distributed-pg/PgQueueStore",
+);
+
+const DeliveryFailureSymbol = Symbol.for(
+	"@lemol/framework/distributed-pg/DeliveryFailure",
+);
+
+export const isPgQueueStore = (value: unknown): boolean =>
+	Predicate.isObject(value) && PgQueueStoreSymbol in value;
+
+export interface DeliveryFailurePayload {
+	readonly text: string | undefined;
+	readonly cause: Cause.Cause<unknown>;
+}
+
+/**
+ * Wraps a delivery callback failure so it cannot be mistaken for an internal
+ * `PersistedQueue` decode `DeadLetter`, reuses one pre-formatted string across
+ * persistence and logging, and keeps direct `PersistedQueue.layerStoreSql`
+ * compositions safe via `formattedFailure`.
+ */
+export const makeDeliveryFailure = (
+	cause: Cause.Cause<unknown>,
+	text: string | undefined,
+): Error => {
+	const error = formattedFailure(text ?? Cause.pretty(cause));
+
+	Object.defineProperty(error, DeliveryFailureSymbol, {
+		value: { text, cause } satisfies DeliveryFailurePayload,
+	});
+
+	return error;
+};
+
+export const deliveryFailureFromCause = (
+	cause: Cause.Cause<unknown>,
+): DeliveryFailurePayload | undefined => {
+	for (const reason of cause.reasons) {
+		if (
+			Cause.isFailReason(reason) &&
+			Predicate.isObject(reason.error) &&
+			DeliveryFailureSymbol in reason.error
+		) {
+			return (
+				reason.error as {
+					readonly [DeliveryFailureSymbol]: DeliveryFailurePayload;
+				}
+			)[DeliveryFailureSymbol];
+		}
+	}
+
+	return undefined;
+};
+
+export const safeFormatFailure = (
+	cause: Cause.Cause<unknown>,
+	mode: FailureText,
+): string => {
+	try {
+		return formatFailure(cause, mode);
+	} catch (defect) {
+		return formatFailure(Cause.die(defect), "safe");
+	}
+};
+
+export const isolateHook = (
+	run: () => Effect.Effect<unknown, unknown>,
+): Effect.Effect<void> =>
+	Effect.suspend(run).pipe(
+		Effect.catchCause(() => Effect.void),
+		Effect.asVoid,
+	);
 
 export interface PgQueueFailureBoundary {
 	readonly failureText: FailureText;
@@ -67,7 +145,7 @@ const isDeadLetter = (value: unknown): value is PersistedQueueDeadLetter =>
 	Predicate.isTagged(value, DEAD_LETTER_TAG) &&
 	Cause.isCause((value as { readonly cause?: unknown }).cause);
 
-const deadLetterFromCause = (
+export const deadLetterFromCause = (
 	cause: Cause.Cause<unknown>,
 ): PersistedQueueDeadLetter | undefined => {
 	for (const reason of cause.reasons) {
@@ -88,14 +166,7 @@ const notifyDecodeFailure = (
 
 	if (onDecodeFailure === undefined) return Effect.void;
 
-	return onDecodeFailure(cause, info).pipe(
-		Effect.catchCause((hookCause) =>
-			Cause.hasInterruptsOnly(hookCause)
-				? Effect.failCause(hookCause as Cause.Cause<never>)
-				: Effect.void,
-		),
-		Effect.asVoid,
-	);
+	return isolateHook(() => onDecodeFailure(cause, info));
 };
 
 const makeQueueStates = () => {
@@ -394,7 +465,7 @@ export const makePgQueueStore = Effect.fnUntraced(function* (
 			}),
 		);
 
-	return PersistedQueue.PersistedQueueStore.of({
+	const service = PersistedQueue.PersistedQueueStore.of({
 		offer: ({ element, id, name }) =>
 			Effect.catchCause(
 				Effect.suspend(
@@ -467,10 +538,10 @@ export const makePgQueueStore = Effect.fnUntraced(function* (
 									attempts: element.attempts,
 								};
 
-								const text = formatFailure(cause, boundary.failureText);
+								const text = safeFormatFailure(cause, boundary.failureText);
 
 								return Effect.andThen(
-									Effect.andThen(
+									Effect.ensuring(
 										notifyDecodeFailure(boundary, cause, info),
 										fail(element.sequence, text),
 									),
@@ -484,6 +555,23 @@ export const makePgQueueStore = Effect.fnUntraced(function* (
 										return complete(element.sequence);
 									}
 
+									const delivery = deliveryFailureFromCause(exit.cause);
+
+									if (delivery !== undefined) {
+										const text =
+											delivery.text ??
+											safeFormatFailure(delivery.cause, boundary.failureText);
+
+										if (element.attempts >= takeOptions.maxAttempts) {
+											return fail(element.sequence, text);
+										}
+
+										return Effect.flatMap(
+											takeOptions.retryDelay(element.attempts),
+											(delay) => retry(element.sequence, delay, text),
+										);
+									}
+
 									const dead = deadLetterFromCause(exit.cause);
 
 									if (dead !== undefined) {
@@ -492,12 +580,12 @@ export const makePgQueueStore = Effect.fnUntraced(function* (
 											attempts: element.attempts,
 										};
 
-										const text = formatFailure(
+										const text = safeFormatFailure(
 											dead.cause,
 											boundary.failureText,
 										);
 
-										return Effect.andThen(
+										return Effect.ensuring(
 											notifyDecodeFailure(boundary, dead.cause, info),
 											fail(element.sequence, text),
 										);
@@ -507,7 +595,10 @@ export const makePgQueueStore = Effect.fnUntraced(function* (
 										return interrupt([element.sequence]);
 									}
 
-									const text = formatFailure(exit.cause, boundary.failureText);
+									const text = safeFormatFailure(
+										exit.cause,
+										boundary.failureText,
+									);
 
 									if (element.attempts >= takeOptions.maxAttempts) {
 										return fail(element.sequence, text);
@@ -549,4 +640,8 @@ export const makePgQueueStore = Effect.fnUntraced(function* (
 				),
 			),
 	});
+
+	Object.defineProperty(service, PgQueueStoreSymbol, { value: true });
+
+	return service;
 });

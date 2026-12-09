@@ -4,7 +4,6 @@ import {
 	type DataError,
 	type DispatchOptions,
 	type FailureText,
-	formatFailure,
 } from "@lemol/framework/core";
 import type { PgCommandBus } from "@lemol/framework/monolith-pg";
 import {
@@ -19,6 +18,7 @@ import {
 } from "effect";
 import type * as PersistedQueue from "effect/persistence/PersistedQueue";
 import { type MessageInfo, type Outbox, makeOutbox } from "./outbox";
+import { isolateHook, safeFormatFailure } from "./queue-store";
 
 export const DEFAULT_COMMAND_QUEUE = "commands";
 
@@ -193,7 +193,7 @@ export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
 				failureText === "full"
 					? Effect.logWarning(`Command ${info.id} was rejected`, error)
 					: Effect.logWarning(
-							`Command ${info.id} was rejected: ${formatFailure(Cause.fail(error), failureText)}`,
+							`Command ${info.id} was rejected: ${safeFormatFailure(Cause.fail(error), failureText)}`,
 						));
 
 		return outbox.relay(
@@ -217,12 +217,8 @@ export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
 								const notify =
 									onFailure === undefined
 										? Effect.void
-										: onFailure(cause, envelope.command, info).pipe(
-												Effect.catchCause((hookCause) =>
-													Cause.hasInterruptsOnly(hookCause)
-														? Effect.failCause(hookCause as Cause.Cause<never>)
-														: Effect.void,
-												),
+										: isolateHook(() =>
+												onFailure(cause, envelope.command, info),
 											);
 
 								return Effect.andThen(notify, rejected);
@@ -231,8 +227,8 @@ export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
 							// Out of attempts: say so, then fail, so the queue sets the
 							// command aside as failed rather than done.
 							return info.attempts >= maxAttempts
-								? Effect.andThen(rejected, Effect.failCause(cause))
-								: Effect.failCause(cause);
+								? Effect.andThen(rejected, Effect.fail(error.value))
+								: Effect.fail(error.value);
 						}),
 						Effect.withSpan("CommandQueue.work", {
 							attributes: { queue: outbox.name, command: info.id },

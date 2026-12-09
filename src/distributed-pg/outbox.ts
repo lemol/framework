@@ -5,7 +5,6 @@ import {
 	Metrics,
 	SpanAttributes,
 	Spans,
-	formatFailure,
 	storageError,
 } from "@lemol/framework/core";
 import { withSchemaSessionLock } from "@lemol/framework/eventstore-pg";
@@ -23,7 +22,16 @@ import {
 import * as PersistedQueue from "effect/persistence/PersistedQueue";
 import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
-import { PgQueueFailureBoundary, makePgQueueStore } from "./queue-store";
+import {
+	PgQueueFailureBoundary,
+	deadLetterFromCause,
+	deliveryFailureFromCause,
+	isPgQueueStore,
+	isolateHook,
+	makeDeliveryFailure,
+	makePgQueueStore,
+	safeFormatFailure,
+} from "./queue-store";
 import {
 	DEFAULT_QUEUE_TABLE,
 	PgScheduledQueue,
@@ -277,6 +285,7 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 	const counter = yield* Effect.serviceOption(PgQueueDepth);
 	const scheduled = yield* Effect.serviceOption(PgScheduledQueue);
 	const store = yield* Effect.serviceOption(PersistedQueue.PersistedQueueStore);
+	const managedStore = Option.isSome(store) && isPgQueueStore(store.value);
 
 	const gauge = Metric.withAttributes(Metrics.queueDepth, {
 		[MetricAttributes.queue]: options.name,
@@ -387,7 +396,7 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 
 		const delivering = (message: A, info: MessageInfo) =>
 			deliver(message, info).pipe(
-				Effect.catchCause((cause): Effect.Effect<never, E> => {
+				Effect.catchCause((cause): Effect.Effect<never, unknown> => {
 					if (Cause.hasInterruptsOnly(cause)) {
 						return Effect.failCause(cause as Cause.Cause<never>);
 					}
@@ -395,15 +404,23 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 					const notify =
 						onFailure === undefined
 							? Effect.void
-							: onFailure(cause, message, info).pipe(
-									Effect.catchCause((hookCause) =>
-										Cause.hasInterruptsOnly(hookCause)
-											? Effect.failCause(hookCause as Cause.Cause<never>)
-											: Effect.void,
-									),
-								);
+							: isolateHook(() => onFailure(cause, message, info));
 
-					return Effect.andThen(notify, Effect.failCause(cause));
+					if (failureText !== "full") {
+						const text = safeFormatFailure(cause, failureText);
+
+						return Effect.andThen(
+							notify,
+							Effect.fail(makeDeliveryFailure(cause, text)),
+						);
+					}
+
+					const next: Effect.Effect<never, unknown> =
+						managedStore || deadLetterFromCause(cause) !== undefined
+							? Effect.fail(makeDeliveryFailure(cause, undefined))
+							: Effect.failCause(cause);
+
+					return Effect.andThen(notify, next);
 				}),
 				Effect.withSpan(Spans.deliver, {
 					attributes: {
@@ -425,23 +442,29 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 
 		const worker = queue.take(delivering).pipe(
 			Effect.provideService(PgQueueFailureBoundary, failureBoundary),
-			Effect.catchCause((cause) =>
-				Cause.hasInterruptsOnly(cause)
-					? Effect.failCause(cause as Cause.Cause<never>)
-					: // The queue has already scheduled the retry; the pause only
-						// keeps a failing store from being hammered.
-						Effect.andThen(
-							failureText === "full"
-								? Effect.logWarning(
-										`Delivery from ${options.name} failed`,
-										cause,
-									)
-								: Effect.logWarning(
-										`Delivery from ${options.name} failed: ${formatFailure(cause, failureText)}`,
-									),
-							Effect.sleep("50 millis"),
-						),
-			),
+			Effect.catchCause((cause) => {
+				if (Cause.hasInterruptsOnly(cause)) {
+					return Effect.failCause(cause as Cause.Cause<never>);
+				}
+
+				const delivery = deliveryFailureFromCause(cause);
+
+				const log =
+					failureText === "full"
+						? Effect.logWarning(
+								`Delivery from ${options.name} failed`,
+								delivery === undefined ? cause : delivery.cause,
+							)
+						: Effect.logWarning(
+								`Delivery from ${options.name} failed: ${
+									delivery?.text ?? safeFormatFailure(cause, failureText)
+								}`,
+							);
+
+				// The queue has already scheduled the retry; the pause only
+				// keeps a failing store from being hammered.
+				return Effect.andThen(log, Effect.sleep("50 millis"));
+			}),
 			Effect.forever,
 		);
 
@@ -453,7 +476,7 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 						failureText === "full"
 							? Effect.logDebug(`Could not count ${options.name}`, error)
 							: Effect.logDebug(
-									`Could not count ${options.name}: ${formatFailure(Cause.fail(error), failureText)}`,
+									`Could not count ${options.name}: ${safeFormatFailure(Cause.fail(error), failureText)}`,
 								),
 					),
 					Effect.andThen(
@@ -484,7 +507,7 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 																cause,
 															)
 														: Effect.logWarning(
-																`Scheduling relay for ${options.name} failed: ${formatFailure(cause, failureText)}`,
+																`Scheduling relay for ${options.name} failed: ${safeFormatFailure(cause, failureText)}`,
 															),
 													Effect.succeed(0),
 												),
