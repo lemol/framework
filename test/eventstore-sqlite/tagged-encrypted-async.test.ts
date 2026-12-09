@@ -135,7 +135,9 @@ for (const [name, open] of asyncSqliteDrivers) {
 					expect(result.events).toHaveLength(2);
 
 					for (const row of result.events) {
-						expect(row.event).toMatchObject({
+						expect(row.event).toEqual({
+							_tag: "CustomerRegistered",
+							id: "a",
 							name: "",
 							email: "erased@invalid.example",
 							since: new Date(0),

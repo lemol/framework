@@ -59,7 +59,9 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 						items: [{ tags: ["customer"] }],
 					});
 
-					expect(result.events[0]?.event).toMatchObject({
+					expect(result.events[0]?.event).toEqual({
+						_tag: "CustomerRegistered",
+						id: "a",
 						name: "",
 						email: "erased@invalid.example",
 						since: new Date(0),
