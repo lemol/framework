@@ -1176,13 +1176,17 @@ export function makeProjectionVersionsTableSql(
   );`;
 }
 
-/** Tags of events in the log, each tag once per event. */
+/**
+ * Tags of events in the log, each tag once per event, indexed by tag: a query
+ * with a tag starts from the tags table instead of scanning the log.
+ */
 export function makeEventTagsTableSql(tableName = "event_tags"): string {
 	return `CREATE TABLE IF NOT EXISTS ${tableName} (
     global_seq INTEGER NOT NULL,
     tag TEXT NOT NULL,
     PRIMARY KEY (global_seq, tag)
-  );`;
+  );
+  CREATE INDEX IF NOT EXISTS ${tableName}_tag_seq_idx ON ${tableName} (tag, global_seq);`;
 }
 
 export type { SqliteTaggedTables } from "./tagged-query";
@@ -1207,9 +1211,10 @@ export interface SqliteTaggedEventStoreConfig<Event> {
 
 /**
  * Tagged events in the SQLite log, read by query and appended on condition.
- * Positions are the log's `global_seq`: what a query returns covers every
- * event committed at the time, and a condition after it counts exactly the
- * ones it did not see.
+ * Positions are the log's `global_seq`: a query reads its position first and
+ * matches only up to it, so what it returns covers every event committed at
+ * its position and a condition after it counts exactly the ones it did not
+ * see — even when another connection commits between the query's statements.
  */
 export type SqliteTaggedEventStore<Event> = TaggedEventStore<Event, number>;
 
@@ -1268,7 +1273,13 @@ export function makeSqliteTaggedEventStore<Event>(
 			after = 0,
 		): Effect.Effect<QueryResult<Event, number>, DataError> =>
 			Effect.gen(function* () {
-				const matching = matchingGlobalSeqsSql(tables, eventQuery, after);
+				const tip = yield* Effect.try({
+					try: () => readTip(),
+					catch: (err): DataError =>
+						storageError("Failed to query the event log", err),
+				});
+
+				const matching = matchingGlobalSeqsSql(tables, eventQuery, after, tip);
 
 				const seqRows = yield* Effect.try({
 					try: () =>
@@ -1284,12 +1295,6 @@ export function makeSqliteTaggedEventStore<Event>(
 						seqRows.map((row) => toSafeInteger(row.global_seq, "global_seq")),
 					),
 				].toSorted((a, b) => a - b);
-
-				const tip = yield* Effect.try({
-					try: () => readTip(),
-					catch: (err): DataError =>
-						storageError("Failed to query the event log", err),
-				});
 
 				if (seqs.length === 0) {
 					return { events: [], position: Math.max(after, tip) };

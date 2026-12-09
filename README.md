@@ -742,12 +742,18 @@ asynchronous store to reuse.
 
 - **One transaction.** Synchronous SQLite has one writer: the condition's
   check and the insert commit together, so two appends that race are decided
-  by the check — exactly one commits — with no lock to wait on.
-- **A position is the log's `global_seq`.** What a query returns covers every
-  event committed at the time, and a condition after it counts exactly the
-  ones it did not see.
+  by the check — exactly one commits. Across connections a second writer
+  waits on the write lock (up to the busy timeout) and then fails its
+  condition.
+- **A position is the log's `global_seq`.** A query reads its position first
+  and matches only up to it, so what it returns covers every event committed
+  at its position, and a condition after it counts exactly the ones it did
+  not see — even when another connection commits between the query's
+  statements.
 - **Every item of a condition names a tag**, refused as a defect before
-  anything is written, as on Postgres.
+  anything is written, as on Postgres. A query item with a tag starts from
+  the tags table's `(tag, global_seq)` index instead of scanning the log;
+  an item with types alone scans from `after`.
 - **A log without the tags table is refused where the store is made**,
   naming `makeEventTagsTableSql`. Tagged events are filed under the store's
   `aggregateType`, each as a stream of its own; events a repository writes

@@ -13,37 +13,72 @@ export interface SqliteTaggedStatement {
 }
 
 /**
- * Every `global_seq` after `after` that the query matches, possibly more than
- * once: an event two items take is listed twice. Callers read through it
- * with `IN`, which takes each once.
+ * Every `global_seq` after `after` (and at or below `upTo`, when given) that
+ * the query matches, possibly more than once: an event two items take is
+ * listed twice. Callers read through it with `IN`, which takes each once.
+ *
+ * An item with a tag starts from the tags table, through its `(tag,
+ * global_seq)` index, and joins the one event row; an item with types alone
+ * scans the log from `after`, the way a condition never may.
  */
 export function matchingGlobalSeqsSql(
 	tables: SqliteTaggedTables,
 	query: EventQuery,
 	after: number,
+	upTo?: number | undefined,
 ): SqliteTaggedStatement {
 	const params: Array<unknown> = [];
 
 	const branches = query.items.map((item) => {
-		const clauses: Array<string> = ["e.global_seq > ?"];
-
-		params.push(after);
-
 		const types = item.types ?? [];
+		const tags = item.tags ?? [];
+
+		if (tags.length === 0) {
+			const clauses: Array<string> = ["e.global_seq > ?"];
+
+			params.push(after);
+
+			if (upTo !== undefined) {
+				clauses.push("e.global_seq <= ?");
+
+				params.push(upTo);
+			}
+
+			if (types.length > 0) {
+				clauses.push(`e.event_type IN (${types.map(() => "?").join(", ")})`);
+
+				params.push(...types);
+			}
+
+			return `SELECT e.global_seq AS global_seq FROM ${tables.events} AS e WHERE ${clauses.join(" AND ")}`;
+		}
+
+		const [first, ...rest] = tags as [string, ...Array<string>];
+		const clauses: Array<string> = ["t.tag = ?", "t.global_seq > ?"];
+
+		params.push(first, after);
+
+		if (upTo !== undefined) {
+			clauses.push("t.global_seq <= ?");
+
+			params.push(upTo);
+		}
 
 		if (types.length > 0) {
 			clauses.push(`e.event_type IN (${types.map(() => "?").join(", ")})`);
+
 			params.push(...types);
 		}
 
-		for (const tag of item.tags ?? []) {
+		for (const tag of rest) {
 			clauses.push(
-				`EXISTS (SELECT 1 FROM ${tables.tags} AS t WHERE t.global_seq = e.global_seq AND t.tag = ?)`,
+				`EXISTS (SELECT 1 FROM ${tables.tags} AS t2 WHERE t2.global_seq = t.global_seq AND t2.tag = ?)`,
 			);
+
 			params.push(tag);
 		}
 
-		return `SELECT e.global_seq AS global_seq FROM ${tables.events} AS e WHERE ${clauses.join(" AND ")}`;
+		return `SELECT t.global_seq AS global_seq FROM ${tables.tags} AS t JOIN ${tables.events} AS e ON e.global_seq = t.global_seq WHERE ${clauses.join(" AND ")}`;
 	});
 
 	if (branches.length === 0) {
@@ -53,13 +88,14 @@ export function matchingGlobalSeqsSql(
 	return { sql: branches.join(" UNION ALL "), params };
 }
 
-/** Whether any event after `after` matches the query. */
+/** Whether any event after `after` (and at or below `upTo`) matches the query. */
 export function taggedConditionSql(
 	tables: SqliteTaggedTables,
 	query: EventQuery,
 	after: number,
+	upTo?: number | undefined,
 ): SqliteTaggedStatement {
-	const matching = matchingGlobalSeqsSql(tables, query, after);
+	const matching = matchingGlobalSeqsSql(tables, query, after, upTo);
 
 	return {
 		sql: `SELECT EXISTS (${matching.sql}) AS found`,

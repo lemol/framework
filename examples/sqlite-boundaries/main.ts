@@ -10,8 +10,9 @@
  * Two registrations of the same name race: both read before either appends,
  * so both decide the name is free, and exactly one append commits. SQLite
  * holds one writer, so the check and the insert commit in one transaction and
- * the loser fails its condition instead of waiting on a lock. The domain is
- * `campus/domain.ts`, and knows no store.
+ * the loser fails its condition; across connections it first waits for the
+ * writer, up to the busy timeout. The domain is `campus/domain.ts`, and
+ * knows no store.
  */
 import { decide } from "@lemol/framework/core";
 import {
