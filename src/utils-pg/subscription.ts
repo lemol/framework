@@ -690,6 +690,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 	 */
 	const advance = (
 		batchSize: number,
+		target?: EventPosition,
 	): Effect.Effect<
 		readonly [StepOutcome, EventPosition | undefined, boolean],
 		SubscriptionError<E> | SubscriptionRemoved,
@@ -714,40 +715,87 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 				// is stepped over here, so only the events its filter takes count,
 				// and of those only the ones a batch would not step over: the
 				// events of a parked aggregate wait for `retryParked` anyway.
-				let cursor = position;
-
-				let setAside: Set<string> | undefined;
-
-				while (true) {
-					const page = yield* reader.readAll(cursor, {
+				if (target === undefined) {
+					// An ordinary poll looks at one page only: rereading a whole
+					// parked backlog on every poll would never move the checkpoint.
+					const pending = yield* reader.readAll(position, {
 						limit: batchSize,
 						filter: config.filter,
 					});
 
-					if (page.events.length > 0) {
-						if (setAside === undefined) {
-							setAside = yield* parkedKeys;
+					const setAside =
+						pending.events.length === 0 ? new Set<string>() : yield* parkedKeys;
+
+					const owed = pending.events.some(
+						(event) =>
+							!setAside.has(
+								aggregateKey(event.aggregateType, event.aggregateId),
+							),
+					);
+
+					if (!owed && (pending.events.length === 0 || pending.caughtUp)) {
+						return [
+							{ status: "paused" },
+							pending.next,
+							!pending.settled,
+						] as const;
+					}
+				} else {
+					// A catch-up to a fixed point pages until the target is
+					// covered: later appends cannot move its goal, so only events
+					// at or before it count. Anything past it is for a later one.
+					let cursor = position;
+
+					let setAside: Set<string> | undefined;
+
+					let heldBack = false;
+
+					let owed = false;
+
+					while (!owed && comparePositions(cursor, target) < 0) {
+						const page = yield* reader.readAll(cursor, {
+							limit: batchSize,
+							filter: config.filter,
+						});
+
+						heldBack = !page.settled;
+
+						if (page.events.length > 0) {
+							if (setAside === undefined) {
+								setAside = yield* parkedKeys;
+							}
+
+							const parked = setAside;
+
+							for (const event of page.events) {
+								if (comparePositions(positionOf(event), target) > 0) {
+									return [{ status: "paused" }, page.next, heldBack] as const;
+								}
+
+								if (
+									!parked.has(
+										aggregateKey(event.aggregateType, event.aggregateId),
+									)
+								) {
+									owed = true;
+
+									break;
+								}
+							}
 						}
 
-						const parked = setAside;
+						if (!owed && (page.events.length === 0 || page.caughtUp)) {
+							return [{ status: "paused" }, page.next, heldBack] as const;
+						}
 
-						const owed = page.events.some(
-							(event) =>
-								!parked.has(
-									aggregateKey(event.aggregateType, event.aggregateId),
-								),
-						);
-
-						if (owed) {
-							break;
+						if (!owed) {
+							cursor = page.next;
 						}
 					}
 
-					if (page.events.length === 0 || page.caughtUp) {
-						return [{ status: "paused" }, page.next, !page.settled] as const;
+					if (!owed) {
+						return [{ status: "paused" }, cursor, heldBack] as const;
 					}
-
-					cursor = page.next;
 				}
 
 				// A shut gate owes nothing either: the transaction asks it first.
@@ -882,7 +930,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			let handled = 0;
 
 			while (true) {
-				const [outcome, final] = yield* advance(defaultBatchSize);
+				const [outcome, final] = yield* advance(defaultBatchSize, target);
 
 				if (outcome.status === "processed") handled += outcome.events;
 

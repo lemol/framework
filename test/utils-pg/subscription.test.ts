@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import { defineProjection, on } from "@lemol/framework/core";
+import { Spans, defineProjection, on } from "@lemol/framework/core";
 import {
 	layerPartitionedProjector,
 	makePartitionedProjector,
@@ -1085,6 +1085,135 @@ describe.skipIf(!pgAvailable)("makePgSubscription", () => {
 			);
 
 			expect(result).toBe(0);
+		});
+
+		it("catches up to a saved target while paused when only later events are owed", async () => {
+			const base = scenario({ batchSize: 2 });
+			const poison = new Set([2]);
+
+			const config: PgSubscriptionConfig<unknown, SqlClient> = {
+				...base.config,
+				handle: (event) =>
+					event.aggregateId === "a0" && poison.has(event.version)
+						? Effect.fail(
+								new Error(`cannot handle a0 at version ${event.version}`),
+							)
+						: base.record(event),
+			};
+
+			const node = await pg.node(layerPgSubscription(config, parkingRun));
+
+			await pg.run(write(base.repository, 4, 1));
+
+			await node.run(
+				eventually(
+					Effect.flatMap(
+						makePgSubscription(config),
+						(subscription) => subscription.parked,
+					),
+					(parked) => parked.length === 1,
+				),
+			);
+
+			await pg.closeNodes();
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const repo = yield* base.repository;
+
+					for (let version = 4; version < 14; version++) {
+						yield* repo.save(
+							"a0",
+							version,
+							[counted("a0", BigInt(version + 1))],
+							metadata,
+						);
+					}
+
+					const subscription = yield* makePgSubscription(config);
+
+					yield* subscription.pause;
+
+					const saved = yield* (yield* makePgEventStoreReader()).tip;
+
+					yield* repo.save("a1", 0, [counted("a1", 100n)], metadata);
+
+					const latest = yield* (yield* makePgEventStoreReader()).tip;
+
+					return {
+						saved: yield* subscription.catchUpTo(saved),
+						latest: yield* Effect.flip(subscription.catchUpTo(latest)),
+					};
+				}),
+			);
+
+			expect(result.saved).toBe(0);
+			expect(isSubscriptionPaused(result.latest)).toBe(true);
+		});
+
+		it("polls a parked backlog with one bounded look while paused", async () => {
+			const base = scenario({ batchSize: 2 });
+			const poison = new Set([2]);
+
+			const config: PgSubscriptionConfig<unknown, SqlClient> = {
+				...base.config,
+				handle: (event) =>
+					event.aggregateId === "a0" && poison.has(event.version)
+						? Effect.fail(
+								new Error(`cannot handle a0 at version ${event.version}`),
+							)
+						: base.record(event),
+			};
+
+			const node = await pg.node(layerPgSubscription(config, parkingRun));
+
+			await pg.run(write(base.repository, 4, 1));
+
+			await node.run(
+				eventually(
+					Effect.flatMap(
+						makePgSubscription(config),
+						(subscription) => subscription.parked,
+					),
+					(parked) => parked.length === 1,
+				),
+			);
+
+			await pg.closeNodes();
+
+			const telemetry = makeTelemetry();
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const repo = yield* base.repository;
+
+					for (let version = 4; version < 14; version++) {
+						yield* repo.save(
+							"a0",
+							version,
+							[counted("a0", BigInt(version + 1))],
+							metadata,
+						);
+					}
+
+					const subscription = yield* makePgSubscription(config);
+
+					yield* subscription.pause;
+
+					const before = telemetry.named(Spans.readAll).length;
+					const first = yield* subscription.step();
+					const between = telemetry.named(Spans.readAll).length;
+					const second = yield* subscription.step();
+					const after = telemetry.named(Spans.readAll).length;
+
+					return { first, second, before, between, after };
+				}).pipe(Effect.provide(telemetry.layer)),
+			);
+
+			expect(result.first).toEqual({ status: "paused" });
+			expect(result.second).toEqual({ status: "paused" });
+			expect(result.between - result.before).toBe(1);
+			expect(result.after - result.between).toBe(1);
 		});
 
 		it("refuses a retry once the checkpoint is gone, and keeps what was parked", async () => {
