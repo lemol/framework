@@ -792,6 +792,16 @@ const Database = layerSqlite({
 });
 ```
 
+For an existing SQLite event store created before lifecycle support, apply
+`makeSqliteLifecycleMigrationSql(eventsTable)` once, in order, as a migration
+before opening the store. For D1, put the statements from
+`makeD1LifecycleMigrationSql(eventsTable)` in a `wrangler d1 migrations`
+file and apply it before deploying. These one-time statements add the archive
+flag, live index and tombstones table; they retain event positions and
+projection checkpoints. The schema helpers above are for new stores, not an
+upgrade. An unupgraded store reports `LifecycleMigrationRequired` with the
+migration helper to run. Do not run the upgrade twice.
+
 `makeSqliteProjector(projection)` gives `catchUp`, `rebuild`, a polling `run`
 and `inline` — a transactional listener for the command bus, so the read model
 commits with the events. SQLite holds a transaction open only for a synchronous

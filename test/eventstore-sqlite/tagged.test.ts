@@ -12,6 +12,7 @@ import {
 	eventTagsTableName,
 	makeEventTagsTableSql,
 	makeEventsTableSql,
+	makeSqliteTombstonesTableSql,
 	makeSqliteTaggedEventStore,
 	matchingGlobalSeqsSql,
 } from "@lemol/framework/eventstore-sqlite";
@@ -468,6 +469,7 @@ describe("tagged events beside a SQLite repository's", () => {
 
 			try {
 				handle.db.exec(makeEventsTableSql());
+				handle.db.exec(makeSqliteTombstonesTableSql());
 				handle.db.exec(makeEventTagsTableSql());
 
 				const repository = new SQLiteRepository(handle.db, {

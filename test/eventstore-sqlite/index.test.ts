@@ -9,6 +9,7 @@ import {
 	type SqliteDatabase,
 	makeCheckpointStatement,
 	makeEventsTableSql,
+	makeSqliteTombstonesTableSql,
 	makeProjectionCheckpointsTableSql,
 	makeSnapshotsTableSql,
 	toSafeInteger,
@@ -92,6 +93,7 @@ describe("SQLiteRepository", () => {
 	beforeEach(() => {
 		raw = new Database(":memory:");
 		raw.exec(makeEventsTableSql());
+		raw.exec(makeSqliteTombstonesTableSql());
 		raw.exec(makeSnapshotsTableSql("counter_snapshots"));
 		raw.exec(makeProjectionCheckpointsTableSql());
 		db = makeBunSqliteDatabase(raw);
@@ -473,6 +475,7 @@ describe("occurredAt", () => {
 		const raw = new Database(":memory:");
 
 		raw.exec(makeEventsTableSql("events"));
+		raw.exec(makeSqliteTombstonesTableSql("events"));
 		const db = makeBunSqliteDatabase(raw);
 
 		const At = Schema.TaggedStruct("Ticked", { at: Schema.Date });
@@ -512,6 +515,7 @@ describe("occurredAt", () => {
 		const raw = new Database(":memory:");
 
 		raw.exec(makeEventsTableSql("events"));
+		raw.exec(makeSqliteTombstonesTableSql("events"));
 		const db = makeBunSqliteDatabase(raw);
 
 		const Opened = Schema.TaggedStruct("Opened", { openedAt: Schema.Date });

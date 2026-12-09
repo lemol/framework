@@ -16,6 +16,8 @@ import {
 } from "@lemol/framework/eventstore-sqlite";
 import { Effect } from "effect";
 
+export { makeSqliteLifecycleMigrationSql } from "@lemol/framework/eventstore-sqlite";
+
 const toDataError =
 	(sql: string) =>
 	(error: unknown): DataError => {

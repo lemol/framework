@@ -6,6 +6,7 @@ import {
 	expect,
 	it,
 } from "bun:test";
+import { makeD1LifecycleMigrationSql } from "@lemol/framework/eventstore-d1";
 import {
 	AsyncSQLiteEventStoreReader,
 	AsyncSQLiteRepository,
@@ -14,6 +15,7 @@ import {
 	makeSnapshotsTableSql,
 	makeSqliteTombstonesTableSql,
 } from "@lemol/framework/eventstore-sqlite";
+import { makeSqliteLifecycleMigrationSql } from "@lemol/framework/utils-sqlite";
 import { Effect } from "effect";
 import {
 	type Counter,
@@ -29,7 +31,7 @@ afterAll(() => closeD1());
 
 describe.each(asyncSqliteDrivers)(
 	"SQLite async lifecycle on %s",
-	(_name, open) => {
+	(name, open) => {
 		let db: SqliteAsyncDatabase;
 		let close: () => void;
 		let repository: AsyncSQLiteRepository<string, Counter, CounterEvent>;
@@ -97,6 +99,47 @@ describe.each(asyncSqliteDrivers)(
 				`INSERT INTO events (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at) VALUES ('one', 'Counter', 'a', 1, 'Counted', 1, '{}', '{}', '2020-01-01'), ('two', 'Counter', 'b', 1, 'Counted', 1, '{}', '{}', '2020-01-01')`,
 			);
 
+			const refused = await Effect.runPromise(
+				Effect.result(repository.archive("a")),
+			);
+
+			expect(refused._tag).toBe("Failure");
+
+			if (refused._tag === "Failure") {
+				expect(refused.failure._tag).toBe("LifecycleMigrationRequired");
+				expect(refused.failure.message).toContain(
+					"makeSqliteLifecycleMigrationSql",
+				);
+			}
+
+			const before = await Effect.runPromise(
+				Effect.result(
+					new AsyncSQLiteEventStoreReader(db).readAll(0, 1000, true),
+				),
+			);
+
+			expect(before._tag === "Failure" && before.failure._tag).toBe(
+				"LifecycleMigrationRequired",
+			);
+
+			const loaded = await Effect.runPromise(
+				Effect.result(repository.load("a")),
+			);
+
+			expect(loaded._tag === "Failure" && loaded.failure._tag).toBe(
+				"LifecycleMigrationRequired",
+			);
+
+			expect(await db.all("PRAGMA table_info(events)")).not.toContainEqual(
+				expect.objectContaining({ name: "archived" }),
+			);
+
+			const migration =
+				name === "Cloudflare D1"
+					? makeD1LifecycleMigrationSql()
+					: makeSqliteLifecycleMigrationSql();
+
+			await db.batch(migration.map((sql) => ({ sql })));
 			await run(repository.archive("a"));
 			const rows = await db.all<{ event_id: string; global_seq: number }>(
 				"SELECT event_id, CAST(global_seq AS TEXT) AS global_seq FROM events ORDER BY global_seq",
@@ -113,30 +156,6 @@ describe.each(asyncSqliteDrivers)(
 				],
 			);
 			expect(String(checkpoints[0]?.global_seq)).toBe("1");
-		});
-
-		it("reports migration errors instead of ignoring them", async () => {
-			const broken: SqliteAsyncDatabase = {
-				...db,
-				exec: async (sql) => {
-					if (sql.startsWith("ALTER TABLE")) {
-						throw new Error("migration denied");
-					}
-
-					return db.exec(sql);
-				},
-			};
-
-			const migrating = new AsyncSQLiteRepository(broken, {
-				...counterConfig,
-				tableName: "events",
-			});
-
-			const result = await Effect.runPromise(
-				Effect.result(migrating.save("a", 0, [counted("a", 1n)], metadata)),
-			);
-
-			expect(result._tag).toBe("Failure");
 		});
 
 		it("refuses an append when tombstoned before its batch", async () => {

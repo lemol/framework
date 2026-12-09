@@ -14,6 +14,7 @@ import {
 	makeProjectionCheckpointsTableSql,
 	makeSnapshotsTableSql,
 	makeSqliteAsyncTaggedEventStore,
+	makeSqliteLifecycleMigrationSql,
 	makeSqliteTombstonesTableSql,
 	sqliteUniqueViolation,
 } from "@lemol/framework/eventstore-sqlite";
@@ -169,6 +170,9 @@ export function makeD1EventStoreSchemaSql(
 		...(options.statements ?? []),
 	];
 }
+
+/** One-time upgrade of a pre-lifecycle D1 events table. */
+export const makeD1LifecycleMigrationSql = makeSqliteLifecycleMigrationSql;
 
 /** D1 binds at most 100 parameters to one statement; a condition that needs
  * more in one of its items is refused as `ConditionTooLarge`, never

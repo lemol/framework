@@ -5,6 +5,7 @@ import { Effect, Schema } from "effect";
 import {
 	AsyncSQLiteRepository,
 	makeEventsTableSql,
+	makeSqliteTombstonesTableSql,
 	makeSnapshotsTableSql,
 } from "../../src/eventstore-sqlite";
 import { makeBunSqliteAsyncDatabase } from "../../src/eventstore-sqlite/bun-sqlite";
@@ -38,6 +39,7 @@ describe("AsyncSQLiteRepository", () => {
 	beforeEach(() => {
 		raw = new Database(":memory:");
 		raw.exec(makeEventsTableSql());
+		raw.exec(makeSqliteTombstonesTableSql());
 		raw.exec(makeSnapshotsTableSql("counter_snapshots"));
 	});
 

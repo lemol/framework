@@ -324,6 +324,31 @@ describe("makeSqliteProjector", () => {
 		}
 	});
 
+	it("polling subscriptions skip archived events", async () => {
+		save("a", 0, counted("a", 1n));
+		Result.getOrThrow(repository.archive("a"));
+
+		const rows = await run(
+			Effect.gen(function* () {
+				save("b", 0, counted("b", 7n));
+
+				return yield* readTotals.pipe(
+					Effect.flatMap((rows) =>
+						rows.length > 0 ? Effect.succeed(rows) : Effect.fail("not yet"),
+					),
+					Effect.retry(Schedule.spaced("5 millis")),
+					Effect.timeout("3 seconds"),
+				);
+			}).pipe(
+				Effect.provide(
+					layerSqliteProjector(totals, { pollInterval: "10 millis" }),
+				),
+			),
+		);
+
+		expect(rows).toEqual([{ id: "b", total: 7n, events: 1n }]);
+	});
+
 	it("follows the log at its polling interval", async () => {
 		const rows = await run(
 			Effect.gen(function* () {

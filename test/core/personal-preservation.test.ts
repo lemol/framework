@@ -10,6 +10,7 @@ import {
 	AsyncSQLiteRepository,
 	SQLiteRepository,
 	makeEventsTableSql,
+	makeSqliteTombstonesTableSql,
 } from "../../src/eventstore-sqlite";
 import { makePgFixture, pgAvailable } from "../support/pg";
 import { asyncSqliteDrivers, closeD1, sqliteDrivers } from "../support/sqlite";
@@ -85,6 +86,7 @@ describe("personal declarations preserve stored bytes", () => {
 
 			try {
 				handle.db.exec(makeEventsTableSql());
+				handle.db.exec(makeSqliteTombstonesTableSql());
 
 				const plainRepo = new SQLiteRepository<string, Customer, PlainEvent>(
 					handle.db,
@@ -148,6 +150,7 @@ for (const [name, open] of asyncSqliteDrivers) {
 
 		try {
 			await fixture.db.exec(makeEventsTableSql());
+			await fixture.db.exec(makeSqliteTombstonesTableSql());
 
 			const plainRepo = new AsyncSQLiteRepository<string, Customer, PlainEvent>(
 				fixture.db,

@@ -53,12 +53,25 @@ export interface StreamDeleted {
 	readonly aggregateId: string;
 }
 
+/** The SQLite event store predates the lifecycle schema. */
+export interface LifecycleMigrationRequired {
+	readonly _tag: "LifecycleMigrationRequired";
+	readonly message: string;
+}
+
+export const lifecycleMigrationRequired = (): LifecycleMigrationRequired => ({
+	_tag: "LifecycleMigrationRequired",
+	message:
+		"Upgrade the event store with makeSqliteLifecycleMigrationSql (or makeD1LifecycleMigrationSql for D1)",
+});
+
 export type DataError =
 	| ConcurrencyConflict
 	| SerializationError
 	| StorageError
 	| ConstraintViolation
-	| StreamDeleted;
+	| StreamDeleted
+	| LifecycleMigrationRequired;
 
 export const concurrencyConflict = (
 	aggregateId: string,

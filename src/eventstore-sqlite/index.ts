@@ -26,6 +26,7 @@ import {
 	decodeStoredEvent,
 	emptyMetadata,
 	eventTypeOf,
+	lifecycleMigrationRequired,
 	serializationError,
 	storageError,
 	streamDeleted,
@@ -518,9 +519,12 @@ export class SQLiteRepository<
 		});
 	}
 
-	/** Whether the id is reserved by a tombstone. A store without the marker
-	 * table holds no tombstones, so a missing table is false, not a fault. */
+	/** Whether the id is reserved by a tombstone. */
 	private isTombstoned(id: Id): Result.Result<boolean, DataError> {
+		const checked = this.ensureLifecycleSchema();
+
+		if (Result.isFailure(checked)) return Result.fail(checked.failure);
+
 		const tombstones = tombstonesTableName(this.config.tableName);
 
 		try {
@@ -534,54 +538,14 @@ export class SQLiteRepository<
 
 			return Result.succeed(row != null);
 		} catch (err) {
-			if (/no such table/i.test((err as Error)?.message ?? "")) {
-				return Result.succeed(false);
-			}
-
 			return Result.fail(
 				storageError(`Failed to read tombstones for aggregate ${id}`, err),
 			);
 		}
 	}
 
-	/** Creates the marker table on a store made before it, and adds the
-	 * archive flag to its events; both are no-ops once in place. */
 	private ensureLifecycleSchema(): Result.Result<void, DataError> {
-		const created = Result.try({
-			try: () =>
-				this.db.exec(makeSqliteTombstonesTableSql(this.config.tableName)),
-			catch: (err): DataError =>
-				storageError(
-					`Failed to create the tombstones table for aggregate archive support`,
-					err,
-				),
-		});
-
-		if (Result.isFailure(created)) return Result.fail(created.failure);
-
-		try {
-			this.db.exec(
-				`ALTER TABLE ${this.config.tableName} ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`,
-			);
-		} catch (err) {
-			if (!/duplicate column/i.test((err as Error)?.message ?? "")) {
-				return Result.fail(
-					storageError(
-						`Failed to add the archive flag to ${this.config.tableName}`,
-						err,
-					),
-				);
-			}
-		}
-
-		return Result.try({
-			try: () => this.db.exec(makeEventsArchiveIndexSql(this.config.tableName)),
-			catch: (err): DataError =>
-				storageError(
-					`Failed to create the live events index on ${this.config.tableName}`,
-					err,
-				),
-		});
+		return checkLifecycleSchema(this.db, this.config.tableName);
 	}
 
 	private saveEvents(
@@ -1071,77 +1035,33 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 		});
 	}
 
-	/** Whether the id is reserved by a tombstone. A store without the marker
-	 * table holds no tombstones, so a missing table is false, not a fault. */
+	/** Whether the id is reserved by a tombstone. */
 	private isTombstoned(id: Id): Effect.Effect<boolean, DataError> {
 		const db = this.db;
 		const config = this.config;
 
-		return Effect.tryPromise({
-			try: async () => {
-				try {
-					const row = await db.get<{ tombstoned: unknown }>(
-						`SELECT 1 AS tombstoned FROM ${tombstonesTableName(config.tableName)}
+		return this.ensureLifecycleSchema().pipe(
+			Effect.flatMap(() =>
+				Effect.tryPromise({
+					try: async () => {
+						const row = await db.get<{ tombstoned: unknown }>(
+							`SELECT 1 AS tombstoned FROM ${tombstonesTableName(config.tableName)}
              WHERE aggregate_type = ? AND aggregate_id = ?`,
-						config.aggregateType,
-						id,
-					);
+							config.aggregateType,
+							id,
+						);
 
-					return row != null;
-				} catch (err) {
-					if (/no such table/i.test((err as Error)?.message ?? "")) {
-						return false;
-					}
-
-					throw err;
-				}
-			},
-			catch: (err): DataError =>
-				storageError(`Failed to read tombstones for aggregate ${id}`, err),
-		});
+						return row != null;
+					},
+					catch: (err): DataError =>
+						storageError(`Failed to read tombstones for aggregate ${id}`, err),
+				}),
+			),
+		);
 	}
 
-	/** Creates the marker table on a store made before it, and adds the
-	 * archive flag to its events; both are no-ops once in place. */
 	private ensureLifecycleSchema(): Effect.Effect<void, DataError> {
-		const db = this.db;
-		const table = this.config.tableName;
-
-		return Effect.gen(function* () {
-			yield* Effect.tryPromise({
-				try: () => db.exec(makeSqliteTombstonesTableSql(table)),
-				catch: (err): DataError =>
-					storageError(
-						`Failed to create the tombstones table for aggregate archive support`,
-						err,
-					),
-			});
-
-			yield* Effect.tryPromise({
-				try: () =>
-					db.exec(
-						`ALTER TABLE ${table} ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`,
-					),
-				catch: (err) => err,
-			}).pipe(
-				Effect.catch((err) =>
-					/duplicate column/i.test((err as Error)?.message ?? "")
-						? Effect.void
-						: Effect.fail(
-								storageError(`Failed to add the archive flag to ${table}`, err),
-							),
-				),
-			);
-
-			yield* Effect.tryPromise({
-				try: () => db.exec(makeEventsArchiveIndexSql(table)),
-				catch: (err): DataError =>
-					storageError(
-						`Failed to create the live events index on ${table}`,
-						err,
-					),
-			});
-		});
+		return checkAsyncLifecycleSchema(this.db, this.config.tableName);
 	}
 
 	private readSnapshot(
@@ -1275,6 +1195,64 @@ export function makeAsyncSQLiteRepository<Id extends string, State, Event>(
  * Total order over every aggregate type — the cursor projection rebuilds and
  * catch-up subscriptions read from.
  */
+function checkLifecycleSchema(
+	db: SqliteDatabase,
+	table: string,
+): Result.Result<void, DataError> {
+	return Result.try({
+		try: () => {
+			const columns = db.all(`PRAGMA table_info(${table})`) as ReadonlyArray<{
+				name: string;
+			}>;
+
+			const marker = db.get(
+				"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+				tombstonesTableName(table),
+			);
+
+			return (
+				columns.some((column) => column.name === "archived") && marker != null
+			);
+		},
+		catch: (err): DataError =>
+			storageError("Failed to inspect lifecycle schema", err),
+	}).pipe(
+		Result.flatMap((ready) =>
+			ready
+				? Result.succeed(undefined)
+				: Result.fail(lifecycleMigrationRequired()),
+		),
+	);
+}
+
+function checkAsyncLifecycleSchema(
+	db: SqliteAsyncDatabase,
+	table: string,
+): Effect.Effect<void, DataError> {
+	return Effect.tryPromise({
+		try: async () => {
+			const columns = await db.all<{ name: string }>(
+				`PRAGMA table_info(${table})`,
+			);
+
+			const marker = await db.get(
+				"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+				tombstonesTableName(table),
+			);
+
+			return (
+				columns.some((column) => column.name === "archived") && marker != null
+			);
+		},
+		catch: (err): DataError =>
+			storageError("Failed to inspect lifecycle schema", err),
+	}).pipe(
+		Effect.flatMap((ready) =>
+			ready ? Effect.void : Effect.fail(lifecycleMigrationRequired()),
+		),
+	);
+}
+
 export class SQLiteEventStoreReader {
 	constructor(
 		private readonly db: SqliteDatabase,
@@ -1291,6 +1269,10 @@ export class SQLiteEventStoreReader {
 		limit = 1000,
 		includeArchived = false,
 	): RepositoryResult<ReadonlyArray<StoredEvent>> {
+		const checked = checkLifecycleSchema(this.db, this.tableName);
+
+		if (Result.isFailure(checked)) return Result.fail(checked.failure);
+
 		return Result.try({
 			try: () =>
 				(
@@ -1461,22 +1443,26 @@ export class AsyncSQLiteEventStoreReader {
 		limit = 1000,
 		includeArchived = false,
 	): Effect.Effect<ReadonlyArray<StoredEvent>, DataError> {
-		return Effect.tryPromise({
-			try: async () =>
-				(
-					await this.db.all<EventRow>(
-						`SELECT ${EVENT_COLUMNS} FROM ${this.tableName}
+		return checkAsyncLifecycleSchema(this.db, this.tableName).pipe(
+			Effect.flatMap(() =>
+				Effect.tryPromise({
+					try: async () =>
+						(
+							await this.db.all<EventRow>(
+								`SELECT ${EVENT_COLUMNS} FROM ${this.tableName}
              WHERE global_seq > ?${includeArchived ? "" : " AND archived = 0"} ORDER BY ${this.tableName}.global_seq ASC LIMIT ?`,
-						fromGlobalSeq,
-						limit,
-					)
-				).map(toStoredEvent),
-			catch: (err): DataError =>
-				storageError(
-					`Failed to read events after global_seq ${fromGlobalSeq}`,
-					err,
-				),
-		});
+								fromGlobalSeq,
+								limit,
+							)
+						).map(toStoredEvent),
+					catch: (err): DataError =>
+						storageError(
+							`Failed to read events after global_seq ${fromGlobalSeq}`,
+							err,
+						),
+				}),
+			),
+		);
 	}
 
 	latestGlobalSeq(): Effect.Effect<number, DataError> {
@@ -1614,6 +1600,17 @@ export function makeEventsTableSql(tableName = "events"): string {
  * The live path's index: every reader and subscription asks for rows that are
  * not archived, and the partial index answers without touching archived ones.
  */
+/** One-time upgrade for an events table created before lifecycle support. */
+export function makeSqliteLifecycleMigrationSql(
+	eventsTable = "events",
+): ReadonlyArray<string> {
+	return [
+		`ALTER TABLE ${eventsTable} ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`,
+		makeEventsArchiveIndexSql(eventsTable),
+		makeSqliteTombstonesTableSql(eventsTable),
+	];
+}
+
 export function makeEventsArchiveIndexSql(tableName = "events"): string {
 	return `CREATE INDEX IF NOT EXISTS ${tableName}_live_seq_idx ON ${tableName} (global_seq) WHERE archived = 0;`;
 }

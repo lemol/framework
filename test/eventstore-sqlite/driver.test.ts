@@ -12,6 +12,7 @@ import {
 	SqliteAsyncDatabase,
 	SqliteDatabase,
 	makeEventsTableSql,
+	makeSqliteTombstonesTableSql,
 	runSqliteTransaction,
 	sqliteUniqueViolation,
 	uniqueConstraintOf,
@@ -39,6 +40,7 @@ describe.each(sqliteDrivers)("SQLite through %s", (_name, open, layer) => {
 			"CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT UNIQUE, n INTEGER, flag INTEGER)",
 		);
 		handle.db.exec(makeEventsTableSql());
+		handle.db.exec(makeSqliteTombstonesTableSql());
 	});
 
 	afterEach(() => handle.close());

@@ -4,6 +4,7 @@ import {
 	layerD1,
 	makeD1Database,
 	makeD1EventStoreSchemaSql,
+	makeD1LifecycleMigrationSql,
 } from "@lemol/framework/eventstore-d1";
 import {
 	installDurableObjectEventStore,
@@ -49,6 +50,10 @@ describe("@lemol/framework/eventstore-d1", () => {
 		expect(typeof layerD1).toBe("function");
 		expect(typeof installD1EventStore).toBe("function");
 		expect(makeD1EventStoreSchemaSql()).toHaveLength(5);
+		expect(makeD1LifecycleMigrationSql("audit")).toHaveLength(3);
+		expect(makeD1LifecycleMigrationSql("audit")[0]).toContain(
+			"ALTER TABLE audit",
+		);
 	});
 });
 

@@ -4,6 +4,7 @@ import {
 	SQLiteProjectionCheckpoints,
 	SQLiteRepository,
 	makeEventsTableSql,
+	makeSqliteLifecycleMigrationSql,
 	makeProjectionCheckpointsTableSql,
 	makeSnapshotsTableSql,
 	makeSqliteTombstonesTableSql,
@@ -45,6 +46,42 @@ describe.each(sqliteDrivers)("SQLite lifecycle on %s", (_name, open) => {
 	});
 
 	afterEach(() => handle.close());
+
+	it("requires and applies the one-time lifecycle migration", () => {
+		handle.db.exec("DROP TABLE events");
+		handle.db.exec("DROP TABLE events_tombstones");
+		handle.db.exec(
+			makeEventsTableSql().replace(
+				"    archived INTEGER NOT NULL DEFAULT 0,\n",
+				"",
+			),
+		);
+		handle.db.exec("INSERT INTO projection_checkpoints VALUES ('sub', 1)");
+		handle.db.exec(
+			`INSERT INTO events (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at) VALUES ('one', 'Counter', 'a', 1, 'Counted', 1, '{}', '{}', '2020-01-01'), ('two', 'Counter', 'b', 1, 'Counted', 1, '{}', '{}', '2020-01-01')`,
+		);
+
+		const refused = repository.load("a");
+
+		expect(Result.isFailure(refused) && refused.failure._tag).toBe(
+			"LifecycleMigrationRequired",
+		);
+
+		for (const sql of makeSqliteLifecycleMigrationSql()) handle.db.exec(sql);
+
+		Result.getOrThrow(repository.archive("a"));
+		const rows = handle.db.all(
+			"SELECT event_id, CAST(global_seq AS TEXT) AS seq FROM events ORDER BY global_seq",
+		);
+
+		expect(rows).toEqual([
+			{ event_id: "one", seq: "1" },
+			{ event_id: "two", seq: "2" },
+		]);
+		expect(
+			Result.getOrThrow(new SQLiteProjectionCheckpoints(handle.db).read("sub")),
+		).toBe(1);
+	});
 
 	it("archive keeps load working while readers skip the aggregate", () => {
 		Result.getOrThrow(

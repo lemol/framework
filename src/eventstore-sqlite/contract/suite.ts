@@ -5,6 +5,7 @@ import {
 	AsyncSQLiteRepository,
 	makeCheckpointStatement,
 	makeEventsTableSql,
+	makeSqliteTombstonesTableSql,
 	makeProjectionCheckpointsTableSql,
 	makeSnapshotsTableSql,
 	toSafeInteger,
@@ -45,6 +46,7 @@ export function runEventStoreContractSuite(
 		beforeEach(async () => {
 			fixture = await factory();
 			await fixture.db.exec(makeEventsTableSql());
+			await fixture.db.exec(makeSqliteTombstonesTableSql());
 			await fixture.db.exec(makeSnapshotsTableSql("counter_snapshots"));
 			await fixture.db.exec(makeProjectionCheckpointsTableSql());
 			await fixture.db.exec(

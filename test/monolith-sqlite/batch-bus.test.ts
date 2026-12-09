@@ -5,6 +5,7 @@ import {
 	AsyncSQLiteRepository,
 	makeCheckpointStatement,
 	makeEventsTableSql,
+	makeSqliteTombstonesTableSql,
 	makeProjectionCheckpointsTableSql,
 } from "@lemol/framework/eventstore-sqlite";
 import { makeBunSqliteAsyncDatabase } from "@lemol/framework/eventstore-sqlite/bun-sqlite";
@@ -25,6 +26,7 @@ describe("makeBatchCommandBusLayer", () => {
 	beforeEach(() => {
 		raw = new Database(":memory:");
 		raw.exec(makeEventsTableSql());
+		raw.exec(makeSqliteTombstonesTableSql());
 		raw.exec(makeProjectionCheckpointsTableSql());
 		raw.exec(
 			"CREATE TABLE counts (id TEXT PRIMARY KEY, count INTEGER NOT NULL);",
