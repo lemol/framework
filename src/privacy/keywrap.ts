@@ -22,7 +22,7 @@ export class KeyWrapError extends Error {
  *
  * A network master key (KMS, Vault Transit) cannot unwrap inside a synchronous
  * transaction, so `wrapSync` and `unwrapSync` stay undefined there; a
- * synchronous store refuses a `KeyWrap` without them at layer build. The local
+ * synchronous transaction helper refuses a `KeyWrap` without them when created. The local
  * AES wrapper below provides both.
  */
 export interface KeyWrap {
