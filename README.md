@@ -796,7 +796,9 @@ For an existing SQLite event store created before lifecycle support, apply
 `makeSqliteLifecycleMigrationSql(eventsTable)` once, in order, as a migration
 before opening the store. For D1, put the statements from
 `makeD1LifecycleMigrationSql(eventsTable)` in a `wrangler d1 migrations`
-file and apply it before deploying. These one-time statements add the archive
+file and apply it before deploying. For a Durable Object SQLite store, run
+`makeSqliteLifecycleMigrationSql(eventsTable)` once against each existing
+object before installing the new schema. These one-time statements add the archive
 flag, live index and tombstones table; they retain event positions and
 projection checkpoints. The schema helpers above are for new stores, not an
 upgrade. An unupgraded store reports `LifecycleMigrationRequired` with the

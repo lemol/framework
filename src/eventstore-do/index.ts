@@ -8,10 +8,12 @@ import {
 	SqliteAsyncDatabase,
 	SqliteDatabase,
 	makeEventTagsTableSql,
+	makeEventsArchiveIndexSql,
 	makeEventsTableSql,
 	makeProjectionCheckpointsTableSql,
 	makeProjectionVersionsTableSql,
 	makeSnapshotsTableSql,
+	makeSqliteTombstonesTableSql,
 	sqliteUniqueViolation,
 	uniqueConstraintOf,
 } from "@lemol/framework/eventstore-sqlite";
@@ -308,6 +310,8 @@ export function makeDurableObjectEventStoreSchemaSql(
 ): ReadonlyArray<string> {
 	return [
 		makeEventsTableSql(options.eventsTable),
+		makeEventsArchiveIndexSql(options.eventsTable),
+		makeSqliteTombstonesTableSql(options.eventsTable),
 		makeEventTagsTableSql(options.eventsTable),
 		makeProjectionCheckpointsTableSql(options.checkpointsTable),
 		makeProjectionVersionsTableSql(options.projectionVersionsTable),

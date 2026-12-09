@@ -63,6 +63,6 @@ describe("@lemol/framework/eventstore-do", () => {
 		expect(typeof makeDurableObjectAsyncDatabase).toBe("function");
 		expect(typeof layerDurableObject).toBe("function");
 		expect(typeof installDurableObjectEventStore).toBe("function");
-		expect(makeDurableObjectEventStoreSchemaSql()).toHaveLength(4);
+		expect(makeDurableObjectEventStoreSchemaSql()).toHaveLength(6);
 	});
 });

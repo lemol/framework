@@ -19,9 +19,11 @@ describe("the event store on Cloudflare Durable Object", () => {
 			statements: ["CREATE TABLE IF NOT EXISTS extra (id TEXT)"],
 		});
 
-		expect(statements).toHaveLength(6);
+		expect(statements).toHaveLength(8);
+		expect(statements.join("\n")).toContain("events_tombstones");
+		expect(statements.join("\n")).toContain("events_live_seq_idx");
 		expect(statements.every((sql) => sql.includes("IF NOT EXISTS"))).toBe(true);
-		expect(statements[1]).toContain("CREATE INDEX IF NOT EXISTS");
+		expect(statements.join("\n")).toContain("CREATE INDEX IF NOT EXISTS");
 	});
 
 	it("handles integers, booleans, missing rows, and refuses integers DO SQLite would round", async () => {

@@ -19,6 +19,7 @@ import {
 	SqliteAsyncDatabase,
 	SqliteDatabase,
 	makeEventsTableSql,
+	makeSqliteTombstonesTableSql,
 	makeSQLiteRepository,
 	makeSqliteTaggedEventStore,
 	runSqliteImmediateTransaction,
@@ -599,6 +600,7 @@ export class TestSqlDO extends DurableObject {
 
 			if (pathname === "/check/repository") {
 				db.exec(makeEventsTableSql());
+				db.exec(makeSqliteTombstonesTableSql());
 
 				const repository = new SQLiteRepository<string, Counter, Counted>(db, {
 					...counterConfig,
