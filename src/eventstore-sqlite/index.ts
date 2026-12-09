@@ -1160,3 +1160,12 @@ export function makeProjectionVersionsTableSql(
     inline_since TEXT NOT NULL
   );`;
 }
+
+/** Tags of events in the log, each tag once per event. */
+export function makeEventTagsTableSql(tableName = "event_tags"): string {
+	return `CREATE TABLE IF NOT EXISTS ${tableName} (
+    global_seq INTEGER NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (global_seq, tag)
+  );`;
+}
