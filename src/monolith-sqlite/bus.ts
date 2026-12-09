@@ -374,11 +374,6 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					Effect.provide(context),
 				) as Effect.Effect<TaggedEventStore<unknown, unknown>>;
 
-			const databaseOf = (): Effect.Effect<SqliteDatabase> =>
-				Effect.service(SqliteDatabase as Context.Service<any, any>).pipe(
-					Effect.provide(context),
-				) as Effect.Effect<SqliteDatabase>;
-
 			const handlersByTag = new Map<string, Array<AnyEventHandlerDef<R>>>();
 
 			for (const handler of config.eventHandlers ?? []) {
@@ -431,6 +426,8 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					const tagged = yield* workflow
 						.choose(folded, command)
 						.pipe(Effect.provide(context));
+
+					if (tagged.length === 0) return "";
 
 					const aggregateType = store.aggregateType ?? "unknown";
 
@@ -499,7 +496,11 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 				if (!workflow) return Effect.fail(noWorkflow(command._tag));
 
 				if (isDecisionWorkflowDef(workflow)) {
-					return dispatchDecision(workflow, command, state, causationId);
+					return Effect.fail(
+						new WorkflowInternalError(
+							"A SQLite decision must be the root dispatch so its write lock is acquired before the query",
+						),
+					);
 				}
 
 				return Effect.gen(function* () {
@@ -628,10 +629,21 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 						// state and no concurrent dispatch commits before the
 						// append. Inside a caller's transaction this is refused,
 						// as the lock is the outer one's to take.
-						const db = yield* databaseOf();
+						const store = yield* storeOf(workflow);
+						const db = yield* Effect.serviceOption(SqliteDatabase).pipe(
+							Effect.provide(context),
+						);
+
+						if (db._tag === "None" || store.transactionBinding !== db.value) {
+							return yield* Effect.fail(
+								new WorkflowInternalError(
+									"Decision store must be bound to a synchronous SQLite database",
+								),
+							);
+						}
 
 						const rootId = yield* Effect.fromResult(
-							runSqliteImmediateTransaction(db, () =>
+							runSqliteImmediateTransaction(db.value, () =>
 								Effect.runSyncWith(fiber)(
 									Effect.result(
 										dispatchDecision(

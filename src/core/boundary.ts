@@ -165,6 +165,8 @@ export const isAppendConditionFailed = (
  * nothing the decision depended on has changed.
  */
 export interface TaggedEventStore<Event, Position> {
+	/** Identity of the database service captured by a transactional store. */
+	readonly transactionBinding?: unknown;
 	/** What the events are filed under in the log; the bus counts by it. */
 	readonly aggregateType?: string | undefined;
 	/** The events after `after` that the query matches, in log order. */

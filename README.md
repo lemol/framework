@@ -756,7 +756,9 @@ dispatch's transaction, as an aggregate append is.
   `AppendConditionFailed` like `ConcurrencyConflict`: each attempt reads the
   query afresh in a new transaction. Without it, a lost race fails the
   dispatch.
-- **One Postgres transaction.** The tagged events, inline projections,
+- **One Postgres transaction.** Build the tagged store and bus with the same
+  `SqlClient` service instance. A store bound to another client, or one without
+  a transaction binding, is refused before the decision is read. The tagged events, inline projections,
   transactional listeners and the idempotency key commit together. The dispatch resolves
   to the first stored event's id — an empty string when the decision
   appends nothing — and a repeated key answers with it without writing
@@ -862,7 +864,10 @@ one; `matchingGlobalSeqsSql` and `taggedConditionSql` build the query.
   append, and no retry schedule is needed. `choose` runs inside `runSync`,
   as any other workflow there does, so it must not suspend. A decision dispatch
   cannot start inside an existing SQLite transaction: the outer transaction
-  would need to acquire the write lock before the query.
+  would need to acquire the write lock before the query. Provide the same
+  `SqliteDatabase` service instance to the bus and the tagged store; a missing
+  or different binding is refused before the decision is read. A SQLite decision
+  must be the root dispatch; it cannot be cascaded from another workflow.
 
 ## Cloudflare D1
 

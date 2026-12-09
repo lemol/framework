@@ -210,7 +210,8 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 				yield* Effect.context<R>(),
 			) as Context.Context<R>;
 
-			const sql = (yield* SqlClient).withoutTransforms();
+			const client = yield* SqlClient;
+			const sql = client.withoutTransforms();
 
 			const idempotency = sql(
 				config.idempotencyTable ?? DEFAULT_IDEMPOTENCY_TABLE,
@@ -348,6 +349,14 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 			): Effect.Effect<string, BusError<Error>> =>
 				Effect.gen(function* () {
 					const store = yield* storeOf(workflow);
+
+					if (store.transactionBinding !== client) {
+						return yield* Effect.fail(
+							new WorkflowInternalError(
+								"Decision store must share the bus SqlClient",
+							),
+						);
+					}
 
 					const decision =
 						typeof workflow.decision === "function"

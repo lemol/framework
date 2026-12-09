@@ -7,6 +7,7 @@ import {
 	type Repository,
 	type RepositoryResult,
 	eventHandler,
+	decideTaggedWorkflow,
 } from "@lemol/framework/core";
 import { Context, Effect, Layer, Result, Schema } from "effect";
 import {
@@ -100,7 +101,11 @@ const aggregate = (id: string): Aggregate<string, number> => ({
 });
 
 describe("makeCommandBusLayer", () => {
-	const build = (repo: FakeRepository, recorder: Array<string>) => {
+	const build = (
+		repo: FakeRepository,
+		recorder: Array<string>,
+		decision = false,
+	) => {
 		const workflows: WorkflowRegistry<
 			Command,
 			Boom,
@@ -134,12 +139,22 @@ describe("makeCommandBusLayer", () => {
 			},
 		};
 
+		const store = Context.Service<any>("DecisionStore");
+		const decisionWorkflow = decideTaggedWorkflow(
+			store,
+			Explode,
+			{ query: { items: [] }, initial: 0, evolve: (state: number) => state },
+			() => Effect.succeed([]),
+		) as any;
+
 		const layer = makeCommandBusLayer<
 			Command,
 			Boom,
 			Repository<string, number, Bumped>
 		>({
-			workflows,
+			workflows: decision
+				? { ...workflows, Explode: decisionWorkflow }
+				: workflows,
 			eventHandlers: [
 				eventHandler(Bumped, "Bumped", (event) =>
 					Effect.sync(() => {
@@ -195,5 +210,18 @@ describe("makeCommandBusLayer", () => {
 		expect(repo.saved).toEqual([]);
 		// Post-commit work never runs for a rolled-back dispatch.
 		expect(recorder).toEqual(["handled:a"]);
+	});
+	it("refuses a cascaded decision and rolls the root back", () => {
+		const repo = new FakeRepository();
+		const bus = Effect.runSync(build(repo, [], true));
+		const result = Effect.runSync(
+			Effect.result(bus.dispatch({ _tag: "Cascade", id: "a" })),
+		);
+
+		expect(result).toMatchObject({
+			_tag: "Failure",
+			failure: { _tag: "WorkflowInternalError" },
+		});
+		expect(repo.saved).toEqual([]);
 	});
 });

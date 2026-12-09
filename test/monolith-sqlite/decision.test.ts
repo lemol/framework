@@ -4,6 +4,7 @@ import {
 	CommandBus,
 	type EventListener,
 	storageError,
+	decideTaggedWorkflow,
 } from "@lemol/framework/core";
 import {
 	SqliteDatabase,
@@ -22,8 +23,8 @@ import { Context, Effect, Layer } from "effect";
 import {
 	type CampusEvent,
 	type ClaimError,
-	type ClaimSeat,
 	campusSource,
+	ClaimSeat,
 	claimSeatWorkflow,
 } from "../support/campus";
 
@@ -203,5 +204,110 @@ describe("decision dispatch on SQLite", () => {
 			failure: { _tag: "WorkflowInternalError" },
 		});
 		expect(JSON.stringify(outcome)).toContain("batch");
+	});
+	it("returns an empty result for a type-only read and empty decision", async () => {
+		const db = makeBunSqliteDatabase(raw);
+		const store = await Effect.runPromise(
+			makeSqliteTaggedEventStore({ ...campusSource }).pipe(
+				Effect.provide(Layer.succeed(SqliteDatabase, db)),
+			),
+		);
+
+		const workflow = decideTaggedWorkflow(
+			CampusStore,
+			ClaimSeat,
+			{
+				query: { items: [{ types: ["SeatClaimed"] }] },
+				initial: 0,
+				evolve: (state: number) => state + 1,
+			},
+			() => Effect.succeed([]),
+		);
+
+		const layer = makeCommandBusLayer<
+			ClaimSeat,
+			ClaimError,
+			CampusStore | SqliteDatabase
+		>({ workflows: { ClaimSeat: workflow } }).pipe(
+			Layer.provideMerge(Layer.succeed(CampusStore, store)),
+			Layer.provideMerge(Layer.succeed(SqliteDatabase, db)),
+		);
+
+		const result = await Effect.runPromise(
+			Effect.flatMap(
+				Effect.service(CommandBus<ClaimSeat, ClaimError>()),
+				(bus) =>
+					bus.dispatch({ _tag: "ClaimSeat", course: "c1", student: "s1" }),
+			).pipe(Effect.provide(layer)),
+		);
+
+		expect(result).toBe("");
+	});
+
+	it("rejects a store bound to another database before writing", async () => {
+		const { store } = await setup();
+
+		await Effect.runPromise(
+			store.appendIf([
+				{
+					event: { _tag: "CourseSeats", course: "c1", seats: 5 },
+					tags: ["course:c1"],
+				},
+			]),
+		);
+		const other = new Database(":memory:");
+
+		try {
+			const layer = makeCommandBusLayer<
+				ClaimSeat,
+				ClaimError,
+				CampusStore | SqliteDatabase
+			>({ workflows: { ClaimSeat: claimSeatWorkflow(CampusStore) } }).pipe(
+				Layer.provideMerge(Layer.succeed(CampusStore, store)),
+				Layer.provideMerge(
+					Layer.succeed(SqliteDatabase, makeBunSqliteDatabase(other)),
+				),
+			);
+
+			const result = await Effect.runPromise(
+				Effect.result(
+					Effect.flatMap(
+						Effect.service(CommandBus<ClaimSeat, ClaimError>()),
+						(bus) =>
+							bus.dispatch({ _tag: "ClaimSeat", course: "c1", student: "s1" }),
+					).pipe(Effect.provide(layer)),
+				),
+			);
+
+			expect(result._tag).toBe("Failure");
+			const { events } = await Effect.runPromise(
+				store.query({ items: [{ tags: ["course:c1"] }] }),
+			);
+
+			expect(events).toHaveLength(1);
+		} finally {
+			other.close();
+		}
+	});
+	it("refuses a decision when the bus has no database service", async () => {
+		const { store } = await setup();
+		const layer = makeCommandBusLayer<ClaimSeat, ClaimError, CampusStore>({
+			workflows: { ClaimSeat: claimSeatWorkflow(CampusStore) },
+		}).pipe(Layer.provideMerge(Layer.succeed(CampusStore, store)));
+
+		const result = await Effect.runPromise(
+			Effect.result(
+				Effect.flatMap(
+					Effect.service(CommandBus<ClaimSeat, ClaimError>()),
+					(bus) =>
+						bus.dispatch({ _tag: "ClaimSeat", course: "c1", student: "s1" }),
+				).pipe(Effect.provide(layer)),
+			),
+		);
+
+		expect(result).toMatchObject({
+			_tag: "Failure",
+			failure: { _tag: "WorkflowInternalError" },
+		});
 	});
 });

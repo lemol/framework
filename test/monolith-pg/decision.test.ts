@@ -142,10 +142,12 @@ describe.skipIf(!pgAvailable)("decision dispatch on Postgres", () => {
 		const racerDone = await Effect.runPromise(Deferred.make<void>());
 
 		let calls = 0;
+		const taken: number[] = [];
 
 		const racing = (state: Seats, command: ClaimSeat) =>
 			Effect.gen(function* () {
 				calls += 1;
+				taken.push(state.taken);
 
 				if (calls === 1) {
 					yield* Deferred.succeed(readDone, undefined);
@@ -179,6 +181,7 @@ describe.skipIf(!pgAvailable)("decision dispatch on Postgres", () => {
 		const [result] = await Promise.all([dispatched, raced]);
 
 		expect(calls).toBe(2);
+		expect(taken).toEqual([0, 1]);
 
 		const claims = await claimsOf(id);
 
@@ -323,10 +326,31 @@ describe.skipIf(!pgAvailable)("decision dispatch on Postgres", () => {
 
 	it("applies a keyed decision once and answers repeats with the first result", async () => {
 		let committed = 0;
+		let decisions = 0;
+		let queries = 0;
+		const countedStore = Layer.effect(
+			CampusStore,
+			makePgTaggedEventStore({ ...campusSource }).pipe(
+				Effect.map((store) => ({
+					...store,
+					query: (...args: Parameters<typeof store.query>) => {
+						queries += 1;
+
+						return store.query(...args);
+					},
+				})),
+			),
+		);
 
 		const node = await pg.node(
 			makePgCommandBusLayer<ClaimSeat, ClaimError, Services>({
-				workflows: { ClaimSeat: claimSeatWorkflow(CampusStore) },
+				workflows: {
+					ClaimSeat: claimSeatWorkflow(CampusStore, (state, command) => {
+						decisions += 1;
+
+						return chooseSeat(state, command);
+					}),
+				},
 				postCommitListeners: [
 					() =>
 						Effect.sync(() => {
@@ -334,7 +358,7 @@ describe.skipIf(!pgAvailable)("decision dispatch on Postgres", () => {
 						}),
 				],
 				conflictRetry: Schedule.recurs(5),
-			}).pipe(Layer.provideMerge(CampusStoreLive)),
+			}).pipe(Layer.provideMerge(countedStore)),
 		);
 
 		const id = course("c4");
@@ -365,5 +389,50 @@ describe.skipIf(!pgAvailable)("decision dispatch on Postgres", () => {
 		expect(claims).toHaveLength(1);
 		expect(result.first).toBe(claims[0]?.eventId ?? "");
 		expect(committed).toBe(1);
+		expect(decisions).toBe(1);
+		expect(queries).toBe(1);
+	});
+	it("rejects a store bound to another client before writing", async () => {
+		const id = course("different-client");
+
+		await seedCourse(id, 5);
+		const node = await pg.node(
+			makePgCommandBusLayer<ClaimSeat, ClaimError, Services>({
+				workflows: { ClaimSeat: claimSeatWorkflow(CampusStore) },
+			}).pipe(Layer.provideMerge(Layer.succeed(CampusStore, probe))),
+		);
+
+		const result = await node.run(
+			Effect.result(dispatch({ _tag: "ClaimSeat", course: id, student: "s1" })),
+		);
+
+		expect(result._tag).toBe("Failure");
+		expect(await claimsOf(id)).toHaveLength(0);
+	});
+
+	it("rolls projection and event back when a handler fails", async () => {
+		const id = course("rollback");
+
+		await seedCourse(id, 5);
+		const node = await busNode(chooseSeat, {
+			handlers: [
+				eventHandler(SeatClaimed, "SeatClaimed", () => Effect.die("refused")),
+			],
+		});
+
+		const result = await node.run(
+			Effect.exit(dispatch({ _tag: "ClaimSeat", course: id, student: "s1" })),
+		);
+
+		expect(result._tag).toBe("Failure");
+		expect(await claimsOf(id)).toHaveLength(0);
+		const rows = await pg.run(
+			Effect.flatMap(
+				Effect.service(SqlClient),
+				(sql) => sql`SELECT * FROM seat_counts WHERE course = ${id}`,
+			),
+		);
+
+		expect(rows).toHaveLength(0);
 	});
 });

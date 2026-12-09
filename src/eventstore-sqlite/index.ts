@@ -1677,7 +1677,7 @@ export function makeSqliteTaggedEventStore<Event>(
 				return outcome.success;
 			});
 
-		return { aggregateType, query, appendIf };
+		return { aggregateType, transactionBinding: db, query, appendIf };
 	});
 }
 

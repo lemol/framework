@@ -84,7 +84,8 @@ const uniqueSorted = (values: Iterable<string>): ReadonlyArray<string> =>
 export const makePgTaggedEventStore = Effect.fnUntraced(function* <Event>(
 	config: PgTaggedEventStoreConfig<Event>,
 ): Effect.fn.Return<PgTaggedEventStore<Event>, DataError, SqlClient> {
-	const sql = (yield* SqlClient).withoutTransforms();
+	const client = yield* SqlClient;
+	const sql = client.withoutTransforms();
 	const tableName = config.tableName ?? DEFAULT_EVENTS_TABLE;
 
 	// A log made before tags lacks their tables: say how to add them, rather
@@ -319,5 +320,5 @@ export const makePgTaggedEventStore = Effect.fnUntraced(function* <Event>(
 		});
 	});
 
-	return { aggregateType, query, appendIf };
+	return { aggregateType, transactionBinding: client, query, appendIf };
 });
