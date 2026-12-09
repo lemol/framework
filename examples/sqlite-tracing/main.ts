@@ -39,9 +39,10 @@ const layerSqlite =
 const ada = "ada@example.org";
 
 // In production, a secret from the environment. A fixed key is what lets
-// another process — or this check — compute the same hash.
-const key = new TextEncoder().encode("example-trace-key");
-const expectedHash = createHmac("sha256", Buffer.from(key))
+// another process — or this check — compute the same hash. A `Buffer`, as
+// `Buffer.from(secret)` gives: the store copies it, not a view of it.
+const key = Buffer.from("example-trace-key");
+const expectedHash = createHmac("sha256", "example-trace-key")
 	.update(ada)
 	.digest("hex");
 

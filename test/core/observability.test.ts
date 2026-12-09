@@ -460,6 +460,39 @@ describe("aggregate id formatter", () => {
 		expect(formatter.format("ada@example.org")).toBe(before);
 	});
 
+	it("copies a Buffer key, whose slice is a view and not a copy", () => {
+		const key = Buffer.alloc(32, 1);
+		const expected = createHmac("sha256", Buffer.alloc(32, 1))
+			.update("ada@example.org")
+			.digest("hex");
+
+		const formatter = makeAggregateIdFormatter({
+			aggregateId: "hashed",
+			aggregateIdKey: key,
+		});
+
+		key.fill(7);
+
+		expect(formatter.format("ada@example.org")).toBe(expected);
+	});
+
+	it("copies only the view's bytes when the key is a view over a larger buffer", () => {
+		const backing = new Uint8Array(64).fill(9);
+		const key = new Uint8Array(backing.buffer, 16, 32).fill(1);
+		const expected = createHmac("sha256", Buffer.alloc(32, 1))
+			.update("ada@example.org")
+			.digest("hex");
+
+		const formatter = makeAggregateIdFormatter({
+			aggregateId: "hashed",
+			aggregateIdKey: key,
+		});
+
+		backing.fill(7);
+
+		expect(formatter.format("ada@example.org")).toBe(expected);
+	});
+
 	it("binds a formatter to the store it was made for, and to nothing else", () => {
 		const hashedStore = {};
 		const omittedStore = {};

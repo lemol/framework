@@ -613,8 +613,9 @@ const keyBytesOf = (
 	}
 
 	// A copy: the caller's array may be refilled or zeroed after it is given,
-	// and the hashes must not move with it.
-	if (key instanceof Uint8Array) return key.slice();
+	// and the hashes must not move with it. Not `slice`: on a Node `Buffer`
+	// it returns a view over the same memory.
+	if (key instanceof Uint8Array) return new Uint8Array(key);
 
 	return utf8.encode(Redacted.isRedacted(key) ? Redacted.value(key) : key);
 };
