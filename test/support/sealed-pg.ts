@@ -3,6 +3,7 @@ import {
 	type EventPayloadContext,
 	type Forgotten,
 	type PayloadContext,
+	type PayloadEntry,
 	type PayloadTransform,
 	forgotten,
 	serializationError,
@@ -20,6 +21,8 @@ import { SqlClient } from "effect/sql/SqlClient";
 export const sealedTablesSql = [
 	`CREATE TABLE IF NOT EXISTS subject_keys (subject text PRIMARY KEY, key text NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS sealed_index (event_id uuid PRIMARY KEY, subject text NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS sealed_snapshots (subject text NOT NULL, version integer NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS kept_apart (event_id uuid PRIMARY KEY, payload jsonb NOT NULL)`,
 ];
 
 export interface SealedCalls {
@@ -59,6 +62,10 @@ export interface SealedOptions {
 	readonly perEvent?: boolean | undefined;
 	/** Fail `encode` for this aggregate, after its rows are written. */
 	readonly failFor?: string | undefined;
+	/** Runs after `decodeMany` has read its keys, before it answers. */
+	readonly afterDecodeMany?:
+		| ((entries: ReadonlyArray<PayloadEntry>) => Effect.Effect<void>)
+		| undefined;
 }
 
 export const makeSealed = Effect.fnUntraced(function* (
@@ -102,18 +109,32 @@ export const makeSealed = Effect.fnUntraced(function* (
 				calls.encode += 1;
 				calls.encoded.push(context);
 
+				// A snapshot is written by a load: it never makes a key, or a
+				// load that raced a forgetting would make the subject readable
+				// again. Without its key, the snapshot is not written.
+				if (context.kind === "snapshot") {
+					const key = yield* keyOf(context.aggregateId);
+
+					if (key === undefined) return forgotten;
+
+					yield* sql`
+						INSERT INTO sealed_snapshots (subject, version)
+						VALUES (${context.aggregateId}, ${context.version})
+					`.pipe(Effect.mapError(fault("Failed to record the snapshot")));
+
+					return seal(json, key);
+				}
+
 				yield* sql`
 					INSERT INTO subject_keys (subject, key)
 					VALUES (${context.aggregateId}, ${crypto.randomUUID()})
 					ON CONFLICT DO NOTHING
 				`.pipe(Effect.mapError(fault("Failed to make a key")));
 
-				if (context.kind === "event") {
-					yield* sql`
-						INSERT INTO sealed_index (event_id, subject)
-						VALUES (${context.eventId}::uuid, ${context.aggregateId})
-					`.pipe(Effect.mapError(fault("Failed to index the event")));
-				}
+				yield* sql`
+					INSERT INTO sealed_index (event_id, subject)
+					VALUES (${context.eventId}::uuid, ${context.aggregateId})
+				`.pipe(Effect.mapError(fault("Failed to index the event")));
 
 				if (options.failFor === context.aggregateId) {
 					return yield* Effect.fail(
@@ -158,6 +179,10 @@ export const makeSealed = Effect.fnUntraced(function* (
 
 						const keys = new Map(rows.map((row) => [row.subject, row.key]));
 
+						if (options.afterDecodeMany) {
+							yield* options.afterDecodeMany(entries);
+						}
+
 						return yield* Effect.forEach(entries, (entry) =>
 							open(entry.payload, keys.get(entry.context.aggregateId)),
 						);
@@ -177,3 +202,47 @@ export const forget = Effect.fnUntraced(function* (subject: string) {
 export const isEventContext = (
 	context: PayloadContext,
 ): context is EventPayloadContext => context.kind === "event";
+
+/**
+ * A transform that keeps each event's payload apart, in a table of its own
+ * keyed by the event's id, and leaves JSON `null` in the log.
+ */
+export const makeKeptApart = Effect.fnUntraced(function* () {
+	const sql = yield* SqlClient;
+
+	const fault = (message: string) => (error: unknown) =>
+		storageError(message, error);
+
+	const read = (eventId: string) =>
+		sql<{ readonly payload: string }>`
+			SELECT payload::text AS payload FROM kept_apart WHERE event_id = ${eventId}::uuid
+		`.pipe(
+			Effect.map((rows): Schema.Json | Forgotten => {
+				const row = rows[0];
+
+				return row === undefined
+					? forgotten
+					: (JSON.parse(row.payload) as Schema.Json);
+			}),
+			Effect.mapError(fault(`Failed to read ${eventId}`)),
+		);
+
+	const transform: PayloadTransform = {
+		encode: (json, context) =>
+			context.kind === "snapshot"
+				? Effect.succeed(json)
+				: sql`
+						INSERT INTO kept_apart (event_id, payload)
+						VALUES (${context.eventId}::uuid, ${JSON.stringify(json)}::text::jsonb)
+					`.pipe(
+						Effect.as(null),
+						Effect.mapError(fault("Failed to keep the payload apart")),
+					),
+		decode: (payload, context) =>
+			context.kind === "snapshot"
+				? Effect.succeed(payload)
+				: read(context.eventId),
+	};
+
+	return transform;
+});

@@ -1618,7 +1618,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 					row.version - 1,
 				);
 
-				let handledCount = 0;
+				const owed: Array<PgStoredEvent> = [];
 				let skippedArchived = false;
 
 				for (const event of stream) {
@@ -1635,13 +1635,20 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 						continue;
 					}
 
-					yield* handle(event);
-					handledCount += 1;
+					owed.push(event);
+				}
+
+				// Readied together, as a batch is: a projector decodes what
+				// waits with one `decodeMany`.
+				const handleOwed = yield* prepareBatch(owed);
+
+				for (const event of owed) {
+					yield* handleOwed(event);
 				}
 
 				// Nothing owed under this filter, but everything waiting is
 				// archived: stay parked, for an opted-in retry to handle.
-				if (handledCount === 0 && skippedArchived) {
+				if (owed.length === 0 && skippedArchived) {
 					return false;
 				}
 

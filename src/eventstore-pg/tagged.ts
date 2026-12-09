@@ -16,6 +16,7 @@ import {
 	decodePayloads,
 	decodeStoredEvent,
 	emptyMetadata,
+	encodePayload,
 	eventTypeOf,
 	serializationError,
 	storageError,
@@ -49,10 +50,11 @@ export interface PgTaggedEventStoreConfig<Event> {
 	readonly schemaVersion: number;
 	readonly upcasters?: UpcasterRegistry | undefined;
 	/**
-	 * Rewrites each payload after the codec and before the upcasters, and
-	 * each snapshot with it: see `PayloadTransform`. Its `encode` runs in the
-	 * append's transaction, so what it writes through the client commits with
-	 * the events or not at all.
+	 * Rewrites each payload after the codec and before the upcasters: see
+	 * `PayloadTransform`. Its `encode` runs in the append's transaction, after
+	 * the condition, so what it writes through the client commits with the
+	 * events or not at all. A tagged event is a stream of its own: the
+	 * context's aggregate id is the event's id.
 	 */
 	readonly payload?: PayloadTransform | undefined;
 	/** Which instant the event happened at; the clock's now when omitted. */
@@ -277,7 +279,7 @@ export const makePgTaggedEventStore = Effect.fnUntraced(function* <Event>(
 					? pending
 					: yield* Effect.forEach(pending, (each) =>
 							Effect.map(
-								transform.encode(each.payload, {
+								encodePayload(transform, each.payload, {
 									kind: "event",
 									aggregateType,
 									aggregateId: each.event_id,
@@ -297,7 +299,7 @@ export const makePgTaggedEventStore = Effect.fnUntraced(function* <Event>(
 					INSERT INTO ${table}
 						(event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
 					SELECT p.event_id, ${aggregateType}::text, p.event_id::text, 1, p.event_type,
-						${config.schemaVersion}::integer, p.payload, ${JSON.stringify(metadata)}::text::jsonb, p.occurred_at
+						${config.schemaVersion}::integer, coalesce(p.payload, 'null'::jsonb), ${JSON.stringify(metadata)}::text::jsonb, p.occurred_at
 					FROM pending AS p
 					ORDER BY p.ordinal
 					RETURNING global_seq, transaction_id, event_id

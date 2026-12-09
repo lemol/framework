@@ -63,6 +63,13 @@ export interface PayloadEntry {
  * through the client commits with the event, or not at all. Capture the
  * client when the transform is made; the transaction travels with the effect.
  *
+ * A snapshot is written by a load, so its `encode` must not make what it
+ * seals with: a load that raced the subject's forgetting would make it
+ * readable again. Seal with what is there, and answer `forgotten` when it is
+ * gone: the snapshot is not written and the load fails with
+ * `SubjectForgotten`. An event's `encode` that answers `forgotten` refuses
+ * the append the same way.
+ *
  * A transform that erases field by field never answers `forgotten`: it hands
  * back a payload with the erased values in place, and nothing fails.
  */
@@ -70,7 +77,7 @@ export interface PayloadTransform {
 	readonly encode: (
 		payload: Schema.Json,
 		context: PayloadContext,
-	) => Effect.Effect<Schema.Json, DataError>;
+	) => Effect.Effect<Schema.Json | Forgotten, DataError>;
 	readonly decode: (
 		payload: Schema.Json,
 		context: PayloadContext,
@@ -175,3 +182,25 @@ export const decodePayloads = <S extends StoredEvent>(
 		}),
 	);
 };
+
+/**
+ * Runs `encode`, and fails with `SubjectForgotten` where it answers
+ * `forgotten`: a snapshot of a subject forgotten meanwhile, or an append the
+ * transform refuses.
+ */
+export const encodePayload = (
+	transform: PayloadTransform,
+	payload: Schema.Json,
+	context: PayloadContext,
+): Effect.Effect<Schema.Json, DataError> =>
+	Effect.flatMap(transform.encode(payload, context), (encoded) =>
+		isForgotten(encoded)
+			? Effect.fail(
+					subjectForgotten(
+						context.aggregateType,
+						context.aggregateId,
+						context.kind === "event" ? context.eventId : undefined,
+					),
+				)
+			: Effect.succeed(encoded),
+	);

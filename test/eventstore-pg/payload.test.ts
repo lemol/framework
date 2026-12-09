@@ -22,7 +22,7 @@ import {
 	installPgSubscriptions,
 	makePgProjector,
 } from "@lemol/framework/utils-pg";
-import { Context, Effect, Layer } from "effect";
+import { Context, Effect, Fiber, Layer, Schedule } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import {
 	type Counter,
@@ -35,10 +35,12 @@ import {
 	counterWorkflows,
 	metadata,
 } from "../support/counter";
+import { eventually } from "../support/eventually";
 import { type PgFixture, makePgFixture, pgAvailable } from "../support/pg";
 import {
 	forget,
 	isEventContext,
+	makeKeptApart,
 	makeSealed,
 	sealedTablesSql,
 } from "../support/sealed-pg";
@@ -105,7 +107,7 @@ describe.skipIf(!pgAvailable)("payload transforms on Postgres", () => {
 
 	const sealedRepository = (
 		payload: PayloadTransform,
-		extra: { readonly every?: number } = {},
+		extra: { readonly every?: number; readonly snapshotVersion?: number } = {},
 	) =>
 		makePgRepository<string, Counter, CounterEvent>({
 			...counterConfig,
@@ -113,7 +115,22 @@ describe.skipIf(!pgAvailable)("payload transforms on Postgres", () => {
 			snapshots:
 				extra.every === undefined
 					? undefined
-					: { codec: CounterSnapshot, schemaVersion: 1, every: extra.every },
+					: {
+							codec: CounterSnapshot,
+							schemaVersion: extra.snapshotVersion ?? 1,
+							every: extra.every,
+						},
+		});
+
+	const snapshotSides = (aggregate: string) =>
+		Effect.gen(function* () {
+			const sql = yield* SqlClient;
+
+			const rows = yield* sql<{ readonly version: number }>`
+				SELECT version FROM sealed_snapshots WHERE subject = ${aggregate} ORDER BY version
+			`;
+
+			return rows.map((row) => Number(row.version));
 		});
 
 	it("stores the encoded payload, bound to the event's id, and reads it back", async () => {
@@ -250,6 +267,207 @@ describe.skipIf(!pgAvailable)("payload transforms on Postgres", () => {
 
 		expect(result.kept.state.total).toBe(3n);
 		expect(result.kept.version).toBe(2);
+	});
+
+	it("writes no snapshot of a subject forgotten while a load was reading it", async () => {
+		const aggregate = id();
+
+		const result = await pg.run(
+			Effect.gen(function* () {
+				const sql = yield* SqlClient;
+				let armed = false;
+
+				// The key goes after the load decoded the events, before it
+				// writes their snapshot.
+				const { transform } = yield* makeSealed({
+					afterDecodeMany: () => {
+						if (!armed) return Effect.void;
+
+						armed = false;
+
+						return Effect.orDie(
+							Effect.asVoid(
+								sql`DELETE FROM subject_keys WHERE subject = ${aggregate}`,
+							),
+						);
+					},
+				});
+
+				const repo = yield* sealedRepository(transform, { every: 1 });
+
+				yield* repo.save(
+					aggregate,
+					0,
+					[counted(aggregate, 1n), counted(aggregate, 2n)],
+					metadata,
+				);
+
+				armed = true;
+
+				const racing = yield* Effect.flip(repo.load(aggregate));
+
+				const snapshots = yield* sql<{ readonly version: number }>`
+					SELECT version FROM snapshots WHERE aggregate_id = ${aggregate}
+				`;
+
+				const keys = yield* sql<{ readonly subject: string }>`
+					SELECT subject FROM subject_keys WHERE subject = ${aggregate}
+				`;
+
+				return {
+					racing,
+					snapshots: snapshots.length,
+					keys: keys.length,
+					sides: yield* snapshotSides(aggregate),
+					again: yield* Effect.flip(repo.load(aggregate)),
+				};
+			}),
+		);
+
+		expect(result.racing).toMatchObject({
+			_tag: "SubjectForgotten",
+			aggregateId: aggregate,
+			eventId: undefined,
+		});
+		// No key was made again, and no snapshot was left to read.
+		expect(result.keys).toBe(0);
+		expect(result.snapshots).toBe(0);
+		expect(result.sides).toEqual([]);
+		expect(result.again).toMatchObject({
+			_tag: "SubjectForgotten",
+			aggregateId: aggregate,
+		});
+		expect(
+			(result.again as { readonly eventId?: string }).eventId,
+		).toBeString();
+	});
+
+	it("keeps nothing a superseded snapshot's transform wrote", async () => {
+		const aggregate = id();
+
+		const result = await pg.run(
+			Effect.gen(function* () {
+				const sql = yield* SqlClient;
+				let race: Effect.Effect<void> | undefined;
+
+				// Another load writes its snapshot while this one decodes.
+				const { transform } = yield* makeSealed({
+					afterDecodeMany: () => {
+						const pending = race;
+
+						race = undefined;
+
+						return pending ?? Effect.void;
+					},
+				});
+
+				const repo = yield* sealedRepository(transform, { every: 1 });
+
+				yield* repo.save(aggregate, 0, [counted(aggregate, 1n)], metadata);
+
+				// An older snapshot: version 2 is written while version 1's waits.
+				race = Effect.orDie(
+					Effect.asVoid(
+						Effect.andThen(
+							repo.save(aggregate, 1, [counted(aggregate, 2n)], metadata),
+							repo.load(aggregate),
+						),
+					),
+				);
+
+				const older = yield* repo.load(aggregate);
+				const afterOlder = yield* snapshotSides(aggregate);
+
+				// An equal one: both loads read version 3.
+				yield* repo.save(aggregate, 2, [counted(aggregate, 3n)], metadata);
+				race = Effect.orDie(Effect.asVoid(repo.load(aggregate)));
+
+				const equal = yield* repo.load(aggregate);
+				const afterEqual = yield* snapshotSides(aggregate);
+
+				// A new snapshot schema replaces the row, and keeps its own.
+				const replacing = yield* sealedRepository(transform, {
+					every: 1,
+					snapshotVersion: 2,
+				});
+
+				const replaced = yield* replacing.load(aggregate);
+
+				const snapshots = yield* sql<{
+					readonly version: number;
+					readonly schema_version: number;
+				}>`
+					SELECT version, schema_version FROM snapshots WHERE aggregate_id = ${aggregate}
+				`;
+
+				return {
+					older: older.version,
+					afterOlder,
+					equal: equal.version,
+					afterEqual,
+					replaced: replaced.state.total,
+					afterReplaced: yield* snapshotSides(aggregate),
+					snapshots: snapshots.map((row) => [
+						Number(row.version),
+						Number(row.schema_version),
+					]),
+				};
+			}),
+		);
+
+		expect(result.older).toBe(1);
+		expect(result.afterOlder).toEqual([2]);
+		expect(result.equal).toBe(3);
+		expect(result.afterEqual).toEqual([2, 3]);
+		expect(result.replaced).toBe(6n);
+		expect(result.afterReplaced).toEqual([2, 3, 3]);
+		expect(result.snapshots).toEqual([[3, 2]]);
+	});
+
+	it("stores a JSON null a transform leaves in the log, and reads it back", async () => {
+		const aggregate = id();
+
+		const result = await pg.run(
+			Effect.gen(function* () {
+				const sql = yield* SqlClient;
+				const transform = yield* makeKeptApart();
+				const repo = yield* sealedRepository(transform);
+
+				const stored = yield* repo.append(
+					aggregate,
+					0,
+					[counted(aggregate, 4n), counted(aggregate, 5n)],
+					metadata,
+				);
+
+				const store = yield* makePgTaggedEventStore<SpecEvent>({
+					aggregateType: "Spec",
+					events: SpecEventCodec,
+					schemaVersion: 1,
+					payload: transform,
+				});
+
+				yield* store.appendIf([{ event: { _tag: "A", n: 1 }, tags: ["t"] }]);
+
+				const raw = yield* sql<{ readonly kind: string }>`
+					SELECT jsonb_typeof(payload) AS kind FROM events ORDER BY global_seq
+				`;
+
+				return {
+					stored: stored.map((event) => event.payload),
+					raw: raw.map((row) => row.kind),
+					loaded: yield* repo.load(aggregate),
+					read: (yield* store.query({ items: [{ tags: ["t"] }] })).events.map(
+						(each) => each.event,
+					),
+				};
+			}),
+		);
+
+		expect(result.stored).toEqual([null, null]);
+		expect(result.raw).toEqual(["null", "null", "null"]);
+		expect(result.loaded.state.total).toBe(9n);
+		expect(result.read).toEqual([{ _tag: "A", n: 1 }]);
 	});
 
 	it("runs the upcasters on the decoded payload, given the version it was written at", async () => {
@@ -599,6 +817,135 @@ describe.skipIf(!pgAvailable)("payload transforms on Postgres", () => {
 
 		expect(result.refused._tag).toBe("AppendConditionFailed");
 		expect(result.indexed).toBe(1);
+	});
+
+	it("takes back a tagged append's transform rows when its insert fails after encode", async () => {
+		const result = await pg.run(
+			Effect.gen(function* () {
+				const sql = yield* SqlClient;
+				const { transform, calls } = yield* makeSealed();
+
+				const store = yield* makePgTaggedEventStore<SpecEvent>({
+					aggregateType: "Spec",
+					events: SpecEventCodec,
+					schemaVersion: 1,
+					payload: transform,
+				});
+
+				// The log refuses the event itself, once the transform has
+				// written its key and its index row.
+				yield* sql`ALTER TABLE events ADD CONSTRAINT refuse_b CHECK (event_type <> 'B')`;
+
+				const failed = yield* Effect.flip(
+					store.appendIf([{ event: { _tag: "B", n: 1 }, tags: ["t"] }]),
+				);
+
+				const count = (table: "subject_keys" | "sealed_index" | "events") =>
+					Effect.map(
+						sql<{
+							readonly n: string;
+						}>`SELECT count(*)::text AS n FROM ${sql(table)}`,
+						(rows) => Number(rows[0]?.n),
+					);
+
+				return {
+					failed,
+					encoded: calls.encode,
+					keys: yield* count("subject_keys"),
+					indexed: yield* count("sealed_index"),
+					events: yield* count("events"),
+				};
+			}),
+		);
+
+		expect(result.failed._tag).toBe("StorageError");
+		expect(result.encoded).toBe(1);
+		expect(result.keys).toBe(0);
+		expect(result.indexed).toBe(0);
+		expect(result.events).toBe(0);
+	});
+
+	it("decodes what a parked aggregate's retry owes at once", async () => {
+		const result = await pg.run(
+			Effect.gen(function* () {
+				const { transform, calls } = yield* makeSealed();
+				const repo = yield* sealedRepository(transform);
+				let poisoned = true;
+
+				const projection = defineProjection({
+					name: "parking_totals",
+					on: [
+						on(
+							{ ...counterSource, payload: transform },
+							{
+								Counted: (event) =>
+									Effect.gen(function* () {
+										if (poisoned && event.id === "bad") {
+											return yield* Effect.fail(new Error("cannot handle bad"));
+										}
+
+										const sql = yield* SqlClient;
+
+										yield* sql`
+											INSERT INTO counter_totals (id, total) VALUES (${event.id}, ${event.amount.toString()}::numeric)
+											ON CONFLICT (id) DO UPDATE SET total = counter_totals.total + excluded.total
+										`;
+									}),
+							},
+						),
+					],
+				});
+
+				yield* repo.save("good", 0, [counted("good", 1n)], metadata);
+				yield* repo.save(
+					"bad",
+					0,
+					Array.from({ length: 5 }, () => counted("bad", 1n)),
+					metadata,
+				);
+
+				const projector = yield* makePgProjector(projection, {
+					batchSize: 100,
+				});
+
+				const running = yield* Effect.forkChild(
+					projector.run({
+						pollInterval: "10 millis",
+						retrySchedule: Schedule.spaced("2 millis"),
+						deadLetterAfter: 2,
+						park: "aggregate",
+					}),
+				);
+
+				const parked = yield* eventually(
+					projector.parked,
+					(rows) => rows.length === 1 && rows[0]?.waiting === 5,
+				);
+
+				yield* Fiber.interrupt(running);
+
+				poisoned = false;
+				calls.decodeMany.length = 0;
+				calls.decode = 0;
+
+				return {
+					parked: parked.map((row) => [row.aggregateId, row.waiting]),
+					retried: yield* projector.retryParked("Counter", "bad"),
+					decodeMany: [...calls.decodeMany],
+					decode: calls.decode,
+					totals: yield* readTotals,
+				};
+			}),
+		);
+
+		expect(result.parked).toEqual([["bad", 5]]);
+		expect(result.retried).toBe(true);
+		expect(result.decodeMany).toEqual([5]);
+		expect(result.decode).toBe(0);
+		expect(result.totals).toEqual([
+			["bad", "5"],
+			["good", "1"],
+		]);
 	});
 
 	it("changes nothing for a store without a transform", async () => {

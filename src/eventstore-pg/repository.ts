@@ -10,6 +10,7 @@ import {
 	concurrencyConflict,
 	decodePayloads,
 	decodeStoredEvent,
+	encodePayload,
 	eventTypeOf,
 	isForgotten,
 	serializationError,
@@ -35,6 +36,11 @@ import {
 	tombstonesTableName,
 } from "./schema";
 import { transactional } from "./transaction";
+
+/** A snapshot that lost to a newer one: rolls back what its transform wrote. */
+const superseded = { _tag: "SnapshotSuperseded" } as const;
+
+type Superseded = typeof superseded;
 
 export interface PgSnapshotConfig<State> {
 	readonly tableName?: string | undefined;
@@ -330,6 +336,11 @@ export const makePgRepository = Effect.fnUntraced(function* <
 		// A snapshot is a cache: under a fixed snapshot the write is skipped
 		// rather than refused, so a plain `load` keeps working there — it
 		// simply rebuilds from the log again next time.
+		//
+		// The transform encodes before the statement decides whether this
+		// snapshot wins, so a snapshot that loses rolls back what it wrote: a
+		// superseded snapshot leaves nothing behind. One whose subject was
+		// forgotten meanwhile is not written, and the load fails.
 		yield* transactional(
 			sql,
 			`Failed to write snapshot for aggregate ${id}`,
@@ -344,7 +355,7 @@ export const makePgRepository = Effect.fnUntraced(function* <
 				const payload =
 					transform === undefined
 						? encoded.success
-						: yield* transform.encode(encoded.success, {
+						: yield* encodePayload(transform, encoded.success, {
 								kind: "snapshot",
 								aggregateType,
 								aggregateId: id,
@@ -352,7 +363,7 @@ export const makePgRepository = Effect.fnUntraced(function* <
 								version,
 							});
 
-				yield* sql`
+				const rows = yield* sql<{ readonly version: number }>`
 					INSERT INTO ${snapshotTable} (aggregate_type, aggregate_id, version, schema_version, payload, created_at)
 					SELECT ${aggregateType}, ${id}, ${version}, ${snapshots.schemaVersion}, ${JSON.stringify(payload)}::text::jsonb, now()
 					WHERE NOT EXISTS (
@@ -367,6 +378,7 @@ export const makePgRepository = Effect.fnUntraced(function* <
 						created_at = excluded.created_at
 					WHERE ${snapshotTable}.version < excluded.version
 						OR ${snapshotTable}.schema_version <> excluded.schema_version
+					RETURNING version
 				`.pipe(
 					Effect.mapError(
 						toDataError(`Failed to write snapshot for aggregate ${id}`),
@@ -376,7 +388,18 @@ export const makePgRepository = Effect.fnUntraced(function* <
 				if (yield* isTombstoned(id)) {
 					return yield* Effect.fail(streamDeleted(id));
 				}
+
+				// Superseded: without a transform nothing else was written, and
+				// the transaction commits as before.
+				if (rows.length === 0 && transform !== undefined) {
+					return yield* Effect.fail(superseded);
+				}
 			}),
+		).pipe(
+			Effect.catchIf(
+				(error): error is Superseded => error === superseded,
+				() => Effect.void,
+			),
 		);
 	});
 
@@ -531,7 +554,7 @@ export const makePgRepository = Effect.fnUntraced(function* <
 						? pending
 						: yield* Effect.forEach(pending, (event) =>
 								Effect.map(
-									transform.encode(event.payload, {
+									encodePayload(transform, event.payload, {
 										kind: "event",
 										aggregateType,
 										aggregateId: id,
@@ -547,7 +570,7 @@ export const makePgRepository = Effect.fnUntraced(function* <
 					INSERT INTO ${table}
 						(event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
 					SELECT e.event_id, ${aggregateType}::text, ${id}::text, e.version, e.event_type,
-						${config.schemaVersion}::integer, e.payload, ${JSON.stringify(metadata)}::text::jsonb, e.occurred_at
+						${config.schemaVersion}::integer, coalesce(e.payload, 'null'::jsonb), ${JSON.stringify(metadata)}::text::jsonb, e.occurred_at
 					FROM jsonb_to_recordset(${JSON.stringify(written)}::text::jsonb)
 						AS e(event_id uuid, version integer, event_type text, payload jsonb, occurred_at timestamptz)
 					WHERE (
