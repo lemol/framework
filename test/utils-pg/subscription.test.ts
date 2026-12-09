@@ -1033,6 +1033,60 @@ describe.skipIf(!pgAvailable)("makePgSubscription", () => {
 			expect(isSubscriptionPaused(result.owed)).toBe(true);
 		});
 
+		it("catches up while paused past a full page of parked events", async () => {
+			const base = scenario({ batchSize: 2 });
+			const poison = new Set([2]);
+
+			const config: PgSubscriptionConfig<unknown, SqlClient> = {
+				...base.config,
+				handle: (event) =>
+					event.aggregateId === "a0" && poison.has(event.version)
+						? Effect.fail(
+								new Error(`cannot handle a0 at version ${event.version}`),
+							)
+						: base.record(event),
+			};
+
+			const node = await pg.node(layerPgSubscription(config, parkingRun));
+
+			await pg.run(write(base.repository, 4, 1));
+
+			await node.run(
+				eventually(
+					Effect.flatMap(
+						makePgSubscription(config),
+						(subscription) => subscription.parked,
+					),
+					(parked) => parked.length === 1,
+				),
+			);
+
+			await pg.closeNodes();
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const repo = yield* base.repository;
+
+					for (let version = 4; version < 14; version++) {
+						yield* repo.save(
+							"a0",
+							version,
+							[counted("a0", BigInt(version + 1))],
+							metadata,
+						);
+					}
+
+					const subscription = yield* makePgSubscription(config);
+
+					yield* subscription.pause;
+
+					return yield* subscription.catchUp;
+				}),
+			);
+
+			expect(result).toBe(0);
+		});
+
 		it("refuses a retry once the checkpoint is gone, and keeps what was parked", async () => {
 			const { config, name, aggregateType } = await parkA0();
 

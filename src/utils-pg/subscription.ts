@@ -714,25 +714,40 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 				// is stepped over here, so only the events its filter takes count,
 				// and of those only the ones a batch would not step over: the
 				// events of a parked aggregate wait for `retryParked` anyway.
-				const pending = yield* reader.readAll(position, {
-					limit: defaultBatchSize,
-					filter: config.filter,
-				});
+				let cursor = position;
 
-				const setAside =
-					pending.events.length === 0 ? new Set<string>() : yield* parkedKeys;
+				let setAside: Set<string> | undefined;
 
-				const owed = pending.events.some(
-					(event) =>
-						!setAside.has(aggregateKey(event.aggregateType, event.aggregateId)),
-				);
+				while (true) {
+					const page = yield* reader.readAll(cursor, {
+						limit: batchSize,
+						filter: config.filter,
+					});
 
-				if (!owed && (pending.events.length === 0 || pending.caughtUp)) {
-					return [
-						{ status: "paused" },
-						pending.next,
-						!pending.settled,
-					] as const;
+					if (page.events.length > 0) {
+						if (setAside === undefined) {
+							setAside = yield* parkedKeys;
+						}
+
+						const parked = setAside;
+
+						const owed = page.events.some(
+							(event) =>
+								!parked.has(
+									aggregateKey(event.aggregateType, event.aggregateId),
+								),
+						);
+
+						if (owed) {
+							break;
+						}
+					}
+
+					if (page.events.length === 0 || page.caughtUp) {
+						return [{ status: "paused" }, page.next, !page.settled] as const;
+					}
+
+					cursor = page.next;
 				}
 
 				// A shut gate owes nothing either: the transaction asks it first.
