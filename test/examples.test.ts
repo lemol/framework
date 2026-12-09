@@ -146,6 +146,20 @@ describe("examples", () => {
 				expect(result.output).toContain("alice 110, bob 220, carol 100080");
 				expect(result.exitCode).toBe(0);
 			}, 60_000);
+
+			it(`pg-forget runs on the ${driver} driver`, async () => {
+				const result = await run("examples/pg-forget/main.ts", {
+					PG_DRIVER: driver,
+				});
+
+				expect(result.output).toContain(
+					"cust-1 unreadable: snapshot SubjectForgotten, events SubjectForgotten",
+				);
+				expect(result.output).toContain(
+					"rebuilt directory: cust-2 (Bob, bob+new@example.com)",
+				);
+				expect(result.exitCode).toBe(0);
+			}, 60_000);
 		}
 	});
 });

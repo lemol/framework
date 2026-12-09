@@ -220,6 +220,92 @@ configured stores byte for byte what it stored before. Encrypting a field,
 keeping it out of the log, exporting a subject's data and forgetting it are
 separate tasks that read these declarations.
 
+### Payload transforms
+
+An event log is immutable, so personal data is erased by losing the key that
+reads it, or by keeping sensitive values in a separate table. A repository, a
+tagged event store and an `EventSource` all take an optional `payload`
+transform:
+
+```ts
+import { forgotten } from "@lemol/framework/core";
+import { makePgRepository } from "@lemol/framework/eventstore-pg";
+
+const CustomerRepositoryLive = Layer.effect(
+	CustomerRepository,
+	makePgRepository({
+		...customerSource,
+		evolve,
+		initial,
+		payload: {
+			// One key per customer, kept in a table of the application's.
+			encode: (json, context) => encryptFor(context, json),
+			// Answers `forgotten` when the key is gone.
+			decode: (json, context) => decryptFor(context, json),
+			// Optional: decrypts a whole load or projector page in one lookup.
+			decodeMany: (entries) => decryptMany(entries),
+		},
+	}),
+);
+
+// Forgetting a customer rewrites no event:
+yield* sql`DELETE FROM subject_keys WHERE subject = ${customerId}`;
+```
+
+- **Where it runs.** `encode` runs after the event's codec and `decode` runs
+  before its upcasters, so upcasters always see the payload at the event's own
+  schema version. Each call receives a `PayloadContext` with `aggregateType`,
+  `aggregateId`, `schemaVersion`, and for events `eventType` and the minted
+  `eventId` — so a transform can bind auxiliary rows or authenticated
+  encryption data to the event before it is inserted.
+- **Snapshots go through the same transform.** A snapshot holds decoded state,
+  so without this a forgotten subject would stay readable in the snapshots
+  table. A snapshot's `encode` (given `kind: "snapshot"` and `version`) must
+  not create a missing key: answering `forgotten` stops a load that raced a
+  forgetting from writing a readable snapshot.
+- **Answering `forgotten`.** When a subject's key is gone, `decode` answers the
+  `forgotten` sentinel from `@lemol/framework/core`. `load` then fails with
+  `SubjectForgotten` (`eventId` set for an event, `undefined` for a snapshot);
+  projections and tagged queries skip the event, so `rebuild` omits the
+  forgotten subject while leaving every other aggregate intact. A transform
+  that erases field by field never answers `forgotten`: it hands back a payload
+  with erased values in place, and nothing fails.
+- **Many at once.** `decodeMany` is optional and receives every event of a
+  `load` or of a reader/projector page in one call, so key lookups take one
+  query instead of one per event. Without it, `decode` runs per event.
+  Snapshots always go through `decode`.
+- **Writing beside the event, by store.**
+  - **Postgres (`PayloadTransform`).** `encode` is an `Effect` that runs inside
+    the append's transaction: a key row, index row or kept-apart value written
+    through `SqlClient` commits with the event or rolls back with it.
+  - **Synchronous SQLite (`SyncPayloadTransform` / `SqlitePayloadTransform`).**
+    A SQLite transaction cannot wait for an `Effect`, so `encode`, `decode` and
+    `decodeMany` are synchronous and read or write keys inside the open
+    transaction.
+  - **Asynchronous SQLite and D1 (`SqliteBatchPayloadTransform`).** There is no
+    transaction to hold open, so `encode` answers `{ payload, statements }`,
+    and the store runs those statements in the same `batch` as the event's
+    insert or snapshot write. `EventSource` needs only the decoding half
+    (`PayloadDecoder` / `SyncPayloadDecoder`), so a repository's config still
+    serves as a projection's source.
+- **What stays the application's job.** Deleting a key makes the event log and
+  snapshots unreadable and keeps future rebuilds clean, but it does not erase
+  copies that already exist outside them:
+  - Read models already projected still hold the forgotten subject's rows until
+    the application deletes them or runs `rebuild` (or builds a new projection
+    version and retires the old one).
+  - Anything already sent elsewhere — mail, webhooks, queues, outbox rows, dead
+    letters, application logs, analytics, or backups that retain the key table
+    — holds its own copy and must be cleared or expired separately.
+  - Key management (storage, rotation, KMS integration, and keeping key backups
+    separate from event-log backups) belongs to the application.
+
+[`examples/pg-forget`](examples/pg-forget/main.ts) encrypts two customers'
+events and snapshots with WebCrypto AES-GCM, deletes one customer's key, checks
+that both its snapshot and its events fail with `SubjectForgotten`, and
+rebuilds the directory read model without it while leaving the other customer
+intact.
+
 ## Archiving and tombstoning an aggregate
 
 The log only grows. A finished aggregate can leave the hot path, and one that
