@@ -1032,7 +1032,10 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			let handled = 0;
 
 			while (true) {
-				const [outcome, final] = yield* advance(defaultBatchSize, target);
+				const [outcome, final, heldBack] = yield* advance(
+					defaultBatchSize,
+					target,
+				);
 
 				if (outcome.status === "processed") handled += outcome.events;
 
@@ -1042,7 +1045,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 					return handled;
 				}
 
-				if (outcome.status === "paused") {
+				if (outcome.status === "paused" && !heldBack) {
 					return yield* Effect.fail(subscriptionPaused(name));
 				}
 

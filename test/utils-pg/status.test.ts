@@ -16,7 +16,7 @@ import {
 	makePgSubscription,
 	partitionName,
 } from "@lemol/framework/utils-pg";
-import { Effect, Layer, Schedule } from "effect";
+import { Deferred, Effect, Fiber, Layer, Schedule } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import {
 	type Counter,
@@ -346,6 +346,58 @@ describe.skipIf(!pgAvailable)("a subscription's pause and status", () => {
 		);
 
 		expect(caughtUp).toBe(0);
+	});
+
+	it("waits out a held-back horizon when catching up while paused and owing nothing", async () => {
+		const { config, write } = scenario();
+		const unrelated = scenario();
+
+		const result = await pg.run(
+			Effect.gen(function* () {
+				const sql = yield* SqlClient;
+				const subscription = yield* makePgSubscription(config);
+
+				yield* write(2);
+				yield* subscription.catchUp;
+				yield* subscription.pause;
+
+				const started = yield* Deferred.make<void>();
+				const release = yield* Deferred.make<void>();
+
+				// An open transaction with an xid holds the reader's horizon behind
+				// anything committed after it.
+				const holder = yield* Effect.forkChild(
+					sql.withTransaction(
+						Effect.gen(function* () {
+							yield* sql`SELECT pg_current_xact_id()::text`;
+							yield* Deferred.succeed(started, undefined);
+							yield* Deferred.await(release);
+						}),
+					),
+				);
+
+				yield* Deferred.await(started);
+				yield* unrelated.write(3);
+
+				const waiting = yield* Effect.forkChild(subscription.catchUp);
+
+				yield* Effect.sleep("100 millis");
+
+				const waited = waiting.pollUnsafe() === undefined;
+
+				yield* Deferred.succeed(release, undefined);
+				yield* Fiber.join(holder);
+
+				return {
+					waited,
+					caughtUp: yield* Fiber.join(waiting).pipe(
+						Effect.timeout("2 seconds"),
+					),
+				};
+			}),
+		);
+
+		expect(result).toEqual({ waited: true, caughtUp: 0 });
 	});
 
 	it("reports a shut gate as closed rather than behind, paused or not", async () => {
