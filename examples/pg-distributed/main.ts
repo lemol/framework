@@ -11,9 +11,10 @@
  * commands; an outbox whose messages exist only if the transaction that wrote
  * them committed; a read model split into partitions that both nodes
  * advance, each event applied once; that read model paused from a node
- * that does not even run it, inspected, and resumed; and housekeeping on every
- * node, pruning idempotency keys and completed queue rows past a retention —
- * seconds here, days in production.
+ * that does not even run it, inspected, and resumed; a process manager that
+ * times out an unpaid order, its timeout withdrawn when the order is paid; and
+ * housekeeping on every node, pruning idempotency keys and completed queue
+ * rows past a retention — seconds here, days in production.
  */
 import {
 	layerCommandWorkers,
@@ -23,6 +24,7 @@ import {
 	makeCommandQueue,
 	makePartitionedProjector,
 	makeOutbox,
+	processCommandId,
 	react,
 } from "@lemol/framework/distributed-pg";
 import {
@@ -70,6 +72,16 @@ import {
 	say,
 } from "../bank/domain";
 import { layerSchema, resetSchema } from "../bank/pg";
+import {
+	type Order,
+	OrderCommand,
+	type OrderError,
+	type OrderEvent,
+	OrderPaid,
+	orderRepositoryConfig,
+	orderSource,
+	orderWorkflows,
+} from "./orders";
 
 const SCHEMA = "example_pg_distributed";
 const owners = ["Alice", "Bob", "Carol", "Dave", "Erin", "Frank"];
@@ -84,6 +96,23 @@ const Bus = PgCommandBus<AccountCommand, AccountError>();
 
 const queueOptions = { commands: AccountCommand };
 
+type OrderRepository = PgRepository<string, Order, OrderEvent>;
+
+const OrderRepository = Context.Service<OrderRepository>(
+	"examples/OrderRepository",
+);
+
+// A second bus, under a name of its own, with a queue of its own.
+const OrderBus = PgCommandBus<OrderCommand, OrderError>("OrderBus");
+
+const orderQueueOptions = { name: "orders", commands: OrderCommand };
+
+/** An order unpaid this long after it was placed is cancelled. */
+const UNPAID = "unpaid-orders";
+
+/** The name the timeout of an order goes by, to withdraw it. */
+const unpaidTimeout = (orderId: string) => processCommandId(UNPAID, orderId);
+
 /** Mail to send: written in the transaction that opens the account. */
 const Mail = Schema.Struct({ to: Schema.String, text: Schema.String });
 
@@ -93,6 +122,8 @@ const mailOptions = { name: "mail", schema: Mail };
 const handled = new Map<string, number>();
 const delivered: Array<string> = [];
 const rejected: Array<string> = [];
+const cancelledOrders: Array<string> = [];
+const withdrawn: Array<boolean> = [];
 
 /** The database, the queues, and the write side: what every node has. */
 const node = (name: string) => {
@@ -131,13 +162,55 @@ const node = (name: string) => {
 		}),
 	);
 
-	return WriteSide.pipe(
+	const Orders = Layer.unwrap(
+		Effect.gen(function* () {
+			const orders = yield* makeCommandQueue(orderQueueOptions);
+
+			return makePgCommandBusLayer<OrderCommand, OrderError, OrderRepository>(
+				{
+					workflows: orderWorkflows(OrderRepository),
+					// Paid in time: the timeout is withdrawn in the payment's
+					// transaction, so one never stands without the other.
+					transactionalListeners: [
+						(events) =>
+							Effect.forEach(
+								events.filter(Schema.is(OrderPaid)),
+								(event) =>
+									Effect.map(orders.cancel(unpaidTimeout(event.id)), (done) => {
+										withdrawn.push(done);
+									}),
+								{ discard: true },
+							),
+					],
+					postCommitListeners: [
+						(events) =>
+							Effect.sync(() => {
+								for (const event of events as ReadonlyArray<OrderEvent>) {
+									if (event._tag === "OrderCancelled") {
+										cancelledOrders.push(`${event.id} by ${name}`);
+									}
+								}
+							}),
+					],
+				},
+				"OrderBus",
+			);
+		}),
+	);
+
+	return Layer.mergeAll(WriteSide, Orders).pipe(
 		Layer.provideMerge(
 			Layer.effect(
 				AccountRepository,
 				makePgRepository<string, Account, AccountEvent>(
 					accountRepositoryConfig,
 				),
+			),
+		),
+		Layer.provideMerge(
+			Layer.effect(
+				OrderRepository,
+				makePgRepository<string, Order, OrderEvent>(orderRepositoryConfig),
 			),
 		),
 		Layer.provideMerge(
@@ -185,6 +258,33 @@ const Background = Layer.mergeAll(
 			}),
 		],
 	}),
+	layerCommandWorkers(orderQueueOptions, OrderBus),
+	// A timeout: every order placed is answered with its own cancellation,
+	// due two seconds later and named by the order, so a payment can withdraw
+	// it. Scheduled with the checkpoint, like any command issued here.
+	layerProcessManager(
+		{
+			name: UNPAID,
+			queue: makeCommandQueue(orderQueueOptions),
+			on: [
+				react(orderSource, {
+					OrderPlaced: (event) => [
+						{
+							command: {
+								_tag: "CancelOrder",
+								id: event.id,
+								reason: "unpaid",
+							} as const,
+							after: "2 seconds",
+							id: event.id,
+						},
+					],
+				}),
+			],
+			// Looks often: a deadline two seconds off leaves little to wait.
+		},
+		{ pollInterval: "50 millis" },
+	),
 	// One read model, four lanes. Nodes compete for each lane's checkpoint;
 	// the events of one account always go through the same lane, in order.
 	layerPartitionedProjector(balances, { partitions: 4 }),
@@ -242,6 +342,18 @@ const hasKey = (key: string) =>
 		`;
 
 		return rows.length > 0;
+	});
+
+/** Where a scheduled command stands: pending, moved, cancelled, or not there. */
+const scheduledState = (id: string) =>
+	Effect.gen(function* () {
+		const sql = yield* SqlClient;
+
+		const rows = yield* sql<{ readonly state: string }>`
+			SELECT state FROM effect_queue_scheduled WHERE id = ${id}
+		`;
+
+		return rows[0]?.state ?? "none";
 	});
 
 const dispatchCount = () =>
@@ -405,7 +517,51 @@ const result = await api.runPromise(
 		);
 		yield* say(`    mail delivered to: ${delivered.toSorted().join(", ")}`);
 
-		yield* say("6. Housekeeping on every node");
+		yield* say("6. A process manager cancels an unpaid order after 2 seconds");
+
+		const orderBus = yield* Effect.service(OrderBus);
+
+		yield* orderBus.dispatch({ _tag: "PlaceOrder", id: "order-1" });
+		yield* orderBus.dispatch({ _tag: "PlaceOrder", id: "order-2" });
+
+		// The timeout exists once the process manager has seen the order.
+		const scheduled = yield* eventually(
+			scheduledState(unpaidTimeout("order-1")),
+			(state) => state !== "none",
+		);
+
+		if (scheduled !== "pending") {
+			throw new Error(`The timeout of order-1 was ${scheduled} before payment`);
+		}
+
+		// Paid in time: the payment's transaction withdraws the timeout.
+		yield* orderBus.dispatch({ _tag: "PayOrder", id: "order-1" });
+
+		// The other is left alone, and cancelled when its time comes.
+		yield* eventually(
+			Effect.sync(() => cancelledOrders.length),
+			(count) => count > 0,
+		);
+		// Past both deadlines, on every node: nothing more is cancelled.
+		yield* Effect.sleep("1 second");
+
+		const timedOut = [...cancelledOrders];
+
+		yield* say(
+			`    withdrawn: ${withdrawn.join()}; cancelled: ${timedOut.join()}`,
+		);
+
+		if (
+			withdrawn.join() === "true" &&
+			timedOut.length === 1 &&
+			timedOut[0]?.startsWith("order-2 by node-")
+		) {
+			yield* say(
+				"    paid order's timeout withdrawn; unpaid order cancelled once, by one node",
+			);
+		}
+
+		yield* say("7. Housekeeping on every node");
 
 		const bus = yield* Effect.service(Bus);
 
@@ -444,7 +600,7 @@ const result = await api.runPromise(
 			`    queue rows: ${Object.keys(rows).length === 0 ? "none" : JSON.stringify(rows)}`,
 		);
 
-		return { resumed, first, repeat, rows };
+		return { resumed, first, repeat, rows, timedOut };
 	}),
 );
 
@@ -461,9 +617,12 @@ if (
 	delivered.toSorted().join() !== owners.join() ||
 	result.first !== "bob" ||
 	result.repeat !== "bob" ||
-	Object.keys(result.rows).length > 0
+	Object.keys(result.rows).length > 0 ||
+	withdrawn.join() !== "true" ||
+	result.timedOut.length !== 1 ||
+	!result.timedOut[0]?.startsWith("order-2 by node-")
 ) {
 	throw new Error(
-		`Unexpected outcome: ${dispatches} dispatches, ${formatBalances(result.resumed)}, mail to ${delivered.join()}, queue rows ${JSON.stringify(result.rows)}`,
+		`Unexpected outcome: ${dispatches} dispatches, ${formatBalances(result.resumed)}, mail to ${delivered.join()}, queue rows ${JSON.stringify(result.rows)}, timeouts withdrawn ${withdrawn.join()}, orders cancelled ${result.timedOut.join()}`,
 	);
 }
