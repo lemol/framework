@@ -304,12 +304,14 @@ yield* keys.destroy(customerId);
   - Key backups, replica/WAL retention, and KMS integration remain the
     application's responsibility; see [Per-subject keys](#per-subject-keys).
 
-[`examples/pg-forget`](examples/pg-forget/main.ts) encrypts two customers'
-events and snapshots with WebCrypto AES-GCM using keys from `SubjectKeys`,
-rotates the master key halfway through with `rewrapSubjectKeys`, destroys one
-customer's key, checks that both its snapshot and its events fail with
-`SubjectForgotten` (and that the erasure fence refuses new writes), and rebuilds
-the directory read model without it while leaving the other customer intact.
+[`examples/pg-forget`](examples/pg-forget/main.ts) stores two customers'
+declared fields encrypted under their keys from `SubjectKeys` with one line,
+`protect: encrypted()`, and checks that the events and snapshots tables never
+hold a name or an email. It rotates the master key halfway through with
+`rewrapSubjectKeys`, destroys one customer's key, checks that the customer
+still loads with its fields' erased values (and that the erasure fence refuses
+new writes with `SubjectForgotten`), and rebuilds the directory read model,
+skipping events with erased fields, while the other customer reads intact.
 
 ### Per-subject keys
 
