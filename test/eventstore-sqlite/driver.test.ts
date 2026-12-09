@@ -6,6 +6,13 @@ import {
 	expect,
 	it,
 } from "bun:test";
+import { unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	layerLibsql,
+	makeLibsqlEventStoreSchemaSql,
+} from "@lemol/framework/eventstore-libsql";
 import {
 	SQLiteEventStoreReader,
 	SQLiteRepository,
@@ -29,7 +36,11 @@ import {
 	closeDurableObject,
 	openDurableObject,
 } from "../support/durable-object";
-import { type SqliteHandle, sqliteDrivers } from "../support/sqlite";
+import {
+	type SqliteHandle,
+	openLibsql,
+	sqliteDrivers,
+} from "../support/sqlite";
 
 describe.each(sqliteDrivers)("SQLite through %s", (_name, open, layer) => {
 	let handle: SqliteHandle;
@@ -333,5 +344,76 @@ describe("SQLite through Cloudflare Durable Object", () => {
 		}>("/check/layer");
 
 		expect(result.seen).toEqual([{ body: "written synchronously" }]);
+	});
+});
+
+describe("libSQL as SqliteAsyncDatabase", () => {
+	it("commits a batch whole or not at all, beside the other drivers", async () => {
+		const first = await openLibsql();
+
+		await first.db.exec(
+			"CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT UNIQUE, n INTEGER)",
+		);
+
+		const results = await first.db.batch([
+			{ sql: "INSERT INTO things (id, name) VALUES (?, ?)", params: [1, "a"] },
+			{ sql: "UPDATE things SET n = 1 WHERE name = ?", params: ["nobody"] },
+		]);
+
+		expect(results.map((result) => result.affectedRows)).toEqual([1, 0]);
+
+		const failure = await first.db
+			.batch([
+				{ sql: "INSERT INTO things (id, name) VALUES (2, 'b')" },
+				{ sql: "INSERT INTO things (id, name) VALUES (3, 'a')" },
+			])
+			.catch((error: unknown) => error);
+
+		expect(uniqueConstraintOf(failure)).toBe("things.name");
+		expect(await first.db.all("SELECT name FROM things ORDER BY id")).toEqual([
+			{ name: "a" },
+		]);
+		expect(await first.db.get("SELECT 1 AS n WHERE 1 = 0")).toBeFalsy();
+
+		first.close();
+	});
+
+	it("opens a file through its layer, with the schema installed", async () => {
+		const path = join(
+			tmpdir(),
+			`framework-libsql-driver-${process.pid}-${Math.floor(Math.random() * 1_000_000_000)}.db`,
+		);
+
+		try {
+			const seen = await Effect.runPromise(
+				Effect.gen(function* () {
+					const db = yield* SqliteAsyncDatabase;
+
+					yield* Effect.promise(() =>
+						db.batch(makeLibsqlEventStoreSchemaSql().map((sql) => ({ sql }))),
+					);
+
+					return yield* Effect.promise(() =>
+						db.all<{ name: string }>(
+							"SELECT name FROM sqlite_master WHERE type = 'table'",
+						),
+					);
+				}).pipe(
+					Effect.provide(
+						layerLibsql({
+							url: `file:${path}`,
+							schemaStatements: ["CREATE TABLE notes (body TEXT)"],
+						}),
+					),
+				),
+			);
+
+			expect(seen.map((row) => row.name)).toContain("notes");
+			expect(seen.map((row) => row.name)).toContain("events");
+		} finally {
+			try {
+				unlinkSync(path);
+			} catch {}
+		}
 	});
 });

@@ -23,6 +23,7 @@
 		"./privacy": "./src/privacy/index.ts",
 		"./privacy-pg": "./src/privacy-pg/index.ts",
 		"./privacy-sqlite": "./src/privacy-sqlite/index.ts",
+		"./eventstore-libsql": "./src/eventstore-libsql/index.ts",
 		"./integrity": "./src/integrity/index.ts",
 		"./integrity-pg": "./src/integrity-pg/index.ts",
 		"./integrity-sqlite": "./src/integrity-sqlite/index.ts"
@@ -41,6 +42,7 @@
 	},
 	"devDependencies": {
 		"@effect/sql-pg": "4.0.0",
+		"@libsql/client": "0.18.0",
 		"@stylistic/eslint-plugin": "^5.10.0",
 		"@types/bun": "latest",
 		"effect": "4.0.0",
@@ -50,10 +52,14 @@
 	},
 	"peerDependencies": {
 		"@effect/sql-pg": "4.0.0",
+		"@libsql/client": "0.18.0",
 		"effect": "4.0.0"
 	},
 	"peerDependenciesMeta": {
 		"@effect/sql-pg": {
+			"optional": true
+		},
+		"@libsql/client": {
 			"optional": true
 		}
 	}

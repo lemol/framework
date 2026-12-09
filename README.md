@@ -17,6 +17,7 @@ one small bank running each way.
 | `@lemol/framework/eventstore-sqlite/contract` | A test suite any SQLite driver has to pass. |
 | `@lemol/framework/eventstore-d1` | Driver and schema for Cloudflare D1. |
 | `@lemol/framework/eventstore-do` | Driver and schema for SQLite-backed Cloudflare Durable Objects. |
+| `@lemol/framework/eventstore-libsql` | Driver and schema for libSQL: a local file or Turso. |
 | `@lemol/framework/monolith-sqlite` | Command bus: one dispatch, one SQLite transaction — or one batch, on D1. |
 | `@lemol/framework/utils-sqlite` | Projectors, statement helpers and schema for SQLite and D1. |
 | `@lemol/framework/eventstore-pg` | Event store, snapshots, gap-free reader and checkpoints on Postgres, tagged events with a conditional append, and the driver interface. |

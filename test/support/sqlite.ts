@@ -1,9 +1,13 @@
 import { Database } from "bun:sqlite";
+import { unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
 	type D1DatabaseLike,
 	makeD1Database,
 } from "@lemol/framework/eventstore-d1";
+import { makeLibsqlDatabase } from "@lemol/framework/eventstore-libsql";
 import type {
 	SqliteAsyncDatabase,
 	SqliteConnectOptions,
@@ -19,6 +23,7 @@ import {
 	makeNodeSqliteAsyncDatabase,
 	makeNodeSqliteDatabase,
 } from "@lemol/framework/eventstore-sqlite/node-sqlite";
+import { createClient } from "@libsql/client";
 import type { Layer } from "effect";
 import { Miniflare } from "miniflare";
 
@@ -121,4 +126,29 @@ export const asyncSqliteDrivers: ReadonlyArray<AsyncSqliteDriver> = [
 		"Cloudflare D1",
 		async () => ({ db: makeD1Database(await openD1()), close: () => {} }),
 	],
+	["libSQL", openLibsql],
 ];
+
+/** A libSQL database on a local file, with no network. */
+export async function openLibsql(): Promise<{
+	readonly db: SqliteAsyncDatabase;
+	readonly close: () => void;
+}> {
+	const path = join(
+		tmpdir(),
+		`framework-libsql-tests-${process.pid}-${Math.floor(Math.random() * 1_000_000_000)}.db`,
+	);
+
+	const client = createClient({ url: `file:${path}`, intMode: "bigint" });
+
+	return {
+		db: makeLibsqlDatabase(client),
+		close: () => {
+			client.close();
+
+			try {
+				unlinkSync(path);
+			} catch {}
+		},
+	};
+}

@@ -16,6 +16,7 @@ more domain, `campus/domain.ts`, keeps rules that no aggregate owns, and
 | [`pg-boundaries`](pg-boundaries/main.ts) | Postgres | Rules across entities with tags and a conditional append: a unique username, and a seat on a course within the student's own limit. Two registrations of one name race and exactly one commits. |
 | [`sqlite-boundaries`](sqlite-boundaries/main.ts) | SQLite, in memory or a file | The same rules as `pg-boundaries`, on either SQLite driver: one transaction checks the condition and inserts, so the same race commits exactly one. |
 | [`d1-worker`](d1-worker/worker.ts) | Cloudflare D1 | A Worker over HTTP: events and an inline read model in one D1 batch, a read model caught up exactly once by concurrent requests, a cron trigger. |
+| [`libsql`](libsql/main.ts) | libSQL, a local file | The bank with the D1 worker's wiring: a dispatch as one batch, a read model caught up exactly once by concurrent callers, and a rebuild. |
 | [`do-worker`](do-worker/worker.ts) | Cloudflare Durable Objects | One Durable Object per branch of the bank: synchronous transactional dispatch, an inline read model whose handler reads before it writes, rollback on failed transfers, and rebuild. |
 | [`sqlite-tracing`](sqlite-tracing/main.ts) | SQLite, in memory | Accounts keyed by an email address, traced without it: one store hashes `aggregate.id` on its spans and another omits it, side by side in one runtime. |
 | [`specs`](specs/main.ts) | None; SQLite in memory for the read model | The bank's rules as given/when/then specs, the message a broken spec gives, and a read model fed stored events with no log. |
@@ -33,6 +34,7 @@ bun examples/pg-forget/main.ts
 bun examples/pg-tamper/main.ts
 bun examples/pg-boundaries/main.ts
 bun examples/d1-worker/main.ts
+bun examples/libsql/main.ts
 bun examples/do-worker/main.ts
 bun examples/specs/main.ts
 ```
@@ -63,6 +65,12 @@ run, so two checkouts on one database never drop each other's schema.
 with a local D1, through Miniflare — what `wrangler dev` does. To deploy it,
 create a database with `wrangler d1 create bank`, put its id in
 `d1-worker/wrangler.toml`, and run `wrangler deploy` there.
+
+## libSQL
+
+`libsql/main.ts` runs the bank on a local libSQL file, with no network. It
+starts from an empty file (`LIBSQL_PATH`, or a temporary file), so every run
+checks the same outcome.
 
 ## Durable Objects
 

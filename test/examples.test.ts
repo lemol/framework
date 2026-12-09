@@ -122,6 +122,15 @@ describe("examples", () => {
 		expect(result.exitCode).toBe(0);
 	}, 60_000);
 
+	it("libsql runs the bank on a local file", async () => {
+		const result = await run("examples/libsql/main.ts");
+
+		expect(result.output).toContain("told to retry");
+		expect(result.output).toContain("exactly one registers");
+		expect(result.output).toContain("rebuilt from 8 events");
+		expect(result.exitCode).toBe(0);
+	}, 30_000);
+
 	it("do-worker runs on the Workers runtime", async () => {
 		const result = await run("examples/do-worker/main.ts");
 
