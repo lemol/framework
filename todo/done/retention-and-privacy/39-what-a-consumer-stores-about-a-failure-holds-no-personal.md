@@ -1,5 +1,8 @@
 ---
 title: What a consumer stores about a failure holds no personal values
+group: Retention and privacy
+completed_at: 2026-12-09T17:09:34Z
+outcome: completed
 ---
 **Why.** A consumer that fails keeps the reason as text: `recordFailure` writes `Cause.pretty(cause)` to `subscription_checkpoints.last_error`, the same text goes to `subscription_dead_letters.error` and `subscription_parked_aggregates.error`, a queue keeps `last_failure`, and all of it is logged. Those rows are kept on purpose ("dead letters are kept") and no protection of payloads reaches them. A decode failure is harmless — on `effect` 4.0.0 it names a path, `Expected string at ["name"]`, not the value. A driver's error is not: Postgres puts the value in the message of a failed cast (`invalid input syntax for type uuid: "ada@example.org"`) and in the detail of a unique violation (`Key (email)=(ada@example.org) already exists.`, checked on the test database with Bun's client), and a handler's own error says whatever its author wrote. Spans carry `aggregate.id` on every load and append, which is personal data whenever an id is a natural key.
 
@@ -50,3 +53,13 @@ Extend `examples/pg-monolith/main.ts`: a read model with a unique column, a seco
 
 **Out of scope.** Scrubbing what an application logs itself; redacting stored payloads; pruning dead letters.
 
+## Comments
+
+### @agent at 2026-12-09 17:09:34 +00:00
+
+Done in 3 slices (split by the splitter, split#1):
+- safe-formatter-heuristics           Safe failure formatter trusts only driver-verified and framework-owned diagnostics          landed 0ca9f37
+- aggregate-id-policy-per-store       Aggregate-id policy is bound to its store and its hash key is immutable                     landed 9d798da
+- pg-outbox-command-failure-boundary  Outbox storage and command rejection apply failureText and onFailure at the right boundary  this change
+
+run 01M9DKVWBTQF05YXVJ7NT9D5V6
