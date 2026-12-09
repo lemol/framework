@@ -1205,12 +1205,6 @@ export { matchingGlobalSeqsSql, taggedConditionSql } from "./tagged-query";
 export interface SqliteTaggedEventStoreConfig<Event> {
 	readonly tableName?: string | undefined;
 	/**
-	 * Where the events' tags live; `makeEventTagsTableSql` creates it.
-	 * Defaults to `<tableName>_tags`, so two logs in one database never
-	 * share one.
-	 */
-	readonly tagsTable?: string | undefined;
-	/**
 	 * What the events are filed under in the log, each as a stream of its own:
 	 * a projection reads them by it, as it reads an aggregate type's.
 	 */
@@ -1248,13 +1242,33 @@ interface PendingTaggedEvent {
 const uniqueSortedTags = (values: Iterable<string>): ReadonlyArray<string> =>
 	[...new Set(values)].toSorted();
 
+/**
+ * One `UNION ALL` branch per query item overflows SQLite's compound-SELECT
+ * limit past 500 branches, so wider queries run in bounded groups.
+ */
+const CONDITION_CHUNK_SIZE = 500;
+
+const chunkItems = <Item>(
+	items: ReadonlyArray<Item>,
+): Array<ReadonlyArray<Item>> => {
+	if (items.length <= CONDITION_CHUNK_SIZE) return [items];
+
+	const chunks: Array<ReadonlyArray<Item>> = [];
+
+	for (let start = 0; start < items.length; start += CONDITION_CHUNK_SIZE) {
+		chunks.push(items.slice(start, start + CONDITION_CHUNK_SIZE));
+	}
+
+	return chunks;
+};
+
 export function makeSqliteTaggedEventStore<Event>(
 	config: SqliteTaggedEventStoreConfig<Event>,
 ): Effect.Effect<SqliteTaggedEventStore<Event>, DataError, SqliteDatabase> {
 	return Effect.gen(function* () {
 		const db = yield* SqliteDatabase;
 		const tableName = config.tableName ?? "events";
-		const tagsTable = config.tagsTable ?? eventTagsTableName(tableName);
+		const tagsTable = eventTagsTableName(tableName);
 		const tables: SqliteTaggedTables = { events: tableName, tags: tagsTable };
 		const upcasters = config.upcasters ?? {};
 		const aggregateType = config.aggregateType;
@@ -1270,9 +1284,14 @@ export function makeSqliteTaggedEventStore<Event>(
 		});
 
 		if (!present) {
+			const maker =
+				tableName === "events"
+					? "makeEventTagsTableSql()"
+					: `makeEventTagsTableSql(${JSON.stringify(tableName)})`;
+
 			return yield* Effect.fail(
 				storageError(
-					`Tagged events need the tags table ${tagsTable}: create it with makeEventTagsTableSql`,
+					`Tagged events need the tags table ${tagsTable}: create it with ${maker}`,
 					undefined,
 				),
 			);
@@ -1297,69 +1316,81 @@ export function makeSqliteTaggedEventStore<Event>(
 						storageError("Failed to query the event log", err),
 				});
 
-				const matching = matchingGlobalSeqsSql(tables, eventQuery, after, tip);
-
-				const seqRows = yield* Effect.try({
-					try: () =>
-						db.all(matching.sql, ...matching.params) as ReadonlyArray<{
-							global_seq: number | bigint | string;
-						}>,
-					catch: (err): DataError =>
-						storageError("Failed to query the event log", err),
-				});
-
-				const seqs = [
-					...new Set(
-						seqRows.map((row) => toSafeInteger(row.global_seq, "global_seq")),
-					),
-				].toSorted((a, b) => a - b);
-
-				if (seqs.length === 0) {
-					return { events: [], position: Math.max(after, tip) };
-				}
-
 				// Through the match itself, so the parameters stay the query's
 				// however many events it takes: one `?` per match overflows
-				// the driver's variable count on a long-lived tag.
-				const rows = yield* Effect.try({
-					try: () =>
-						db.all(
-							`SELECT ${EVENT_COLUMNS} FROM ${tableName} WHERE global_seq IN (${matching.sql}) ORDER BY ${tableName}.global_seq ASC`,
-							...matching.params,
-						) as ReadonlyArray<EventRow>,
-					catch: (err): DataError =>
-						storageError("Failed to query the event log", err),
-				});
-
-				const tagRows = yield* Effect.try({
-					try: () =>
-						db.all(
-							`SELECT CAST(global_seq AS TEXT) AS global_seq, tag FROM ${tagsTable} WHERE global_seq IN (${matching.sql}) ORDER BY global_seq ASC, tag ASC`,
-							...matching.params,
-						) as ReadonlyArray<{
-							global_seq: number | bigint | string;
-							tag: string;
-						}>,
-					catch: (err): DataError =>
-						storageError("Failed to query the event log", err),
-				});
-
+				// the driver's variable count on a long-lived tag. Items run
+				// in bounded groups under the same tip, so a wide query never
+				// builds one compound SELECT past SQLite's branch limit.
+				const rowsBySeq = new Map<number, EventRow>();
 				const tagsBySeq = new Map<number, Array<string>>();
 
-				for (const row of tagRows) {
-					const seq = toSafeInteger(row.global_seq, "global_seq");
-					const tags = tagsBySeq.get(seq);
+				for (const chunk of chunkItems(eventQuery.items)) {
+					const matching = matchingGlobalSeqsSql(
+						tables,
+						{ items: [...chunk] },
+						after,
+						tip,
+					);
 
-					if (tags) {
-						tags.push(row.tag);
-					} else {
-						tagsBySeq.set(seq, [row.tag]);
+					const rows = yield* Effect.try({
+						try: () =>
+							db.all(
+								`SELECT ${EVENT_COLUMNS} FROM ${tableName} WHERE global_seq IN (${matching.sql}) ORDER BY ${tableName}.global_seq ASC`,
+								...matching.params,
+							) as ReadonlyArray<EventRow>,
+						catch: (err): DataError =>
+							storageError("Failed to query the event log", err),
+					});
+
+					for (const row of rows) {
+						rowsBySeq.set(toSafeInteger(row.global_seq, "global_seq"), row);
 					}
+
+					if (rows.length === 0) {
+						continue;
+					}
+
+					const tagRows = yield* Effect.try({
+						try: () =>
+							db.all(
+								`SELECT CAST(global_seq AS TEXT) AS global_seq, tag FROM ${tagsTable} WHERE global_seq IN (${matching.sql}) ORDER BY global_seq ASC, tag ASC`,
+								...matching.params,
+							) as ReadonlyArray<{
+								global_seq: number | bigint | string;
+								tag: string;
+							}>,
+						catch: (err): DataError =>
+							storageError("Failed to query the event log", err),
+					});
+
+					for (const row of tagRows) {
+						const seq = toSafeInteger(row.global_seq, "global_seq");
+
+						if (!rowsBySeq.has(seq)) {
+							continue;
+						}
+
+						const tags = tagsBySeq.get(seq);
+
+						if (tags) {
+							tags.push(row.tag);
+						} else {
+							tagsBySeq.set(seq, [row.tag]);
+						}
+					}
+				}
+
+				if (rowsBySeq.size === 0) {
+					return { events: [], position: Math.max(after, tip) };
 				}
 
 				const events: Array<SequencedEvent<Event, number>> = [];
 
-				for (const row of rows) {
+				for (const row of [...rowsBySeq.values()].toSorted(
+					(a, b) =>
+						toSafeInteger(a.global_seq, "global_seq") -
+						toSafeInteger(b.global_seq, "global_seq"),
+				)) {
 					const stored = toStoredEvent(row);
 					const decoded = decodeStoredEvent(
 						config.events,
@@ -1372,9 +1403,12 @@ export function makeSqliteTaggedEventStore<Event>(
 						return yield* Effect.fail(decoded.failure);
 					}
 
+					// The same canonical order `appendIf` stores: SQLite's
+					// `ORDER BY tag` follows UTF-8 bytes while `appendIf`
+					// sorts UTF-16 code units, so re-sort here.
 					events.push({
 						event: decoded.success,
-						tags: tagsBySeq.get(stored.globalSeq) ?? [],
+						tags: [...(tagsBySeq.get(stored.globalSeq) ?? [])].toSorted(),
 						position: stored.globalSeq,
 					});
 				}
@@ -1426,40 +1460,53 @@ export function makeSqliteTaggedEventStore<Event>(
 					});
 				}
 
-				const check = condition
-					? {
-							statement: taggedConditionSql(
-								tables,
-								condition.failIfEventsMatch,
-								condition.after ?? 0,
-							),
-							query: condition.failIfEventsMatch,
-						}
-					: undefined;
+				// Bounded groups under the one write transaction, so a wide
+				// condition never builds one compound SELECT past SQLite's
+				// branch limit; the first matching chunk refuses the append.
+				const checks =
+					condition === undefined
+						? undefined
+						: {
+								statements: chunkItems(condition.failIfEventsMatch.items).map(
+									(chunk) => ({
+										statement: taggedConditionSql(
+											tables,
+											{ items: [...chunk] },
+											condition.after ?? 0,
+										),
+										query: condition.failIfEventsMatch,
+									}),
+								),
+								query: condition.failIfEventsMatch,
+							};
 
 				const write = (): Result.Result<
 					ReadonlyArray<SequencedEvent<Event, number>>,
 					DataError | AppendConditionFailed
 				> => {
-					if (check) {
-						const found = Result.try({
-							try: () =>
-								db.get(check.statement.sql, ...check.statement.params) as
-									| { found: number | bigint }
-									| undefined
-									| null,
-							catch: (err): DataError =>
-								storageError("Failed to check the condition", err),
-						});
+					if (checks) {
+						for (const check of checks.statements) {
+							const found = Result.try({
+								try: () =>
+									db.get(check.statement.sql, ...check.statement.params) as
+										| { found: number | bigint }
+										| undefined
+										| null,
+								catch: (err): DataError =>
+									storageError("Failed to check the condition", err),
+							});
 
-						if (Result.isFailure(found)) {
-							return Result.fail(found.failure);
-						}
+							if (Result.isFailure(found)) {
+								return Result.fail(found.failure);
+							}
 
-						const matched = found.success?.found ?? 0;
+							const matched = found.success?.found ?? 0;
 
-						if (matched !== 0 && matched !== 0n) {
-							return Result.fail(appendConditionFailed(check.query, undefined));
+							if (matched !== 0 && matched !== 0n) {
+								return Result.fail(
+									appendConditionFailed(checks.query, undefined),
+								);
+							}
 						}
 					}
 

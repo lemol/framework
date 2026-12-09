@@ -130,10 +130,10 @@ describe("a SQLite tagged query across connections", () => {
 
 				const readerDb: SqliteDatabase = {
 					...dbA,
-					all: (sql, ...params) => {
-						const rows = dbA.all(sql, ...params);
+					get: (sql, ...params) => {
+						const row = dbA.get(sql, ...params);
 
-						if (!raced) {
+						if (!raced && sql.includes("MAX(global_seq)")) {
 							raced = true;
 
 							Effect.runSync(
@@ -143,7 +143,7 @@ describe("a SQLite tagged query across connections", () => {
 							);
 						}
 
-						return rows;
+						return row;
 					},
 				};
 
@@ -160,6 +160,7 @@ describe("a SQLite tagged query across connections", () => {
 				);
 
 				expect(read.events).toEqual([]);
+				expect(read.position).toBe(0);
 
 				const outcome = await Effect.runPromise(
 					readerStore
@@ -543,6 +544,77 @@ describe("tagged events beside a SQLite repository's", () => {
 				expect(loaded.success.state.total).toBe(2n);
 			} finally {
 				handle.close();
+			}
+		});
+	}
+});
+
+describe("a SQLite tagged store's tag order", () => {
+	for (const [name, open] of sqliteDrivers) {
+		it(`returns supplementary-plane and BMP tags in one canonical order on ${name}`, async () => {
+			const { close, store } = await openTaggedStore(open);
+
+			try {
+				const tags = ["\uE000", "\u{1F600}"];
+				const appended = await Effect.runPromise(
+					store.appendIf([{ event: { _tag: "A", n: 1 }, tags }]),
+				);
+
+				const read = await Effect.runPromise(
+					store.query({ items: [{ tags: ["\uE000"] }] }),
+				);
+
+				expect(read.events).toHaveLength(1);
+				expect(appended[0]?.tags).toEqual([...tags].toSorted());
+				expect(read.events[0]?.tags).toEqual(appended[0]?.tags);
+			} finally {
+				close();
+			}
+		});
+	}
+});
+
+describe("a SQLite tagged store's wide queries", () => {
+	for (const [name, open] of sqliteDrivers) {
+		it(`matches past the compound-SELECT branch limit on ${name}`, async () => {
+			const { close, store } = await openTaggedStore(open);
+
+			try {
+				await Effect.runPromise(
+					store.appendIf([{ event: { _tag: "A", n: 1 }, tags: ["match:yes"] }]),
+				);
+
+				const misses = Array.from(
+					{ length: 500 },
+					(_, index) => ({ tags: [`miss:${index}`] }) as const,
+				);
+
+				const wide = { items: [...misses, { tags: ["match:yes"] }] };
+
+				const read = await Effect.runPromise(store.query(wide));
+
+				expect(read.events.map(({ event }) => event.n)).toEqual([1]);
+
+				const outcome = await Effect.runPromise(
+					store
+						.appendIf([{ event: { _tag: "A", n: 2 }, tags: ["other"] }], {
+							failIfEventsMatch: wide,
+						})
+						.pipe(
+							Effect.as("success"),
+							Effect.catch((error) => Effect.succeed(error._tag)),
+						),
+				);
+
+				expect(outcome).toBe("AppendConditionFailed");
+
+				const current = await Effect.runPromise(
+					store.query({ items: [{ tags: ["other"] }] }),
+				);
+
+				expect(current.events).toEqual([]);
+			} finally {
+				close();
 			}
 		});
 	}

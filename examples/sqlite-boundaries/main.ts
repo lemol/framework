@@ -8,11 +8,12 @@
  * seat on a course that a student takes only while the course has one left
  * and the student is below a limit of their own — one decision over two tags.
  * Two registrations of the same name race: both read before either appends,
- * so both decide the name is free, and exactly one append commits. SQLite
- * holds one writer, so the check and the insert commit in one transaction and
- * the loser fails its condition; across connections it first waits for the
- * writer, up to the busy timeout. The domain is `campus/domain.ts`, and
- * knows no store.
+ * so both decide the name is free, and exactly one of the two overlapping
+ * appends commits. SQLite holds one writer, so the check and the insert
+ * commit in one transaction and the loser fails its condition; across
+ * connections it first waits for the writer, up to the busy timeout, and
+ * fails with `StorageError` when the wait expires. The domain is
+ * `campus/domain.ts`, and knows no store.
  */
 import { decide } from "@lemol/framework/core";
 import {
