@@ -30,6 +30,7 @@ import {
 	UnknownError,
 } from "effect/sql/SqlError";
 import * as Statement from "effect/sql/Statement";
+import { PgListener } from "./listener";
 import {
 	type ListenOptions,
 	layerEventNotificationsFrom,
@@ -70,14 +71,15 @@ export interface PgDriver extends PgSession {
 	/** Takes one connection out of the pool, for a transaction to run on. */
 	readonly reserve: () => Promise<PgReservedSession>;
 	/**
-	 * Subscribes to a channel. `onListening` is to be called each time the
-	 * subscription is established, the first time and after a reconnect. A
-	 * driver without this leaves consumers on polling.
+	 * Subscribes to a channel. `onNotify` is given each notification's
+	 * payload. `onListening` is to be called each time the subscription is
+	 * established, the first time and after a reconnect. A driver without this
+	 * leaves consumers on polling.
 	 */
 	readonly listen?:
 		| ((
 				channel: string,
-				onNotify: () => void,
+				onNotify: (payload: string) => void,
 				onListening: () => void,
 		  ) => Promise<{ readonly unlisten: () => Promise<unknown> }>)
 		| undefined;
@@ -294,6 +296,42 @@ export const layerPgDriverNotifications = (
 	);
 
 /**
+ * `PgListener` through the driver in context, for an application that
+ * assembles its layers by hand. `layerPgDriver` already includes it. A driver
+ * that cannot listen hears nothing, as the default does.
+ */
+export const layerPgDriverListener: Layer.Layer<never, never, PgDriver> =
+	Layer.effect(
+		PgListener,
+		Effect.map(Effect.service(PgDriver), (driver): PgListener => ({
+			listen: (channel, onPayload, onListening) => {
+				const listen = driver.listen;
+
+				if (listen === undefined) return Effect.never;
+
+				return Effect.andThen(
+					Effect.acquireRelease(
+						Effect.tryPromise(() =>
+							listen(
+								channel,
+								(payload) => {
+									Effect.runFork(onPayload(payload));
+								},
+								() => {
+									Effect.runFork(onListening);
+								},
+							),
+						),
+						(subscription) =>
+							Effect.ignore(Effect.tryPromise(() => subscription.unlisten())),
+					),
+					Effect.never,
+				);
+			},
+		})),
+	);
+
+/**
  * Everything the Postgres modules need, from one driver: the `SqlClient` they
  * query through, and — if the driver can listen — the notifications that spare
  * consumers their polling interval.
@@ -321,7 +359,11 @@ export const layerPgDriver = <E, R>(
 			: layerPgDriverNotifications(options);
 
 	return Layer.provideMerge(
-		Layer.merge(client, Layer.provide(notifications, client)),
+		Layer.mergeAll(
+			client,
+			Layer.provide(notifications, client),
+			layerPgDriverListener,
+		),
 		Layer.effect(PgDriver, acquire),
 	) as Layer.Layer<SqlClient.SqlClient | PgDriver, E, Exclude<R, Scope.Scope>>;
 };

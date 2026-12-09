@@ -8,5 +8,6 @@ export * from "./tagged";
 export * from "./checkpoints";
 export * from "./projection-versions";
 export * from "./notifications";
+export * from "./listener";
 export * from "./transaction";
 export * from "./driver";

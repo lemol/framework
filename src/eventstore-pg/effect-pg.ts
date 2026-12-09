@@ -7,6 +7,7 @@ import { Context, Effect, Layer, Queue, Redacted } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 import type { PgConnectOptions } from "./driver";
+import { PgListener } from "./listener";
 import {
 	type ListenOptions,
 	layerEventNotificationsFrom,
@@ -34,6 +35,29 @@ export const layerEventNotifications = (
 	);
 
 /**
+ * `PgListener` through Effect's Postgres client, for an application that
+ * builds its own `PgClient` layer. `layerPg` already includes it.
+ */
+export const layerPgListener: Layer.Layer<never, never, Pg.PgClient> =
+	Layer.effect(
+		PgListener,
+		Effect.map(Effect.service(Pg.PgClient), (pg): PgListener => ({
+			listen: (channel, onPayload, onListening) =>
+				Effect.gen(function* () {
+					const notifications = yield* pg.listen(channel);
+
+					yield* onListening;
+
+					return yield* Effect.forever(
+						Effect.flatMap(Queue.take(notifications), (notification) =>
+							onPayload(notification.payload),
+						),
+					);
+				}),
+		})),
+	);
+
+/**
  * Postgres through `@effect/sql-pg`, Effect's own client. The Bun driver
  * exports a `layerPg` that takes the same options, so changing drivers is
  * changing the module this is imported from.
@@ -45,10 +69,11 @@ export const layerPg = (
 	// build of it hashes alike.
 	const formatId = makeAggregateIdFormatter(options);
 
-	return (
+	return Layer.merge(
 		options.notifications === false
 			? Layer.empty
-			: layerEventNotifications(options)
+			: layerEventNotifications(options),
+		layerPgListener,
 	).pipe(
 		Layer.provideMerge(
 			Pg.layer({

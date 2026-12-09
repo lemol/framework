@@ -20,17 +20,30 @@ export const pgUrl = explicitUrl ?? "postgres://localhost:5432/fw";
  * Which driver the suites run on: `effect` (the default) or `bun`. Every
  * suite is written against `SqlClient` alone, so the same tests hold for both.
  */
-export const pgDriver = process.env.FRAMEWORK_PG_DRIVER ?? "effect";
+export type PgDriverName = "effect" | "bun";
 
-if (pgDriver !== "effect" && pgDriver !== "bun") {
-	throw new Error(`FRAMEWORK_PG_DRIVER must be effect or bun, not ${pgDriver}`);
+export const pgDrivers: ReadonlyArray<PgDriverName> = ["effect", "bun"];
+
+const driverFromEnv = process.env.FRAMEWORK_PG_DRIVER ?? "effect";
+
+if (driverFromEnv !== "effect" && driverFromEnv !== "bun") {
+	throw new Error(
+		`FRAMEWORK_PG_DRIVER must be effect or bun, not ${driverFromEnv}`,
+	);
 }
 
-const clientLayer = (
+export const pgDriver: PgDriverName = driverFromEnv;
+
+/**
+ * The client layer of one schema. Both drivers also provide `PgListener`,
+ * which a suite that listens reads beside `SqlClient`.
+ */
+export const pgClientLayer = (
 	schema?: string,
+	driver: PgDriverName = pgDriver,
 	observability: ObservabilityOptions = {},
 ): Layer.Layer<SqlClient, unknown> =>
-	(pgDriver === "bun" ? layerBunSql : layerEffectPg)({
+	(driver === "bun" ? layerBunSql : layerEffectPg)({
 		url: pgUrl,
 		schema,
 		maxConnections: 8,
@@ -60,7 +73,7 @@ const reachable = await Effect.runPromise(
 
 		return true;
 	}).pipe(
-		Effect.provide(clientLayer()),
+		Effect.provide(pgClientLayer()),
 		Effect.timeout("5 seconds"),
 		Effect.catchCause(() => Effect.succeed(false)),
 	),
@@ -116,9 +129,16 @@ export interface PgFixture extends PgNode {
 	readonly teardown: () => Promise<void>;
 }
 
-export async function makePgFixture(): Promise<PgFixture> {
+export interface PgFixtureOptions {
+	/** The driver this fixture's nodes run on; `FRAMEWORK_PG_DRIVER` by default. */
+	readonly driver?: PgDriverName | undefined;
+}
+
+export async function makePgFixture(
+	options: PgFixtureOptions = {},
+): Promise<PgFixture> {
 	const schema = `t_${crypto.randomUUID().replaceAll("-", "")}`;
-	const admin = ManagedRuntime.make(clientLayer());
+	const admin = ManagedRuntime.make(pgClientLayer());
 
 	await admin.runPromise(
 		Effect.gen(function* () {
@@ -128,7 +148,7 @@ export async function makePgFixture(): Promise<PgFixture> {
 		}),
 	);
 
-	const layer = Layer.orDie(clientLayer(schema));
+	const layer = Layer.orDie(pgClientLayer(schema, options.driver));
 	const nodes: Array<PgNode<any>> = [];
 
 	const node = async <R, E>(
@@ -158,7 +178,8 @@ export async function makePgFixture(): Promise<PgFixture> {
 		...main,
 		schema,
 		layer,
-		store: (observability) => Layer.orDie(clientLayer(schema, observability)),
+		store: (observability) =>
+			Layer.orDie(pgClientLayer(schema, options.driver, observability)),
 		node,
 		closeNodes,
 		teardown: async () => {

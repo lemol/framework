@@ -20,7 +20,8 @@
 		"./utils-pg": "./src/utils-pg/index.ts",
 		"./distributed-pg": "./src/distributed-pg/index.ts",
 		"./testing": "./src/testing/index.ts",
-		"./privacy": "./src/privacy/index.ts"
+		"./privacy": "./src/privacy/index.ts",
+		"./privacy-pg": "./src/privacy-pg/index.ts"
 	},
 	"scripts": {
 		"check": "bun run lint && bun run typecheck && bun run test && bun run test:boundaries",
@@ -29,7 +30,7 @@
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"test": "bun test test",
 		"test:boundaries": "bun test test/boundaries.test.ts",
-		"test:pg": "bun test test/eventstore-pg test/monolith-pg test/utils-pg test/distributed-pg",
+		"test:pg": "bun test test/eventstore-pg test/monolith-pg test/utils-pg test/distributed-pg test/privacy-pg",
 		"test:pg:bun": "FRAMEWORK_PG_DRIVER=bun bun run test:pg",
 		"test:contracts": "bun test test/contracts",
 		"test:git-consumer": "bun test test/fixtures/git-consumer.test.ts"

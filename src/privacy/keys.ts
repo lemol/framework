@@ -99,9 +99,20 @@ export const SubjectKeys = Context.Service<SubjectKeys>(
  * the delay. The default here notifies nobody, which leaves the bound alone.
  */
 export interface KeyDestroyNotifications {
+	/**
+	 * Tells every instance that the subject's key is destroyed. Run in the
+	 * transaction that destroys it, where there is one, so a destroy that
+	 * rolls back tells nobody.
+	 */
 	readonly notify: (subject: string) => Effect.Effect<void>;
+	/**
+	 * Hears destroys, in the background, for as long as the scope lives.
+	 * `onReset` runs whenever some may have gone unheard — a listener that
+	 * (re)connects — and the subscriber then forgets everything it holds.
+	 */
 	readonly subscribe: (
 		onDestroy: (subject: string) => Effect.Effect<void>,
+		onReset?: Effect.Effect<void> | undefined,
 	) => Effect.Effect<void, never, Scope.Scope>;
 }
 
@@ -186,7 +197,9 @@ export const layerSubjectKeys = (
 					return next;
 				});
 
-			yield* notifications.subscribe(dropSubject);
+			const dropAll = SynchronizedRef.set(cache, new Map<string, CacheEntry>());
+
+			yield* notifications.subscribe(dropSubject, dropAll);
 
 			const remember = (
 				row: SubjectKeyRow,
