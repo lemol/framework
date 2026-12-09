@@ -488,7 +488,8 @@ const Workers = Layer.mergeAll(
   fails on its last attempt, which the queue then keeps as failed. `queue.bus`
   is the queue behind the `CommandBus` contract.
 - **Process managers.** Command ids derive from the event that caused them,
-  so even a rewound process cannot issue one twice.
+  so even a rewound process cannot issue one twice. A reaction may also
+  answer with a command for later; see below.
 - **Partitions.** A subscription, projector or process manager given a
   `partition` keeps its checkpoint under `name#index/count`. The count is
   part of the name: changing it means building a new version, or `rebuild`
@@ -497,6 +498,60 @@ const Workers = Layer.mergeAll(
 The queues are Effect's `PersistedQueue` on its SQL store. For work that
 must run on exactly one instance, Effect's cluster `Singleton` is the tool —
 nothing here needs it.
+
+#### Process managers: timeouts
+
+A reaction answers with a command, which is enqueued now, or with
+`{ command, after, id? }`, which is scheduled for later: due `after` the
+event's `occurredAt`, so a replay lands on the same moment, and an event
+that occurred long ago may be due at once. Either is written in the
+transaction that advances the checkpoint, with the event's correlation id
+and actor, and the event as its cause: a batch that fails schedules
+nothing, and a rewound process schedules nothing twice.
+
+```ts
+import { processCommandId } from "@lemol/framework/distributed-pg";
+
+layerProcessManager({
+	name: "unpaid-orders",
+	queue: makeCommandQueue(queueOptions),
+	on: [
+		react(orderSource, {
+			OrderPlaced: (event) => [
+				{
+					command: { _tag: "CancelOrder", id: event.id, reason: "unpaid" },
+					after: "30 minutes",
+					// Names the timeout by the order, so a payment can find it.
+					id: `unpaid:${event.id}`,
+				},
+			],
+		}),
+	],
+});
+
+// Paid in time: the timeout is withdrawn. `true` if it was still pending.
+const withdrawn = yield* queue.cancel(
+	processCommandId("unpaid-orders", `unpaid:${orderId}`),
+);
+```
+
+- **Naming what to cancel.** A delayed command with an `id` gets
+  `processCommandId(name, id)`, which is `<name>:<id>`, as its queue id;
+  derive the `id` from the event, as above, and a replay names the same
+  command. Without one it gets the id every command a process issues gets,
+  `<name>:<eventId>:<reaction>.<position>` — the reaction's index in `on`,
+  and the answer's within the handler's array — which a caller can only
+  rebuild knowing the event id. A second command with a name already used
+  is dropped, whether pending, moved or cancelled, until cleanup prunes it.
+- **Cancelling.** `cancel` withdraws a command that is not due yet and says
+  whether it did; once due and moved into the queue, it runs. It is a plain
+  write: inside a transaction, it commits with it — a payment and the
+  withdrawal of its timeout together.
+- **Telling the two apart.** An answer without a `_tag` that has `command`
+  and `after` is a delayed command; every command is tagged.
+- **A delay that is not a finite duration** fails the event's batch with a
+  `StorageError`, like any failing handler: `run` retries it and, with
+  `deadLetterAfter`, sets the event aside.
 
 #### Housekeeping
 
