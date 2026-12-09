@@ -7,6 +7,7 @@ import {
 	it,
 } from "bun:test";
 import {
+	type BatchStatement,
 	type DataError,
 	type PayloadEntry,
 	defineProjection,
@@ -130,6 +131,22 @@ const keyed = (
 		},
 	};
 };
+
+/** `base`, with the statements of each encode replaced by `statements`. */
+const restated = (
+	base: SqliteBatchPayloadTransform,
+	statements: (
+		context: Parameters<SqliteBatchPayloadTransform["encode"]>[1],
+	) => ReadonlyArray<BatchStatement>,
+): SqliteBatchPayloadTransform => ({
+	...base,
+	encode: (payload, context) =>
+		Effect.map(base.encode(payload, context), (encoded) =>
+			typeof encoded === "symbol"
+				? encoded
+				: { ...encoded, statements: statements(context) },
+		),
+});
 
 describe.each(asyncSqliteDrivers)("payload transforms on %s", (name, open) => {
 	let db: SqliteAsyncDatabase;
@@ -331,6 +348,80 @@ describe.each(asyncSqliteDrivers)("payload transforms on %s", (name, open) => {
 		expect(await count("side")).toBe(1);
 	});
 
+	it("commits a snapshot's transform statements with it, and none of a failed one", async () => {
+		const snapshotRow = (context: { readonly aggregateId: string }) => ({
+			sql: "INSERT INTO side (event_id, aggregate_id) VALUES (?, ?)",
+			params: [`snapshot:${context.aggregateId}`, context.aggregateId],
+		});
+
+		const repo = repository(
+			restated(keyed(db), (context) =>
+				context.kind === "snapshot" ? [snapshotRow(context)] : [],
+			),
+		);
+
+		await run(repo.save("a", 0, [added("a", 2)], emptyMetadata));
+		await run(repo.load("a"));
+		expect(await db.all("SELECT event_id, aggregate_id FROM side")).toEqual([
+			{ event_id: "snapshot:a", aggregate_id: "a" },
+		]);
+		expect(await count("counter_snapshots")).toBe(1);
+
+		// The same row again breaks the snapshot's batch: no snapshot of b.
+		const clashing = repository(
+			restated(keyed(db), (context) =>
+				context.kind === "snapshot" ? [snapshotRow({ aggregateId: "a" })] : [],
+			),
+		);
+
+		await run(clashing.save("b", 0, [added("b", 3)], emptyMetadata));
+		expect((await failure(clashing.load("b")))._tag).toBe("StorageError");
+		expect(await count("side")).toBe(1);
+		expect(await db.all("SELECT aggregate_id FROM counter_snapshots")).toEqual([
+			{ aggregate_id: "a" },
+		]);
+	});
+
+	it("accepts a transform's statements that change no row", async () => {
+		// Each a no-op: the key is there, and no total is named so.
+		const quiet = restated(keyed(db), (context) => [
+			{
+				sql: "INSERT OR IGNORE INTO keys (id) VALUES (?)",
+				params: [context.aggregateId],
+			},
+			{ sql: "DELETE FROM totals WHERE id = ?", params: ["none"] },
+		]);
+
+		const repo = repository(quiet, false);
+
+		await run(repo.save("a", 0, [added("a", 1), added("a", 2)], emptyMetadata));
+		expect((await run(repo.load("a"))).state).toBe(3);
+
+		const stale = await failure(
+			repo.save("a", 1, [added("a", 1)], emptyMetadata),
+		);
+
+		expect(stale._tag).toBe("ConcurrencyConflict");
+		expect(await count("events")).toBe(2);
+
+		// Through the bus: two events, the no-ops between their inserts.
+		const bus = await busOver(
+			repository(quiet, false),
+			"INSERT OR REPLACE INTO totals (id) VALUES ('checkpoint')",
+			2,
+		);
+
+		await Effect.runPromise(bus.dispatch({ _tag: "Add", id: "b" }));
+		expect(await count("events WHERE aggregate_id = 'b'")).toBe(2);
+
+		const conflict = await Effect.runPromise(
+			Effect.result(bus.dispatch({ _tag: "Add", id: "b" })),
+		);
+
+		expect(Result.isFailure(conflict)).toBe(true);
+		expect(await count("events")).toBe(4);
+	});
+
 	it("refuses saveStatements when the transform has to run", async () => {
 		const repo = repository(keyed(db), false);
 
@@ -468,14 +559,20 @@ describe.each(asyncSqliteDrivers)("payload transforms on %s", (name, open) => {
 		expect(await count("events")).toBe(2);
 	});
 
-	it("commits a dispatch's transform statements in the bus's one batch", async () => {
-		const repo = repository(keyed(db), false);
+	const Add = Schema.TaggedStruct("Add", { id: Schema.String });
+
+	/** A batch bus whose `Add` appends `length` events to its id. */
+	const busOver = (
+		repo: AsyncSQLiteRepository<string, number, Added>,
+		checkpoint: string,
+		length = 1,
+	) => {
 		const Repo =
 			Context.Service<AsyncSQLiteRepository<string, number, Added>>("Repo");
 
-		const Add = Schema.TaggedStruct("Add", { id: Schema.String });
+		const adds = (id: string) => Array.from({ length }, () => added(id, 1));
 
-		const bus = await Effect.runPromise(
+		return Effect.runPromise(
 			Effect.service(CommandBus<Schema.Schema.Type<typeof Add>>()).pipe(
 				Effect.provide(
 					makeBatchCommandBusLayer<
@@ -490,22 +587,27 @@ describe.each(asyncSqliteDrivers)("payload transforms on %s", (name, open) => {
 									commands: Add,
 									events,
 									evolve: (state, event) => state + event.value,
-									decide: (command) => Result.succeed([added(command.id, 1)]),
+									decide: (command) => Result.succeed(adds(command.id)),
 									repositoryService: Repo,
 								},
 								runner: (command) =>
 									Effect.succeed({
 										aggregate: { id: command.id, version: 0, state: 0 },
-										events: [added(command.id, 1)],
+										events: adds(command.id),
 									}),
 							},
 						},
-						checkpointStatement: () => ({
-							sql: "INSERT INTO totals (id) VALUES ('checkpoint')",
-						}),
+						checkpointStatement: () => ({ sql: checkpoint }),
 					}).pipe(Layer.provide(Layer.succeed(Repo, repo))),
 				),
 			),
+		);
+	};
+
+	it("commits a dispatch's transform statements in the bus's one batch", async () => {
+		const bus = await busOver(
+			repository(keyed(db), false),
+			"INSERT INTO totals (id) VALUES ('checkpoint')",
 		);
 
 		await Effect.runPromise(bus.dispatch({ _tag: "Add", id: "a" }));
