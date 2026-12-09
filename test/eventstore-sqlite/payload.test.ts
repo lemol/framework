@@ -602,6 +602,17 @@ const projectionTypeCheck = async () => {
 	});
 
 	makeSqliteProjector({ ...direct, version: 2 });
+	const absent = defineProjection({
+		name: "absent",
+		on: [
+			on(
+				{ aggregateType: "A", events, schemaVersion: 1, payload: undefined },
+				{ Added: () => Effect.void },
+			),
+		],
+	});
+
+	makeSqliteProjector(absent);
 	const bad = projection(transform);
 	const badMany = projection(many);
 	const mixed = defineProjection({

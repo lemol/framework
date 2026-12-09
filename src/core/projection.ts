@@ -99,7 +99,7 @@ type HandlerServices<Handler> = Handler extends (
  * the source is an error, which is what catches a misspelt tag.
  */
 type SourceMode<S> = S extends { readonly payload: infer P }
-	? P extends SyncPayloadTransform
+	? P extends SyncPayloadTransform | undefined
 		? "sync"
 		: "effect"
 	: S extends { readonly payload?: infer P }
