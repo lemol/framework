@@ -33,8 +33,6 @@
 
 ## Process managers
 
-- [ ] [11 - A process manager can schedule a command for later and cancel it](./process-managers/11-a-process-manager-can-schedule-a-command-for-later-and.md)
-
 ## Drivers
 
 - [ ] [12 - A driver for the SQLite of a Durable Object](./drivers/12-a-driver-for-the-sqlite-of-a-durable-object.md)

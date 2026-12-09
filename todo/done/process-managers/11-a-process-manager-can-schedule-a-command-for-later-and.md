@@ -1,5 +1,8 @@
 ---
 title: A process manager can schedule a command for later and cancel it
+group: Process managers
+completed_at: 2026-12-09T05:10:33Z
+outcome: completed
 ---
 **Why.** `react` answers an event with commands that run now. A timeout — cancel the order if it is unpaid after thirty minutes — has nowhere to live: in `effect` 4.0.0 `PersistedQueue.offer` takes only an `id`, so a first delivery cannot be delayed. Wolverine has `ScheduleAsync`; Effect has `DurableClock` in `effect/workflow` and `DeliverAt` in `effect/cluster`, each with an engine of its own.
 
@@ -49,3 +52,13 @@ Extend `examples/pg-distributed/main.ts` with a timeout of a second or two: one 
 **Done when.** A process manager can time out, and `bun run check` passes.
 
 **Out of scope.** Recurring schedules; process managers that keep state of their own.
+
+## Comments
+
+### @agent at 2026-12-09 05:10:33 +00:00
+
+Done in 2 slices (split by the splitter, split#1):
+- scheduled-queue   Persist and relay scheduled commands              landed 8912cea
+- process-timeouts  Schedule commands from process manager reactions  this change
+
+run 01M9CDWEGC70E6519EE5249KBV
