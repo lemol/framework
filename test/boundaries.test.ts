@@ -116,6 +116,32 @@ test("integrity imports nothing but core", () => {
 	}
 });
 
+// The Postgres sealer and verifier build on the integrity primitives and the
+// Postgres event store, and on nothing of another store's.
+test("integrity-pg imports only core, integrity and eventstore-pg", () => {
+	const files = [
+		...new Glob("src/integrity-pg/**/*.ts").scanSync({ onlyFiles: true }),
+	];
+
+	expect(files.length).toBeGreaterThan(0);
+
+	for (const file of files) {
+		const text = readFileSync(file, "utf8");
+
+		for (const [, specifier = ""] of text.matchAll(/from "([^"]+)"/g)) {
+			expect(
+				specifier === "@lemol/framework/core" ||
+					specifier === "@lemol/framework/integrity" ||
+					specifier === "@lemol/framework/eventstore-pg" ||
+					specifier === "effect" ||
+					specifier.startsWith("effect/sql/") ||
+					specifier.startsWith("./"),
+				`${file}: integrity-pg imports only core, integrity and eventstore-pg, not ${specifier}`,
+			).toBe(true);
+		}
+	}
+});
+
 // Privacy for one store never reaches into the other's: D1 builds on SQLite.
 test("privacy for one store does not reach into the other's", () => {
 	for (const file of new Glob("src/privacy-pg/**/*.ts").scanSync({
