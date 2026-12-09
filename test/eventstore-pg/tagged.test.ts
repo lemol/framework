@@ -8,6 +8,8 @@ import {
 } from "@lemol/framework/core";
 import {
 	installPgEventStore,
+	installSchema,
+	makePgEventsTableSql,
 	makePgEventStoreReader,
 	makePgRepository,
 	type QueryPosition,
@@ -385,6 +387,30 @@ describe.skipIf(!pgAvailable)("tagged events on Postgres", () => {
 		);
 
 		expect(events).toEqual([]);
+	});
+
+	it("refuses to make a store on a log without the tags tables, naming their maker", async () => {
+		tables += 1;
+
+		const tableName = `events_${tables}`;
+
+		await pg.run(installSchema(makePgEventsTableSql(tableName)));
+
+		const message = await pg.run(
+			makePgTaggedEventStore({
+				tableName,
+				aggregateType: "Spec",
+				events: SpecEventCodec,
+				schemaVersion: 1,
+			}).pipe(
+				Effect.as("made"),
+				Effect.catch((error) => Effect.succeed(error.message)),
+			),
+		);
+
+		expect(message).toContain(`${tableName}_tags`);
+		expect(message).toContain("installPgEventStore");
+		expect(message).toContain("makePgEventTagsTableSql");
 	});
 
 	it("files a tagged event as a stream of its own, and a repository's events with no tags", async () => {

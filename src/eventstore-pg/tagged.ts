@@ -27,6 +27,7 @@ import { type QueryPosition, matchingSequences } from "./query";
 import { makePgEventStoreReader } from "./reader";
 import {
 	DEFAULT_EVENTS_TABLE,
+	quoteIdentifier,
 	tagLocksTableName,
 	tagsTableName,
 } from "./schema";
@@ -80,9 +81,26 @@ const uniqueSorted = (values: Iterable<string>): ReadonlyArray<string> =>
 
 export const makePgTaggedEventStore = Effect.fnUntraced(function* <Event>(
 	config: PgTaggedEventStoreConfig<Event>,
-): Effect.fn.Return<PgTaggedEventStore<Event>, never, SqlClient> {
+): Effect.fn.Return<PgTaggedEventStore<Event>, DataError, SqlClient> {
 	const sql = (yield* SqlClient).withoutTransforms();
 	const tableName = config.tableName ?? DEFAULT_EVENTS_TABLE;
+
+	// A log made before tags lacks their tables: say how to add them, rather
+	// than fail on the first append.
+	const [present] = yield* sql<{ readonly found: boolean }>`
+		SELECT to_regclass(${quoteIdentifier(tagsTableName(tableName))}) IS NOT NULL
+			AND to_regclass(${quoteIdentifier(tagLocksTableName(tableName))}) IS NOT NULL AS found
+	`.pipe(Effect.mapError(toDataError("Failed to find the tags tables")));
+
+	if (present?.found !== true) {
+		return yield* Effect.fail(
+			storageError(
+				`Tagged events need the tables ${tagsTableName(tableName)} and ${tagLocksTableName(tableName)}: run installPgEventStore, or add a migration from makePgEventTagsTableSql`,
+				undefined,
+			),
+		);
+	}
+
 	const reader = yield* makePgEventStoreReader(tableName);
 	const tables = { events: tableName, tags: tagsTableName(tableName) };
 	const table = sql(tableName);

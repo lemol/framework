@@ -72,6 +72,20 @@ describe("examples", () => {
 				expect(result.exitCode).toBe(0);
 			}, 90_000);
 
+			it(`pg-boundaries runs on the ${driver} driver`, async () => {
+				const result = await run("examples/pg-boundaries/main.ts", {
+					PG_DRIVER: driver,
+				});
+
+				expect(result.output).toContain(
+					"one commits, the other: AppendConditionFailed",
+				);
+				expect(result.output).toContain(
+					"exactly one ana; bob takes algebra, logic",
+				);
+				expect(result.exitCode).toBe(0);
+			}, 60_000);
+
 			it(`pg-parking runs on the ${driver} driver`, async () => {
 				const result = await run("examples/pg-parking/main.ts", {
 					PG_DRIVER: driver,

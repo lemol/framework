@@ -10,7 +10,7 @@ one small bank running each way.
 
 | Subpath | What it holds |
 | --- | --- |
-| `@lemol/framework/core` | Aggregates, workflows, events, the `CommandBus` contract, projection definitions. No store. |
+| `@lemol/framework/core` | Aggregates, workflows, events, the `CommandBus` contract, projection definitions, queries over tagged events and `decide`. No store. |
 | `@lemol/framework/eventstore-sqlite` | Event store, snapshots, reader and checkpoints on SQLite. |
 | `@lemol/framework/eventstore-sqlite/bun-sqlite` | Driver: `bun:sqlite`. |
 | `@lemol/framework/eventstore-sqlite/node-sqlite` | Driver: `node:sqlite`, which Node and Bun both ship. |
@@ -18,7 +18,7 @@ one small bank running each way.
 | `@lemol/framework/eventstore-d1` | Driver and schema for Cloudflare D1. |
 | `@lemol/framework/monolith-sqlite` | Command bus: one dispatch, one SQLite transaction — or one batch, on D1. |
 | `@lemol/framework/utils-sqlite` | Projectors, statement helpers and schema for SQLite and D1. |
-| `@lemol/framework/eventstore-pg` | Event store, snapshots, gap-free reader and checkpoints on Postgres, and the driver interface. |
+| `@lemol/framework/eventstore-pg` | Event store, snapshots, gap-free reader and checkpoints on Postgres, tagged events with a conditional append, and the driver interface. |
 | `@lemol/framework/eventstore-pg/effect-pg` | Driver: `@effect/sql-pg`. The only module that needs it. |
 | `@lemol/framework/eventstore-pg/bun-sql` | Driver: Bun's built-in Postgres client. Nothing to install. |
 | `@lemol/framework/monolith-pg` | Command bus: one dispatch, one Postgres transaction, with idempotency keys. |
@@ -495,6 +495,80 @@ The queues are Effect's `PersistedQueue` on its SQL store; `layerCleanup` from
 must run on exactly one instance, Effect's cluster `Singleton` is the tool —
 nothing here needs it.
 
+### Rules across entities: tags and a conditional append
+
+An aggregate's version is a consistency boundary around one entity. Some
+rules have no entity to own them: a username unique across every user, a
+seat on a course that a student may take only while below a limit of their
+own. The [Dynamic Consistency Boundary
+specification](https://dcb.events/specification/) keeps them with tags on
+events and an append that fails if an event matching a query appeared after
+the read the decision was made on.
+
+```ts
+import { decide } from "@lemol/framework/core";
+import { makePgTaggedEventStore } from "@lemol/framework/eventstore-pg";
+
+// Items are OR-ed; an item takes any of its types and all of its tags.
+const taken = (name: string) => ({
+	items: [{ types: ["UserRegistered"], tags: [`username:${name}`] }],
+});
+
+const store = yield* makePgTaggedEventStore({
+	aggregateType: "Campus",
+	events: CampusEventCodec,
+	schemaVersion: 1,
+});
+
+const { events, position } = yield* store.query(taken(name));
+
+if (events.length > 0) return yield* Effect.fail(usernameTaken(name));
+
+yield* store.appendIf(
+	[{ event: { _tag: "UserRegistered", id, name }, tags: [`user:${id}`, `username:${name}`] }],
+	{ failIfEventsMatch: taken(name), after: position },
+);
+```
+
+`decide(store, { query, initial, evolve }, choose)` from `core` does the
+same in one call: it folds a state from the query's events, asks `choose`
+what to append, and appends on the condition of the same query.
+[`examples/pg-boundaries`](examples/pg-boundaries/main.ts) has usernames and
+course seats, with their domain in
+[`campus/domain.ts`](examples/campus/domain.ts).
+
+- **A lost race fails with `AppendConditionFailed`.** The decision was made
+  on a state that is gone: read again and decide again. Two appends whose
+  conditions overlap serialize on a row per tag value, at READ COMMITTED and
+  with no advisory lock; appends with disjoint tags do not wait for each
+  other, nor do appends of the same tag with no condition on it.
+- **Every item of a condition names a tag.** An item with no tag has no row
+  to lock, so it is refused as a defect before anything is written. A rule
+  over a type alone, such as numbering invoices, tags its events with a
+  constant (`invoices`). Reads take any query; an item with types alone
+  scans the log from `after`, while one with a tag starts from the tag's
+  index.
+- **A read's position is exact.** `store.query` and `reader.query` read
+  every committed event that matches, final or not, and the position carries
+  the snapshot they read under: a condition after it counts exactly the
+  events the read did not see, including one that a transaction older than
+  those it saw commits later.
+- **Tagged events are filed under the store's `aggregateType`**, each as a
+  stream of its own, so a projection reads them by it like any other. Events
+  a repository writes carry no tags and can never match a condition.
+- **It relies on READ COMMITTED,** Postgres's default: the check after the
+  locks has to see what the writers it waited for committed.
+- **The first append of a tag value creates its row,** and another append of
+  the same new value waits for it to commit.
+
+Reach for this when the rule's boundary is a question — "has anyone taken
+this name", "how many seats does this course have left, and how many
+courses does this student have" — rather than an entity. When the rule
+belongs to one entity, with a lifecycle and invariants of its own, an
+aggregate is still the simpler tool: it loads by id, snapshots, and goes
+through the command bus with retries, idempotency and inline projections,
+none of which a conditional append does yet. The two live in one log.
+
 ## SQLite
 
 ```ts
@@ -757,13 +831,16 @@ bun add "git+ssh://git@github.com/lemol/framework.git#framework@0.3.0"
 
 ### Upgrading past 0.3.0
 
-A Postgres store made by 0.3.0 lacks what later subscriptions and projectors
-read. An application that installs its schema at startup runs
+A Postgres store made by 0.3.0 lacks what later subscriptions, projectors
+and tagged events read. An application that installs its schema at startup runs
 `installPgEventStore` and then `installPgSubscriptions`, as before, and they
-add it, keeping every row. One that writes its own migrations adds three new
+add it, keeping every row. One that writes its own migrations adds four new
 ones, and runs them before deploying; a migration that already ran is not
 run again, so editing an old one changes nothing:
 
+- `makePgEventTagsTableSql`: the tags of events, and a row to lock per tag
+  value (`events_tags`, `events_tag_locks`). Without them a tagged store's
+  `query` and `appendIf`, and `reader.query`, fail; nothing else reads them.
 - `makePgCheckpointsTableSql`: the checkpoints' new columns (`paused`,
   `failures`, `last_error`, `filter`, `closed`). Without them a subscription
   fails where it is made, recording its filter, and so does the listing.

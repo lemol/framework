@@ -1501,7 +1501,8 @@ describe.skipIf(!pgAvailable)("upgrading a 0.3.0 store", () => {
 	it("runs every consumer once the README's migrations are added", async () => {
 		const pg = await store030();
 
-		// "Upgrading past 0.3.0": three new migrations, one per function.
+		// "Upgrading past 0.3.0": the migrations consumers need, one per
+		// function; the one for tags serves only tagged events.
 		await pg.run(installSchema(makePgCheckpointsTableSql()));
 		await pg.run(installSchema(makePgProjectionVersionsTableSql()));
 		await pg.run(installSchema(makePgParkedAggregatesTableSql()));
