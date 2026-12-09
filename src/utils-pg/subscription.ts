@@ -88,6 +88,33 @@ export function makePgParkedAggregatesTableSql(
 	];
 }
 
+/**
+ * Fails, naming what makes it, when the parked-aggregates table is missing.
+ * A store whose migrations made only the dead letters, before there were
+ * parked aggregates, lacks it: refusing where a subscription is made says so
+ * at deploy, where a batch failing on it would only retry.
+ */
+const requireParkedAggregates = (
+	sql: SqlClient,
+	table: string,
+	who: string,
+): Effect.Effect<void, DataError> =>
+	sql<{ readonly found: boolean }>`
+		SELECT to_regclass(${quoteIdentifier(table)}) IS NOT NULL AS found
+	`.pipe(
+		Effect.mapError(toDataError(`Failed to find ${table}`)),
+		Effect.flatMap(([found]) =>
+			found?.found
+				? Effect.void
+				: Effect.fail(
+						storageError(
+							`${who} needs the table ${table}: run installPgSubscriptions, or makePgParkedAggregatesTableSql in your migrations`,
+							undefined,
+						),
+					),
+		),
+	);
+
 export const installPgSubscriptions = (
 	options: {
 		readonly deadLettersTable?: string | undefined;
@@ -597,18 +624,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 
 	// Every batch asks it what to step over: without it, every batch would
 	// fail. Asked before anything is written, so a refusal leaves no trace.
-	const [found] = yield* sql<{ readonly found: boolean }>`
-		SELECT to_regclass(${quoteIdentifier(parkedTable)}) IS NOT NULL AS found
-	`.pipe(Effect.mapError(toDataError(`Failed to find ${parkedTable}`)));
-
-	if (!found?.found) {
-		return yield* Effect.fail(
-			storageError(
-				`Subscription ${name} needs the table ${parkedTable}: run installPgSubscriptions`,
-				undefined,
-			),
-		);
-	}
+	yield* requireParkedAggregates(sql, parkedTable, `Subscription ${name}`);
 
 	yield* checkpoints.ensure(
 		name,
@@ -1568,6 +1584,11 @@ export const listPgSubscriptions = Effect.fn("listPgSubscriptions")(function* (
 		options.checkpointsTable ?? DEFAULT_CHECKPOINTS_TABLE,
 	);
 
+	const parkedTable =
+		options.parkedAggregatesTable ?? DEFAULT_PARKED_AGGREGATES_TABLE;
+
+	yield* requireParkedAggregates(sql, parkedTable, "Listing subscriptions");
+
 	const states = yield* checkpoints.list;
 
 	const letters = yield* countBySubscription(
@@ -1575,10 +1596,7 @@ export const listPgSubscriptions = Effect.fn("listPgSubscriptions")(function* (
 		sql(options.deadLettersTable ?? DEFAULT_DEAD_LETTERS_TABLE),
 	);
 
-	const aggregates = yield* countBySubscription(
-		sql,
-		sql(options.parkedAggregatesTable ?? DEFAULT_PARKED_AGGREGATES_TABLE),
-	);
+	const aggregates = yield* countBySubscription(sql, sql(parkedTable));
 
 	return yield* Effect.forEach(states, (state) =>
 		Effect.map(

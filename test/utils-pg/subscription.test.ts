@@ -21,6 +21,9 @@ import {
 	isSubscriptionPaused,
 	isSubscriptionRemoved,
 	layerPgSubscription,
+	listPgSubscriptions,
+	makePgDeadLettersTableSql,
+	makePgParkedAggregatesTableSql,
 	makePgSubscription,
 } from "@lemol/framework/utils-pg";
 import { Deferred, Duration, Effect, Fiber, Layer, Schedule } from "effect";
@@ -1159,3 +1162,83 @@ describe.skipIf(!pgAvailable)("makePgSubscription", () => {
 		}, 20_000);
 	});
 });
+
+describe.skipIf(!pgAvailable)(
+	"upgrading a store without the parked-aggregates table",
+	() => {
+		let pg: PgFixture;
+
+		beforeAll(async () => {
+			pg = await makePgFixture();
+			// What an application that writes its own migrations had: the event
+			// store, and the dead letters from `makePgDeadLettersTableSql`.
+			await pg.run(installPgEventStore());
+			await pg.run(installSchema(makePgDeadLettersTableSql()));
+		});
+
+		afterAll(() => pg.teardown());
+
+		it("refuses a subscription and the listing, naming the table and what makes it", async () => {
+			const name = `sub-${crypto.randomUUID()}`;
+
+			const result = await pg.run(
+				Effect.gen(function* () {
+					const refused = yield* Effect.flip(
+						makePgSubscription({ name, handle: () => Effect.void }),
+					);
+
+					return {
+						refused,
+						listed: yield* Effect.flip(listPgSubscriptions()),
+						checkpoint: yield* (yield* makePgCheckpoints()).inspect(name),
+					};
+				}),
+			);
+
+			for (const error of [result.refused, result.listed]) {
+				expect(error.message).toContain("subscription_parked_aggregates");
+				expect(error.message).toContain("makePgParkedAggregatesTableSql");
+				expect(error.message).toContain("installPgSubscriptions");
+			}
+
+			expect(result.checkpoint).toBeUndefined();
+		});
+
+		it("runs once the table made by makePgParkedAggregatesTableSql is there", async () => {
+			const name = `sub-${crypto.randomUUID()}`;
+			const aggregateType = `Counter-${crypto.randomUUID()}`;
+
+			await pg.run(installSchema(makePgParkedAggregatesTableSql()));
+
+			const handled = await pg.run(
+				Effect.gen(function* () {
+					const repository = yield* makePgRepository<
+						string,
+						Counter,
+						CounterEvent
+					>({ ...counterConfig, aggregateType });
+
+					yield* repository.save("a0", 0, [counted("a0", 1n)], metadata);
+
+					const seen: Array<string> = [];
+
+					const subscription = yield* makePgSubscription({
+						name,
+						filter: { aggregateTypes: [aggregateType] },
+						handle: (event) => Effect.sync(() => seen.push(event.aggregateId)),
+					});
+
+					yield* subscription.catchUp;
+
+					return {
+						seen,
+						listed: (yield* listPgSubscriptions()).map((status) => status.name),
+					};
+				}),
+			);
+
+			expect(handled.seen).toEqual(["a0"]);
+			expect(handled.listed).toContain(name);
+		});
+	},
+);

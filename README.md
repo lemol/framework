@@ -285,7 +285,9 @@ yield* projector.retryParked("Account", "acc-7");
 
 `installPgSubscriptions` creates the table, and a subscription is refused
 where it is made if the table is missing: run it before deploying code that
-has it. Turn `park: "aggregate"` on only once every instance runs that code.
+has it. So is `listPgSubscriptions`, and so are a projector and a process
+manager, which are subscriptions. Every subscription needs the table, whether
+or not it parks aggregates: it steps over what is parked. Turn `park: "aggregate"` on only once every instance runs that code.
 An instance from before does not know what is parked: it would handle a
 parked aggregate's later events, and the retry would apply them again.
 
@@ -744,3 +746,13 @@ bun add "git+ssh://git@github.com/lemol/framework.git#framework@0.3.0"
 
 `0.3.0` renames `@lemol/framework/monolith` to
 `@lemol/framework/monolith-sqlite`.
+
+### Upgrading past 0.3.0
+
+Postgres subscriptions need a table 0.3.0 did not have,
+`subscription_parked_aggregates`. `installPgSubscriptions` creates it. An
+application that writes its own migrations from `makePgDeadLettersTableSql`
+adds one from `makePgParkedAggregatesTableSql`, and runs it before deploying:
+without the table every subscription, projector and process manager is
+refused where it is made, with a message naming the table and both functions,
+and `listPgSubscriptions` fails the same way.
