@@ -134,6 +134,30 @@ export const makePgRepository = Effect.fnUntraced(function* <
 	const snapshotTable = sql(snapshots?.tableName ?? DEFAULT_SNAPSHOTS_TABLE);
 	const tombstones = sql(tombstonesTableName(eventsTableName));
 
+	/**
+	 * One aggregate's turn: an exclusive lock for `tombstone`, a shared one
+	 * for writers. The lock is taken in the transaction, before the statement,
+	 * so the statement reads committed rows after every holder finished: a
+	 * save racing a tombstone either lands first and is deleted with the rest,
+	 * or waits and is refused. A lock in the statement itself would not do:
+	 * Postgres takes the statement's snapshot before waiting on it.
+	 */
+	const acquireAggregateLock = Effect.fnUntraced(function* (
+		id: Id,
+		exclusive: boolean,
+	): Effect.fn.Return<void, DataError> {
+		const key = `${aggregateType}:${id}`;
+
+		yield* (
+			exclusive
+				? sql`SELECT pg_advisory_xact_lock(hashtext(${eventsTableName}), hashtext(${key}))`
+				: sql`SELECT pg_advisory_xact_lock_shared(hashtext(${eventsTableName}), hashtext(${key}))`
+		).pipe(
+			Effect.mapError(toDataError(`Failed to lock aggregate ${id}`)),
+			Effect.asVoid,
+		);
+	});
+
 	/** Whether the id is reserved by a tombstone. */
 	const isTombstoned = Effect.fnUntraced(function* (
 		id: Id,
@@ -216,20 +240,44 @@ export const makePgRepository = Effect.fnUntraced(function* <
 		}
 
 		// Two loads can race here; whichever saw more of the stream wins.
-		yield* sql`
-			INSERT INTO ${snapshotTable} (aggregate_type, aggregate_id, version, schema_version, payload, created_at)
-			VALUES (${aggregateType}, ${id}, ${version}, ${snapshots.schemaVersion}, ${JSON.stringify(encoded.success)}::text::jsonb, now())
-			ON CONFLICT (aggregate_type, aggregate_id) DO UPDATE
-			SET version = excluded.version,
-				schema_version = excluded.schema_version,
-				payload = excluded.payload,
-				created_at = excluded.created_at
-			WHERE ${snapshotTable}.version < excluded.version
-				OR ${snapshotTable}.schema_version <> excluded.schema_version
-		`.pipe(
-			Effect.mapError(
-				toDataError(`Failed to write snapshot for aggregate ${id}`),
-			),
+		//
+		// The guard refuses a tombstoned id in the same statement, and the
+		// shared lock holds a racing tombstone off until the write is done, so
+		// a load that started before a tombstone never resurrects its snapshot
+		// row. When the tombstone won, the load fails with `StreamDeleted`
+		// rather than returning events that are gone.
+		yield* transactional(
+			sql,
+			`Failed to write snapshot for aggregate ${id}`,
+		)(
+			Effect.gen(function* () {
+				yield* acquireAggregateLock(id, false);
+
+				yield* sql`
+					INSERT INTO ${snapshotTable} (aggregate_type, aggregate_id, version, schema_version, payload, created_at)
+					SELECT ${aggregateType}, ${id}, ${version}, ${snapshots.schemaVersion}, ${JSON.stringify(encoded.success)}::text::jsonb, now()
+					WHERE NOT EXISTS (
+						SELECT 1 FROM ${tombstones}
+						WHERE aggregate_type = ${aggregateType}::text
+							AND aggregate_id = ${id}::text
+					)
+					ON CONFLICT (aggregate_type, aggregate_id) DO UPDATE
+					SET version = excluded.version,
+						schema_version = excluded.schema_version,
+						payload = excluded.payload,
+						created_at = excluded.created_at
+					WHERE ${snapshotTable}.version < excluded.version
+						OR ${snapshotTable}.schema_version <> excluded.schema_version
+				`.pipe(
+					Effect.mapError(
+						toDataError(`Failed to write snapshot for aggregate ${id}`),
+					),
+				);
+
+				if (yield* isTombstoned(id)) {
+					return yield* Effect.fail(streamDeleted(id));
+				}
+			}),
 		);
 	});
 
@@ -340,39 +388,50 @@ export const makePgRepository = Effect.fnUntraced(function* <
 		//
 		// And it refuses a tombstoned id in the same statement, so no event
 		// lands after the marker that reserves the id commits, however the
-		// two race.
-		const inserted = yield* sql<AppendedRow>`
-			INSERT INTO ${table}
-				(event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
-			SELECT e.event_id, ${aggregateType}::text, ${id}::text, e.version, e.event_type,
-				${config.schemaVersion}::integer, e.payload, ${JSON.stringify(metadata)}::text::jsonb, e.occurred_at
-			FROM jsonb_to_recordset(${JSON.stringify(pending)}::text::jsonb)
-				AS e(event_id uuid, version integer, event_type text, payload jsonb, occurred_at timestamptz)
-			WHERE (
-				${expectedVersion}::integer = 0
-				OR EXISTS (
-					SELECT 1 FROM ${table}
-					WHERE aggregate_type = ${aggregateType}::text
-						AND aggregate_id = ${id}::text
-						AND version = ${expectedVersion}::integer
-						AND transaction_id <= pg_current_xact_id()
-				)
-			)
-			AND NOT EXISTS (
-				SELECT 1 FROM ${tombstones}
-				WHERE aggregate_type = ${aggregateType}::text
-					AND aggregate_id = ${id}::text
-			)
-			ORDER BY e.version
-			RETURNING global_seq, transaction_id::text AS transaction_text, event_id::text AS event_id, version, recorded_at
-		`.pipe(
-			Effect.mapError(
-				toStreamError(
-					id,
-					expectedVersion,
-					`Failed to save events for aggregate ${id}`,
-				),
-			),
+		// two race. The shared lock takes the aggregate's turn first: a racing
+		// tombstone either commits first and the guard refuses, or waits until
+		// the rows are committed and deletes them with the rest.
+		const inserted = yield* transactional(
+			sql,
+			`Failed to save events for aggregate ${id}`,
+		)(
+			Effect.gen(function* () {
+				yield* acquireAggregateLock(id, false);
+
+				return yield* sql<AppendedRow>`
+					INSERT INTO ${table}
+						(event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
+					SELECT e.event_id, ${aggregateType}::text, ${id}::text, e.version, e.event_type,
+						${config.schemaVersion}::integer, e.payload, ${JSON.stringify(metadata)}::text::jsonb, e.occurred_at
+					FROM jsonb_to_recordset(${JSON.stringify(pending)}::text::jsonb)
+						AS e(event_id uuid, version integer, event_type text, payload jsonb, occurred_at timestamptz)
+					WHERE (
+						${expectedVersion}::integer = 0
+						OR EXISTS (
+							SELECT 1 FROM ${table}
+							WHERE aggregate_type = ${aggregateType}::text
+								AND aggregate_id = ${id}::text
+								AND version = ${expectedVersion}::integer
+								AND transaction_id <= pg_current_xact_id()
+						)
+					)
+					AND NOT EXISTS (
+						SELECT 1 FROM ${tombstones}
+						WHERE aggregate_type = ${aggregateType}::text
+							AND aggregate_id = ${id}::text
+					)
+					ORDER BY e.version
+					RETURNING global_seq, transaction_id::text AS transaction_text, event_id::text AS event_id, version, recorded_at
+				`.pipe(
+					Effect.mapError(
+						toStreamError(
+							id,
+							expectedVersion,
+							`Failed to save events for aggregate ${id}`,
+						),
+					),
+				);
+			}),
 		);
 
 		if (inserted.length !== pending.length) {
@@ -445,12 +504,16 @@ export const makePgRepository = Effect.fnUntraced(function* <
 	): Effect.fn.Return<void, DataError> {
 		// One transaction, so the marker, the deleted events and the deleted
 		// snapshot commit together: no save slips between the marker and the
-		// deletion, and no load sees the marker without it.
+		// deletion, and no load sees the marker without it. The exclusive lock
+		// takes the aggregate's turn first, so a racing save either commits
+		// first and is deleted with the rest, or waits and is refused.
 		yield* transactional(
 			sql,
 			`Failed to tombstone aggregate ${id}`,
 		)(
 			Effect.gen(function* () {
+				yield* acquireAggregateLock(id, true);
+
 				yield* sql`
 					INSERT INTO ${tombstones} (aggregate_type, aggregate_id)
 					VALUES (${aggregateType}, ${id})

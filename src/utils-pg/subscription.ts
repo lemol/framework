@@ -803,7 +803,16 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 					return [{ status: "paused" }, undefined, false] as const;
 				}
 			} else {
-				const ahead = yield* reader.readAll(position, { limit: 1 });
+				// The probe asks what the batch would read: without the
+				// filter, no live event ahead reads as nothing ahead, and an
+				// opted-in archived backlog is skipped as idle.
+				const ahead = yield* reader.readAll(position, {
+					limit: 1,
+					filter:
+						config.filter?.includeArchived === true
+							? { includeArchived: true as const }
+							: undefined,
+				});
 
 				if (ahead.events.length === 0) {
 					// Through, with nothing to move: what failed before is over.

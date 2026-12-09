@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
 	installPgEventStore,
+	installSchema,
+	makePgArchiveMigrationSql,
 	makePgCheckpoints,
 	makePgEventStoreReader,
 	makePgRepository,
@@ -664,6 +666,89 @@ describe.skipIf(!pgAvailable)("PgRepository", () => {
 			).toHaveLength(0);
 			expect(positions.batch.caughtUp).toBe(true);
 		});
+
+		it("leaves the log's order and every checkpoint untouched across archive and tombstone", async () => {
+			const archived = id();
+			const deleted = id();
+			const kept = id();
+			const checkpoint = `ckpt-${crypto.randomUUID()}`;
+
+			const outcome = await pg.run(
+				Effect.gen(function* () {
+					const repo = yield* repository;
+					const reader = yield* makePgEventStoreReader();
+					const checkpoints = yield* makePgCheckpoints();
+
+					yield* repo.save(
+						archived,
+						0,
+						[counted(archived, 1n), counted(archived, 2n)],
+						metadata,
+					);
+					yield* repo.save(deleted, 0, [counted(deleted, 10n)], metadata);
+					yield* repo.save(kept, 0, [counted(kept, 100n)], metadata);
+
+					yield* checkpoints.ensure(checkpoint);
+
+					const tip = yield* reader.tip;
+
+					yield* checkpoints.write(checkpoint, tip);
+
+					const before = yield* reader.readAll(startPosition, {
+						filter: { includeArchived: true },
+					});
+
+					yield* repo.archive(archived);
+					yield* repo.tombstone(deleted);
+
+					const live = yield* reader.readAll(startPosition);
+					const all = yield* reader.readAll(startPosition, {
+						filter: { includeArchived: true },
+					});
+
+					const stored = yield* checkpoints.read(checkpoint);
+
+					return { before, live, all, stored, tip };
+				}),
+			);
+
+			const positions = (events: typeof outcome.before.events) =>
+				events
+					.filter(
+						(event) =>
+							event.aggregateId === archived || event.aggregateId === kept,
+					)
+					.map((event) => [
+						event.aggregateId,
+						event.transactionId,
+						event.globalSeq,
+					]);
+
+			// The archived and the surviving aggregate sit at the same
+			// positions; only the tombstoned aggregate is gone.
+			expect(positions(outcome.all.events)).toEqual(
+				positions(outcome.before.events),
+			);
+			expect(
+				outcome.all.events.filter((event) => event.aggregateId === deleted),
+			).toHaveLength(0);
+			expect(
+				outcome.live.events
+					.filter(
+						(event) =>
+							event.aggregateId === archived ||
+							event.aggregateId === deleted ||
+							event.aggregateId === kept,
+					)
+					.map((event) => event.aggregateId),
+			).toEqual([kept]);
+			expect(
+				outcome.live.events.filter((event) => event.aggregateId === kept),
+			).toHaveLength(1);
+
+			// The checkpoint still points where it did.
+			expect(outcome.stored).toEqual(outcome.tip);
+		});
 	});
 
 	describe("tombstone", () => {
@@ -768,6 +853,144 @@ describe.skipIf(!pgAvailable)("PgRepository", () => {
 
 			if (archived._tag === "Failure") {
 				expect(archived.failure._tag).toBe("StreamDeleted");
+			}
+		});
+
+		it("refuses to recreate a tombstoned id from version 0", async () => {
+			const aggregate = id();
+
+			const outcome = await pg.run(
+				Effect.gen(function* () {
+					const repo = yield* repository;
+
+					yield* repo.save(aggregate, 0, [counted(aggregate, 1n)], metadata);
+					yield* repo.tombstone(aggregate);
+
+					return yield* Effect.result(
+						repo.save(aggregate, 0, [counted(aggregate, 2n)], metadata),
+					);
+				}),
+			);
+
+			expect(outcome._tag).toBe("Failure");
+
+			if (outcome._tag === "Failure") {
+				expect(outcome.failure._tag).toBe("StreamDeleted");
+			}
+		});
+
+		it("leaves no event behind when a save races a tombstone", async () => {
+			for (let round = 0; round < 10; round++) {
+				const aggregate = id();
+
+				const outcome = await pg.run(
+					Effect.gen(function* () {
+						const repo = yield* repository;
+						const reader = yield* makePgEventStoreReader();
+
+						yield* repo.save(aggregate, 0, [counted(aggregate, 1n)], metadata);
+
+						const go = yield* Deferred.make<void>();
+
+						const saver = Deferred.await(go).pipe(
+							Effect.andThen(
+								Effect.result(
+									repo.save(aggregate, 1, [counted(aggregate, 2n)], metadata),
+								),
+							),
+						);
+
+						const stoner = Deferred.await(go).pipe(
+							Effect.andThen(Effect.result(repo.tombstone(aggregate))),
+						);
+
+						const saverFiber = yield* Effect.forkChild(saver);
+						const stonerFiber = yield* Effect.forkChild(stoner);
+
+						yield* Deferred.succeed(go, undefined);
+
+						const saved = yield* Fiber.join(saverFiber);
+						const tombstoned = yield* Fiber.join(stonerFiber);
+						const loaded = yield* Effect.result(repo.load(aggregate));
+						const live = yield* reader.readAll(startPosition);
+
+						return { saved, tombstoned, loaded, live };
+					}),
+				);
+
+				// The tombstone always lands; the save either landed first and
+				// was deleted with the rest, or waited and was refused.
+				expect(outcome.tombstoned._tag).toBe("Success");
+				expect(outcome.loaded._tag).toBe("Failure");
+
+				if (outcome.saved._tag === "Failure") {
+					expect(outcome.saved.failure._tag).toBe("StreamDeleted");
+				}
+
+				if (outcome.loaded._tag === "Failure") {
+					expect(outcome.loaded.failure._tag).toBe("StreamDeleted");
+				}
+
+				expect(
+					outcome.live.events.filter(
+						(event) => event.aggregateId === aggregate,
+					),
+				).toHaveLength(0);
+			}
+		});
+
+		it("never resurrects a snapshot when a load races a tombstone", async () => {
+			for (let round = 0; round < 10; round++) {
+				const aggregate = id();
+
+				const outcome = await pg.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+						const repo = yield* makePgRepository<string, Counter, CounterEvent>(
+							{
+								...counterConfig,
+								snapshots: {
+									codec: CounterSnapshot,
+									schemaVersion: 1,
+									every: 1,
+								},
+							},
+						);
+
+						yield* repo.save(aggregate, 0, [counted(aggregate, 1n)], metadata);
+
+						const go = yield* Deferred.make<void>();
+
+						const loader = Deferred.await(go).pipe(
+							Effect.andThen(Effect.result(repo.load(aggregate))),
+						);
+
+						const stoner = Deferred.await(go).pipe(
+							Effect.andThen(Effect.result(repo.tombstone(aggregate))),
+						);
+
+						const loaderFiber = yield* Effect.forkChild(loader);
+						const stonerFiber = yield* Effect.forkChild(stoner);
+
+						yield* Deferred.succeed(go, undefined);
+
+						const loaded = yield* Fiber.join(loaderFiber);
+						const tombstoned = yield* Fiber.join(stonerFiber);
+
+						const snapshots = yield* sql<{
+							aggregate_id: string;
+						}>`SELECT aggregate_id FROM snapshots WHERE aggregate_id = ${aggregate}`;
+
+						return { loaded, tombstoned, snapshots };
+					}),
+				);
+
+				expect(outcome.tombstoned._tag).toBe("Success");
+				expect(outcome.snapshots).toHaveLength(0);
+
+				if (outcome.loaded._tag === "Failure") {
+					expect(outcome.loaded.failure._tag).toBe("StreamDeleted");
+				}
 			}
 		});
 	});
@@ -878,5 +1101,67 @@ describe.skipIf(!pgAvailable)("PgRepository", () => {
 			);
 			expect(outcome.kept).toEqual(outcome.next);
 		});
+	});
+
+	it("migrates a mixed-case table in place", async () => {
+		const table = `Mixed${crypto.randomUUID().replaceAll("-", "")}`;
+
+		const outcome = await pg.run(
+			Effect.gen(function* () {
+				const sql = yield* SqlClient;
+
+				// A store made before archiving, under a name that folds if
+				// quoted wrong: unquoted `Mixed…` would land lowercase.
+				yield* sql.unsafe(`CREATE TABLE "${table}" (
+					global_seq BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+					transaction_id XID8 NOT NULL DEFAULT pg_current_xact_id(),
+					event_id UUID NOT NULL,
+					aggregate_type TEXT NOT NULL,
+					aggregate_id TEXT NOT NULL,
+					version INTEGER NOT NULL CHECK (version > 0),
+					event_type TEXT NOT NULL,
+					schema_version INTEGER NOT NULL,
+					payload JSONB NOT NULL,
+					metadata JSONB NOT NULL,
+					occurred_at TIMESTAMPTZ NOT NULL,
+					recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+					CONSTRAINT "${table}_event_id_key" UNIQUE (event_id),
+					CONSTRAINT "${table}_stream_version_key" UNIQUE (aggregate_type, aggregate_id, version)
+				)`);
+
+				const repo = yield* makePgRepository<string, Counter, CounterEvent>({
+					...counterConfig,
+					tableName: table,
+				});
+
+				yield* sql`INSERT INTO ${sql(table)}
+					(event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
+					VALUES (gen_random_uuid(), 'Counter', 'a', 1, 'Counted', 1,
+						${`{"_tag":"Counted","id":"a","amount":"1"}`}::text::jsonb,
+						'{"correlationId":"corr-1","causationId":"Increment","actor":"tester"}'::text::jsonb,
+						now())`;
+
+				// Twice: the second run must add nothing and lock nothing.
+				yield* installSchema(makePgArchiveMigrationSql(table));
+				yield* installSchema(makePgArchiveMigrationSql(table));
+
+				yield* repo.save("a", 1, [counted("a", 2n)], metadata);
+				yield* repo.archive("a");
+
+				const reader = yield* makePgEventStoreReader(table);
+				const loaded = yield* repo.load("a");
+				const live = yield* reader.readAll(startPosition);
+				const all = yield* reader.readAll(startPosition, {
+					filter: { includeArchived: true },
+				});
+
+				return { loaded, live, all };
+			}),
+		);
+
+		expect(outcome.loaded.version).toBe(2);
+		expect(outcome.loaded.state.total).toBe(3n);
+		expect(outcome.live.events).toHaveLength(0);
+		expect(outcome.all.events.map((event) => event.version)).toEqual([1, 2]);
 	});
 });

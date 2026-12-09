@@ -1224,7 +1224,7 @@ add it, keeping every row. One that writes its own migrations adds five new
 ones, and runs them before deploying; a migration that already ran is not
 run again, so editing an old one changes nothing. `installPgCommandBus` adds
 an index on `command_idempotency (created_at)`, which the pruner reads by;
-with migrations of your own, `makePgIdempotencyTableSql` is a fifth. On a
+with migrations of your own, `makePgIdempotencyTableSql` is a sixth. On a
 large table, building it holds up dispatches until it is done: create it
 first with `CREATE INDEX CONCURRENTLY command_idempotency_created_at_idx ON
 command_idempotency (created_at)`, and the migration finds it there, under

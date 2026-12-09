@@ -86,10 +86,10 @@ export function makePgEventsTableSql(
 		// an old store in place wherever it runs, keeping every row.
 		`DO $do$
   BEGIN
-    IF to_regclass(${quoteLiteral(tableName)}) IS NOT NULL
+    IF to_regclass(${quoteLiteral(table)}) IS NOT NULL
       AND NOT EXISTS (
         SELECT FROM pg_attribute
-        WHERE attrelid = to_regclass(${quoteLiteral(tableName)})
+        WHERE attrelid = to_regclass(${quoteLiteral(table)})
           AND attname = 'archived'
           AND NOT attisdropped
       ) THEN
@@ -129,9 +129,11 @@ export function makePgTombstonesTableSql(
 
 /**
  * What a store made before archiving holds that a new one does not: the flag
- * on its events and the marker table. New tables already carry the flag, so
- * the column addition is conditional; running it on every start migrates an
- * old store in place, leaving its log order and every checkpoint untouched.
+ * on its events and the marker table. The column addition is guarded, the way
+ * a fresh table's own is, so running it twice adds nothing: `ALTER TABLE`
+ * would lock the whole table even when there is nothing to add. Running it on
+ * an old store migrates it in place, leaving its log order and every
+ * checkpoint untouched.
  */
 export function makePgArchiveMigrationSql(
 	tableName = DEFAULT_EVENTS_TABLE,
@@ -139,7 +141,19 @@ export function makePgArchiveMigrationSql(
 	const table = quoteIdentifier(tableName);
 
 	return [
-		`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT false`,
+		`DO $do$
+  BEGIN
+    IF to_regclass(${quoteLiteral(table)}) IS NOT NULL
+      AND NOT EXISTS (
+        SELECT FROM pg_attribute
+        WHERE attrelid = to_regclass(${quoteLiteral(table)})
+          AND attname = 'archived'
+          AND NOT attisdropped
+      ) THEN
+      ALTER TABLE ${table} ADD COLUMN archived BOOLEAN NOT NULL DEFAULT false;
+    END IF;
+  END
+  $do$`,
 		`CREATE INDEX IF NOT EXISTS ${localName(tableName, "_live_position_idx")} ON ${table} (transaction_id, global_seq) WHERE archived = false`,
 		...makePgTombstonesTableSql(tableName),
 	];
@@ -393,10 +407,7 @@ export const installPgEventStore = (
 	options: PgEventStoreSchemaOptions = {},
 ): Effect.Effect<void, DataError, SqlClient> =>
 	Effect.andThen(
-		installSchema([
-			...makePgEventStoreSchemaSql(options),
-			...makePgArchiveMigrationSql(options.eventsTable),
-		]),
+		installSchema(makePgEventStoreSchemaSql(options)),
 		verifyPgEventStore(options.eventsTable),
 	);
 

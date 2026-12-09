@@ -262,6 +262,48 @@ describe.skipIf(!pgAvailable)("makePgSubscription", () => {
 		);
 	});
 
+	it("reads archived events when the filter opts in", async () => {
+		const { aggregateType, config, repository, handled } = scenario();
+
+		const opted: typeof config = {
+			...config,
+			filter: { aggregateTypes: [aggregateType], includeArchived: true },
+		};
+
+		await pg.run(
+			Effect.gen(function* () {
+				const subscription = yield* makePgSubscription(opted);
+				const repo = yield* repository;
+
+				yield* write(repository, 2, 2);
+
+				// Both archived, so nothing live is ahead: the probe has to ask
+				// with the filter, or the backlog reads as done and idle.
+				yield* repo.archive("a0");
+				yield* repo.archive("a1");
+
+				// Behind counts the archived events too: they are owed, not gone.
+				const before = yield* listPgSubscriptions();
+
+				expect(
+					before.find((status) => status.name === opted.name)?.behind,
+				).toBe(2);
+				expect(yield* subscription.catchUp).toBe(2);
+				expect((yield* handled).map((row) => row.aggregate_id)).toEqual([
+					"a0",
+					"a1",
+				]);
+				expect(yield* subscription.step()).toEqual({ status: "idle" });
+
+				const after = yield* listPgSubscriptions();
+
+				expect(after.find((status) => status.name === opted.name)?.behind).toBe(
+					0,
+				);
+			}),
+		);
+	});
+
 	it("starts at the end of the log when asked to", async () => {
 		const { config, repository, handled } = scenario({ startFrom: "end" });
 

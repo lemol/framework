@@ -184,6 +184,44 @@ describe.skipIf(!pgAvailable)("makePgProjector", () => {
 		expect(result.afterRebuild.map((row) => row.id)).toEqual(["acc-1"]);
 	});
 
+	it("catch-up and rebuild replay archived events when asked", async () => {
+		const node = await pg.node(WriteSide);
+
+		const result = await node.run(
+			Effect.gen(function* () {
+				const projector = yield* makePgProjector(balancesProjection, {
+					includeArchived: true,
+				});
+
+				const repository = yield* Effect.service(AccountRepository);
+
+				yield* seed(2, 3);
+
+				// Both archived, so nothing live is ahead: catch-up has to ask
+				// with the filter, or the backlog reads as done and idle.
+				yield* repository.archive("acc-0");
+				yield* repository.archive("acc-1");
+
+				const loaded = yield* repository.load("acc-0");
+				const caughtUp = yield* projector.catchUp;
+				const rows = yield* readBalances(ids(2));
+				const replayed = yield* projector.rebuild;
+				const afterRebuild = yield* readBalances(ids(2));
+
+				return { loaded, caughtUp, rows, replayed, afterRebuild };
+			}),
+		);
+
+		expect(result.loaded.state.balance).toBe(6n);
+		expect(result.caughtUp).toBe(8);
+		expect(result.rows.map((row) => row.id)).toEqual(["acc-0", "acc-1"]);
+		expect(result.replayed).toBe(8);
+		expect(result.afterRebuild.map((row) => row.id)).toEqual([
+			"acc-0",
+			"acc-1",
+		]);
+	});
+
 	it("refuses to rebuild while paused, before anything is emptied", async () => {
 		const node = await pg.node(WriteSide);
 

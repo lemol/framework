@@ -140,6 +140,7 @@ const filterJson = (filter: EventFilter | undefined): string | null => {
 		aggregateTypes: filter?.aggregateTypes,
 		eventTypes: filter?.eventTypes,
 		partition: filter?.partition,
+		includeArchived: filter?.includeArchived === true ? true : undefined,
 	};
 
 	return Object.values(narrowing).some((value) => value !== undefined)
