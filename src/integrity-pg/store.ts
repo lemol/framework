@@ -10,14 +10,18 @@ import {
 	tombstonesTableName,
 } from "@lemol/framework/eventstore-pg";
 import type {
-	EventHashInput,
+	LogIntegrityReads,
+	PositionedEvent,
 	RecordedRewrite,
 	Seal,
-	SealEntry,
 	SealPosition,
 	SealSignature,
+	SealedRecord,
 	SealedRewriteEntry,
 	SealedTombstoneEntry,
+	StoredEventHash,
+	StoredTombstone,
+	UncoveredEvent,
 } from "@lemol/framework/integrity";
 import { Effect, type Schema } from "effect";
 import type { SqlClient } from "effect/sql/SqlClient";
@@ -41,23 +45,6 @@ export const startSealPosition: SealPosition = {
 	globalSeq: 0,
 	transactionId: "0",
 };
-
-/** An event as stored, with its place in the log. */
-export interface PositionedEvent extends EventHashInput {
-	readonly position: SealPosition;
-}
-
-/** A row of the sealer's hashes table. */
-export interface StoredEventHash {
-	readonly position: SealPosition;
-	readonly eventId: string;
-	readonly aggregateType: string;
-	readonly aggregateId: string;
-	readonly envelopeHash: string;
-	readonly payloadHash: string;
-	readonly eventHash: string;
-	readonly sealSeq: number;
-}
 
 interface EventRow {
 	readonly global_seq: number | bigint | string;
@@ -181,34 +168,6 @@ const toRewrite = (row: RewriteRow): RecordedRewrite => ({
 	payloadHashAfter: row.payload_hash_after,
 });
 
-export const tombstoneEntryOf = (row: TombstoneRow): SealedTombstoneEntry => ({
-	kind: "tombstone",
-	aggregateType: row.aggregate_type,
-	aggregateId: row.aggregate_id,
-	tombstonedAt: row.tombstoned_at,
-});
-
-export const rewriteEntryOf = (
-	rewrite: RecordedRewrite,
-): SealedRewriteEntry => ({
-	kind: "rewrite",
-	eventId: rewrite.eventId,
-	rewrittenAt: rewrite.rewrittenAt.toISOString(),
-	payloadHashBefore: rewrite.payloadHashBefore,
-	payloadHashAfter: rewrite.payloadHashAfter,
-	reason: rewrite.reason,
-	actor: rewrite.actor,
-});
-
-export const rewriteOfEntry = (entry: SealedRewriteEntry): RecordedRewrite => ({
-	eventId: entry.eventId,
-	rewrittenAt: new Date(entry.rewrittenAt),
-	reason: entry.reason,
-	actor: entry.actor,
-	payloadHashBefore: entry.payloadHashBefore,
-	payloadHashAfter: entry.payloadHashAfter,
-});
-
 /** A position as the row-comparison operands of a statement. */
 const positionSql = (sql: SqlClient, position: SealPosition) =>
 	sql`(${position.transactionId ?? "0"}::text::xid8, ${position.globalSeq}::bigint)`;
@@ -267,14 +226,29 @@ export const makeIntegrityStore = (
 	);
 
 	/** Every tombstone the events table's marker table holds. */
-	const tombstoneRows = sql<TombstoneRow>`
+	const tombstoneRows: Effect.Effect<
+		ReadonlyArray<StoredTombstone>,
+		DataError
+	> = sql<TombstoneRow>`
 		SELECT aggregate_type, aggregate_id, ${tombstonedAt} AS tombstoned_at
 		FROM ${tombstones}
 		ORDER BY tombstoned_at, aggregate_type, aggregate_id
-	`.pipe(Effect.mapError(toDataError("Failed to read the tombstones")));
+	`.pipe(
+		Effect.mapError(toDataError("Failed to read the tombstones")),
+		Effect.map((rows) =>
+			rows.map((row) => ({
+				aggregateType: row.aggregate_type,
+				aggregateId: row.aggregate_id,
+				tombstonedAt: row.tombstoned_at,
+			})),
+		),
+	);
 
 	/** Every tombstone and rewrite some seal committed to, in chain order. */
-	const sealedEntries = sql<EntryRow>`
+	const sealedEntries: Effect.Effect<
+		ReadonlyArray<SealedRecord>,
+		DataError
+	> = sql<EntryRow>`
 		SELECT seal_seq, entry::text AS entry FROM ${entries}
 		ORDER BY seal_seq, ordinal
 	`.pipe(
@@ -292,37 +266,6 @@ export const makeIntegrityStore = (
 			),
 		),
 	);
-
-	/** The tombstones and rewrites no seal has committed to yet, oldest first. */
-	const pendingEntries = Effect.gen(function* () {
-		const sealed = yield* sealedEntries;
-		const tombstoned = new Set<string>();
-		const rewritten = new Set<string>();
-
-		for (const { entry } of sealed) {
-			if (entry.kind === "tombstone") {
-				tombstoned.add(aggregateKey(entry.aggregateType, entry.aggregateId));
-			} else {
-				rewritten.add(rewriteKey(rewriteOfEntry(entry)));
-			}
-		}
-
-		const pending: Array<SealEntry> = [];
-
-		for (const row of yield* tombstoneRows) {
-			if (!tombstoned.has(aggregateKey(row.aggregate_type, row.aggregate_id))) {
-				pending.push(tombstoneEntryOf(row));
-			}
-		}
-
-		for (const rewrite of yield* recordedRewrites) {
-			if (!rewritten.has(rewriteKey(rewrite))) {
-				pending.push(rewriteEntryOf(rewrite));
-			}
-		}
-
-		return pending;
-	});
 
 	const allSeals = sql<SealRow>`
 		SELECT seal_seq, previous_hash, seal_hash, event_count,
@@ -416,7 +359,7 @@ export const makeIntegrityStore = (
 			Effect.mapError(
 				toDataError(`Failed to read the events of seal ${sealSeq}`),
 			),
-			Effect.map((rows) => {
+			Effect.map((rows): UncoveredEvent | undefined => {
 				const row = rows[0];
 
 				if (row === undefined) return undefined;
@@ -446,29 +389,20 @@ export const makeIntegrityStore = (
 	const eventById = (eventId: string) =>
 		Effect.map(eventsById([eventId]), (found) => found.get(eventId));
 
-	return {
-		events,
-		hashes,
-		seals,
-		entries,
+	const reads: LogIntegrityReads<DataError> = {
+		start: startSealPosition,
 		allSeals,
 		latestSeal,
 		sealedEntries,
-		pendingEntries,
-		tombstoneRows,
+		tombstones: tombstoneRows,
 		recordedRewrites,
 		hashesOf,
 		eventsById,
-		eventById,
 		firstUncovered,
 		countAfter,
 	};
+
+	return { ...reads, events, hashes, seals, entries, eventById };
 };
 
 export type IntegrityStore = ReturnType<typeof makeIntegrityStore>;
-
-export const aggregateKey = (aggregateType: string, aggregateId: string) =>
-	`${aggregateType}\u0000${aggregateId}`;
-
-export const rewriteKey = (rewrite: RecordedRewrite) =>
-	`${rewrite.eventId}\u0000${rewrite.rewrittenAt.toISOString()}\u0000${rewrite.payloadHashAfter}`;

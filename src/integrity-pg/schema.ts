@@ -9,14 +9,11 @@ import type { Effect } from "effect";
 import type { SqlClient } from "effect/sql/SqlClient";
 
 /**
- * Where a recorded rewrite of a payload is read from: one row per rewrite,
- * holding the event's id, when, why, by whom and the payload's hash before
- * and after, never the payload. The sealer and the verifier read it when it
- * exists and pass over it when it does not. Its columns are `event_id uuid`,
- * `rewritten_at timestamptz`, `reason text`, `actor text`,
- * `payload_hash_before text` and `payload_hash_after text`.
+ * Where a recorded rewrite of a payload is read from. On Postgres its columns
+ * are `event_id uuid`, `rewritten_at timestamptz`, `reason text`,
+ * `actor text`, `payload_hash_before text` and `payload_hash_after text`.
  */
-export const DEFAULT_EVENT_REWRITES_TABLE = "event_rewrites";
+export { DEFAULT_EVENT_REWRITES_TABLE } from "@lemol/framework/integrity";
 
 /** The sealer's hash of each event it sealed, one row per event. */
 export const eventHashesTableName = (eventsTable: string): string =>

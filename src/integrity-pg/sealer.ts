@@ -9,19 +9,16 @@ import {
 	transactional,
 } from "@lemol/framework/eventstore-pg";
 import {
-	GENESIS_SEAL_HASH,
+	DEFAULT_EVENT_REWRITES_TABLE,
+	type PreparedSeal,
 	type Seal,
-	type SealEntry,
 	type SealSigner,
 	type SealSigningError,
-	type SealedEventEntry,
-	computeSealHash,
-	hashStoredEvent,
-	sealSignatureInputOf,
+	pendingSealEntries,
+	prepareSeal,
 } from "@lemol/framework/integrity";
 import { Clock, Duration, Effect, Layer } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
-import { DEFAULT_EVENT_REWRITES_TABLE } from "./schema";
 import { makeIntegrityStore, startSealPosition, toSealPosition } from "./store";
 
 export const DEFAULT_LOG_SEALER_NAME = "log-sealer";
@@ -141,17 +138,11 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 
 	yield* checkpoints.ensure(name);
 
-	const write = Effect.fnUntraced(function* (
-		seal: Seal,
-		hashes: ReadonlyArray<{
-			readonly entry: SealedEventEntry;
-			readonly aggregateType: string;
-			readonly aggregateId: string;
-			readonly envelopeHash: string;
-			readonly payloadHash: string;
-		}>,
-		records: ReadonlyArray<SealEntry>,
-	) {
+	const write = Effect.fnUntraced(function* ({
+		seal,
+		hashes,
+		records,
+	}: PreparedSeal) {
 		yield* sql`
 			INSERT INTO ${store.seals} (seal_seq, previous_hash, seal_hash, event_count,
 				transaction_id, global_seq, sealed_at, signature)
@@ -163,14 +154,14 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 
 		if (hashes.length > 0) {
 			const rows = hashes.map((each) => ({
-				g: each.entry.position.globalSeq,
-				t: each.entry.position.transactionId,
-				e: each.entry.eventId,
+				g: each.position.globalSeq,
+				t: each.position.transactionId,
+				e: each.eventId,
 				at: each.aggregateType,
 				ai: each.aggregateId,
 				eh: each.envelopeHash,
 				ph: each.payloadHash,
-				h: each.entry.eventHash,
+				h: each.eventHash,
 			}));
 
 			// One statement whatever the batch, and nothing a driver has to
@@ -220,68 +211,27 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 					return { status: "waiting", next: batch.next } as const;
 				}
 
-				const records = yield* store.pendingEntries;
+				const records = yield* pendingSealEntries(store);
 
 				if (batch.events.length === 0 && records.length === 0) {
 					return { status: "waiting", next: batch.next } as const;
 				}
 
-				const last = yield* store.latestSeal;
-
-				const hashes = batch.events.map((event) => {
-					const digest = hashStoredEvent(event);
-
-					const entry: SealedEventEntry = {
-						kind: "event",
-						position: toSealPosition({
-							transactionId: event.transactionId,
-							globalSeq: event.globalSeq,
-						}),
-						eventId: event.eventId,
-						eventHash: digest.eventHash,
-					};
-
-					return {
-						entry,
-						aggregateType: event.aggregateType,
-						aggregateId: event.aggregateId,
-						envelopeHash: digest.envelopeHash,
-						payloadHash: digest.payloadHash,
-					};
-				});
-
-				const sealSeq = (last?.sealSeq ?? 0) + 1;
-				const previousHash = last?.sealHash ?? GENESIS_SEAL_HASH;
-
-				const sealHash = computeSealHash({
-					sealSeq,
-					previousHash,
-					entries: [...hashes.map((each) => each.entry), ...records],
-				});
-
-				const unsigned: Seal = {
-					sealSeq,
-					previousHash,
-					sealHash,
-					eventCount: hashes.length,
-					position:
-						hashes.at(-1)?.entry.position ??
-						last?.position ??
-						startSealPosition,
+				const prepared = yield* prepareSeal({
+					events: batch.events.map((event) => ({
+						...event,
+						position: toSealPosition(event),
+					})),
+					records,
+					last: yield* store.latestSeal,
+					start: startSealPosition,
 					sealedAt: new Date(yield* Clock.currentTimeMillis),
-				};
+					sign: options.sign,
+				});
 
-				const seal: Seal =
-					options.sign === undefined
-						? unsigned
-						: {
-								...unsigned,
-								signature: yield* options.sign.sign(
-									sealSignatureInputOf(unsigned),
-								),
-							};
+				const { seal } = prepared;
 
-				yield* write(seal, hashes, records);
+				yield* write(prepared);
 				yield* checkpoints.write(name, batch.next);
 
 				if (options.onSeal !== undefined) yield* options.onSeal(seal);
