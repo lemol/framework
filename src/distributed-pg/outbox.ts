@@ -1,9 +1,12 @@
 import {
 	type DataError,
+	type FailureText,
 	MetricAttributes,
 	Metrics,
 	SpanAttributes,
 	Spans,
+	formatFailure,
+	formattedFailure,
 	storageError,
 } from "@lemol/framework/core";
 import { withSchemaSessionLock } from "@lemol/framework/eventstore-pg";
@@ -178,7 +181,7 @@ export interface OutboxOptions<A> {
 	readonly retrySchedule?: Schedule.Schedule<any, number> | undefined;
 }
 
-export interface RelayOptions {
+export interface RelayOptions<A = unknown> {
 	/** Messages delivered at once by this process. Defaults to 1. */
 	readonly concurrency?: number | undefined;
 	/**
@@ -186,6 +189,24 @@ export interface RelayOptions {
 	 * `framework_queue_depth` gauge. Defaults to five seconds.
 	 */
 	readonly sampleInterval?: Duration.Input | undefined;
+	/**
+	 * What is kept about a delivery failure in `effect_queue.last_failure` and
+	 * the relay's log lines. Defaults to `"full"` (`Cause.pretty`); pass
+	 * `"safe"` or a custom formatter to keep personal values out.
+	 */
+	readonly failureText?: FailureText | undefined;
+	/**
+	 * Called with the full failure `cause`, the message and its delivery info
+	 * on each failed attempt, so the application can report it to a sink its
+	 * own rules allow while keeping stored and logged text `"safe"`.
+	 */
+	readonly onFailure?:
+		| ((
+				cause: Cause.Cause<unknown>,
+				message: A,
+				info: MessageInfo,
+		  ) => Effect.Effect<unknown, unknown>)
+		| undefined;
 }
 
 export interface PublishOptions {
@@ -233,7 +254,7 @@ export interface Outbox<A> {
 	 */
 	readonly relay: <E, R>(
 		deliver: (message: A, info: MessageInfo) => Effect.Effect<unknown, E, R>,
-		options?: RelayOptions,
+		options?: RelayOptions<A>,
 	) => Effect.Effect<never, never, R>;
 	/**
 	 * Messages not done yet, and sets the `framework_queue_depth` gauge. Needs
@@ -361,10 +382,38 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 
 	const relay = <E, R>(
 		deliver: (message: A, info: MessageInfo) => Effect.Effect<unknown, E, R>,
-		relayOptions?: RelayOptions,
+		relayOptions?: RelayOptions<A>,
 	): Effect.Effect<never, never, R> => {
+		const failureText = relayOptions?.failureText ?? "full";
+		const onFailure = relayOptions?.onFailure;
+
 		const delivering = (message: A, info: MessageInfo) =>
 			deliver(message, info).pipe(
+				Effect.catchCause((cause): Effect.Effect<never, E | Error> => {
+					if (Cause.hasInterruptsOnly(cause)) {
+						return Effect.failCause(cause as Cause.Cause<never>);
+					}
+
+					const notify =
+						onFailure === undefined
+							? Effect.void
+							: onFailure(cause, message, info).pipe(
+									Effect.catchCause((hookCause) =>
+										Cause.hasInterruptsOnly(hookCause)
+											? Effect.failCause(hookCause as Cause.Cause<never>)
+											: Effect.void,
+									),
+								);
+
+					if (failureText === "full") {
+						return Effect.andThen(notify, Effect.failCause(cause));
+					}
+
+					return Effect.andThen(
+						notify,
+						Effect.fail(formattedFailure(formatFailure(cause, failureText))),
+					);
+				}),
 				Effect.withSpan(Spans.deliver, {
 					attributes: {
 						[SpanAttributes.queue]: options.name,
@@ -381,7 +430,14 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 					: // The queue has already scheduled the retry; the pause only
 						// keeps a failing store from being hammered.
 						Effect.andThen(
-							Effect.logWarning(`Delivery from ${options.name} failed`, cause),
+							failureText === "full"
+								? Effect.logWarning(
+										`Delivery from ${options.name} failed`,
+										cause,
+									)
+								: Effect.logWarning(
+										`Delivery from ${options.name} failed: ${formatFailure(cause, failureText)}`,
+									),
 							Effect.sleep("50 millis"),
 						),
 			),
@@ -393,7 +449,11 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 			? Effect.never
 			: depth.pipe(
 					Effect.catch((error) =>
-						Effect.logDebug(`Could not count ${options.name}`, error),
+						failureText === "full"
+							? Effect.logDebug(`Could not count ${options.name}`, error)
+							: Effect.logDebug(
+									`Could not count ${options.name}: ${formatFailure(Cause.fail(error), failureText)}`,
+								),
 					),
 					Effect.andThen(
 						Effect.sleep(
@@ -417,10 +477,14 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 										Cause.hasInterruptsOnly(cause)
 											? Effect.failCause(cause as Cause.Cause<never>)
 											: Effect.andThen(
-													Effect.logWarning(
-														`Scheduling relay for ${options.name} failed`,
-														cause,
-													),
+													failureText === "full"
+														? Effect.logWarning(
+																`Scheduling relay for ${options.name} failed`,
+																cause,
+															)
+														: Effect.logWarning(
+																`Scheduling relay for ${options.name} failed: ${formatFailure(cause, failureText)}`,
+															),
 													Effect.succeed(0),
 												),
 									),

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { SpanAttributes, Spans } from "@lemol/framework/core";
 import {
 	EventNotifications,
 	type PgConnectOptions,
@@ -27,6 +28,7 @@ import {
 	pgAvailable,
 	pgUrl,
 } from "../support/pg";
+import { makeTelemetry } from "../support/telemetry";
 
 type Connect = (
 	options: PgConnectOptions,
@@ -272,5 +274,52 @@ describe.skipIf(!pgAvailable).each(drivers)(
 				expect(heard._tag).toBe(listens ? "Some" : "None");
 			},
 		);
+
+		it("hashes aggregate.id on spans when configured on the store layer", async () => {
+			const telemetry = makeTelemetry();
+			const id = `ada-${crypto.randomUUID()}@example.org`;
+			const scoped = ManagedRuntime.make(
+				Layer.mergeAll(
+					connect({
+						url: pgUrl,
+						schema: pg.schema,
+						notifications: false,
+						aggregateId: "hashed",
+					}),
+					telemetry.layer,
+				),
+			);
+
+			try {
+				await scoped.runPromise(
+					Effect.gen(function* () {
+						const repository = yield* counters;
+
+						yield* repository.save(id, 0, [counted(id, 1n)], metadata);
+						yield* repository.load(id);
+					}),
+				);
+			} finally {
+				await scoped.dispose();
+			}
+
+			const [append] = telemetry.named(Spans.append);
+			const [load] = telemetry.named(Spans.load);
+
+			expect(append).toBeDefined();
+			expect(load).toBeDefined();
+
+			for (const span of telemetry.spans) {
+				for (const value of span.attributes.values()) {
+					expect(String(value)).not.toContain(id);
+				}
+			}
+
+			const appendHash = append?.attributes.get(SpanAttributes.aggregateId);
+			const loadHash = load?.attributes.get(SpanAttributes.aggregateId);
+
+			expect(typeof appendHash).toBe("string");
+			expect(appendHash).toBe(loadHash);
+		});
 	},
 );

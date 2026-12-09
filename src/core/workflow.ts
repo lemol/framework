@@ -1,6 +1,11 @@
 import { type Context, Effect, Result, type Schema } from "effect";
 import type { Decision, TaggedEvent, TaggedEventStore } from "./boundary";
-import { SpanAttributes, Spans } from "./observability";
+import {
+	AggregateIdVisibility,
+	SpanAttributes,
+	Spans,
+	aggregateSpanAttributes,
+} from "./observability";
 import type {
 	Aggregate,
 	AggregateModel,
@@ -212,12 +217,13 @@ export function decideWorkflow<
 
 			// A store that answers synchronously — the one with `transaction` —
 			// cannot open a span of its own, so its load gets one here.
+			const formatId = yield* AggregateIdVisibility;
+
 			const aggregate = yield* "transaction" in repository
 				? Effect.withSpan(load, Spans.load, {
-						attributes: {
+						attributes: aggregateSpanAttributes(formatId, String(id), {
 							[SpanAttributes.aggregateType]: repository.aggregateType,
-							[SpanAttributes.aggregateId]: id,
-						},
+						}),
 					})
 				: load;
 

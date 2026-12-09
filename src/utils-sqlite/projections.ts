@@ -1,5 +1,6 @@
 import {
 	type DataError,
+	type FailureText,
 	MetricAttributes,
 	Metrics,
 	type Projection,
@@ -8,6 +9,7 @@ import {
 	type SubscriptionRemoved,
 	prepareProjection,
 	count,
+	formatFailure,
 	isSubscriptionRemoved,
 	projectionVersionName,
 	storageError,
@@ -51,6 +53,24 @@ export interface SqliteProjectorOptions {
 	readonly includeArchived?: boolean | undefined;
 }
 
+export interface SqliteRunOptions {
+	readonly pollInterval?: Duration.Input | undefined;
+	/**
+	 * What is kept about a failure in the projector's log lines. Defaults to
+	 * `"full"` (`Cause.pretty`); pass `"safe"` or a custom formatter to keep
+	 * personal values out.
+	 */
+	readonly failureText?: FailureText | undefined;
+	/**
+	 * Called with the full failure `cause` on each failed catch-up attempt, so
+	 * the application can report it to a sink its own rules allow while keeping
+	 * logged text `"safe"`.
+	 */
+	readonly onFailure?:
+		| ((cause: Cause.Cause<unknown>) => Effect.Effect<unknown, unknown>)
+		| undefined;
+}
+
 export interface SqliteProjector<E = never, R = never> {
 	/** The checkpoint's name: `name@version` from the second version on. */
 	readonly name: string;
@@ -84,9 +104,7 @@ export interface SqliteProjector<E = never, R = never> {
 	 * its checkpoint it handles nothing, says so once and looks again every
 	 * `pollInterval`, going on if the checkpoint is made again.
 	 */
-	readonly run: (options?: {
-		readonly pollInterval?: Duration.Input | undefined;
-	}) => Effect.Effect<never, never, R>;
+	readonly run: (options?: SqliteRunOptions) => Effect.Effect<never, never, R>;
 	/**
 	 * The sequence number of the last log entry stepped over. Fails with
 	 * `SubscriptionRemoved` once its checkpoint is gone.
@@ -565,6 +583,8 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		run: (runOptions) =>
 			Effect.gen(function* () {
 				const pollInterval = runOptions?.pollInterval ?? "1 second";
+				const failureText = runOptions?.failureText ?? "full";
+				const onFailure = runOptions?.onFailure;
 				let removed = false;
 
 				while (true) {
@@ -603,10 +623,21 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 					}
 
 					if (outcome.status === "failed") {
-						yield* Effect.logWarning(
-							`Projection ${name} failed`,
-							outcome.cause,
-						);
+						if (onFailure !== undefined) {
+							yield* onFailure(outcome.cause).pipe(
+								Effect.catchCause((cause) =>
+									Cause.hasInterruptsOnly(cause)
+										? Effect.failCause(cause as Cause.Cause<never>)
+										: Effect.void,
+								),
+							);
+						}
+
+						yield* failureText === "full"
+							? Effect.logWarning(`Projection ${name} failed`, outcome.cause)
+							: Effect.logWarning(
+									`Projection ${name} failed: ${formatFailure(outcome.cause, failureText)}`,
+								);
 					}
 
 					yield* Effect.sleep(pollInterval);
@@ -620,9 +651,7 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 /** Runs a projection for as long as the layer lives. */
 export const layerSqliteProjector = <E, R>(
 	projection: Projection<E, R, "sync">,
-	options?: SqliteProjectorOptions & {
-		readonly pollInterval?: Duration.Input | undefined;
-	},
+	options?: SqliteProjectorOptions & SqliteRunOptions,
 ): Layer.Layer<never, DataError, R | SqliteDatabase> =>
 	Layer.effectDiscard(
 		Effect.gen(function* () {

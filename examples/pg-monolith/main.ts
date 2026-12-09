@@ -34,6 +34,7 @@ import {
 	makePgProjector,
 } from "@lemol/framework/utils-pg";
 import {
+	Cause,
 	Context,
 	Deferred,
 	Duration,
@@ -42,6 +43,7 @@ import {
 	Layer,
 	Metric,
 	Schedule,
+	Schema,
 } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import {
@@ -168,6 +170,36 @@ const readBalancesV2 = Effect.flatMap(
 		}>`SELECT id, balance, largest_deposit FROM account_balances_v2 ORDER BY id`,
 );
 
+class CustomerRegistered extends Schema.Class<CustomerRegistered>(
+	"CustomerRegistered",
+)({
+	_tag: Schema.Literal("CustomerRegistered"),
+	id: Schema.String,
+	email: Schema.String,
+}) {}
+
+const CustomerEventCodec = Schema.Union([CustomerRegistered]);
+
+const customerSource = {
+	aggregateType: "Customer",
+	events: CustomerEventCodec,
+	schemaVersion: 1,
+} as const;
+
+const customerEmails = defineProjection({
+	name: "customer_emails",
+	on: [
+		on(customerSource, {
+			CustomerRegistered: (event) =>
+				Effect.flatMap(
+					Effect.service(SqlClient),
+					(sql) =>
+						sql`INSERT INTO customer_emails (id, email) VALUES (${event.id}, ${event.email})`,
+				),
+		}),
+	],
+});
+
 const Bus = PgCommandBus<AccountCommand, AccountError>();
 
 const App = makePgCommandBusLayer<
@@ -199,6 +231,10 @@ const program = Effect.gen(function* () {
 			id TEXT PRIMARY KEY,
 			moved BIGINT NOT NULL,
 			movements INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS customer_emails (
+			id TEXT PRIMARY KEY,
+			email TEXT NOT NULL CONSTRAINT customer_emails_email_key UNIQUE
 		)`,
 	]);
 
@@ -469,6 +505,85 @@ const program = Effect.gen(function* () {
 	// then what version 1 kept goes, and its table is the application's to drop.
 	yield* nextBalances.retire(1);
 
+	yield* say(
+		"10. A failing consumer under failureText: 'safe' names the constraint, not the value",
+	);
+
+	const customerRepo = yield* makePgRepository({
+		aggregateType: "Customer",
+		events: CustomerEventCodec,
+		schemaVersion: 1,
+		evolve: (
+			state: { readonly email?: string },
+			event: CustomerRegistered,
+		) => ({
+			email: event.email,
+		}),
+		initial: () => ({}),
+	});
+
+	const email = "ada@example.org";
+	const emptyMeta = {
+		correlationId: "example-10",
+		causationId: null,
+		actor: null,
+	};
+
+	yield* customerRepo.save(
+		"cus-1",
+		0,
+		[
+			new CustomerRegistered({
+				_tag: "CustomerRegistered",
+				id: "cus-1",
+				email,
+			}),
+		],
+		emptyMeta,
+	);
+	yield* customerRepo.save(
+		"cus-2",
+		0,
+		[
+			new CustomerRegistered({
+				_tag: "CustomerRegistered",
+				id: "cus-2",
+				email,
+			}),
+		],
+		emptyMeta,
+	);
+
+	const emailProjector = yield* makePgProjector(customerEmails);
+	let reportedCause = "";
+
+	yield* Effect.forkScoped(
+		emailProjector.run({
+			deadLetterAfter: 2,
+			park: "aggregate",
+			failureText: "safe",
+			retrySchedule: Schedule.spaced("10 millis"),
+			pollInterval: "10 millis",
+			onFailure: (cause) =>
+				Effect.sync(() => {
+					reportedCause = Cause.pretty(cause);
+				}),
+		}),
+	);
+
+	let parkedEmails = yield* emailProjector.parked;
+
+	while (parkedEmails.length === 0) {
+		yield* Effect.sleep("10 millis");
+		parkedEmails = yield* emailProjector.parked;
+	}
+
+	const parkedCustomer = parkedEmails[0]!;
+
+	yield* say(
+		`    parked ${parkedCustomer.aggregateId}: ${parkedCustomer.error}`,
+	);
+
 	return {
 		balances: live,
 		events: batch.events.length,
@@ -491,6 +606,11 @@ const program = Effect.gen(function* () {
 			loadRefused: loadErin._tag,
 			writeRefused: reopenErin._tag,
 			remembered: remembered.some((row) => row.owner === "Erin"),
+		},
+		safeFailure: {
+			error: parkedCustomer.error,
+			reported: reportedCause.length > 0,
+			email,
 		},
 	};
 });
@@ -523,4 +643,15 @@ if (
 	!result.lifecycle.remembered
 ) {
 	throw new Error(`Unexpected lifecycle: ${JSON.stringify(result.lifecycle)}`);
+}
+
+if (
+	!result.safeFailure.error.includes("23505") ||
+	!result.safeFailure.error.includes("customer_emails_email_key") ||
+	result.safeFailure.error.includes(result.safeFailure.email) ||
+	!result.safeFailure.reported
+) {
+	throw new Error(
+		`Unexpected safe failure: ${JSON.stringify(result.safeFailure)}`,
+	);
 }

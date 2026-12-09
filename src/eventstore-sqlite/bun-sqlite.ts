@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { layerObservability } from "@lemol/framework/core";
 import { Context, Effect, Layer } from "effect";
 import {
 	type BatchStatement,
@@ -116,8 +117,8 @@ export function initSqliteDb(config: SqliteConnectOptions): Database {
  */
 export const layerSqlite = (
 	options: SqliteConnectOptions,
-): Layer.Layer<SqliteDatabase | SqliteAsyncDatabase> =>
-	Layer.effectContext(
+): Layer.Layer<SqliteDatabase | SqliteAsyncDatabase> => {
+	const base = Layer.effectContext(
 		Effect.map(
 			Effect.acquireRelease(
 				Effect.sync(() => initSqliteDb(options)),
@@ -129,3 +130,8 @@ export const layerSqlite = (
 				),
 		),
 	);
+
+	return options.aggregateId === undefined
+		? base
+		: Layer.merge(base, layerObservability(options));
+};

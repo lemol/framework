@@ -10,6 +10,7 @@ import {
 	prepareProjection,
 	constraintViolation,
 	count,
+	formatFailure,
 	isSubscriptionRemoved,
 	projectionVersionName,
 	storageError,
@@ -22,8 +23,8 @@ import {
 	SqliteDatabase,
 	uniqueConstraintOf,
 } from "@lemol/framework/eventstore-sqlite";
-import { Cause, type Duration, Effect, Layer, Option } from "effect";
-import type { SqliteProjectorOptions } from "./projections";
+import { Cause, Effect, Layer, Option } from "effect";
+import type { SqliteProjectorOptions, SqliteRunOptions } from "./projections";
 
 export interface SqliteBatchProjector<E = never, R = never> {
 	/** The checkpoint's name: `name@version` from the second version on. */
@@ -59,9 +60,7 @@ export interface SqliteBatchProjector<E = never, R = never> {
 	 * its checkpoint it handles nothing, says so once and looks again every
 	 * `pollInterval`, going on if the checkpoint is made again.
 	 */
-	readonly run: (options?: {
-		readonly pollInterval?: Duration.Input | undefined;
-	}) => Effect.Effect<never, never, R>;
+	readonly run: (options?: SqliteRunOptions) => Effect.Effect<never, never, R>;
 	/**
 	 * The sequence number of the last log entry stepped over. Fails with
 	 * `SubscriptionRemoved` once its checkpoint is gone.
@@ -341,6 +340,8 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 		run: (runOptions) =>
 			Effect.gen(function* () {
 				const pollInterval = runOptions?.pollInterval ?? "1 second";
+				const failureText = runOptions?.failureText ?? "full";
+				const onFailure = runOptions?.onFailure;
 				let removed = false;
 
 				while (true) {
@@ -379,10 +380,21 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 					}
 
 					if (outcome.status === "failed") {
-						yield* Effect.logWarning(
-							`Projection ${name} failed`,
-							outcome.cause,
-						);
+						if (onFailure !== undefined) {
+							yield* onFailure(outcome.cause).pipe(
+								Effect.catchCause((cause) =>
+									Cause.hasInterruptsOnly(cause)
+										? Effect.failCause(cause as Cause.Cause<never>)
+										: Effect.void,
+								),
+							);
+						}
+
+						yield* failureText === "full"
+							? Effect.logWarning(`Projection ${name} failed`, outcome.cause)
+							: Effect.logWarning(
+									`Projection ${name} failed: ${formatFailure(outcome.cause, failureText)}`,
+								);
 					}
 
 					yield* Effect.sleep(pollInterval);
@@ -396,9 +408,7 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 /** Runs a projection for as long as the layer lives. */
 export const layerSqliteBatchProjector = <E, R>(
 	projection: Projection<E, R>,
-	options?: SqliteProjectorOptions & {
-		readonly pollInterval?: Duration.Input | undefined;
-	},
+	options?: SqliteProjectorOptions & SqliteRunOptions,
 ): Layer.Layer<
 	never,
 	DataError,

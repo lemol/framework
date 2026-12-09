@@ -1,5 +1,6 @@
 import {
 	type Aggregate,
+	AggregateIdVisibility,
 	type AppendCondition,
 	type AppendConditionFailed,
 	type BatchStatement,
@@ -8,6 +9,7 @@ import {
 	type DataError,
 	type EventMetadata,
 	type EventQuery,
+	type ObservabilityOptions,
 	type QueryResult,
 	type Repository,
 	SpanAttributes,
@@ -27,6 +29,7 @@ import {
 	type TaggedEventStore,
 	type TaggedSequencedEvent,
 	type UpcasterRegistry,
+	aggregateSpanAttributes,
 	appendConditionFailed,
 	concurrencyConflict,
 	conditionTooLarge,
@@ -353,7 +356,7 @@ export function sqliteUniqueViolation(columns: string, cause: unknown): Error {
 }
 
 /** What every driver's `layerSqlite` takes, so that they are interchangeable. */
-export interface SqliteConnectOptions {
+export interface SqliteConnectOptions extends ObservabilityOptions {
 	/** A file, or `:memory:`. */
 	readonly dbPath: string;
 	/** Run on the connection once it is open, each in order. */
@@ -947,6 +950,14 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 		const isTombstoned = this.isTombstoned.bind(this);
 
 		return Effect.gen(function* () {
+			const formatId = yield* AggregateIdVisibility;
+
+			yield* Effect.annotateCurrentSpan(
+				aggregateSpanAttributes(formatId, id, {
+					[SpanAttributes.aggregateType]: config.aggregateType,
+				}),
+			);
+
 			if (yield* isTombstoned(id)) {
 				return yield* Effect.fail(streamDeleted(id));
 			}
@@ -1009,14 +1020,7 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 			}
 
 			return { id, version, state };
-		}).pipe(
-			Effect.withSpan(Spans.load, {
-				attributes: {
-					[SpanAttributes.aggregateType]: config.aggregateType,
-					[SpanAttributes.aggregateId]: id,
-				},
-			}),
-		);
+		}).pipe(Effect.withSpan(Spans.load));
 	}
 
 	/**
@@ -1191,6 +1195,16 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 		const isTombstoned = this.isTombstoned.bind(this);
 
 		return Effect.gen(function* () {
+			const formatId = yield* AggregateIdVisibility;
+
+			yield* Effect.annotateCurrentSpan(
+				aggregateSpanAttributes(formatId, id, {
+					[SpanAttributes.aggregateType]: config.aggregateType,
+					[SpanAttributes.aggregateVersion]: expectedVersion,
+					[SpanAttributes.eventCount]: events.length,
+				}),
+			);
+
 			if (events.length === 0) return;
 
 			yield* ensureLifecycleSchema;
@@ -1248,16 +1262,7 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 					);
 				}
 			}
-		}).pipe(
-			Effect.withSpan(Spans.append, {
-				attributes: {
-					[SpanAttributes.aggregateType]: this.config.aggregateType,
-					[SpanAttributes.aggregateId]: id,
-					[SpanAttributes.aggregateVersion]: expectedVersion,
-					[SpanAttributes.eventCount]: events.length,
-				},
-			}),
-		);
+		}).pipe(Effect.withSpan(Spans.append));
 	}
 
 	/**

@@ -16,6 +16,7 @@ Record the choice in this task before building.
 
 **Decided.**
 - `full` stays the default, so nothing changes on upgrade; `safe` is asked for. A consumer of protected data that is left on `full` can still store a value from a driver's error, and the docs say so where the setting is described. A policy can require `safe`, which is where the omission is caught.
+- `safe` does **not** keep a handler's own `message` on an application-declared tagged error: it keeps only the error's `_tag`. Application-declared tagged errors commonly interpolate event or row values into `message` (just like thrown `Error` instances do), so keeping `message` would break the guarantee that `safe` holds no personal values. Applications that want selected fields or messages stored can pass a custom `failureText: (cause) => string` function or inspect the full cause in `onFailure`.
 
 **Tests first.**
 - A projector whose handler breaks a unique constraint on a value: under `safe`, that value is in none of `last_error`, the dead letter, the parked aggregate and the captured log; the SQLSTATE and the constraint name are.

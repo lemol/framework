@@ -1,4 +1,8 @@
 import {
+	type ObservabilityOptions,
+	layerObservability,
+} from "@lemol/framework/core";
+import {
 	Context,
 	Effect,
 	Layer,
@@ -243,7 +247,8 @@ export const makePgDriverClient = (
 		spanAttributes: [["db.system.name", "postgresql"]],
 	});
 
-export interface PgDriverLayerOptions extends ListenOptions {
+export interface PgDriverLayerOptions
+	extends ListenOptions, ObservabilityOptions {
 	/** Wake consumers through `LISTEN`, when the driver can. Defaults to true. */
 	readonly notifications?: boolean | undefined;
 }
@@ -306,8 +311,12 @@ export const layerPgDriver = <E, R>(
 			? Layer.empty
 			: layerPgDriverNotifications(options);
 
-	return Layer.provideMerge(
+	const base = Layer.provideMerge(
 		Layer.merge(client, Layer.provide(notifications, client)),
 		Layer.effect(PgDriver, acquire),
 	) as Layer.Layer<SqlClient.SqlClient | PgDriver, E, Exclude<R, Scope.Scope>>;
+
+	return options.aggregateId === undefined
+		? base
+		: Layer.merge(base, layerObservability(options));
 };

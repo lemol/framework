@@ -1,8 +1,10 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import {
+	SpanAttributes,
 	Spans,
 	defineProjection,
 	eventHandler,
+	layerObservability,
 	on,
 } from "@lemol/framework/core";
 import { layerPgQueues, makeOutbox } from "@lemol/framework/distributed-pg";
@@ -352,5 +354,70 @@ describe.skipIf(!pgAvailable)("telemetry on Postgres", () => {
 		expect(delivered[0]?.attributes.get("queue")).toBe(queue);
 		expect(delivered[0]?.attributes.get("message.attempts")).toBe(1);
 		expect(telemetry.value("framework_queue_depth", { queue })).toBe(0);
+	});
+
+	it("hashes or omits aggregate.id across load and append spans", async () => {
+		const id = `ada-${crypto.randomUUID()}@example.org`;
+		const hashedTelemetry = makeTelemetry();
+		const omittedTelemetry = makeTelemetry();
+
+		const app = makePgCommandBusLayer({
+			workflows: counterWorkflows(Repository),
+		}).pipe(
+			Layer.provideMerge(
+				Layer.effect(Repository, makePgRepository(counterConfig)),
+			),
+		);
+
+		await pg.run(
+			Effect.gen(function* () {
+				const bus = yield* Effect.service(Bus);
+
+				yield* bus.dispatch({ _tag: "Increment", id, amount: 1n });
+				yield* bus.dispatch({ _tag: "Increment", id, amount: 2n });
+			}).pipe(
+				Effect.provide(app),
+				Effect.provide(layerObservability({ aggregateId: "hashed" })),
+				Effect.provide(hashedTelemetry.layer),
+			),
+		);
+
+		const loads = hashedTelemetry.named(Spans.load);
+		const appends = hashedTelemetry.named(Spans.append);
+
+		expect(loads.length).toBe(2);
+		expect(appends.length).toBe(2);
+
+		for (const span of hashedTelemetry.spans) {
+			for (const value of span.attributes.values()) {
+				expect(String(value)).not.toContain(id);
+			}
+		}
+
+		const loadHash = loads[0]?.attributes.get(SpanAttributes.aggregateId);
+		const appendHash = appends[0]?.attributes.get(SpanAttributes.aggregateId);
+
+		expect(typeof loadHash).toBe("string");
+		expect(loadHash).toBe(appendHash);
+		expect(loads[1]?.attributes.get(SpanAttributes.aggregateId)).toBe(loadHash);
+
+		await pg.run(
+			Effect.gen(function* () {
+				const bus = yield* Effect.service(Bus);
+
+				yield* bus.dispatch({ _tag: "Increment", id, amount: 1n });
+			}).pipe(
+				Effect.provide(app),
+				Effect.provide(layerObservability({ aggregateId: "omit" })),
+				Effect.provide(omittedTelemetry.layer),
+			),
+		);
+
+		for (const span of [
+			...omittedTelemetry.named(Spans.load),
+			...omittedTelemetry.named(Spans.append),
+		]) {
+			expect(span.attributes.has(SpanAttributes.aggregateId)).toBe(false);
+		}
 	});
 });

@@ -2,6 +2,8 @@ import {
 	type BatchStatement,
 	type BatchStatementResult,
 	type DataError,
+	type ObservabilityOptions,
+	layerObservability,
 	storageError,
 } from "@lemol/framework/core";
 import {
@@ -141,8 +143,16 @@ export function makeD1Database(d1: D1DatabaseLike): SqliteAsyncDatabase {
 }
 
 /** Provides a D1 binding as the database the SQLite modules ask for. */
-export const layerD1 = (d1: D1DatabaseLike): Layer.Layer<SqliteAsyncDatabase> =>
-	Layer.succeed(SqliteAsyncDatabase, makeD1Database(d1));
+export const layerD1 = (
+	d1: D1DatabaseLike,
+	options?: ObservabilityOptions,
+): Layer.Layer<SqliteAsyncDatabase> => {
+	const base = Layer.succeed(SqliteAsyncDatabase, makeD1Database(d1));
+
+	return options?.aggregateId === undefined
+		? base
+		: Layer.merge(base, layerObservability(options));
+};
 
 export interface D1EventStoreSchemaOptions {
 	readonly eventsTable?: string | undefined;

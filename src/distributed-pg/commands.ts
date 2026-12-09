@@ -1,11 +1,14 @@
-import type {
-	BusError,
-	CommandBus,
-	DataError,
-	DispatchOptions,
+import {
+	type BusError,
+	type CommandBus,
+	type DataError,
+	type DispatchOptions,
+	type FailureText,
+	formatFailure,
 } from "@lemol/framework/core";
 import type { PgCommandBus } from "@lemol/framework/monolith-pg";
 import {
+	Cause,
 	type Context,
 	Effect,
 	Layer,
@@ -65,6 +68,22 @@ export interface CommandWorkerOptions<Command, Error> {
 				error: BusError<Error>,
 				info: MessageInfo,
 		  ) => Effect.Effect<unknown>)
+		| undefined;
+	/**
+	 * What is kept about a command failure in `effect_queue.last_failure`, the
+	 * relay's warnings, and the default rejection warning. Defaults to `"full"`.
+	 */
+	readonly failureText?: FailureText | undefined;
+	/**
+	 * Called with the full failure `cause`, the command and its delivery info
+	 * on each failed delivery attempt.
+	 */
+	readonly onFailure?:
+		| ((
+				cause: Cause.Cause<unknown>,
+				command: Command,
+				info: MessageInfo,
+		  ) => Effect.Effect<unknown, unknown>)
 		| undefined;
 }
 
@@ -163,11 +182,17 @@ export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
 		workOptions?: CommandWorkerOptions<Command, Error>,
 	): Effect.Effect<never> => {
 		const retryWhen = workOptions?.retryWhen ?? retryable;
+		const failureText = workOptions?.failureText ?? "full";
+		const onFailure = workOptions?.onFailure;
 
 		const onRejected =
 			workOptions?.onRejected ??
 			((_command, error, info) =>
-				Effect.logWarning(`Command ${info.id} was rejected`, error));
+				failureText === "full"
+					? Effect.logWarning(`Command ${info.id} was rejected`, error)
+					: Effect.logWarning(
+							`Command ${info.id} was rejected: ${formatFailure(Cause.fail(error), failureText)}`,
+						));
 
 		return outbox.relay(
 			(envelope, info) =>
@@ -194,7 +219,15 @@ export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
 							attributes: { queue: outbox.name, command: info.id },
 						}),
 					),
-			{ concurrency: workOptions?.concurrency },
+			{
+				concurrency: workOptions?.concurrency,
+				failureText,
+				onFailure:
+					onFailure === undefined
+						? undefined
+						: (cause, envelope, info) =>
+								onFailure(cause, envelope.command, info),
+			},
 		);
 	};
 

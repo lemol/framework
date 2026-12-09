@@ -1,11 +1,14 @@
 import {
+	AggregateIdVisibility,
 	type DataError,
+	type FailureText,
 	MetricAttributes,
 	Metrics,
 	SpanAttributes,
 	Spans,
 	type SubscriptionRemoved,
 	count,
+	formatFailure,
 	isSubscriptionRemoved,
 	setSeconds,
 	storageError,
@@ -241,6 +244,27 @@ export interface RunOptions {
 	 * long, as its samples see it. Defaults to thirty seconds.
 	 */
 	readonly unsettledWarningAfter?: Duration.Input | undefined;
+	/**
+	 * What is kept about a failure in `subscription_checkpoints.last_error`,
+	 * `subscription_dead_letters.error`, `subscription_parked_aggregates.error`
+	 * and the subscription's log lines.
+	 *
+	 * Defaults to `"full"` (`Cause.pretty`). A consumer of protected data left
+	 * on `"full"` can still store values from a driver's error or a handler's
+	 * message; pass `"safe"` or a custom formatter to keep values out.
+	 */
+	readonly failureText?: FailureText | undefined;
+	/**
+	 * Called with the full failure `cause` and the event that failed (when
+	 * known) on each failed attempt, so the application can report it to a sink
+	 * its own rules allow while keeping stored and logged text `"safe"`.
+	 */
+	readonly onFailure?:
+		| ((
+				cause: Cause.Cause<unknown>,
+				event: PgStoredEvent | undefined,
+		  ) => Effect.Effect<unknown, unknown>)
+		| undefined;
 }
 
 export interface DeadLetter {
@@ -1160,6 +1184,32 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			/** Whether its checkpoint was gone at the last look: then it waits. */
 			let removed = false;
 
+			const failureText = options.failureText ?? "full";
+			const formatId = yield* AggregateIdVisibility;
+
+			const describeAggregate = (
+				aggregateType: string,
+				aggregateId: string,
+			): string => {
+				const formatted = formatId.format(aggregateId);
+
+				return formatted === undefined
+					? aggregateType
+					: `${aggregateType} ${formatted}`;
+			};
+
+			const logDebugFailure = (message: string, cause: Cause.Cause<unknown>) =>
+				failureText === "full"
+					? Effect.logDebug(message, cause)
+					: Effect.logDebug(`${message}: ${formatFailure(cause, failureText)}`);
+
+			const logWarnFailure = (message: string, cause: Cause.Cause<unknown>) =>
+				failureText === "full"
+					? Effect.logWarning(message, cause)
+					: Effect.logWarning(
+							`${message}: ${formatFailure(cause, failureText)}`,
+						);
+
 			/**
 			 * Measures the lag, and what holds the log back. Once this
 			 * subscription has been behind, with its next unhandled event held
@@ -1218,7 +1268,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 				Effect.catchCause((cause) =>
 					Cause.hasInterruptsOnly(cause)
 						? Effect.failCause(cause as Cause.Cause<never>)
-						: Effect.logDebug(
+						: logDebugFailure(
 								`Subscription ${name} could not measure its lag`,
 								cause,
 							),
@@ -1300,19 +1350,37 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 
 					isolating = Math.max(isolating, defaultBatchSize);
 
-					yield* Effect.logWarning(
-						`Subscription ${name} failed (attempt ${failures})`,
-						outcome.cause,
-					);
+					if (options.onFailure !== undefined) {
+						yield* options
+							.onFailure(outcome.cause, culprit)
+							.pipe(
+								Effect.catchCause((cause) =>
+									Cause.hasInterruptsOnly(cause)
+										? Effect.failCause(cause as Cause.Cause<never>)
+										: Effect.void,
+								),
+							);
+					}
+
+					const errorText = formatFailure(outcome.cause, failureText);
+
+					yield* failureText === "full"
+						? Effect.logWarning(
+								`Subscription ${name} failed (attempt ${failures})`,
+								outcome.cause,
+							)
+						: Effect.logWarning(
+								`Subscription ${name} failed (attempt ${failures}): ${errorText}`,
+							);
 					// For `status`, on every instance: the attempts counted
 					// there are the subscription's, whoever made them.
 					yield* checkpoints
-						.recordFailure(name, Cause.pretty(outcome.cause))
+						.recordFailure(name, errorText)
 						.pipe(
 							Effect.catchCause((cause) =>
 								Cause.hasInterruptsOnly(cause)
 									? Effect.failCause(cause as Cause.Cause<never>)
-									: Effect.logDebug(
+									: logDebugFailure(
 											`Subscription ${name} could not record its failure`,
 											cause,
 										),
@@ -1329,7 +1397,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 
 						const parked = yield* park(
 							culprit,
-							Cause.pretty(outcome.cause),
+							errorText,
 							failures,
 							parks,
 						).pipe(
@@ -1337,8 +1405,8 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 								Cause.hasInterruptsOnly(cause)
 									? Effect.failCause(cause as Cause.Cause<never>)
 									: Effect.as(
-											Effect.logWarning(
-												`Subscription ${name} could not park ${parks === "event" ? `event ${culprit.eventId}` : `aggregate ${culprit.aggregateType} ${culprit.aggregateId}`}`,
+											logWarnFailure(
+												`Subscription ${name} could not park ${parks === "event" ? `event ${culprit.eventId}` : `aggregate ${describeAggregate(culprit.aggregateType, culprit.aggregateId)}`}`,
 												cause,
 											),
 											false,
@@ -1356,7 +1424,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 							yield* Effect.logError(
 								parks === "event"
 									? `Subscription ${name} parked event ${culprit.eventId} after ${failures} attempts`
-									: `Subscription ${name} parked aggregate ${culprit.aggregateType} ${culprit.aggregateId} at version ${culprit.version}, event ${culprit.eventId}, after ${failures} attempts: its events wait for retryParked`,
+									: `Subscription ${name} parked aggregate ${describeAggregate(culprit.aggregateType, culprit.aggregateId)} at version ${culprit.version}, event ${culprit.eventId}, after ${failures} attempts: its events wait for retryParked`,
 							);
 							failures = 0;
 							continue;

@@ -1,4 +1,5 @@
 import * as Pg from "@effect/sql-pg/PgClient";
+import { layerObservability } from "@lemol/framework/core";
 import { Effect, Layer, Queue, Redacted } from "effect";
 import type { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
@@ -36,10 +37,11 @@ export const layerEventNotifications = (
  */
 export const layerPg = (
 	options: PgConnectOptions,
-): Layer.Layer<SqlClient | Pg.PgClient, SqlError> =>
-	(options.notifications === false
-		? Layer.empty
-		: layerEventNotifications(options)
+): Layer.Layer<SqlClient | Pg.PgClient, SqlError> => {
+	const base = (
+		options.notifications === false
+			? Layer.empty
+			: layerEventNotifications(options)
 	).pipe(
 		Layer.provideMerge(
 			Pg.layer({
@@ -55,3 +57,8 @@ export const layerPg = (
 			}),
 		),
 	);
+
+	return options.aggregateId === undefined
+		? base
+		: Layer.merge(base, layerObservability(options));
+};

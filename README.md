@@ -551,6 +551,43 @@ they need to a checkpoints table from 0.3.0, keeping its rows. Run it before
 the code that reads them, and expect instances still on 0.3.0 to ignore a
 pause.
 
+#### Keeping personal values out of stored failures
+
+Every consumer that keeps or logs a failure — Postgres subscriptions,
+projectors, process managers, outbox relays, command workers and SQLite
+projectors — takes `failureText` and `onFailure`:
+
+```ts
+yield* Effect.forkScoped(
+	projector.run({
+		deadLetterAfter: 5,
+		park: "aggregate",
+		failureText: "safe",
+		// The full cause, for a sink the application's own rules allow.
+		onFailure: (cause, event) => reportToErrorTracker(cause, event?.eventId),
+	}),
+);
+```
+
+- **`"full"`** (the default) stores and logs `Cause.pretty(cause)`. Nothing
+  changes on upgrade, but a consumer of protected data left on `"full"` can
+  still store values from a driver's error (Postgres puts the offending value
+  in a failed cast and in a unique violation's detail) or from a handler's own
+  error message in `subscription_checkpoints.last_error`,
+  `subscription_dead_letters.error`, `subscription_parked_aggregates.error`,
+  `effect_queue.last_failure` and the logs.
+- **`"safe"`** keeps only what cannot hold a value: the error's `_tag` (not
+  the `message` of an application-declared tagged error), framework messages
+  that carry no values (such as schema decode paths), a SQL error's SQLSTATE
+  or SQLite code and constraint name without its detail (for example
+  `SqlError 23505 customers_email_key` or
+  `ConstraintViolation 23505 customers_email_key`), and for anything else its
+  class name (`Error`, `TypeError`).
+- **`(cause) => string`** formats the failure however the application chooses.
+- **`onFailure`** still receives the full `cause` (and the failed event,
+  message or command), so error tracking gets full detail while stored rows
+  and logs stay `"safe"`.
+
 ### Changing a read model's shape
 
 `projector.rebuild` empties the model and replays the log into it in
@@ -1277,6 +1314,30 @@ A stalled consumer reads off these. `events_handled` not moving with
 `horizon_age_seconds`: an open transaction is holding the log back — see the
 caveat below. `lag_seconds` rising alone: the consumer is not keeping up, or
 not running.
+
+An exporter of spans or logs is one more place personal data is sent:
+`Repository.load` and `Repository.append` attach `aggregate.id` to every span
+(which is personal data whenever an id is a natural key such as an email
+address), and consumer logs carry failure text unless `failureText: "safe"` is
+set. Configure `aggregateId` once on a store layer (`layerPg`, `layerSqlite`,
+`layerD1`, `layerDurableObject`) or with `layerObservability`:
+
+```ts
+const Store = layerPg({
+	url: databaseUrl,
+	aggregateId: "hashed",
+	// Optional: supply a key to correlate hashes across processes or restarts.
+	aggregateIdKey: Redacted.make(process.env.TRACE_ID_KEY!),
+});
+```
+
+- **`"plain"`** (the default) records the aggregate id as-is on spans and
+  parking log lines.
+- **`"hashed"`** records a keyed HMAC-SHA256 hex digest instead of the raw id,
+  so spans for one aggregate still correlate through a trace without exposing
+  the id. Without `aggregateIdKey`, a random 32-byte key is generated once per
+  store layer.
+- **`"omit"`** omits `aggregate.id` from spans and parking log lines.
 
 ### What holds the log back
 

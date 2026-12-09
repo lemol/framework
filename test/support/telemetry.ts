@@ -1,4 +1,5 @@
 import {
+	Cause,
 	Effect,
 	Layer,
 	type LogLevel,
@@ -11,6 +12,7 @@ import {
 export interface RecordedLog {
 	readonly level: LogLevel.LogLevel;
 	readonly message: string;
+	readonly cause: string;
 }
 
 /**
@@ -50,10 +52,14 @@ export function makeTelemetry(): Telemetry {
 		},
 	});
 
-	const logger = Logger.make<unknown, void>(({ logLevel, message }) => {
+	const logger = Logger.make<unknown, void>(({ logLevel, message, cause }) => {
 		const parts = Array.isArray(message) ? message : [message];
 
-		logs.push({ level: logLevel, message: parts.map(String).join(" ") });
+		logs.push({
+			level: logLevel,
+			message: parts.map(String).join(" "),
+			cause: cause.reasons.length === 0 ? "" : Cause.pretty(cause),
+		});
 	});
 
 	const layer = Layer.mergeAll(

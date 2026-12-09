@@ -1,4 +1,5 @@
 import {
+	AggregateIdVisibility,
 	type AnyWorkflowDef,
 	type BatchStatement,
 	type BusError,
@@ -16,6 +17,7 @@ import {
 	type Tagged,
 	WorkflowInternalError,
 	type WorkflowRegistry,
+	aggregateSpanAttributes,
 	concurrencyConflict,
 	count,
 	countAppended,
@@ -199,6 +201,8 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 									const repo = yield* repositoryOf(workflow);
 
 									// Suspended, so the span times the work.
+									const formatId = yield* AggregateIdVisibility;
+
 									const saved = yield* Effect.suspend(() =>
 										repo.appendStatements(
 											output.aggregate.id,
@@ -214,13 +218,16 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 										),
 									).pipe(
 										Effect.withSpan(Spans.append, {
-											attributes: {
-												[SpanAttributes.aggregateType]: repo.aggregateType,
-												[SpanAttributes.aggregateId]: output.aggregate.id,
-												[SpanAttributes.aggregateVersion]:
-													output.aggregate.version,
-												[SpanAttributes.eventCount]: output.events.length,
-											},
+											attributes: aggregateSpanAttributes(
+												formatId,
+												String(output.aggregate.id),
+												{
+													[SpanAttributes.aggregateType]: repo.aggregateType,
+													[SpanAttributes.aggregateVersion]:
+														output.aggregate.version,
+													[SpanAttributes.eventCount]: output.events.length,
+												},
+											),
 										}),
 									);
 
@@ -511,6 +518,8 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					const aggregateType = repo.aggregateType ?? "unknown";
 
 					// Suspended, so the span times the write.
+					const formatId = yield* AggregateIdVisibility;
+
 					yield* Effect.suspend(() =>
 						Effect.fromResult(
 							repo.save(
@@ -526,12 +535,15 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 						),
 					).pipe(
 						Effect.withSpan(Spans.append, {
-							attributes: {
-								[SpanAttributes.aggregateType]: aggregateType,
-								[SpanAttributes.aggregateId]: output.aggregate.id,
-								[SpanAttributes.aggregateVersion]: output.aggregate.version,
-								[SpanAttributes.eventCount]: output.events.length,
-							},
+							attributes: aggregateSpanAttributes(
+								formatId,
+								String(output.aggregate.id),
+								{
+									[SpanAttributes.aggregateType]: aggregateType,
+									[SpanAttributes.aggregateVersion]: output.aggregate.version,
+									[SpanAttributes.eventCount]: output.events.length,
+								},
+							),
 						}),
 					);
 

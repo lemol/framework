@@ -2,8 +2,10 @@ import { describe, expect, it } from "bun:test";
 import {
 	CommandBus,
 	type EventListener,
+	SpanAttributes,
 	Spans,
 	defineProjection,
+	layerObservability,
 	on,
 	storageError,
 } from "@lemol/framework/core";
@@ -402,5 +404,120 @@ describe.each(sqliteDrivers)("telemetry on %s", (_name, open) => {
 				subscription: "totals",
 			}),
 		).toBe(1);
+	});
+
+	it("hashes or omits aggregate.id on sync and async SQLite spans", async () => {
+		const id = "ada@example.org";
+		const handle = setUp();
+		const syncTelemetry = makeTelemetry();
+		const asyncTelemetry = makeTelemetry();
+		const omitTelemetry = makeTelemetry();
+
+		const SyncRepo =
+			Context.Service<SQLiteRepository<string, Counter, CounterEvent>>(
+				"SyncRepo",
+			);
+
+		const AsyncRepo =
+			Context.Service<AsyncSQLiteRepository<string, Counter, CounterEvent>>(
+				"AsyncRepo",
+			);
+
+		const Bus = CommandBus<CounterCommand>();
+
+		const syncApp = makeCommandBusLayer({
+			workflows: counterWorkflows(SyncRepo),
+		}).pipe(
+			Layer.provideMerge(
+				Layer.succeed(
+					SyncRepo,
+					new SQLiteRepository(handle.db, {
+						...counterConfig,
+						tableName: "events",
+					}),
+				),
+			),
+		);
+
+		const asyncApp = makeBatchCommandBusLayer({
+			workflows: counterWorkflows(AsyncRepo),
+		}).pipe(
+			Layer.provideMerge(
+				Layer.succeed(
+					AsyncRepo,
+					new AsyncSQLiteRepository(handle.asyncDb, {
+						...counterConfig,
+						tableName: "events",
+					}),
+				),
+			),
+		);
+
+		await Effect.runPromise(
+			Effect.gen(function* () {
+				const bus = yield* Effect.service(Bus);
+
+				yield* bus.dispatch({ _tag: "Increment", id, amount: 1n });
+				yield* bus.dispatch({ _tag: "Increment", id, amount: 2n });
+			}).pipe(
+				Effect.provide(syncApp),
+				Effect.provide(layerObservability({ aggregateId: "hashed" })),
+				Effect.provide(syncTelemetry.layer),
+			),
+		);
+
+		await Effect.runPromise(
+			Effect.gen(function* () {
+				const bus = yield* Effect.service(Bus);
+
+				yield* bus.dispatch({ _tag: "Increment", id, amount: 3n });
+			}).pipe(
+				Effect.provide(asyncApp),
+				Effect.provideService(SqliteAsyncDatabase, handle.asyncDb),
+				Effect.provide(layerObservability({ aggregateId: "hashed" })),
+				Effect.provide(asyncTelemetry.layer),
+			),
+		);
+
+		await Effect.runPromise(
+			Effect.gen(function* () {
+				const bus = yield* Effect.service(Bus);
+
+				yield* bus.dispatch({ _tag: "Increment", id, amount: 4n });
+			}).pipe(
+				Effect.provide(syncApp),
+				Effect.provide(layerObservability({ aggregateId: "omit" })),
+				Effect.provide(omitTelemetry.layer),
+			),
+		);
+
+		handle.close();
+
+		for (const telemetry of [syncTelemetry, asyncTelemetry]) {
+			const loads = telemetry.named(Spans.load);
+			const appends = telemetry.named(Spans.append);
+
+			expect(loads.length).toBeGreaterThan(0);
+			expect(appends.length).toBeGreaterThan(0);
+
+			for (const span of telemetry.spans) {
+				for (const value of span.attributes.values()) {
+					expect(String(value)).not.toContain(id);
+				}
+			}
+
+			const loadHash = loads[0]?.attributes.get(SpanAttributes.aggregateId);
+			const appendHash = appends[0]?.attributes.get(SpanAttributes.aggregateId);
+
+			expect(typeof loadHash).toBe("string");
+			expect(loadHash).toBe(appendHash);
+		}
+
+		for (const span of [
+			...omitTelemetry.named(Spans.load),
+			...omitTelemetry.named(Spans.append),
+		]) {
+			expect(span.attributes.has(SpanAttributes.aggregateId)).toBe(false);
+		}
 	});
 });

@@ -1,5 +1,6 @@
 import {
 	type Aggregate,
+	AggregateIdVisibility,
 	type DataError,
 	type EffectRepository,
 	type EventMetadata,
@@ -7,6 +8,7 @@ import {
 	Spans,
 	type PayloadTransform,
 	type UpcasterRegistry,
+	aggregateSpanAttributes,
 	concurrencyConflict,
 	decodePayloads,
 	decodeStoredEvent,
@@ -406,10 +408,13 @@ export const makePgRepository = Effect.fnUntraced(function* <
 	const load = Effect.fn(Spans.load)(function* (
 		id: Id,
 	): Effect.fn.Return<Aggregate<Id, State>, DataError> {
-		yield* Effect.annotateCurrentSpan({
-			[SpanAttributes.aggregateType]: aggregateType,
-			[SpanAttributes.aggregateId]: id,
-		});
+		const formatId = yield* AggregateIdVisibility;
+
+		yield* Effect.annotateCurrentSpan(
+			aggregateSpanAttributes(formatId, id, {
+				[SpanAttributes.aggregateType]: aggregateType,
+			}),
+		);
 
 		const seed = yield* readSnapshot(id);
 
@@ -479,12 +484,15 @@ export const makePgRepository = Effect.fnUntraced(function* <
 		events: ReadonlyArray<Event>,
 		metadata: EventMetadata,
 	): Effect.fn.Return<ReadonlyArray<PgStoredEvent>, DataError> {
-		yield* Effect.annotateCurrentSpan({
-			[SpanAttributes.aggregateType]: aggregateType,
-			[SpanAttributes.aggregateId]: id,
-			[SpanAttributes.aggregateVersion]: expectedVersion,
-			[SpanAttributes.eventCount]: events.length,
-		});
+		const formatId = yield* AggregateIdVisibility;
+
+		yield* Effect.annotateCurrentSpan(
+			aggregateSpanAttributes(formatId, id, {
+				[SpanAttributes.aggregateType]: aggregateType,
+				[SpanAttributes.aggregateVersion]: expectedVersion,
+				[SpanAttributes.eventCount]: events.length,
+			}),
+		);
 
 		const now = new Date(yield* Clock.currentTimeMillis);
 		const pending: PendingEvent[] = [];

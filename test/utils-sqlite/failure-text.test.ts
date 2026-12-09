@@ -1,0 +1,325 @@
+import { describe, expect, it } from "bun:test";
+import { defineProjection, on } from "@lemol/framework/core";
+import {
+	AsyncSQLiteRepository,
+	SQLiteRepository,
+	SqliteAsyncDatabase,
+	SqliteDatabase,
+} from "@lemol/framework/eventstore-sqlite";
+import {
+	execute,
+	makeSqliteBatchProjector,
+	makeSqliteEventStoreSchemaSql,
+	makeSqliteProjector,
+} from "@lemol/framework/utils-sqlite";
+import { Cause, Effect, Schema } from "effect";
+import { eventually } from "../support/eventually";
+import { sqliteDrivers } from "../support/sqlite";
+import { makeTelemetry } from "../support/telemetry";
+
+class CustomerRegistered extends Schema.Class<CustomerRegistered>(
+	"CustomerRegistered",
+)({
+	_tag: Schema.Literal("CustomerRegistered"),
+	id: Schema.String,
+	email: Schema.String,
+}) {}
+
+const CustomerEventCodec = Schema.Union([CustomerRegistered]);
+
+type CustomerEvent = typeof CustomerEventCodec.Type;
+
+const customerSource = {
+	aggregateType: "Customer",
+	events: CustomerEventCodec,
+	schemaVersion: 1,
+} as const;
+
+const customerConfig = {
+	aggregateType: "Customer",
+	events: CustomerEventCodec,
+	schemaVersion: 1,
+	evolve: (_s: { readonly email?: string }, event: CustomerEvent) => ({
+		email: event.email,
+	}),
+	initial: () => ({}),
+} as const;
+
+const metadata = {
+	correlationId: "corr-1",
+	causationId: null,
+	actor: null,
+};
+
+const schema = [
+	...makeSqliteEventStoreSchemaSql(),
+	"CREATE TABLE customers (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE)",
+];
+
+describe.each(sqliteDrivers)("failureText on %s", (_name, open) => {
+	const setUp = () => {
+		const handle = open();
+
+		for (const statement of schema) handle.db.exec(statement);
+
+		return handle;
+	};
+
+	it("sanitizes unique-constraint and thrown-Error logs on sync SQLite projector under safe", async () => {
+		const handle = setUp();
+		const email = "ada@example.org";
+		const repo = new SQLiteRepository(handle.db, {
+			...customerConfig,
+			tableName: "events",
+		});
+
+		repo.save(
+			"cus-1",
+			0,
+			[
+				new CustomerRegistered({
+					_tag: "CustomerRegistered",
+					id: "cus-1",
+					email,
+				}),
+			],
+			metadata,
+		);
+		repo.save(
+			"cus-2",
+			0,
+			[
+				new CustomerRegistered({
+					_tag: "CustomerRegistered",
+					id: "cus-2",
+					email,
+				}),
+			],
+			metadata,
+		);
+
+		const uniqueProjection = defineProjection({
+			name: "customers_unique",
+			on: [
+				on(customerSource, {
+					CustomerRegistered: (event) =>
+						execute(
+							"INSERT INTO customers (id, email) VALUES (?, ?)",
+							event.id,
+							event.email,
+						),
+				}),
+			],
+		});
+
+		const throwingProjection = defineProjection({
+			name: "customers_throw",
+			on: [
+				on(customerSource, {
+					CustomerRegistered: (event) =>
+						Effect.sync(() => {
+							throw new Error(`no such customer ${event.email}`);
+						}),
+				}),
+			],
+		});
+
+		const uniqueTelemetry = makeTelemetry();
+		const throwTelemetry = makeTelemetry();
+		const fullTelemetry = makeTelemetry();
+		const seenCauses: Array<string> = [];
+
+		await Effect.runPromise(
+			Effect.scoped(
+				Effect.gen(function* () {
+					const projector = yield* makeSqliteProjector(uniqueProjection);
+
+					yield* Effect.forkScoped(
+						projector.run({
+							pollInterval: "5 millis",
+							failureText: "safe",
+							onFailure: (cause) =>
+								Effect.sync(() => {
+									seenCauses.push(Cause.pretty(cause));
+								}),
+						}),
+					);
+
+					yield* eventually(
+						Effect.sync(() =>
+							uniqueTelemetry.logs.some((log) => log.level === "Warn"),
+						),
+						Boolean,
+					);
+				}),
+			).pipe(
+				Effect.provideService(SqliteDatabase, handle.db),
+				Effect.provide(uniqueTelemetry.layer),
+			),
+		);
+
+		await Effect.runPromise(
+			Effect.scoped(
+				Effect.gen(function* () {
+					const projector = yield* makeSqliteProjector(throwingProjection);
+
+					yield* Effect.forkScoped(
+						projector.run({
+							pollInterval: "5 millis",
+							failureText: "safe",
+						}),
+					);
+
+					yield* eventually(
+						Effect.sync(() =>
+							throwTelemetry.logs.some((log) => log.level === "Warn"),
+						),
+						Boolean,
+					);
+				}),
+			).pipe(
+				Effect.provideService(SqliteDatabase, handle.db),
+				Effect.provide(throwTelemetry.layer),
+			),
+		);
+
+		await Effect.runPromise(
+			Effect.scoped(
+				Effect.gen(function* () {
+					const projector = yield* makeSqliteProjector(throwingProjection, {
+						name: "customers_throw_full",
+					});
+
+					yield* Effect.forkScoped(
+						projector.run({
+							pollInterval: "5 millis",
+							failureText: "full",
+						}),
+					);
+
+					yield* eventually(
+						Effect.sync(() =>
+							fullTelemetry.logs.some((log) => log.level === "Warn"),
+						),
+						Boolean,
+					);
+				}),
+			).pipe(
+				Effect.provideService(SqliteDatabase, handle.db),
+				Effect.provide(fullTelemetry.layer),
+			),
+		);
+
+		handle.close();
+
+		const uniqueWarn = uniqueTelemetry.logs.find((log) => log.level === "Warn");
+
+		expect(uniqueWarn?.message).toContain("customers.email");
+		expect(uniqueWarn?.message).not.toContain(email);
+		expect(uniqueWarn?.cause).not.toContain(email);
+		expect(seenCauses.length).toBeGreaterThan(0);
+
+		const throwWarn = throwTelemetry.logs.find((log) => log.level === "Warn");
+
+		expect(throwWarn?.message).toContain("Error");
+		expect(throwWarn?.message).not.toContain(email);
+		expect(throwWarn?.cause).not.toContain(email);
+
+		const fullWarn = fullTelemetry.logs.find((log) => log.level === "Warn");
+
+		expect(fullWarn?.cause).toContain(email);
+	});
+
+	it("sanitizes unique-constraint logs on async SQLite batch projector under safe", async () => {
+		const handle = setUp();
+		const email = "ada@example.org";
+		const repo = new AsyncSQLiteRepository(handle.asyncDb, {
+			...customerConfig,
+			tableName: "events",
+		});
+
+		await Effect.runPromise(
+			Effect.andThen(
+				repo.save(
+					"cus-1",
+					0,
+					[
+						new CustomerRegistered({
+							_tag: "CustomerRegistered",
+							id: "cus-1",
+							email,
+						}),
+					],
+					metadata,
+				),
+				repo.save(
+					"cus-2",
+					0,
+					[
+						new CustomerRegistered({
+							_tag: "CustomerRegistered",
+							id: "cus-2",
+							email,
+						}),
+					],
+					metadata,
+				),
+			),
+		);
+
+		const batchProjection = defineProjection({
+			name: "customers_batch_unique",
+			on: [
+				on(customerSource, {
+					CustomerRegistered: (event) =>
+						execute(
+							"INSERT INTO customers (id, email) VALUES (?, ?)",
+							event.id,
+							event.email,
+						),
+				}),
+			],
+		});
+
+		const telemetry = makeTelemetry();
+		const seenCauses: Array<string> = [];
+
+		await Effect.runPromise(
+			Effect.scoped(
+				Effect.gen(function* () {
+					const projector = yield* makeSqliteBatchProjector(batchProjection);
+
+					yield* Effect.forkScoped(
+						projector.run({
+							pollInterval: "5 millis",
+							failureText: "safe",
+							onFailure: (cause) =>
+								Effect.sync(() => {
+									seenCauses.push(Cause.pretty(cause));
+								}),
+						}),
+					);
+
+					yield* eventually(
+						Effect.sync(() =>
+							telemetry.logs.some((log) => log.level === "Warn"),
+						),
+						Boolean,
+					);
+				}),
+			).pipe(
+				Effect.provideService(SqliteAsyncDatabase, handle.asyncDb),
+				Effect.provide(telemetry.layer),
+			),
+		);
+
+		handle.close();
+
+		const warn = telemetry.logs.find((log) => log.level === "Warn");
+
+		expect(warn?.message).toContain("customers.email");
+		expect(warn?.message).not.toContain(email);
+		expect(warn?.cause).not.toContain(email);
+		expect(seenCauses.length).toBeGreaterThan(0);
+	});
+});
