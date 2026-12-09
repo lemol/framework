@@ -26,6 +26,9 @@ one small bank running each way.
 | `@lemol/framework/utils-pg` | Subscriptions, projectors and dead letters for Postgres. |
 | `@lemol/framework/distributed-pg` | Outbox, durable command queue, process managers, partitioned projectors. |
 | `@lemol/framework/testing` | Given/when/then for a model's rules, and stored events to feed a projection. No store. |
+| `@lemol/framework/privacy` | Wrapped per-subject keys (`SubjectKeys`), `KeyWrap`, master-key rotation, expiry and an in-memory store. Imports only `core`. |
+| `@lemol/framework/privacy-pg` | Postgres wrapped-key table, store and `LISTEN`/`NOTIFY` destroy invalidation. |
+| `@lemol/framework/privacy-sqlite` | SQLite and D1 wrapped-key table, stores and append-path key helpers. |
 
 ## From basic to scale
 
@@ -297,14 +300,146 @@ yield* sql`DELETE FROM subject_keys WHERE subject = ${customerId}`;
   - Anything already sent elsewhere — mail, webhooks, queues, outbox rows, dead
     letters, application logs, analytics, or backups that retain the key table
     — holds its own copy and must be cleared or expired separately.
-  - Key management (storage, rotation, KMS integration, and keeping key backups
-    separate from event-log backups) belongs to the application.
+  - Key backups, replica/WAL retention, and KMS integration remain the
+    application's responsibility; see [Per-subject keys](#per-subject-keys).
 
 [`examples/pg-forget`](examples/pg-forget/main.ts) encrypts two customers'
-events and snapshots with WebCrypto AES-GCM, deletes one customer's key, checks
-that both its snapshot and its events fail with `SubjectForgotten`, and
-rebuilds the directory read model without it while leaving the other customer
-intact.
+events and snapshots with WebCrypto AES-GCM using keys from `SubjectKeys`,
+rotates the master key halfway through with `rewrapSubjectKeys`, destroys one
+customer's key, checks that both its snapshot and its events fail with
+`SubjectForgotten` (and that the erasure fence refuses new writes), and rebuilds
+the directory read model without it while leaving the other customer intact.
+
+### Per-subject keys
+
+`@lemol/framework/privacy` manages per-subject encryption keys — wrapped under a
+master key, cached safely, rotated, expired and destroyed for good — without
+every application hand-rolling the key table, races and invalidation:
+
+```ts
+import {
+	SubjectKeys,
+	layerLocalKeyWrap,
+	rewrapSubjectKeys,
+} from "@lemol/framework/privacy";
+import {
+	installPgSubjectKeys,
+	layerPgSubjectKeys,
+} from "@lemol/framework/privacy-pg";
+import { Config, Layer } from "effect";
+
+const Keys = layerPgSubjectKeys({ cacheFor: "30 seconds" }).pipe(
+	Layer.provide(
+		layerLocalKeyWrap(Config.redacted("PERSONAL_DATA_MASTER_KEY"), "master-1"),
+	),
+);
+
+yield* installPgSubjectKeys();
+
+const keys = yield* SubjectKeys;
+
+// Finds or mints the subject's current key (inside an append's transaction on Postgres).
+const { keyId, version, key } = yield* keys.keyFor("cust-1");
+
+// Opens the key named by a stored payload; fails with `SubjectForgotten` once destroyed or expired.
+const raw = yield* keys.open(keyId, version);
+
+// Destroys the wrapped bytes at once and keeps a fence row; no undo.
+yield* keys.destroy("cust-1");
+yield* keys.status("cust-1");
+// { state: "destroyed", destroyedAt: … }
+
+// Rotates the master key in batches without touching any event.
+yield* rewrapSubjectKeys({ from: currentWrap, to: nextWrap });
+// { rewrapped: 18230 }
+```
+
+The same `SubjectKeys` contract runs on Postgres (`privacy-pg`), synchronous
+SQLite (`layerSqliteSubjectKeys` + `makeSqliteKeyAccess` in `privacy-sqlite`),
+asynchronous SQLite and Cloudflare D1 (`layerSqliteAsyncSubjectKeys` +
+`prepareSqliteBatchKey`), and in memory for tests
+(`layerMemorySubjectKeyStore`).
+
+- **Destroyed is a state, not an absence.** `destroy(subject)` removes the
+  wrapped bytes and keeps the row marked (`destroyed_at` set, `wrapped_key`
+  null) immediately, in the transaction that asks, with no undo. Even a subject
+  never seen before gets a fence row. `keyFor` and `open` then fail with
+  `SubjectForgotten` instead of minting a new key.
+- **Caching and cross-instance invalidation.** Unwrapped keys are held in memory
+  for `cacheFor` (five minutes by default). On Postgres, `destroy` notifies
+  every instance via `LISTEN`/`NOTIFY` so each drops the subject's cached key at
+  once (`notifications: false` turns this off and leaves `cacheFor` as the whole
+  delay). On SQLite and D1, `cacheFor` is the whole delay for reads. An append
+  always checks the key row in its own transaction or batch (`FOR SHARE` on
+  Postgres, synchronous lookup in `makeSqliteKeyAccess`, guard statement in
+  `prepareSqliteBatchKey`), so a stale cache can read for at most `cacheFor` but
+  never write.
+- **Rotation and expiry.** `rewrapSubjectKeys({ from, to })` rewraps every live
+  row under a new master key in batches and touches no event, so the
+  cryptoperiod turns over without re-encrypting the log. `rotateSubject(subject)`
+  mints a new version while older payloads keep naming the version that wrote
+  them. A key created with `expiresAt` reads as erased once past its end, and
+  `sweepExpired()` destroys expired keys once across concurrent sweepers.
+
+#### Where the keys live and who can read them
+
+- **Beside the events by default.** On Postgres, SQLite and D1, `subject_keys`
+  lives in the same database as the event store. On Postgres, `keyFor` called
+  from a `PayloadTransform.encode` joins the append's transaction, so a new
+  subject's key commits with its first event or rolls back with it;
+  `makeSqliteKeyAccess` and `prepareSqliteBatchKey` do the same inside a SQLite
+  transaction or D1 batch.
+- **Separate key database on Postgres.** `layerPgSubjectKeys` uses whichever
+  `SqlClient` is provided to it. Providing a dedicated `SqlClient` pointed at a
+  separate database keeps `subject_keys` out of event-log backups and lets the
+  key database carry a backup retention as short as the erasure deadline. In
+  that topology a new key is committed on the key database before the event
+  append commits, so a rolled-back append can leave an unused key row behind.
+- **Who can read them.** Anyone who can read the database or SQLite file can
+  read the `subject_keys` rows, but those rows hold wrapped key bytes only —
+  useless without the master key behind `KeyWrap`. Anyone who holds **both** a
+  copy of `subject_keys` (live or historical) and the master key (or permission
+  to call the KMS behind `KeyWrap`) can unwrap the subject keys and decrypt the
+  corresponding events and snapshots. Keep the master key or KMS credentials
+  separate from database credentials and backups.
+
+#### Backups, replicas, WAL and D1 Time Travel
+
+Destroying a key removes its wrapped bytes from the live `subject_keys` table
+and makes the live event log and snapshots unreadable at once. It does not erase
+historical copies of the wrapped key that already exist elsewhere — **an erasure
+is complete only when the last copy of the key has aged out**:
+
+- **Backups and snapshots.** With the default placement (keys beside events),
+  every backup of the event store is also a backup of `subject_keys`: restoring
+  a backup brings a forgotten subject's key back until erasures are applied
+  again (for example from an erasure ledger). Even with a separate key database,
+  copies survive until that database's backups expire.
+- **Replicas.** Read replicas (including delayed replicas) hold the wrapped key
+  until the destroy replicates onto them.
+- **Write-ahead logs (WAL) and PITR archives.** Postgres WAL archives and SQLite
+  WAL files retain pre-destroy key pages until archived segments expire or
+  checkpoints reclaim them.
+- **Cloudflare D1 Time Travel.** D1 Time Travel retains 30 days of database
+  history and is always on. A destroyed key remains recoverable from Time Travel
+  for up to 30 days, so on D1 an erasure is not complete until that 30-day
+  window has passed.
+
+#### Cryptographic modules and `KeyWrap`
+
+The shipped `layerLocalKeyWrap` wraps keys with AES-256-GCM via `node:crypto`
+under a 32-byte key from `Config.redacted`, binding each wrapped key to its
+`(keyId, version)` as associated data so a row cannot be transplanted onto
+another subject. Neither `node:crypto` nor WebCrypto is a validated
+cryptographic module (such as FIPS 140-2/140-3).
+
+`KeyWrap` is the seam where a validated module, HSM or managed KMS (AWS KMS,
+Google Cloud KMS, Vault Transit) goes — `@lemol/framework` ships no cloud SDK
+dependencies. A network-backed `KeyWrap` implements only the asynchronous `wrap`
+and `unwrap` methods, which work with Postgres and asynchronous SQLite/D1;
+synchronous SQLite's `makeSqliteKeyAccess` unwraps inside an open synchronous
+transaction and therefore requires `wrapSync` and `unwrapSync`, refusing a
+network-only `KeyWrap` when created.
 
 ## Archiving and tombstoning an aggregate
 

@@ -170,6 +170,9 @@ describe("examples", () => {
 				});
 
 				expect(result.output).toContain(
+					"rewrapped 2 keys from master-1 to master-2",
+				);
+				expect(result.output).toContain(
 					"cust-1 unreadable: snapshot SubjectForgotten, events SubjectForgotten",
 				);
 				expect(result.output).toContain(
