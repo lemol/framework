@@ -761,11 +761,12 @@ without `pg_read_all_stats` another role's sessions are hidden. When events
 are held back by a transaction older than every session in sight, it names
 that transaction by id alone, with how long this reader has seen it hold the
 horizon. `describeBlocker(blocker)` puts it in a sentence. `settled` is false
-while events are held back: a transaction that began writing later has
-ended, and what it committed waits behind the open one. A subscription's
-`run` warns, naming what it waits for, once it has been behind and unsettled
-for `unsettledWarningAfter` (thirty seconds), and again as often for as long
-as that lasts.
+only when the consumer's next unhandled event (the first one its filter takes)
+is held back by an open transaction: a transaction that began writing later
+committed it, and it waits behind the open one. A subscription's `run` warns,
+naming what it waits for, once it has been behind and unsettled for
+`unsettledWarningAfter` (thirty seconds), and again as often for as long as
+that lasts.
 
 ## Requirements and caveats
 

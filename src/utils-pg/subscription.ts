@@ -222,8 +222,8 @@ export interface RunOptions {
 	readonly sampleInterval?: Duration.Input | undefined;
 	/**
 	 * Warn, naming what it waits for, once the subscription has been behind
-	 * with events held back by an open transaction for this long, as its
-	 * samples see it. Defaults to thirty seconds.
+	 * with its next unhandled event held back by an open transaction for this
+	 * long, as its samples see it. Defaults to thirty seconds.
 	 */
 	readonly unsettledWarningAfter?: Duration.Input | undefined;
 }
@@ -1070,7 +1070,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			);
 
 			let sampledAt = Number.NEGATIVE_INFINITY;
-			/** Since when every sample found this subscription behind and held back. */
+			/** Since when every sample found this subscription behind with its next event held back. */
 			let unsettledSince: number | undefined;
 			let warnedAt: number | undefined;
 			let failures = 0;
@@ -1087,9 +1087,9 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 
 			/**
 			 * Measures the lag, and what holds the log back. Once this
-			 * subscription has been behind, with events held back, for
-			 * `warnAfter`, a warning names what it waits for — again every
-			 * `warnAfter` for as long as that lasts.
+			 * subscription has been behind, with its next unhandled event held
+			 * back by an open transaction, for `warnAfter`, a warning names what
+			 * it waits for — again every `warnAfter` for as long as that lasts.
 			 */
 			const sample = Effect.gen(function* () {
 				const state = yield* checkpoints.inspect(name);

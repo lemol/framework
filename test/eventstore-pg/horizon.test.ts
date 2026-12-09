@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
+	comparePositions,
 	installPgEventStore,
 	makePgEventStoreReader,
 	makePgRepository,
@@ -258,6 +259,14 @@ describe.skipIf(!pgAvailable)("what holds the log back", () => {
 							metadata,
 						);
 					}
+
+					const reader = yield* makePgEventStoreReader();
+					const written = yield* reader.tip;
+
+					yield* eventually(
+						reader.horizon,
+						(horizon) => comparePositions(horizon, written) >= 0,
+					);
 
 					const holder = yield* holdTransaction;
 
