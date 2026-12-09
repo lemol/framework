@@ -7,7 +7,7 @@
  * outcome, the message a broken spec gives, and a projection fed the rows a
  * log would have handed it, into SQLite in memory.
  */
-import { applyProjection } from "@lemol/framework/core";
+import { applyProjection, describePersonalData } from "@lemol/framework/core";
 import { layerSqlite } from "@lemol/framework/eventstore-sqlite/bun-sqlite";
 import {
 	SpecificationError,
@@ -117,6 +117,29 @@ const program = Effect.gen(function* () {
 	);
 
 	yield* say(`    ${formatBalances(rows)}`);
+
+	yield* say("4. What the log holds, and whose it is");
+
+	const personal = describePersonalData([accountSource]);
+
+	for (const entry of personal) yield* say(`    ${JSON.stringify(entry)}`);
+
+	const expected = [
+		{
+			source: "Account",
+			event: "AccountOpened",
+			path: "owner",
+			category: "name",
+			special: false,
+			subject: "id",
+		},
+	];
+
+	if (JSON.stringify(personal) !== JSON.stringify(expected)) {
+		return yield* Effect.die(
+			new Error(`Unexpected personal data map: ${JSON.stringify(personal)}`),
+		);
+	}
 
 	return rows;
 });

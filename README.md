@@ -161,6 +161,63 @@ handlers write to is the caller's to set up.
 [`examples/specs`](examples/specs/main.ts) specifies the bank this way and
 feeds its balances into SQLite in memory.
 
+## Personal data
+
+A field of an event is declared personal data in the schema that defines it,
+with whose it is and what kind:
+
+```ts
+import { personal } from "@lemol/framework/core";
+import { Schema } from "effect";
+
+const AccountOpened = Schema.TaggedStruct("AccountOpened", {
+	id: Schema.String,
+	// The account holder's name: what kind, and what it reads as once forgotten.
+	owner: personal(Schema.String, { category: "name", erased: "" }),
+});
+
+// Whose a declared field is, unless the field says otherwise.
+const accountSource = {
+	aggregateType: "Account",
+	events: Schema.toCodecJson(AccountEvent),
+	schemaVersion: 1,
+	subject: "id",
+} as const;
+```
+
+`category` says what kind of data it is: `name`, `contact`, `address`,
+`identifier`, `financial`, `health`, `biometric`, `location`, `free-text`,
+`card-number`, or a custom `{ name, special }` pair that says explicitly
+whether it is special (GDPR Art. 9). `health` and `biometric` are special; a
+custom category with a built-in name is refused. `subject` says whose it is:
+the name of a field of the same event holding the subject's id, or the
+aggregate itself where the id is the key. A source states it once, for all of
+its declared fields; a field states its own only when it is about someone
+else, such as a referrer's note about the customer who made the referral.
+`erased` is what the field reads as once its subject is forgotten, and it has
+to type-check against the field. `label` names the field for what binds a
+stored value to its place, and defaults to the field's name.
+
+A subject's id is opaque: it ends up in the clear in indexes, markers and
+ledgers, so it is a generated id, never an email address. Nothing checks this;
+it is a rule for the application, not the schema.
+
+`describePersonalData` lists the whole of what a system's sources hold — the
+raw material of a record of processing (GDPR Art. 30) — as JSON:
+
+```ts
+import { describePersonalData } from "@lemol/framework/core";
+
+describePersonalData([accountSource]);
+// [{ source: "Account", event: "AccountOpened", path: "owner",
+//    category: "name", special: false, subject: "id" }]
+```
+
+A declaration by itself protects nothing: a declared source with no protection
+configured stores byte for byte what it stored before. Encrypting a field,
+keeping it out of the log, exporting a subject's data and forgetting it are
+separate tasks that read these declarations.
+
 ## Postgres
 
 ```ts

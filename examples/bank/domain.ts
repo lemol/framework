@@ -7,6 +7,7 @@ import {
 	type AnyRepository,
 	type WorkflowRegistry,
 	decideWorkflow,
+	personal,
 } from "@lemol/framework/core";
 import { type Context, Effect, Result, Schema } from "effect";
 
@@ -40,7 +41,7 @@ export type AccountCommand = Schema.Schema.Type<typeof AccountCommand>;
 // Events: what happened. These are what is stored.
 export const AccountOpened = Schema.TaggedStruct("AccountOpened", {
 	id: Schema.String,
-	owner: Schema.String,
+	owner: personal(Schema.String, { category: "name", erased: "" }),
 });
 export const Deposited = Schema.TaggedStruct("Deposited", {
 	id: Schema.String,
@@ -128,6 +129,8 @@ export const accountSource = {
 	aggregateType: "Account",
 	events: AccountEventCodec,
 	schemaVersion: 1,
+	// Whose a declared field is, unless the field says otherwise.
+	subject: "id",
 } as const;
 
 /** What a repository needs to know, whichever store it is on. */

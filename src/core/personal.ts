@@ -1,4 +1,6 @@
 import { Result, Schema, SchemaAST } from "effect";
+import type { Tagged } from "./event";
+import type { EventSource } from "./projection";
 
 export const personalAnnotationKey = "@lemol/framework/core/personal" as const;
 
@@ -648,4 +650,103 @@ export const personalFields = (
 	walkNode(root, "", "", state, fields);
 
 	return fields;
+};
+
+/** A source whose personal data is described: an event source plus the subject it states once. */
+export interface PersonalDataSource<
+	Event extends Tagged,
+> extends EventSource<Event> {
+	readonly subject?: PersonalSubject | undefined;
+}
+
+/** One row of the record of processing: what a system holds, and whose it is. */
+export interface PersonalDataEntry {
+	readonly source: string;
+	readonly event: string;
+	readonly path: string;
+	readonly category: string;
+	readonly special: boolean;
+	readonly subject: PersonalSubject;
+}
+
+const eventFieldsByTag = (
+	codec: Schema.Top,
+): ReadonlyMap<string, ReadonlySet<string>> => {
+	const fields = new Map<string, ReadonlySet<string>>();
+	const root = peekSuspend(codec.ast);
+
+	if (root._tag === "Union") {
+		for (const member of root.types) {
+			const resolved = peekSuspend(member);
+			const tag = literalTagOf(resolved);
+
+			if (tag !== undefined) fields.set(tag, topLevelFieldSetOf(resolved));
+		}
+
+		return fields;
+	}
+
+	const tag = literalTagOf(root);
+
+	if (tag !== undefined) {
+		fields.set(tag, topLevelFieldSetOf(root));
+
+		return fields;
+	}
+
+	if (root._tag === "Objects") fields.set("", topLevelFieldSetOf(root));
+
+	return fields;
+};
+
+/**
+ * Answer the whole of what a system's sources hold as JSON: source, event
+ * type, path, category, whether the category is GDPR Art. 9 special, and the
+ * subject the field is about. A declaration by itself protects nothing; this
+ * is the raw material of a record of processing (GDPR Art. 30).
+ *
+ * A source states its subject once — a field's name, or the aggregate — and a
+ * field states its own only when it is about someone else. The walk refuses
+ * what it cannot stand behind, naming the event type and the path.
+ */
+export const describePersonalData = (
+	sources: ReadonlyArray<PersonalDataSource<any>>,
+): ReadonlyArray<PersonalDataEntry> => {
+	const entries: Array<PersonalDataEntry> = [];
+
+	for (const source of sources) {
+		const fields = personalFields(source.events, { subject: source.subject });
+
+		if (typeof source.subject === "string") {
+			const byTag = eventFieldsByTag(source.events);
+
+			for (const event of new Set(fields.map((field) => field.event))) {
+				const names = byTag.get(event);
+
+				if (names !== undefined && !names.has(source.subject)) {
+					const path =
+						fields.find((field) => field.event === event)?.path ?? "";
+
+					throw new PersonalDeclarationError(
+						event,
+						path,
+						`declared source subject "${source.subject}" names no field of the event`,
+					);
+				}
+			}
+		}
+
+		for (const field of fields) {
+			entries.push({
+				source: source.aggregateType,
+				event: field.event,
+				path: field.path,
+				category: field.category,
+				special: field.special,
+				subject: field.subject,
+			});
+		}
+	}
+
+	return entries;
 };

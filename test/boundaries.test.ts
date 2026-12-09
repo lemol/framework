@@ -63,6 +63,47 @@ test("a module for one store does not reach into the other's", () => {
 	}
 });
 
+// Personal data declarations need their schemas and nothing that stores them.
+test("privacy imports nothing but core", () => {
+	const files = [
+		...new Glob("src/privacy/**/*.ts").scanSync({ onlyFiles: true }),
+	];
+
+	for (const file of files) {
+		const text = readFileSync(file, "utf8");
+
+		for (const [, specifier = ""] of text.matchAll(/from "([^"]+)"/g)) {
+			expect(
+				specifier === "@lemol/framework/core" ||
+					specifier === "effect" ||
+					specifier.startsWith("./"),
+				`${file}: privacy imports nothing but core, not ${specifier}`,
+			).toBe(true);
+		}
+	}
+});
+
+// Privacy for one store never reaches into the other's: D1 builds on SQLite.
+test("privacy for one store does not reach into the other's", () => {
+	for (const file of new Glob("src/privacy-pg/**/*.ts").scanSync({
+		onlyFiles: true,
+	})) {
+		expect(
+			readFileSync(file, "utf8"),
+			`${file} must not import a SQLite module`,
+		).not.toMatch(/@lemol\/framework\/[a-z-]+-sqlite\b/);
+	}
+
+	for (const file of new Glob("src/privacy-sqlite/**/*.ts").scanSync({
+		onlyFiles: true,
+	})) {
+		expect(
+			readFileSync(file, "utf8"),
+			`${file} must not import a Postgres module`,
+		).not.toMatch(/@lemol\/framework\/[a-z-]+-pg\b/);
+	}
+});
+
 // A domain's tests need its model and nothing that stores it.
 test("testing imports nothing but core", () => {
 	const files = [
