@@ -1220,7 +1220,7 @@ bun add "git+ssh://git@github.com/lemol/framework.git#framework@0.3.0"
 A Postgres store made by 0.3.0 lacks what later subscriptions, projectors
 and tagged events read. An application that installs its schema at startup runs
 `installPgEventStore` and then `installPgSubscriptions`, as before, and they
-add it, keeping every row. One that writes its own migrations adds four new
+add it, keeping every row. One that writes its own migrations adds five new
 ones, and runs them before deploying; a migration that already ran is not
 run again, so editing an old one changes nothing. `installPgCommandBus` adds
 an index on `command_idempotency (created_at)`, which the pruner reads by;
@@ -1246,3 +1246,7 @@ not count an invalid index, and builds a valid one beside it.
   the table and all of the above. It is checked first, so a store missing
   everything gets that message, except from a later version's projector,
   which needs `projection_versions` before it makes its subscription.
+- `makePgArchiveMigrationSql`: the events' `archived` flag, the partial
+  live index, and the tombstones table (`events_tombstones`). Without them
+  every read fails on the missing flag and every write on the missing
+  marker table, and `archive` and `tombstone` fail too.

@@ -414,6 +414,7 @@ describe.skipIf(!pgAvailable)("PgEventStoreReader", () => {
 				"race_events",
 				"race_events_tag_locks",
 				"race_events_tags",
+				"race_events_tombstones",
 				"race_snapshots",
 			]);
 		});

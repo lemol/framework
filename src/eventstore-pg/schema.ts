@@ -50,6 +50,11 @@ export const streamConstraintName = (tableName: string): string =>
  * records the writer, so a reader can hold back everything a still-running
  * transaction might yet add and read `(transaction_id, global_seq)` as a total
  * order with no late arrivals.
+ *
+ * `archived` is the flag `archive` sets: readers and subscriptions skip those
+ * rows unless asked, while `load` still reads them. It defaults to false, and
+ * a partial index keeps the live path — everything not archived — as fast as
+ * the unfiltered scan was.
  */
 export function makePgEventsTableSql(
 	tableName = DEFAULT_EVENTS_TABLE,
@@ -70,10 +75,73 @@ export function makePgEventsTableSql(
     metadata JSONB NOT NULL,
     occurred_at TIMESTAMPTZ NOT NULL,
     recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    archived BOOLEAN NOT NULL DEFAULT false,
     CONSTRAINT ${localName(tableName, "_event_id_key")} UNIQUE (event_id),
     CONSTRAINT ${localName(tableName, "_stream_version_key")} UNIQUE (aggregate_type, aggregate_id, version)
   )`,
+		// A table made before archiving has no flag for the partial index
+		// below to read; `CREATE TABLE IF NOT EXISTS` leaves it as it is.
+		// The column is added here, before the index, the way the
+		// checkpoints table gains its later columns, so this list migrates
+		// an old store in place wherever it runs, keeping every row.
+		`DO $do$
+  BEGIN
+    IF to_regclass(${quoteLiteral(tableName)}) IS NOT NULL
+      AND NOT EXISTS (
+        SELECT FROM pg_attribute
+        WHERE attrelid = to_regclass(${quoteLiteral(tableName)})
+          AND attname = 'archived'
+          AND NOT attisdropped
+      ) THEN
+      ALTER TABLE ${table} ADD COLUMN archived BOOLEAN NOT NULL DEFAULT false;
+    END IF;
+  END
+  $do$`,
 		`CREATE INDEX IF NOT EXISTS ${localName(tableName, "_position_idx")} ON ${table} (transaction_id, global_seq)`,
+		// The live path's index: every reader and subscription asks for rows
+		// that are not archived, and the partial index answers without
+		// touching archived ones.
+		`CREATE INDEX IF NOT EXISTS ${localName(tableName, "_live_position_idx")} ON ${table} (transaction_id, global_seq) WHERE archived = false`,
+	];
+}
+
+/** Where an events table keeps its tombstones, one row per deleted aggregate. */
+export const tombstonesTableName = (eventsTable: string): string =>
+	derivedName(eventsTable, "_tombstones");
+
+/**
+ * One row per tombstoned aggregate: the marker that reserves its id after
+ * its events and snapshot are gone. Derived from the events table, the way
+ * the tags tables are, so two logs in one database never share one.
+ */
+export function makePgTombstonesTableSql(
+	tableName = DEFAULT_EVENTS_TABLE,
+): ReadonlyArray<string> {
+	return [
+		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(tombstonesTableName(tableName))} (
+    aggregate_type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    tombstoned_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (aggregate_type, aggregate_id)
+  )`,
+	];
+}
+
+/**
+ * What a store made before archiving holds that a new one does not: the flag
+ * on its events and the marker table. New tables already carry the flag, so
+ * the column addition is conditional; running it on every start migrates an
+ * old store in place, leaving its log order and every checkpoint untouched.
+ */
+export function makePgArchiveMigrationSql(
+	tableName = DEFAULT_EVENTS_TABLE,
+): ReadonlyArray<string> {
+	const table = quoteIdentifier(tableName);
+
+	return [
+		`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT false`,
+		`CREATE INDEX IF NOT EXISTS ${localName(tableName, "_live_position_idx")} ON ${table} (transaction_id, global_seq) WHERE archived = false`,
+		...makePgTombstonesTableSql(tableName),
 	];
 }
 
@@ -237,6 +305,7 @@ export function makePgEventStoreSchemaSql(
 	return [
 		...makePgEventsTableSql(events),
 		...makePgEventTagsTableSql(events),
+		...makePgTombstonesTableSql(events),
 		...(options.notify === false ? [] : makePgEventsNotifySql(events)),
 		...makePgSnapshotsTableSql(options.snapshotsTable),
 		...makePgCheckpointsTableSql(options.checkpointsTable),
@@ -324,7 +393,10 @@ export const installPgEventStore = (
 	options: PgEventStoreSchemaOptions = {},
 ): Effect.Effect<void, DataError, SqlClient> =>
 	Effect.andThen(
-		installSchema(makePgEventStoreSchemaSql(options)),
+		installSchema([
+			...makePgEventStoreSchemaSql(options),
+			...makePgArchiveMigrationSql(options.eventsTable),
+		]),
 		verifyPgEventStore(options.eventsTable),
 	);
 

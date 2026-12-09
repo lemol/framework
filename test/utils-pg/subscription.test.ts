@@ -10,6 +10,7 @@ import {
 	comparePositions,
 	installPgEventStore,
 	installSchema,
+	makePgArchiveMigrationSql,
 	makePgCheckpoints,
 	makePgCheckpointsTableSql,
 	makePgEventStoreReader,
@@ -236,6 +237,27 @@ describe.skipIf(!pgAvailable)("makePgSubscription", () => {
 				yield* write(repository, 1);
 
 				expect(yield* subscription.catchUp).toBe(1);
+			}),
+		);
+	});
+
+	it("skips an archived aggregate while load still returns it", async () => {
+		const { config, repository, handled } = scenario();
+
+		await pg.run(
+			Effect.gen(function* () {
+				const subscription = yield* makePgSubscription(config);
+				const repo = yield* repository;
+
+				yield* write(repository, 2, 2);
+				yield* repo.archive("a0");
+
+				const loaded = yield* repo.load("a0");
+
+				expect(loaded.state.total).toBe(1n);
+				expect(yield* subscription.catchUp).toBe(1);
+				expect((yield* handled).map((row) => row.aggregate_id)).toEqual(["a1"]);
+				expect(yield* subscription.catchUp).toBe(0);
 			}),
 		);
 	});
@@ -1503,6 +1525,7 @@ describe.skipIf(!pgAvailable)("upgrading a 0.3.0 store", () => {
 
 		// "Upgrading past 0.3.0": the migrations consumers need, one per
 		// function; the one for tags serves only tagged events.
+		await pg.run(installSchema(makePgArchiveMigrationSql()));
 		await pg.run(installSchema(makePgCheckpointsTableSql()));
 		await pg.run(installSchema(makePgProjectionVersionsTableSql()));
 		await pg.run(installSchema(makePgParkedAggregatesTableSql()));

@@ -42,6 +42,12 @@ export interface EventFilter {
 	readonly aggregateTypes?: ReadonlyArray<string> | undefined;
 	readonly eventTypes?: ReadonlyArray<string> | undefined;
 	/**
+	 * Replay archived events too, instead of skipping them. Applies to
+	 * `readAll` and to everything read through it: subscriptions, `lag`,
+	 * `backlog` and projectors. `load` and `readStream` always read them.
+	 */
+	readonly includeArchived?: boolean | undefined;
+	/**
 	 * Every event of one aggregate falls in the same partition, so per-aggregate
 	 * order survives. The hash is MD5 rather than Postgres's own `hashtext`,
 	 * whose output may change between major versions and would silently move
@@ -291,7 +297,7 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 	const snapshot = sql.literal(SNAPSHOT_CTE);
 	const blockerLateral = sql.literal(BLOCKER_LATERAL);
 
-	/** Past `after`, and taken by the filter. */
+	/** Past `after`, taken by the filter, and live unless asked for. */
 	const clausesOf = (
 		after: EventPosition,
 		filter: EventFilter | undefined,
@@ -299,6 +305,10 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 		const clauses: Fragment[] = [
 			sql`(transaction_id, global_seq) > (${after.transactionId.toString()}::text::xid8, ${after.globalSeq}::bigint)`,
 		];
+
+		if (filter?.includeArchived !== true) {
+			clauses.push(sql`archived = false`);
+		}
 
 		if (filter?.aggregateTypes) {
 			clauses.push(sql.in("aggregate_type", filter.aggregateTypes));

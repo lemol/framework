@@ -48,6 +48,11 @@ export interface PgProjectorOptions {
 	readonly deadLettersTable?: string | undefined;
 	readonly parkedAggregatesTable?: string | undefined;
 	readonly projectionVersionsTable?: string | undefined;
+	/**
+	 * Replay archived events too, instead of skipping them. Applies to
+	 * `catchUp` and `rebuild` alike.
+	 */
+	readonly includeArchived?: boolean | undefined;
 }
 
 export interface PgProjector<E = never, R = never> extends PgSubscription<
@@ -163,6 +168,7 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 				aggregateTypes: interest.aggregateTypes,
 				eventTypes: interest.eventTypes,
 				partition,
+				includeArchived: options.includeArchived,
 			},
 			gate: handsOver ? open : undefined,
 			batchSize: options.batchSize,

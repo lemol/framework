@@ -1,8 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
 	installPgEventStore,
+	makePgCheckpoints,
 	makePgEventStoreReader,
 	makePgRepository,
+	startPosition,
 } from "@lemol/framework/eventstore-pg";
 import { Deferred, Effect, Fiber, Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
@@ -574,6 +576,307 @@ describe.skipIf(!pgAvailable)("PgRepository", () => {
 			if (outcome._tag === "Failure") {
 				expect(outcome.failure._tag).toBe("SerializationError");
 			}
+		});
+	});
+
+	describe("archive", () => {
+		it("keeps load working while readers skip the archived aggregate", async () => {
+			const first = id();
+			const second = id();
+
+			const outcome = await pg.run(
+				Effect.gen(function* () {
+					const repo = yield* repository;
+					const reader = yield* makePgEventStoreReader();
+
+					yield* repo.save(
+						first,
+						0,
+						[counted(first, 1n), counted(first, 2n)],
+						metadata,
+					);
+					yield* repo.save(second, 0, [counted(second, 10n)], metadata);
+					yield* repo.archive(first);
+
+					const loaded = yield* repo.load(first);
+					const live = yield* reader.readAll(startPosition);
+					const all = yield* reader.readAll(startPosition, {
+						filter: { includeArchived: true },
+					});
+
+					return { loaded, live, all };
+				}),
+			);
+
+			expect(outcome.loaded.version).toBe(2);
+			expect(outcome.loaded.state.total).toBe(3n);
+
+			// The table is shared with the file's other tests, so only the
+			// test's own aggregates count.
+			const own = (events: typeof outcome.live.events) =>
+				events
+					.filter(
+						(event) =>
+							event.aggregateId === first || event.aggregateId === second,
+					)
+					.map((event) => event.aggregateId);
+
+			expect(own(outcome.live.events)).toEqual([second]);
+			expect(own(outcome.all.events)).toEqual([first, first, second]);
+		});
+
+		it("leaves the log's order and every checkpoint untouched", async () => {
+			const first = id();
+
+			const positions = await pg.run(
+				Effect.gen(function* () {
+					const repo = yield* repository;
+					const reader = yield* makePgEventStoreReader();
+
+					yield* repo.save(first, 0, [counted(first, 1n)], metadata);
+
+					const before = yield* reader.readAll(startPosition, {
+						filter: { includeArchived: true },
+					});
+
+					yield* repo.archive(first);
+
+					const after = yield* reader.readAll(startPosition, {
+						filter: { includeArchived: true },
+					});
+
+					const batch = yield* reader.readAll(startPosition);
+
+					return { before, after, batch };
+				}),
+			);
+
+			const ownPositions = (events: typeof positions.after.events) =>
+				events
+					.filter((event) => event.aggregateId === first)
+					.map((event) => [event.transactionId, event.globalSeq]);
+
+			expect(ownPositions(positions.after.events)).toEqual(
+				ownPositions(positions.before.events),
+			);
+			expect(
+				positions.batch.events.filter((event) => event.aggregateId === first),
+			).toHaveLength(0);
+			expect(positions.batch.caughtUp).toBe(true);
+		});
+	});
+
+	describe("tombstone", () => {
+		it("deletes events and snapshot, refuses load and append, spares others", async () => {
+			const first = id();
+			const second = id();
+
+			const outcome = await pg.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+					const repo = yield* makePgRepository<string, Counter, CounterEvent>({
+						...counterConfig,
+						snapshots: { codec: CounterSnapshot, schemaVersion: 1, every: 1 },
+					});
+
+					yield* repo.save(
+						first,
+						0,
+						[counted(first, 1n), counted(first, 2n)],
+						metadata,
+					);
+					yield* repo.save(second, 0, [counted(second, 10n)], metadata);
+					yield* repo.load(first);
+
+					const snapshotsBefore = yield* sql<{
+						aggregate_id: string;
+					}>`SELECT aggregate_id FROM snapshots`;
+
+					yield* repo.tombstone(first);
+
+					const loaded = yield* Effect.result(repo.load(first));
+					const refused = yield* Effect.result(
+						repo.save(first, 2, [counted(first, 99n)], metadata),
+					);
+
+					const other = yield* repo.load(second);
+
+					const snapshotsAfter = yield* sql<{
+						aggregate_id: string;
+					}>`SELECT aggregate_id FROM snapshots WHERE aggregate_id = ${first}`;
+
+					const reader = yield* makePgEventStoreReader();
+					const live = yield* reader.readAll(startPosition);
+
+					return {
+						snapshotsBefore,
+						loaded,
+						refused,
+						other,
+						snapshotsAfter,
+						live,
+					};
+				}),
+			);
+
+			expect(outcome.snapshotsBefore.length).toBeGreaterThan(0);
+			expect(outcome.loaded._tag).toBe("Failure");
+
+			if (outcome.loaded._tag === "Failure") {
+				expect(outcome.loaded.failure._tag).toBe("StreamDeleted");
+
+				if (outcome.loaded.failure._tag === "StreamDeleted") {
+					expect(outcome.loaded.failure.aggregateId).toBe(first);
+				}
+			}
+
+			expect(outcome.refused._tag).toBe("Failure");
+
+			if (outcome.refused._tag === "Failure") {
+				expect(outcome.refused.failure._tag).toBe("StreamDeleted");
+			}
+
+			expect(outcome.other.version).toBe(1);
+			expect(outcome.other.state.total).toBe(10n);
+			expect(outcome.snapshotsAfter).toHaveLength(0);
+			expect(
+				outcome.live.events
+					.filter(
+						(event) =>
+							event.aggregateId === first || event.aggregateId === second,
+					)
+					.map((event) => event.aggregateId),
+			).toEqual([second]);
+		});
+
+		it("is idempotent, and archive of a tombstoned id fails", async () => {
+			const aggregate = id();
+
+			const archived = await pg.run(
+				Effect.gen(function* () {
+					const repo = yield* repository;
+
+					yield* repo.save(aggregate, 0, [counted(aggregate, 1n)], metadata);
+					yield* repo.tombstone(aggregate);
+					yield* repo.tombstone(aggregate);
+
+					return yield* Effect.result(repo.archive(aggregate));
+				}),
+			);
+
+			expect(archived._tag).toBe("Failure");
+
+			if (archived._tag === "Failure") {
+				expect(archived.failure._tag).toBe("StreamDeleted");
+			}
+		});
+	});
+
+	describe("lifecycle migration", () => {
+		it("migrates a store made before archiving in place", async () => {
+			const table = `legacy_${crypto.randomUUID().replaceAll("-", "")}`;
+			const checkpoint = `legacy-sub-${crypto.randomUUID()}`;
+
+			const outcome = await pg.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					// A store made before archiving: the flag and the marker
+					// table are both missing.
+					yield* sql.unsafe(`CREATE TABLE "${table}" (
+						global_seq BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+						transaction_id XID8 NOT NULL DEFAULT pg_current_xact_id(),
+						event_id UUID NOT NULL,
+						aggregate_type TEXT NOT NULL,
+						aggregate_id TEXT NOT NULL,
+						version INTEGER NOT NULL CHECK (version > 0),
+						event_type TEXT NOT NULL,
+						schema_version INTEGER NOT NULL,
+						payload JSONB NOT NULL,
+						metadata JSONB NOT NULL,
+						occurred_at TIMESTAMPTZ NOT NULL,
+						recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+						CONSTRAINT "${table}_event_id_key" UNIQUE (event_id),
+						CONSTRAINT "${table}_stream_version_key" UNIQUE (aggregate_type, aggregate_id, version)
+					)`);
+
+					const repo = yield* makePgRepository<string, Counter, CounterEvent>({
+						...counterConfig,
+						tableName: table,
+					});
+
+					// Seeded raw: the new writer names the tombstones table,
+					// so only the migration lets it touch this store.
+					const seed = (
+						id: string,
+						version: number,
+						amount: string,
+					) => sql`INSERT INTO ${sql(table)}
+						(event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
+						VALUES (gen_random_uuid(), 'Counter', ${id}, ${version}, 'Counted', 1,
+							${`{"_tag":"Counted","id":"${id}","amount":"${amount}"}`}::text::jsonb,
+							'{"correlationId":"corr-1","causationId":"Increment","actor":"tester"}'::text::jsonb,
+							now())`;
+
+					yield* seed("a", 1, "1");
+					yield* seed("a", 2, "2");
+					yield* seed("b", 1, "10");
+
+					// The new reader names the flag, so the old log is read
+					// raw until the migration adds it.
+					const before = yield* sql<{
+						readonly aggregate_id: string;
+						readonly transaction_text: string;
+						readonly global_seq: number | string | bigint;
+					}>`SELECT aggregate_id, transaction_id::text AS transaction_text, global_seq
+						FROM ${sql(table)} AS ev
+						ORDER BY ev.transaction_id ASC, ev.global_seq ASC`;
+
+					const checkpoints = yield* makePgCheckpoints();
+
+					yield* checkpoints.ensure(checkpoint);
+					yield* checkpoints.write(checkpoint, {
+						transactionId: BigInt(before.at(-1)?.transaction_text ?? "0"),
+						globalSeq: Number(before.at(-1)?.global_seq ?? 0),
+					});
+					const next = yield* checkpoints.read(checkpoint);
+
+					yield* installPgEventStore({ eventsTable: table });
+
+					yield* repo.archive("a");
+
+					const reader = yield* makePgEventStoreReader(table);
+					const loaded = yield* repo.load("a");
+					const live = yield* reader.readAll(startPosition);
+					const all = yield* reader.readAll(startPosition, {
+						filter: { includeArchived: true },
+					});
+
+					const kept = yield* checkpoints.read(checkpoint);
+
+					return { before, loaded, live, all, kept, next };
+				}),
+			);
+
+			expect(outcome.loaded.version).toBe(2);
+			expect(outcome.loaded.state.total).toBe(3n);
+			expect(outcome.live.events.map((event) => event.aggregateId)).toEqual([
+				"b",
+			]);
+			expect(
+				outcome.all.events.map((event) => [
+					event.aggregateId,
+					event.transactionId,
+					event.globalSeq,
+				]),
+			).toEqual(
+				outcome.before.map((row) => [
+					row.aggregate_id,
+					BigInt(row.transaction_text),
+					Number(row.global_seq),
+				]),
+			);
+			expect(outcome.kept).toEqual(outcome.next);
 		});
 	});
 });

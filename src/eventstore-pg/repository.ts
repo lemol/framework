@@ -11,6 +11,7 @@ import {
 	eventTypeOf,
 	serializationError,
 	storageError,
+	streamDeleted,
 	toSafeInteger,
 } from "@lemol/framework/core";
 import { Clock, Effect, Result, Schema } from "effect";
@@ -23,7 +24,12 @@ import {
 	decodeRows,
 	toPgStoredEvent,
 } from "./rows";
-import { DEFAULT_EVENTS_TABLE, DEFAULT_SNAPSHOTS_TABLE } from "./schema";
+import {
+	DEFAULT_EVENTS_TABLE,
+	DEFAULT_SNAPSHOTS_TABLE,
+	tombstonesTableName,
+} from "./schema";
+import { transactional } from "./transaction";
 
 export interface PgSnapshotConfig<State> {
 	readonly tableName?: string | undefined;
@@ -68,6 +74,24 @@ export interface PgRepository<
 		events: ReadonlyArray<Event>,
 		metadata: EventMetadata,
 	) => Effect.Effect<ReadonlyArray<PgStoredEvent>, DataError>;
+	/**
+	 * Marks an aggregate's events archived: readers and subscriptions skip
+	 * them unless asked, while `load` still reads them. The flag is per
+	 * event, so events appended afterwards stay live. Fails with
+	 * `StreamDeleted` on a tombstoned id; archiving an unknown id is a
+	 * no-op. An update, not an insert, so the log's order, horizon and every
+	 * checkpoint survive it.
+	 */
+	readonly archive: (id: Id) => Effect.Effect<void, DataError>;
+	/**
+	 * Deletes an aggregate's events and its snapshot row, and leaves a
+	 * marker row so the id cannot be used again: `load`, `save` and
+	 * `archive` fail with `StreamDeleted` from then on. Say goodbye with
+	 * an event of the consumer's own first — a tombstoned consumer that is
+	 * still behind never sees what it missed, and the store does not check
+	 * for that farewell. Idempotent.
+	 */
+	readonly tombstone: (id: Id) => Effect.Effect<void, DataError>;
 }
 
 interface AppendedRow {
@@ -100,13 +124,31 @@ export const makePgRepository = Effect.fnUntraced(function* <
 	config: PgRepositoryConfig<Id, State, Event>,
 ): Effect.fn.Return<PgRepository<Id, State, Event>, never, SqlClient> {
 	const sql = (yield* SqlClient).withoutTransforms();
-	const table = sql(config.tableName ?? DEFAULT_EVENTS_TABLE);
+	const eventsTableName = config.tableName ?? DEFAULT_EVENTS_TABLE;
+	const table = sql(eventsTableName);
 	const columns = sql.literal(EVENT_COLUMNS);
 	const upcasters = config.upcasters ?? {};
 	const aggregateType = config.aggregateType;
 	const snapshots = config.snapshots;
 
 	const snapshotTable = sql(snapshots?.tableName ?? DEFAULT_SNAPSHOTS_TABLE);
+	const tombstones = sql(tombstonesTableName(eventsTableName));
+
+	/** Whether the id is reserved by a tombstone. */
+	const isTombstoned = Effect.fnUntraced(function* (
+		id: Id,
+	): Effect.fn.Return<boolean, DataError> {
+		const rows = yield* sql<{ readonly tombstoned: number | string | bigint }>`
+			SELECT 1 AS tombstoned FROM ${tombstones}
+			WHERE aggregate_type = ${aggregateType} AND aggregate_id = ${id}
+		`.pipe(
+			Effect.mapError(
+				toDataError(`Failed to read tombstones for aggregate ${id}`),
+			),
+		);
+
+		return rows.length > 0;
+	});
 
 	const fresh = (id: Id) => ({ state: config.initial(id), version: 0 });
 
@@ -198,6 +240,10 @@ export const makePgRepository = Effect.fnUntraced(function* <
 			[SpanAttributes.aggregateType]: aggregateType,
 			[SpanAttributes.aggregateId]: id,
 		});
+
+		if (yield* isTombstoned(id)) {
+			return yield* Effect.fail(streamDeleted(id));
+		}
 
 		const seed = yield* readSnapshot(id);
 
@@ -291,6 +337,10 @@ export const makePgRepository = Effect.fnUntraced(function* <
 		// can still load what a later one committed, and the log is ordered by
 		// transaction: writing here would file this version ahead of the one it
 		// follows. As a conflict, the retry runs in a transaction that is newer.
+		//
+		// And it refuses a tombstoned id in the same statement, so no event
+		// lands after the marker that reserves the id commits, however the
+		// two race.
 		const inserted = yield* sql<AppendedRow>`
 			INSERT INTO ${table}
 				(event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
@@ -298,7 +348,8 @@ export const makePgRepository = Effect.fnUntraced(function* <
 				${config.schemaVersion}::integer, e.payload, ${JSON.stringify(metadata)}::text::jsonb, e.occurred_at
 			FROM jsonb_to_recordset(${JSON.stringify(pending)}::text::jsonb)
 				AS e(event_id uuid, version integer, event_type text, payload jsonb, occurred_at timestamptz)
-			WHERE ${expectedVersion}::integer = 0
+			WHERE (
+				${expectedVersion}::integer = 0
 				OR EXISTS (
 					SELECT 1 FROM ${table}
 					WHERE aggregate_type = ${aggregateType}::text
@@ -306,6 +357,12 @@ export const makePgRepository = Effect.fnUntraced(function* <
 						AND version = ${expectedVersion}::integer
 						AND transaction_id <= pg_current_xact_id()
 				)
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM ${tombstones}
+				WHERE aggregate_type = ${aggregateType}::text
+					AND aggregate_id = ${id}::text
+			)
 			ORDER BY e.version
 			RETURNING global_seq, transaction_id::text AS transaction_text, event_id::text AS event_id, version, recorded_at
 		`.pipe(
@@ -319,6 +376,10 @@ export const makePgRepository = Effect.fnUntraced(function* <
 		);
 
 		if (inserted.length !== pending.length) {
+			if (yield* isTombstoned(id)) {
+				return yield* Effect.fail(streamDeleted(id));
+			}
+
 			return yield* Effect.fail(
 				concurrencyConflict(
 					id,
@@ -357,11 +418,71 @@ export const makePgRepository = Effect.fnUntraced(function* <
 		});
 	});
 
+	const archive = Effect.fnUntraced(function* (
+		id: Id,
+	): Effect.fn.Return<void, DataError> {
+		if (yield* isTombstoned(id)) {
+			return yield* Effect.fail(streamDeleted(id));
+		}
+
+		yield* sql`
+			UPDATE ${table} SET archived = true
+			WHERE aggregate_type = ${aggregateType}
+				AND aggregate_id = ${id}
+				AND archived = false
+		`.pipe(Effect.mapError(toDataError(`Failed to archive aggregate ${id}`)));
+
+		// A tombstone that committed between the check and the update deletes
+		// the rows the update just flagged, so look again before reporting
+		// success on an id that is now reserved.
+		if (yield* isTombstoned(id)) {
+			return yield* Effect.fail(streamDeleted(id));
+		}
+	});
+
+	const tombstone = Effect.fnUntraced(function* (
+		id: Id,
+	): Effect.fn.Return<void, DataError> {
+		// One transaction, so the marker, the deleted events and the deleted
+		// snapshot commit together: no save slips between the marker and the
+		// deletion, and no load sees the marker without it.
+		yield* transactional(
+			sql,
+			`Failed to tombstone aggregate ${id}`,
+		)(
+			Effect.gen(function* () {
+				yield* sql`
+					INSERT INTO ${tombstones} (aggregate_type, aggregate_id)
+					VALUES (${aggregateType}, ${id})
+					ON CONFLICT DO NOTHING
+				`.pipe(
+					Effect.mapError(toDataError(`Failed to tombstone aggregate ${id}`)),
+				);
+
+				yield* sql`
+					DELETE FROM ${table}
+					WHERE aggregate_type = ${aggregateType} AND aggregate_id = ${id}
+				`.pipe(
+					Effect.mapError(toDataError(`Failed to tombstone aggregate ${id}`)),
+				);
+
+				yield* sql`
+					DELETE FROM ${snapshotTable}
+					WHERE aggregate_type = ${aggregateType} AND aggregate_id = ${id}
+				`.pipe(
+					Effect.mapError(toDataError(`Failed to tombstone aggregate ${id}`)),
+				);
+			}),
+		);
+	});
+
 	return {
 		aggregateType,
 		load,
 		append,
 		save: (id, expectedVersion, events, metadata) =>
 			Effect.asVoid(append(id, expectedVersion, events, metadata)),
+		archive,
+		tombstone,
 	};
 });

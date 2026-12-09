@@ -22,7 +22,7 @@ import { SqlClient } from "effect/sql/SqlClient";
 import {
 	type AccountCommand,
 	type AccountError,
-	type AccountRepository,
+	AccountRepository,
 	AccountRepositoryLive,
 	BALANCES_TABLE_SQL,
 	accountWorkflows,
@@ -154,6 +154,34 @@ describe.skipIf(!pgAvailable)("makePgProjector", () => {
 			{ id: "acc-0", owner: "O0", balance: 6n, events: 4 },
 			{ id: "acc-1", owner: "O1", balance: 6n, events: 4 },
 		]);
+	});
+
+	it("catch-up and rebuild skip an archived aggregate while load still returns it", async () => {
+		const node = await pg.node(WriteSide);
+
+		const result = await node.run(
+			Effect.gen(function* () {
+				const projector = yield* makePgProjector(balancesProjection);
+				const repository = yield* Effect.service(AccountRepository);
+
+				yield* seed(2, 3);
+				yield* repository.archive("acc-0");
+
+				const loaded = yield* repository.load("acc-0");
+
+				yield* projector.catchUp;
+
+				const rows = yield* readBalances(ids(2));
+				const replayed = yield* projector.rebuild;
+				const afterRebuild = yield* readBalances(ids(2));
+
+				return { loaded, rows, replayed, afterRebuild };
+			}),
+		);
+
+		expect(result.loaded.state.balance).toBe(6n);
+		expect(result.rows.map((row) => row.id)).toEqual(["acc-1"]);
+		expect(result.afterRebuild.map((row) => row.id)).toEqual(["acc-1"]);
 	});
 
 	it("refuses to rebuild while paused, before anything is emptied", async () => {
