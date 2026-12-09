@@ -5,6 +5,7 @@ import {
 } from "@lemol/framework/core";
 import {
 	SqliteDatabase,
+	makeEventTagsTableSql,
 	makeEventsTableSql,
 	makeProjectionCheckpointsTableSql,
 	makeProjectionVersionsTableSql,
@@ -65,6 +66,7 @@ export function makeSqliteEventStoreSchemaSql(
 ): ReadonlyArray<string> {
 	return [
 		makeEventsTableSql(options.eventsTable),
+		makeEventTagsTableSql(options.eventsTable),
 		makeProjectionCheckpointsTableSql(options.checkpointsTable),
 		makeProjectionVersionsTableSql(options.projectionVersionsTable),
 		...(options.snapshotTables ?? []).map(makeSnapshotsTableSql),

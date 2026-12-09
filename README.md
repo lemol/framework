@@ -736,15 +736,16 @@ The contract is the one Postgres keeps: `query` reads by
 it matches appeared after the read's position, and `decide` does both in one
 call. [`examples/sqlite-boundaries`](examples/sqlite-boundaries/main.ts) wires
 the campus domain that way, on either SQLite driver.
-`makeEventTagsTableSql` creates the tags table beside the events table;
-`matchingGlobalSeqsSql` and `taggedConditionSql` build the query, for the
-asynchronous store to reuse.
+`makeEventTagsTableSql` creates the tags table beside the events table,
+named `<events>_tags` by default so two logs in one database never share
+one; `matchingGlobalSeqsSql` and `taggedConditionSql` build the query.
 
 - **One transaction.** Synchronous SQLite has one writer: the condition's
   check and the insert commit together, so two appends that race are decided
   by the check — exactly one commits. Across connections a second writer
   waits on the write lock (up to the busy timeout) and then fails its
-  condition.
+  condition. Inside a caller's transaction the append runs as a savepoint
+  of it, atomic with whatever else the caller does.
 - **A position is the log's `global_seq`.** A query reads its position first
   and matches only up to it, so what it returns covers every event committed
   at its position, and a condition after it counts exactly the ones it did

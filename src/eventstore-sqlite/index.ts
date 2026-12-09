@@ -1177,24 +1177,38 @@ export function makeProjectionVersionsTableSql(
 }
 
 /**
+ * Where the events of `eventsTable` keep their tags, one row per event tag:
+ * derived from the events table, the way Postgres derives its own, so two
+ * logs in one database never share one.
+ */
+export const eventTagsTableName = (eventsTable: string): string =>
+	`${eventsTable}_tags`;
+
+/**
  * Tags of events in the log, each tag once per event, indexed by tag: a query
  * with a tag starts from the tags table instead of scanning the log.
  */
-export function makeEventTagsTableSql(tableName = "event_tags"): string {
-	return `CREATE TABLE IF NOT EXISTS ${tableName} (
+export function makeEventTagsTableSql(eventsTable = "events"): string {
+	const tags = eventTagsTableName(eventsTable);
+
+	return `CREATE TABLE IF NOT EXISTS ${tags} (
     global_seq INTEGER NOT NULL,
     tag TEXT NOT NULL,
     PRIMARY KEY (global_seq, tag)
   );
-  CREATE INDEX IF NOT EXISTS ${tableName}_tag_seq_idx ON ${tableName} (tag, global_seq);`;
+  CREATE INDEX IF NOT EXISTS ${tags}_tag_seq_idx ON ${tags} (tag, global_seq);`;
 }
 
-export type { SqliteTaggedTables } from "./tagged-query";
+export type { SqliteTaggedStatement, SqliteTaggedTables } from "./tagged-query";
 export { matchingGlobalSeqsSql, taggedConditionSql } from "./tagged-query";
 
 export interface SqliteTaggedEventStoreConfig<Event> {
 	readonly tableName?: string | undefined;
-	/** Where the events' tags live; `makeEventTagsTableSql` creates it. */
+	/**
+	 * Where the events' tags live; `makeEventTagsTableSql` creates it.
+	 * Defaults to `<tableName>_tags`, so two logs in one database never
+	 * share one.
+	 */
 	readonly tagsTable?: string | undefined;
 	/**
 	 * What the events are filed under in the log, each as a stream of its own:
@@ -1215,6 +1229,10 @@ export interface SqliteTaggedEventStoreConfig<Event> {
  * matches only up to it, so what it returns covers every event committed at
  * its position and a condition after it counts exactly the ones it did not
  * see — even when another connection commits between the query's statements.
+ *
+ * `appendIf` takes the write lock and commits check and insert together;
+ * inside a caller's transaction it runs as a savepoint of it, atomic with
+ * whatever else the caller does.
  */
 export type SqliteTaggedEventStore<Event> = TaggedEventStore<Event, number>;
 
@@ -1236,7 +1254,7 @@ export function makeSqliteTaggedEventStore<Event>(
 	return Effect.gen(function* () {
 		const db = yield* SqliteDatabase;
 		const tableName = config.tableName ?? "events";
-		const tagsTable = config.tagsTable ?? "event_tags";
+		const tagsTable = config.tagsTable ?? eventTagsTableName(tableName);
 		const tables: SqliteTaggedTables = { events: tableName, tags: tagsTable };
 		const upcasters = config.upcasters ?? {};
 		const aggregateType = config.aggregateType;
@@ -1244,7 +1262,7 @@ export function makeSqliteTaggedEventStore<Event>(
 		const present = yield* Effect.try({
 			try: () =>
 				db.get(
-					"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+					"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
 					tagsTable,
 				) as { name: string } | undefined | null,
 			catch: (err): DataError =>
@@ -1300,13 +1318,14 @@ export function makeSqliteTaggedEventStore<Event>(
 					return { events: [], position: Math.max(after, tip) };
 				}
 
-				const inList = seqs.map(() => "?").join(", ");
-
+				// Through the match itself, so the parameters stay the query's
+				// however many events it takes: one `?` per match overflows
+				// the driver's variable count on a long-lived tag.
 				const rows = yield* Effect.try({
 					try: () =>
 						db.all(
-							`SELECT ${EVENT_COLUMNS} FROM ${tableName} WHERE global_seq IN (${inList}) ORDER BY ${tableName}.global_seq ASC`,
-							...seqs,
+							`SELECT ${EVENT_COLUMNS} FROM ${tableName} WHERE global_seq IN (${matching.sql}) ORDER BY ${tableName}.global_seq ASC`,
+							...matching.params,
 						) as ReadonlyArray<EventRow>,
 					catch: (err): DataError =>
 						storageError("Failed to query the event log", err),
@@ -1315,8 +1334,8 @@ export function makeSqliteTaggedEventStore<Event>(
 				const tagRows = yield* Effect.try({
 					try: () =>
 						db.all(
-							`SELECT CAST(global_seq AS TEXT) AS global_seq, tag FROM ${tagsTable} WHERE global_seq IN (${inList}) ORDER BY global_seq ASC, tag ASC`,
-							...seqs,
+							`SELECT CAST(global_seq AS TEXT) AS global_seq, tag FROM ${tagsTable} WHERE global_seq IN (${matching.sql}) ORDER BY global_seq ASC, tag ASC`,
+							...matching.params,
 						) as ReadonlyArray<{
 							global_seq: number | bigint | string;
 							tag: string;
@@ -1418,96 +1437,105 @@ export function makeSqliteTaggedEventStore<Event>(
 						}
 					: undefined;
 
-				const outcome = runSqliteImmediateTransaction(
-					db,
-					(): Result.Result<
-						ReadonlyArray<SequencedEvent<Event, number>>,
-						DataError | AppendConditionFailed
-					> => {
-						if (check) {
-							const found = Result.try({
-								try: () =>
-									db.get(check.statement.sql, ...check.statement.params) as
-										| { found: number | bigint }
-										| undefined
-										| null,
-								catch: (err): DataError =>
-									storageError("Failed to check the condition", err),
-							});
+				const write = (): Result.Result<
+					ReadonlyArray<SequencedEvent<Event, number>>,
+					DataError | AppendConditionFailed
+				> => {
+					if (check) {
+						const found = Result.try({
+							try: () =>
+								db.get(check.statement.sql, ...check.statement.params) as
+									| { found: number | bigint }
+									| undefined
+									| null,
+							catch: (err): DataError =>
+								storageError("Failed to check the condition", err),
+						});
 
-							if (Result.isFailure(found)) {
-								return Result.fail(found.failure);
-							}
-
-							const matched = found.success?.found ?? 0;
-
-							if (matched !== 0 && matched !== 0n) {
-								return Result.fail(
-									appendConditionFailed(check.query, undefined),
-								);
-							}
+						if (Result.isFailure(found)) {
+							return Result.fail(found.failure);
 						}
 
-						const sequenced: Array<SequencedEvent<Event, number>> = [];
+						const matched = found.success?.found ?? 0;
 
-						for (const each of pending) {
-							const seq = Result.try({
-								try: () => {
-									db.run(
-										`INSERT INTO ${tableName}
+						if (matched !== 0 && matched !== 0n) {
+							return Result.fail(appendConditionFailed(check.query, undefined));
+						}
+					}
+
+					const sequenced: Array<SequencedEvent<Event, number>> = [];
+
+					for (const each of pending) {
+						const seq = Result.try({
+							try: () => {
+								db.run(
+									`INSERT INTO ${tableName}
                    (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
                  VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)`,
-										each.event_id,
-										aggregateType,
-										each.event_id,
-										each.event_type,
-										config.schemaVersion,
-										JSON.stringify(each.payload),
-										JSON.stringify(metadata),
-										each.occurred_at,
-									);
+									each.event_id,
+									aggregateType,
+									each.event_id,
+									each.event_type,
+									config.schemaVersion,
+									JSON.stringify(each.payload),
+									JSON.stringify(metadata),
+									each.occurred_at,
+								);
 
-									const row = db.get(
-										"SELECT CAST(last_insert_rowid() AS TEXT) AS seq",
-									) as { seq: number | bigint | string } | undefined | null;
+								const row = db.get(
+									"SELECT CAST(last_insert_rowid() AS TEXT) AS seq",
+								) as { seq: number | bigint | string } | undefined | null;
 
-									return toSafeInteger(row?.seq ?? 0, "global_seq");
-								},
+								return toSafeInteger(row?.seq ?? 0, "global_seq");
+							},
+							catch: (err): DataError =>
+								storageError("Failed to append tagged events", err),
+						});
+
+						if (Result.isFailure(seq)) {
+							return Result.fail(seq.failure);
+						}
+
+						for (const tag of each.tags) {
+							const tagged = Result.try({
+								try: () =>
+									db.run(
+										`INSERT INTO ${tagsTable} (global_seq, tag) VALUES (?, ?)`,
+										seq.success,
+										tag,
+									),
 								catch: (err): DataError =>
 									storageError("Failed to append tagged events", err),
 							});
 
-							if (Result.isFailure(seq)) {
-								return Result.fail(seq.failure);
+							if (Result.isFailure(tagged)) {
+								return Result.fail(tagged.failure);
 							}
-
-							for (const tag of each.tags) {
-								const tagged = Result.try({
-									try: () =>
-										db.run(
-											`INSERT INTO ${tagsTable} (global_seq, tag) VALUES (?, ?)`,
-											seq.success,
-											tag,
-										),
-									catch: (err): DataError =>
-										storageError("Failed to append tagged events", err),
-								});
-
-								if (Result.isFailure(tagged)) {
-									return Result.fail(tagged.failure);
-								}
-							}
-
-							sequenced.push({
-								event: events[each.ordinal]?.event as Event,
-								tags: each.tags,
-								position: seq.success,
-							});
 						}
 
-						return Result.succeed(sequenced);
-					},
-				);
+						sequenced.push({
+							event: events[each.ordinal]?.event as Event,
+							tags: each.tags,
+							position: seq.success,
+						});
+					}
+
+					return Result.succeed(sequenced);
+				};
+
+				const immediate = runSqliteImmediateTransaction(db, write);
+
+				// Inside a caller's transaction the write lock is the outer
+				// one's to take: run as a savepoint of it, the way the
+				// Postgres store stays atomic with whatever else its caller
+				// does. Anything but a refused lock runs where it started.
+				const nested =
+					Result.isFailure(immediate) &&
+					String(
+						(immediate.failure as { readonly message?: unknown }).message ?? "",
+					).includes("cannot begin inside another");
+
+				const outcome = nested ? runSqliteTransaction(db, write) : immediate;
 
 				if (Result.isFailure(outcome)) {
 					return yield* Effect.fail(outcome.failure);
