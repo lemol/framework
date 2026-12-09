@@ -1,0 +1,425 @@
+import {
+	type BatchStatement,
+	type DataError,
+	storageError,
+	toSafeInteger,
+} from "@lemol/framework/core";
+import {
+	type SqliteAsyncDatabase,
+	type SqliteDatabase,
+	tombstonesTableName,
+} from "@lemol/framework/eventstore-sqlite";
+import type {
+	LogIntegrityReads,
+	PositionedEvent,
+	PreparedSeal,
+	RecordedRewrite,
+	Seal,
+	SealPosition,
+	SealSignature,
+	SealedRecord,
+	SealedRewriteEntry,
+	SealedTombstoneEntry,
+	StoredEventHash,
+	StoredTombstone,
+	UncoveredEvent,
+} from "@lemol/framework/integrity";
+import { Effect, type Schema } from "effect";
+import {
+	eventHashesTableName,
+	sealEntriesTableName,
+	sealsTableName,
+} from "./schema";
+
+/**
+ * One read, the same whether the database answers at once or later. Every
+ * statement the sealer and the verifier read with goes through it, so the
+ * synchronous and the asynchronous store share every query.
+ */
+export type SqliteQuery = <T>(
+	message: string,
+	sql: string,
+	...params: ReadonlyArray<unknown>
+) => Effect.Effect<ReadonlyArray<T>, DataError>;
+
+export const syncQuery =
+	(db: SqliteDatabase): SqliteQuery =>
+	<T>(message: string, sql: string, ...params: ReadonlyArray<unknown>) =>
+		Effect.try({
+			try: () => db.all(sql, ...params) as ReadonlyArray<T>,
+			catch: (error) => storageError(message, error),
+		});
+
+export const asyncQuery =
+	(db: SqliteAsyncDatabase): SqliteQuery =>
+	<T>(message: string, sql: string, ...params: ReadonlyArray<unknown>) =>
+		Effect.tryPromise({
+			try: () => db.all<T>(sql, ...params),
+			catch: (error) => storageError(message, error),
+		});
+
+export const startSealPosition: SealPosition = { globalSeq: 0 };
+
+type Integer = number | bigint | string;
+
+interface EventRow {
+	readonly global_seq: Integer;
+	readonly event_id: string;
+	readonly aggregate_type: string;
+	readonly aggregate_id: string;
+	readonly version: Integer;
+	readonly event_type: string;
+	readonly schema_version: Integer;
+	readonly payload: string;
+	readonly metadata: string;
+	readonly occurred_at: string;
+}
+
+interface HashRow {
+	readonly global_seq: Integer;
+	readonly event_id: string;
+	readonly aggregate_type: string;
+	readonly aggregate_id: string;
+	readonly envelope_hash: string;
+	readonly payload_hash: string;
+	readonly event_hash: string;
+	readonly seal_seq: Integer;
+}
+
+interface SealRow {
+	readonly seal_seq: Integer;
+	readonly previous_hash: string;
+	readonly seal_hash: string;
+	readonly event_count: Integer;
+	readonly global_seq: Integer;
+	readonly sealed_at: string;
+	readonly signature: string | null;
+}
+
+interface RewriteRow {
+	readonly event_id: string;
+	readonly rewritten_at: string;
+	readonly reason: string;
+	readonly actor: string;
+	readonly payload_hash_before: string;
+	readonly payload_hash_after: string;
+}
+
+/** The columns an event is hashed over, integers read as text so none is rounded. */
+const EVENT_COLUMNS =
+	"CAST(ev.global_seq AS TEXT) AS global_seq, ev.event_id, ev.aggregate_type, ev.aggregate_id, CAST(ev.version AS TEXT) AS version, ev.event_type, CAST(ev.schema_version AS TEXT) AS schema_version, ev.payload, ev.metadata, ev.occurred_at";
+
+/** Integers read as text: an `ORDER BY` names its table's column, not these. */
+const SEAL_COLUMNS =
+	"CAST(seal_seq AS TEXT) AS seal_seq, previous_hash, seal_hash, CAST(event_count AS TEXT) AS event_count, CAST(global_seq AS TEXT) AS global_seq, sealed_at, signature";
+
+const toEvent = (row: EventRow): PositionedEvent => ({
+	position: { globalSeq: toSafeInteger(row.global_seq, "global_seq") },
+	eventId: row.event_id,
+	aggregateType: row.aggregate_type,
+	aggregateId: row.aggregate_id,
+	version: toSafeInteger(row.version, "version"),
+	eventType: row.event_type,
+	schemaVersion: toSafeInteger(row.schema_version, "schema_version"),
+	payload: JSON.parse(row.payload) as Schema.Json,
+	metadata: JSON.parse(row.metadata) as Schema.Json,
+	occurredAt: new Date(row.occurred_at),
+});
+
+const toHash = (row: HashRow): StoredEventHash => ({
+	position: { globalSeq: toSafeInteger(row.global_seq, "global_seq") },
+	eventId: row.event_id,
+	aggregateType: row.aggregate_type,
+	aggregateId: row.aggregate_id,
+	envelopeHash: row.envelope_hash,
+	payloadHash: row.payload_hash,
+	eventHash: row.event_hash,
+	sealSeq: toSafeInteger(row.seal_seq, "seal_seq"),
+});
+
+const toSeal = (row: SealRow): Seal => ({
+	sealSeq: toSafeInteger(row.seal_seq, "seal_seq"),
+	previousHash: row.previous_hash,
+	sealHash: row.seal_hash,
+	eventCount: toSafeInteger(row.event_count, "event_count"),
+	position: { globalSeq: toSafeInteger(row.global_seq, "global_seq") },
+	sealedAt: new Date(row.sealed_at),
+	...(row.signature === null
+		? {}
+		: { signature: JSON.parse(row.signature) as SealSignature }),
+});
+
+const toRewrite = (row: RewriteRow): RecordedRewrite => ({
+	eventId: row.event_id,
+	rewrittenAt: new Date(row.rewritten_at),
+	reason: row.reason,
+	actor: row.actor,
+	payloadHashBefore: row.payload_hash_before,
+	payloadHashAfter: row.payload_hash_after,
+});
+
+/** An instant as ISO-8601 UTC to the millisecond, the way `Date` holds one. */
+const isoOf = (text: string): string => new Date(text).toISOString();
+
+/** The tables one log's integrity lives in, the reads on them and its writes. */
+export const makeIntegrityStore = (
+	query: SqliteQuery,
+	eventsTable: string,
+	rewritesTable: string,
+) => {
+	const hashes = eventHashesTableName(eventsTable);
+	const seals = sealsTableName(eventsTable);
+	const entries = sealEntriesTableName(eventsTable);
+	const tombstoneTable = tombstonesTableName(eventsTable);
+
+	const read = <Row, A>(
+		message: string,
+		f: (row: Row) => A,
+		sql: string,
+		...params: ReadonlyArray<unknown>
+	): Effect.Effect<ReadonlyArray<A>, DataError> =>
+		Effect.flatMap(query<Row>(message, sql, ...params), (rows) =>
+			Effect.try({
+				try: () => rows.map(f),
+				catch: (error) => storageError(message, error),
+			}),
+		);
+
+	const allSeals = read(
+		"Failed to read the seals",
+		toSeal,
+		`SELECT ${SEAL_COLUMNS} FROM ${seals} ORDER BY ${seals}.seal_seq`,
+	);
+
+	const latestSeal = Effect.map(
+		read(
+			"Failed to read the last seal",
+			toSeal,
+			`SELECT ${SEAL_COLUMNS} FROM ${seals} ORDER BY ${seals}.seal_seq DESC LIMIT 1`,
+		),
+		(rows) => rows[0],
+	);
+
+	/** The seals `onSeal` has not taken yet, in the order of the chain. */
+	const unofferedSeals = read(
+		"Failed to read the seals not offered yet",
+		toSeal,
+		`SELECT ${SEAL_COLUMNS} FROM ${seals} WHERE offered = 0 ORDER BY ${seals}.seal_seq`,
+	);
+
+	const sealedEntries: Effect.Effect<
+		ReadonlyArray<SealedRecord>,
+		DataError
+	> = read(
+		"Failed to read the seal entries",
+		(row: { readonly seal_seq: Integer; readonly entry: string }) => ({
+			sealSeq: toSafeInteger(row.seal_seq, "seal_seq"),
+			entry: JSON.parse(row.entry) as SealedTombstoneEntry | SealedRewriteEntry,
+		}),
+		`SELECT CAST(seal_seq AS TEXT) AS seal_seq, entry FROM ${entries} ORDER BY ${entries}.seal_seq, ${entries}.ordinal`,
+	);
+
+	const tombstones: Effect.Effect<
+		ReadonlyArray<StoredTombstone>,
+		DataError
+	> = read(
+		"Failed to read the tombstones",
+		(row: {
+			readonly aggregate_type: string;
+			readonly aggregate_id: string;
+			readonly tombstoned_at: string;
+		}) => ({
+			aggregateType: row.aggregate_type,
+			aggregateId: row.aggregate_id,
+			tombstonedAt: isoOf(row.tombstoned_at),
+		}),
+		`SELECT aggregate_type, aggregate_id, tombstoned_at FROM ${tombstoneTable} ORDER BY tombstoned_at, aggregate_type, aggregate_id`,
+	);
+
+	const hasRewrites = Effect.map(
+		query<unknown>(
+			"Failed to look for the recorded rewrites",
+			"SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?",
+			rewritesTable,
+		),
+		(rows) => rows.length > 0,
+	);
+
+	const recordedRewrites: Effect.Effect<
+		ReadonlyArray<RecordedRewrite>,
+		DataError
+	> = Effect.flatMap(hasRewrites, (present) =>
+		present
+			? read(
+					"Failed to read the recorded rewrites",
+					toRewrite,
+					`SELECT event_id, rewritten_at, reason, actor, payload_hash_before, payload_hash_after FROM ${rewritesTable} ORDER BY rewritten_at, event_id`,
+				)
+			: Effect.succeed([]),
+	);
+
+	const hashesOf = (sealSeq: number) =>
+		read(
+			`Failed to read the hashes of seal ${sealSeq}`,
+			toHash,
+			`SELECT CAST(global_seq AS TEXT) AS global_seq, event_id, aggregate_type, aggregate_id, envelope_hash, payload_hash, event_hash, CAST(seal_seq AS TEXT) AS seal_seq FROM ${hashes} WHERE ${hashes}.seal_seq = ? ORDER BY ${hashes}.global_seq`,
+			sealSeq,
+		);
+
+	/** Events past `after`, archived ones included, in log order. */
+	const eventsAfter = (after: SealPosition, limit: number) =>
+		read(
+			`Failed to read events after global_seq ${after.globalSeq}`,
+			toEvent,
+			`SELECT ${EVENT_COLUMNS} FROM ${eventsTable} AS ev WHERE ev.global_seq > ? ORDER BY ev.global_seq LIMIT ?`,
+			after.globalSeq,
+			limit,
+		);
+
+	// One parameter holds every id, so no statement meets a driver's limit on
+	// how many it binds.
+	const eventsById = (ids: ReadonlyArray<string>) =>
+		ids.length === 0
+			? Effect.succeed(new Map<string, PositionedEvent>())
+			: Effect.map(
+					read(
+						"Failed to read the events to verify",
+						toEvent,
+						`SELECT ${EVENT_COLUMNS} FROM ${eventsTable} AS ev WHERE ev.event_id IN (SELECT value FROM json_each(?))`,
+						JSON.stringify(ids),
+					),
+					(found) => new Map(found.map((event) => [event.eventId, event])),
+				);
+
+	const firstUncovered = (
+		after: SealPosition,
+		upTo: SealPosition,
+		sealSeq: number,
+	): Effect.Effect<UncoveredEvent | undefined, DataError> =>
+		Effect.map(
+			read(
+				`Failed to read the events of seal ${sealSeq}`,
+				(row: {
+					readonly event_id: string;
+					readonly global_seq: Integer;
+					readonly hashed: Integer;
+				}): UncoveredEvent => ({
+					eventId: row.event_id,
+					position: { globalSeq: toSafeInteger(row.global_seq, "global_seq") },
+					hashed: Number(row.hashed) === 1,
+				}),
+				`SELECT ev.event_id, CAST(ev.global_seq AS TEXT) AS global_seq,
+					EXISTS (SELECT 1 FROM ${hashes} AS h WHERE h.event_id = ev.event_id) AS hashed
+				FROM ${eventsTable} AS ev
+				WHERE ev.global_seq > ? AND ev.global_seq <= ?
+					AND NOT EXISTS (SELECT 1 FROM ${hashes} AS h WHERE h.event_id = ev.event_id AND h.seal_seq = ?)
+				ORDER BY ev.global_seq
+				LIMIT 1`,
+				after.globalSeq,
+				upTo.globalSeq,
+				sealSeq,
+			),
+			(rows) => rows[0],
+		);
+
+	const countAfter = (after: SealPosition, upTo: SealPosition | undefined) =>
+		Effect.map(
+			query<{ readonly n: Integer }>(
+				"Failed to count the unsealed events",
+				`SELECT CAST(count(*) AS TEXT) AS n FROM ${eventsTable} WHERE global_seq > ?${upTo === undefined ? "" : " AND global_seq <= ?"}`,
+				after.globalSeq,
+				...(upTo === undefined ? [] : [upTo.globalSeq]),
+			),
+			(rows) => Number(rows[0]?.n ?? 0),
+		);
+
+	/**
+	 * What commits a seal: the seal, the hashes of its events and its records,
+	 * each in one statement however many there are. A seal number taken, an
+	 * event hashed or a tombstone sealed already refuses them all.
+	 */
+	const writeStatements = ({
+		seal,
+		hashes: sealed,
+		records,
+	}: PreparedSeal): ReadonlyArray<BatchStatement> => [
+		{
+			sql: `INSERT INTO ${seals} (seal_seq, previous_hash, seal_hash, event_count, global_seq, sealed_at, signature) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			params: [
+				seal.sealSeq,
+				seal.previousHash,
+				seal.sealHash,
+				seal.eventCount,
+				seal.position.globalSeq,
+				seal.sealedAt.toISOString(),
+				seal.signature === undefined ? null : JSON.stringify(seal.signature),
+			],
+		},
+		...(sealed.length === 0
+			? []
+			: [
+					{
+						sql: `INSERT INTO ${hashes} (global_seq, event_id, aggregate_type, aggregate_id, envelope_hash, payload_hash, event_hash, seal_seq)
+							SELECT json_extract(value, '$.g'), json_extract(value, '$.e'), json_extract(value, '$.at'), json_extract(value, '$.ai'),
+								json_extract(value, '$.eh'), json_extract(value, '$.ph'), json_extract(value, '$.h'), ?
+							FROM json_each(?)`,
+						params: [
+							seal.sealSeq,
+							JSON.stringify(
+								sealed.map((each) => ({
+									g: each.position.globalSeq,
+									e: each.eventId,
+									at: each.aggregateType,
+									ai: each.aggregateId,
+									eh: each.envelopeHash,
+									ph: each.payloadHash,
+									h: each.eventHash,
+								})),
+							),
+						],
+					},
+				]),
+		...(records.length === 0
+			? []
+			: [
+					{
+						sql: `INSERT INTO ${entries} (seal_seq, ordinal, kind, aggregate_type, aggregate_id, event_id, entry)
+							SELECT ?, key, json_extract(value, '$.kind'),
+								CASE json_extract(value, '$.kind') WHEN 'tombstone' THEN json_extract(value, '$.aggregateType') END,
+								CASE json_extract(value, '$.kind') WHEN 'tombstone' THEN json_extract(value, '$.aggregateId') END,
+								CASE json_extract(value, '$.kind') WHEN 'rewrite' THEN json_extract(value, '$.eventId') END,
+								value
+							FROM json_each(?)`,
+						params: [seal.sealSeq, JSON.stringify(records)],
+					},
+				]),
+	];
+
+	const offeredStatement = (sealSeq: number): BatchStatement => ({
+		sql: `UPDATE ${seals} SET offered = 1 WHERE seal_seq = ?`,
+		params: [sealSeq],
+	});
+
+	const reads: LogIntegrityReads<DataError> = {
+		start: startSealPosition,
+		allSeals,
+		latestSeal,
+		sealedEntries,
+		tombstones,
+		recordedRewrites,
+		hashesOf,
+		eventsById,
+		firstUncovered,
+		countAfter,
+	};
+
+	return {
+		...reads,
+		unofferedSeals,
+		eventsAfter,
+		writeStatements,
+		offeredStatement,
+	};
+};
+
+export type IntegrityStore = ReturnType<typeof makeIntegrityStore>;

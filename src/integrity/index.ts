@@ -25,6 +25,10 @@
  * `ed25519Seal` + `ed25519SealVerifier` separate signing from verification so
  * auditors need no secret.
  *
+ * **One verification for every store.** `verifySealedLog` and `prepareSeal`
+ * hold the algorithms; a store answers the reads of `LogIntegrityReads`, and
+ * its sealer commits a prepared seal however it commits.
+ *
  * @module integrity
  */
 export * from "./jcs";

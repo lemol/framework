@@ -1,0 +1,518 @@
+import {
+	type BatchStatement,
+	type DataError,
+	storageError,
+	toSafeInteger,
+} from "@lemol/framework/core";
+import {
+	AsyncSQLiteProjectionCheckpoints,
+	SQLiteProjectionCheckpoints,
+	SqliteAsyncDatabase,
+	SqliteDatabase,
+	runSqliteImmediateTransaction,
+} from "@lemol/framework/eventstore-sqlite";
+import {
+	DEFAULT_EVENT_REWRITES_TABLE,
+	type PreparedSeal,
+	type Seal,
+	type SealSigner,
+	type SealSigningError,
+	pendingSealEntries,
+	prepareSeal,
+} from "@lemol/framework/integrity";
+import { Clock, Duration, Effect, Layer, Result } from "effect";
+import { sealsTableName } from "./schema";
+import {
+	type IntegrityStore,
+	asyncQuery,
+	makeIntegrityStore,
+	startSealPosition,
+	syncQuery,
+} from "./store";
+
+export const DEFAULT_LOG_SEALER_NAME = "log-sealer";
+
+export interface SqliteLogSealerOptions<E = never, R = never> {
+	/** How many events a seal covers; 1000 unless given. */
+	readonly every?: number | undefined;
+	/**
+	 * Signs each seal, with a key the database does not hold: `hmacSeal` or
+	 * `ed25519Seal` from `integrity`. Unsigned when omitted.
+	 */
+	readonly sign?: SealSigner | undefined;
+	/**
+	 * Given each seal once it has committed, to keep where the database's
+	 * administrators cannot write: object storage with a lock, a timestamping
+	 * service, another account. Only a seal that committed is offered, so
+	 * sealers racing on one log never offer two seals under one `sealSeq`.
+	 *
+	 * A seal is marked offered when `onSeal` succeeds. One it failed for is
+	 * offered again at the start of the next pass, before anything else is
+	 * sealed; so is one whose sealer stopped in between, and every seal there
+	 * already was when `onSeal` is first given. The same seal may be offered
+	 * twice — by a sealer that stopped before it marked it, or by two that
+	 * both found it unmarked — and is the same seal each time: keep one per
+	 * `sealSeq`.
+	 */
+	readonly onSeal?: ((seal: Seal) => Effect.Effect<void, E, R>) | undefined;
+	/**
+	 * The checkpoint's name; `log-sealer` unless given. Every sealer of one
+	 * log takes the same one: there is one chain of seals per log, and the
+	 * checkpoint is what makes its sealers take turns.
+	 */
+	readonly name?: string | undefined;
+	readonly eventsTable?: string | undefined;
+	readonly checkpointsTable?: string | undefined;
+	/** Where recorded rewrites are read: see `DEFAULT_EVENT_REWRITES_TABLE`. */
+	readonly rewritesTable?: string | undefined;
+}
+
+export type SqliteLogSealerError<E = never> = DataError | SealSigningError | E;
+
+export interface SqliteLogSealerRunOptions {
+	/** How long to wait between passes; one second unless given. */
+	readonly interval?: Duration.Input | undefined;
+}
+
+export interface SqliteLogSealer<E = never, R = never> {
+	readonly name: string;
+	/**
+	 * Writes one seal when `every` events past the last one are there, and
+	 * resolves to it; to `undefined` when fewer are, or when another sealer
+	 * committed first.
+	 */
+	readonly step: Effect.Effect<Seal | undefined, SqliteLogSealerError<E>, R>;
+	/**
+	 * Seals every whole run of `every` events written before it was called,
+	 * and resolves to the seals this sealer wrote. What is left, fewer than
+	 * `every`, waits for the next seal.
+	 */
+	readonly catchUp: Effect.Effect<
+		ReadonlyArray<Seal>,
+		SqliteLogSealerError<E>,
+		R
+	>;
+	/**
+	 * Like `catchUp`, and seals what is left too, and every tombstone and
+	 * recorded rewrite not sealed yet: nothing written before it was called is
+	 * left out of a seal.
+	 */
+	readonly sealNow: Effect.Effect<
+		ReadonlyArray<Seal>,
+		SqliteLogSealerError<E>,
+		R
+	>;
+	/** `catchUp` over and over, a pass every `interval`; a failure waits for the next. */
+	readonly run: (
+		options?: SqliteLogSealerRunOptions,
+	) => Effect.Effect<never, never, R>;
+}
+
+type Commit = "committed" | "busy";
+
+/** What tells one SQLite from another: how a seal commits, and how it is marked. */
+interface Backend {
+	readonly store: IntegrityStore;
+	readonly checkpoint: Effect.Effect<number | undefined, DataError>;
+	readonly tip: Effect.Effect<number, DataError>;
+	/**
+	 * Commits the seal's statements and moves the checkpoint from `from` to
+	 * `next`, all or nothing, unless the checkpoint has moved or a seal has
+	 * been written since `last` was read: then commits nothing and answers
+	 * `busy`.
+	 */
+	readonly commit: (
+		prepared: PreparedSeal,
+		from: number,
+		last: Seal | undefined,
+		next: number,
+	) => Effect.Effect<Commit, DataError>;
+	readonly run: (
+		statements: ReadonlyArray<BatchStatement>,
+	) => Effect.Effect<void, DataError>;
+}
+
+type Advance =
+	| { readonly status: "busy" }
+	| { readonly status: "sealed"; readonly seal: Seal; readonly next: number }
+	| { readonly status: "waiting"; readonly next: number };
+
+const makeSealer = <E, R>(
+	backend: Backend,
+	options: SqliteLogSealerOptions<E, R>,
+	every: number,
+	name: string,
+): SqliteLogSealer<E, R> => {
+	const { store } = backend;
+	const onSeal = options.onSeal;
+
+	const offer = (seal: Seal): Effect.Effect<void, E | DataError, R> =>
+		onSeal === undefined
+			? Effect.void
+			: Effect.andThen(
+					onSeal(seal),
+					backend.run([store.offeredStatement(seal.sealSeq)]),
+				);
+
+	/** Offers every committed seal `onSeal` has not taken yet, in chain order. */
+	const offerPending: Effect.Effect<void, E | DataError, R> =
+		onSeal === undefined
+			? Effect.void
+			: Effect.flatMap(store.unofferedSeals, (seals) =>
+					Effect.forEach(seals, offer, { discard: true }),
+				);
+
+	const advance = (
+		force: boolean,
+	): Effect.Effect<Advance, SqliteLogSealerError<E>, R> =>
+		Effect.gen(function* () {
+			yield* offerPending;
+
+			const from = yield* backend.checkpoint;
+
+			if (from === undefined) {
+				return yield* Effect.fail(
+					storageError(
+						`The log sealer's checkpoint ${name} is gone: make it again at the last sealed position to go on`,
+						undefined,
+					),
+				);
+			}
+
+			const events = yield* store.eventsAfter({ globalSeq: from }, every);
+			const next = events.at(-1)?.position.globalSeq ?? from;
+
+			if (events.length < every && !force) {
+				return { status: "waiting", next } as const;
+			}
+
+			const records = yield* pendingSealEntries(store);
+
+			if (events.length === 0 && records.length === 0) {
+				return { status: "waiting", next } as const;
+			}
+
+			const last = yield* store.latestSeal;
+
+			const prepared = yield* prepareSeal({
+				events,
+				records,
+				last,
+				start: startSealPosition,
+				sealedAt: new Date(yield* Clock.currentTimeMillis),
+				sign: options.sign,
+			});
+
+			if ((yield* backend.commit(prepared, from, last, next)) === "busy") {
+				return { status: "busy" } as const;
+			}
+
+			yield* offer(prepared.seal);
+
+			return { status: "sealed", seal: prepared.seal, next } as const;
+		});
+
+	// Whatever was written before the call is final: SQLite commits one
+	// writer at a time, in the order of `global_seq`.
+	const sealUpTo = (force: boolean) =>
+		Effect.gen(function* () {
+			const target = yield* backend.tip;
+			const sealed: Array<Seal> = [];
+
+			while (true) {
+				const outcome = yield* advance(force);
+
+				if (outcome.status === "busy") {
+					// Another sealer committed first: read again what it left.
+					yield* Effect.sleep("5 millis");
+
+					continue;
+				}
+
+				if (outcome.status === "sealed") sealed.push(outcome.seal);
+
+				if (outcome.status === "waiting" || outcome.next >= target) {
+					return sealed as ReadonlyArray<Seal>;
+				}
+			}
+		});
+
+	const catchUp = sealUpTo(false);
+
+	return {
+		name,
+		step: Effect.map(advance(false), (outcome) =>
+			outcome.status === "sealed" ? outcome.seal : undefined,
+		),
+		catchUp,
+		sealNow: sealUpTo(true),
+		run: (runOptions: SqliteLogSealerRunOptions = {}) =>
+			catchUp.pipe(
+				Effect.catch((error) =>
+					Effect.logWarning("The log sealer failed a pass", error),
+				),
+				Effect.andThen(
+					Effect.sleep(runOptions.interval ?? Duration.seconds(1)),
+				),
+				Effect.forever,
+			),
+	};
+};
+
+const everyOf = (every: number | undefined) =>
+	every === undefined
+		? Effect.succeed(1000)
+		: Number.isInteger(every) && every >= 1
+			? Effect.succeed(every)
+			: Effect.die(
+					new RangeError(`every must be a positive integer, not ${every}`),
+				);
+
+const latestSealSql = (eventsTable: string) =>
+	`SELECT CAST(COALESCE(MAX(seal_seq), 0) AS TEXT) AS seq FROM ${sealsTableName(eventsTable)}`;
+
+const tipSql = (eventsTable: string) =>
+	`SELECT CAST(COALESCE(MAX(global_seq), 0) AS TEXT) AS seq FROM ${eventsTable}`;
+
+const seqOf = (row: unknown): number =>
+	row == null ? 0 : toSafeInteger((row as { readonly seq: string }).seq, "seq");
+
+/**
+ * The log's sealer on a synchronous SQLite: a consumer behind a checkpoint,
+ * like a projector, that walks the whole log in order, archived events
+ * included, hashes each event as it reads it and writes a seal every `every`
+ * events. A seal holds the position it reached and a hash chained from the
+ * last seal over every event hash since, and over each tombstone and recorded
+ * rewrite it is the first to see.
+ *
+ * It reads and signs outside any transaction, then commits the seal, its
+ * hashes and the checkpoint in one transaction that holds the write lock and
+ * first checks that neither the checkpoint nor the last seal has moved since
+ * it read them. Sealers on several connections take turns that way: one
+ * commits, the others read again, so there is one chain however many run.
+ * Writers take no new lock and wait for nothing but that commit.
+ */
+export const makeSqliteLogSealer = Effect.fnUntraced(function* <
+	E = never,
+	R = never,
+>(
+	options: SqliteLogSealerOptions<E, R> = {},
+): Effect.fn.Return<SqliteLogSealer<E, R>, DataError, SqliteDatabase> {
+	const db = yield* Effect.service(SqliteDatabase);
+	const every = yield* everyOf(options.every);
+	const name = options.name ?? DEFAULT_LOG_SEALER_NAME;
+	const eventsTable = options.eventsTable ?? "events";
+	const checkpoints = new SQLiteProjectionCheckpoints(
+		db,
+		options.checkpointsTable,
+	);
+
+	const store = makeIntegrityStore(
+		syncQuery(db),
+		eventsTable,
+		options.rewritesTable ?? DEFAULT_EVENT_REWRITES_TABLE,
+	);
+
+	yield* Effect.fromResult(checkpoints.ensure(name));
+
+	const scalar = (sql: string, message: string) =>
+		Effect.try({
+			try: () => seqOf(db.get(sql)),
+			catch: (error) => storageError(message, error),
+		});
+
+	const run = (statements: ReadonlyArray<BatchStatement>) =>
+		Effect.try({
+			try: () => {
+				for (const statement of statements) {
+					db.run(statement.sql, ...(statement.params ?? []));
+				}
+			},
+			catch: (error) => storageError("Failed to write the seals", error),
+		});
+
+	const commit = (
+		prepared: PreparedSeal,
+		from: number,
+		last: Seal | undefined,
+		next: number,
+	) =>
+		Effect.fromResult(
+			runSqliteImmediateTransaction(
+				db,
+				(): Result.Result<Commit, DataError> => {
+					const now = checkpoints.read(name);
+
+					if (Result.isFailure(now)) return Result.fail(now.failure);
+
+					const latest = seqOf(db.get(latestSealSql(eventsTable)));
+
+					if (now.success !== from || latest !== (last?.sealSeq ?? 0)) {
+						return Result.succeed("busy");
+					}
+
+					for (const statement of store.writeStatements(prepared)) {
+						db.run(statement.sql, ...(statement.params ?? []));
+					}
+
+					const moved = checkpoints.write(name, next);
+
+					return Result.isFailure(moved)
+						? Result.fail(moved.failure)
+						: Result.succeed("committed");
+				},
+			),
+		);
+
+	return makeSealer<E, R>(
+		{
+			store,
+			checkpoint: Effect.suspend(() =>
+				Effect.fromResult(checkpoints.read(name)),
+			),
+			tip: Effect.suspend(() =>
+				scalar(
+					tipSql(eventsTable),
+					"Failed to read the latest global sequence",
+				),
+			),
+			commit,
+			run,
+		},
+		options,
+		every,
+		name,
+	);
+});
+
+/**
+ * The log's sealer on an asynchronous SQLite — D1, or any reached through
+ * `SqliteAsyncDatabase` — which has no transaction to hold open.
+ *
+ * It reads and signs, then commits the seal, the hashes of its events, its
+ * records and the checkpoint in one batch, after the checkpoint's
+ * `guardStatement`: a batch read from a checkpoint that has since moved is
+ * refused whole, and so is one whose seal number another sealer took. The
+ * refused sealer reads again, so concurrent sealers never fork the chain.
+ */
+export const makeSqliteBatchLogSealer = Effect.fnUntraced(function* <
+	E = never,
+	R = never,
+>(
+	options: SqliteLogSealerOptions<E, R> = {},
+): Effect.fn.Return<SqliteLogSealer<E, R>, DataError, SqliteAsyncDatabase> {
+	const db = yield* Effect.service(SqliteAsyncDatabase);
+	const every = yield* everyOf(options.every);
+	const name = options.name ?? DEFAULT_LOG_SEALER_NAME;
+	const eventsTable = options.eventsTable ?? "events";
+	const checkpoints = new AsyncSQLiteProjectionCheckpoints(
+		db,
+		options.checkpointsTable,
+	);
+
+	const store = makeIntegrityStore(
+		asyncQuery(db),
+		eventsTable,
+		options.rewritesTable ?? DEFAULT_EVENT_REWRITES_TABLE,
+	);
+
+	yield* checkpoints.ensure(name);
+
+	const scalar = (sql: string, message: string) =>
+		Effect.tryPromise({
+			try: async () => seqOf(await db.get(sql)),
+			catch: (error) => storageError(message, error),
+		});
+
+	const run = (statements: ReadonlyArray<BatchStatement>) =>
+		Effect.asVoid(
+			Effect.tryPromise({
+				try: () => db.batch(statements),
+				catch: (error) => storageError("Failed to write the seals", error),
+			}),
+		);
+
+	const latestSeal = scalar(
+		latestSealSql(eventsTable),
+		"Failed to read the last seal",
+	);
+
+	const commit = (
+		prepared: PreparedSeal,
+		from: number,
+		last: Seal | undefined,
+		next: number,
+	): Effect.Effect<Commit, DataError> =>
+		Effect.tryPromise({
+			try: () =>
+				db.batch([
+					checkpoints.guardStatement(name, from),
+					...store.writeStatements(prepared),
+					checkpoints.writeStatement(name, next),
+				]),
+			catch: (error) => error,
+		}).pipe(
+			Effect.as<Commit>("committed"),
+			// Whatever the driver calls the refusal, it shows in what moved: the
+			// checkpoint, or the last seal.
+			Effect.catch((error) =>
+				Effect.gen(function* () {
+					const now = yield* checkpoints.read(name);
+					const latest = yield* latestSeal;
+
+					if (now !== from || latest !== (last?.sealSeq ?? 0)) {
+						return "busy" as const;
+					}
+
+					return yield* Effect.fail(
+						storageError("Failed to seal the log", error),
+					);
+				}),
+			),
+		);
+
+	return makeSealer<E, R>(
+		{
+			store,
+			checkpoint: Effect.suspend(() => checkpoints.read(name)),
+			tip: Effect.suspend(() =>
+				scalar(
+					tipSql(eventsTable),
+					"Failed to read the latest global sequence",
+				),
+			),
+			commit,
+			run,
+		},
+		options,
+		every,
+		name,
+	);
+});
+
+/**
+ * Runs a log sealer on a synchronous SQLite in the background for as long as
+ * the layer lives: add it to an application the way a projector is added.
+ */
+export const layerSqliteLogSealer = <E = never, R = never>(
+	options: SqliteLogSealerOptions<E, R> & SqliteLogSealerRunOptions = {},
+): Layer.Layer<never, DataError, SqliteDatabase | R> =>
+	Layer.effectDiscard(
+		Effect.gen(function* () {
+			const sealer = yield* makeSqliteLogSealer(options);
+
+			yield* Effect.forkScoped(sealer.run(options));
+		}),
+	);
+
+/** `layerSqliteLogSealer` on D1 and every asynchronous SQLite. */
+export const layerSqliteBatchLogSealer = <E = never, R = never>(
+	options: SqliteLogSealerOptions<E, R> & SqliteLogSealerRunOptions = {},
+): Layer.Layer<never, DataError, SqliteAsyncDatabase | R> =>
+	Layer.effectDiscard(
+		Effect.gen(function* () {
+			const sealer = yield* makeSqliteBatchLogSealer(options);
+
+			yield* Effect.forkScoped(sealer.run(options));
+		}),
+	);
