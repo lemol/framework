@@ -71,6 +71,70 @@ for (const name of ["bun:sqlite", "node:sqlite"] as const) {
 }
 
 for (const [name, open] of sqliteDrivers) {
+	it(`keeps a handwritten decodeMany on event entries with its receiver on ${name}`, () => {
+		const { db, close } = open();
+
+		db.exec(makeEventsTableSql());
+		db.exec(makeSqliteTombstonesTableSql());
+		db.exec(makeSnapshotsTableSql("snapshots"));
+		const codec = Schema.toCodecJson(
+			Schema.TaggedStruct("Added", { value: Schema.Number }),
+		);
+
+		const stateCodec = Schema.toCodecJson(Schema.Number);
+		const seen: Array<string> = [];
+		const repo = new SQLiteRepository(db, {
+			tableName: "events",
+			aggregateType: "Counter",
+			events: codec,
+			schemaVersion: 1,
+			initial: (_id: string) => 0,
+			evolve: (state, event) => state + event.value,
+			snapshots: {
+				tableName: "snapshots",
+				codec: stateCodec,
+				schemaVersion: 1,
+				every: 1,
+			},
+			payload: {
+				encode: (payload) => ({ wrapped: payload }),
+				decode(payload) {
+					return (payload as { wrapped: Schema.Json }).wrapped;
+				},
+				decodeMany(entries) {
+					for (const entry of entries) {
+						if (entry.context.kind !== "event") {
+							throw new Error("decodeMany expects event entries");
+						}
+
+						seen.push(entry.context.eventId);
+					}
+
+					// A method, not a closure: the store calls it on the
+					// transform, so `this.decode` resolves.
+					return entries.map((entry) =>
+						this.decode(entry.payload, entry.context),
+					);
+				},
+			},
+		});
+
+		Result.getOrThrow(
+			repo.save("a", 0, [{ _tag: "Added", value: 1 }], emptyMetadata),
+		);
+		// Writes the snapshot: the next load reads a snapshot alone.
+		expect(Result.getOrThrow(repo.load("a")).state).toBe(1);
+		expect(Result.getOrThrow(repo.load("a")).state).toBe(1);
+		Result.getOrThrow(
+			repo.save("a", 1, [{ _tag: "Added", value: 2 }], emptyMetadata),
+		);
+		// A snapshot beside one tail event: both decode through the same
+		// handwritten callbacks.
+		expect(Result.getOrThrow(repo.load("a")).state).toBe(3);
+		expect(seen.length).toBeGreaterThan(0);
+		close();
+	});
+
 	it(`forgets events and snapshots without affecting other aggregates on ${name}`, () => {
 		const { db, close } = open();
 

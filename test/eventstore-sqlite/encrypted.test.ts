@@ -2,6 +2,8 @@ import { expect, it } from "bun:test";
 import {
 	CommandBus,
 	type DataError,
+	type EventSource,
+	type PayloadContext,
 	type Projection,
 	type SyncProtection,
 	decideWorkflow,
@@ -25,7 +27,12 @@ import { makeCommandBusLayer } from "@lemol/framework/monolith-sqlite";
 import {
 	SubjectKeys,
 	SyncSubjectKeys,
+	associatedDataOf,
+	bytesJson,
+	defaultFieldCipher,
 	encrypted,
+	isSyncFieldCipher,
+	parseProtectedValue,
 	protectedValuePrefix,
 	webCryptoFieldCipher,
 } from "@lemol/framework/privacy";
@@ -168,6 +175,85 @@ for (const [name, open] of sqliteDrivers) {
 
 				void checkRefused;
 
+				// An annotation cannot smuggle a protected source into a
+				// synchronous projector: the widened source still reads
+				// through the effectful face, and the sync face still needs
+				// its keys.
+				const typed: EventSource<CustomerEvent, "sync"> = {
+					...customerSource,
+					protect: encrypted(),
+				};
+
+				const viaTypedOn = defineProjection({
+					name: "via-typed-on",
+					on: [on(typed, { CustomerRegistered: () => Effect.void })],
+				});
+
+				const viaTypedSource = defineProjection({
+					name: "via-typed-source",
+					on: [
+						projectionSource(typed, {
+							CustomerRegistered: () => Effect.void,
+						}),
+					],
+				});
+
+				const checkTypedRefused = () => {
+					// @ts-expect-error an annotated protected source is still effectful
+					makeSqliteProjector(viaTypedOn);
+					// @ts-expect-error an annotated protected source is still effectful
+					makeSqliteProjector(viaTypedSource);
+					const typedApplying = onSync(typed, {
+						CustomerRegistered: () => Effect.void,
+					}).apply(stored[0]!);
+
+					// @ts-expect-error the sync face needs its keys in scope
+					Effect.runSync(typedApplying);
+				};
+
+				void checkTypedRefused;
+
+				// A plain synchronous handwritten payload builds on the sync
+				// builders; a suspending one belongs on `on`.
+				const syncDecoded = {
+					...customerSource,
+					payload: {
+						encode: (payload: Schema.Json) => payload,
+						decode: (payload: Schema.Json) => payload,
+					},
+				};
+
+				const suspendingDecoded = {
+					...customerSource,
+					payload: {
+						encode: (payload: Schema.Json) => Effect.succeed(payload),
+						decode: (_payload: Schema.Json) =>
+							Effect.succeed(_payload as Schema.Json),
+					},
+				};
+
+				const checkDecoders = () => {
+					onSync(syncDecoded, {
+						CustomerRegistered: () => Effect.void,
+					});
+					projectionSourceSync(syncDecoded, {
+						CustomerRegistered: () => Effect.void,
+					});
+					on(suspendingDecoded, {
+						CustomerRegistered: () => Effect.void,
+					});
+					// @ts-expect-error a suspending decoder cannot run synchronously
+					onSync(suspendingDecoded, {
+						CustomerRegistered: () => Effect.void,
+					});
+					// @ts-expect-error a suspending decoder cannot run synchronously
+					projectionSourceSync(suspendingDecoded, {
+						CustomerRegistered: () => Effect.void,
+					});
+				};
+
+				void checkDecoders;
+
 				const onFailure = yield* Effect.flip(
 					makeSqliteProjector(
 						viaOn as unknown as Projection<never, never, "sync">,
@@ -300,12 +386,18 @@ for (const [name, open] of sqliteDrivers) {
 				Result.getOrThrow(repo.load("a"));
 				Result.getOrThrow(repo.load("b"));
 
-				const storedPayloadTexts = (): Array<string> =>
-					(
-						handle.db.all(
-							"SELECT payload FROM events UNION ALL SELECT payload FROM snapshots",
-						) as Array<{ payload: string }>
-					).map((row) => row.payload);
+				// The table never holds a declared value. Each row parses as
+				// JSON, each declared path holds a well-formed protected
+				// string that opens to its expected cleartext, and every
+				// other string is allowlisted. No substring search: base64url
+				// ciphertext can spell a name by chance.
+				const cipher = defaultFieldCipher();
+
+				if (!isSyncFieldCipher(cipher)) {
+					throw new Error("expected a synchronous cipher");
+				}
+
+				const syncKeys = yield* SyncSubjectKeys;
 
 				const storedStrings = (value: unknown): Array<string> => {
 					if (typeof value === "string") return [value];
@@ -319,60 +411,34 @@ for (const [name, open] of sqliteDrivers) {
 					return [];
 				};
 
-				const atRest = JSON.stringify(storedPayloadTexts());
+				const openProtected = (
+					text: unknown,
+					at: ReadonlyArray<string>,
+					context: PayloadContext,
+					expected: Schema.Json,
+				): string => {
+					expect(typeof text).toBe("string");
 
-				for (const secret of [
-					"Alice",
-					"alice@example.com",
-					"Bob",
-					"bob@example.com",
-					"meeting",
-					"2026-01-02",
-				]) {
-					expect(atRest).not.toContain(secret);
-				}
+					const parsed = parseProtectedValue(text as string);
 
-				const registerRow = JSON.parse(
-					(
-						handle.db.get(
-							"SELECT payload FROM events WHERE aggregate_id = ? AND version = 1",
-							"a",
-						) as { payload: string }
-					).payload,
-				) as { name: string; email: string; since: string };
+					expect(typeof parsed).toBe("object");
 
-				expect(registerRow.name.startsWith(protectedValuePrefix)).toBe(true);
-				expect(registerRow.email.startsWith(protectedValuePrefix)).toBe(true);
-				expect(registerRow.since.startsWith(protectedValuePrefix)).toBe(true);
+					if (typeof parsed === "string") {
+						throw new Error(`malformed protected value: ${parsed}`);
+					}
 
-				const referralRow = JSON.parse(
-					(
-						handle.db.get(
-							"SELECT payload FROM events WHERE aggregate_id = ? AND version = 2",
-							"b",
-						) as { payload: string }
-					).payload,
-				) as { note: string; referrerName: string };
+					const cleartext = bytesJson(
+						cipher.openSync(
+							syncKeys.open(parsed.keyId, parsed.version),
+							{ nonce: parsed.nonce, ciphertext: parsed.ciphertext },
+							associatedDataOf(parsed, at, context),
+						),
+					);
 
-				expect(referralRow.note.startsWith(protectedValuePrefix)).toBe(true);
-				expect(referralRow.referrerName.startsWith(protectedValuePrefix)).toBe(
-					true,
-				);
+					expect(cleartext).toEqual(expected);
 
-				const snapshotRow = JSON.parse(
-					(
-						handle.db.get(
-							"SELECT payload FROM snapshots WHERE aggregate_id = ?",
-							"b",
-						) as { payload: string }
-					).payload,
-				) as { name: string; email: string; referrerName: string };
-
-				expect(snapshotRow.name.startsWith(protectedValuePrefix)).toBe(true);
-				expect(snapshotRow.email.startsWith(protectedValuePrefix)).toBe(true);
-				expect(snapshotRow.referrerName.startsWith(protectedValuePrefix)).toBe(
-					true,
-				);
+					return text as string;
+				};
 
 				const cleartext = new Set([
 					"CustomerRegistered",
@@ -384,12 +450,103 @@ for (const [name, open] of sqliteDrivers) {
 					"",
 				]);
 
-				for (const text of storedPayloadTexts()) {
-					for (const value of storedStrings(JSON.parse(text))) {
-						if (cleartext.has(value)) continue;
+				const checkRow = (
+					payload: Record<string, Schema.Json>,
+					at: (path: string) => ReadonlyArray<string>,
+					context: PayloadContext,
+					expected: Record<string, Schema.Json>,
+				): void => {
+					const sealed = new Set<string>();
 
-						expect(value.startsWith(protectedValuePrefix)).toBe(true);
+					for (const [path, want] of Object.entries(expected)) {
+						sealed.add(openProtected(payload[path], at(path), context, want));
 					}
+
+					for (const value of storedStrings(payload)) {
+						if (sealed.has(value)) {
+							expect(value.startsWith(protectedValuePrefix)).toBe(true);
+
+							continue;
+						}
+
+						expect(cleartext.has(value)).toBe(true);
+					}
+				};
+
+				const eventRows = handle.db.all(
+					"SELECT aggregate_id, CAST(version AS TEXT) AS version, event_id, event_type, CAST(schema_version AS TEXT) AS schema_version, payload FROM events ORDER BY aggregate_id, version",
+				) as Array<{
+					aggregate_id: string;
+					version: string;
+					event_id: string;
+					event_type: string;
+					schema_version: string;
+					payload: string;
+				}>;
+
+				expect(
+					eventRows.map((row) => `${row.aggregate_id}:${row.version}`),
+				).toEqual(["a:1", "b:1", "b:2"]);
+
+				const expectedEvents: Record<string, Record<string, Schema.Json>> = {
+					"a:1": {
+						name: "Alice",
+						email: "alice@example.com",
+						since: "2026-01-02T03:04:05.000Z",
+					},
+					"b:1": {
+						name: "Bob",
+						email: "bob@example.com",
+						since: "2026-01-02T03:04:05.000Z",
+					},
+					"b:2": { note: "meeting", referrerName: "Alice" },
+				};
+
+				for (const row of eventRows) {
+					checkRow(
+						JSON.parse(row.payload) as Record<string, Schema.Json>,
+						(path) => [path],
+						{
+							kind: "event",
+							aggregateType: "Customer",
+							aggregateId: row.aggregate_id,
+							eventType: row.event_type,
+							schemaVersion: Number(row.schema_version),
+							eventId: row.event_id,
+						},
+						expectedEvents[`${row.aggregate_id}:${row.version}`]!,
+					);
+				}
+
+				const snapshotRows = handle.db.all(
+					"SELECT aggregate_id, CAST(version AS TEXT) AS version, CAST(schema_version AS TEXT) AS schema_version, payload FROM snapshots ORDER BY aggregate_id",
+				) as Array<{
+					aggregate_id: string;
+					version: string;
+					schema_version: string;
+					payload: string;
+				}>;
+
+				expect(snapshotRows.map((row) => row.aggregate_id)).toEqual(["a", "b"]);
+
+				const expectedSnapshots: Record<string, Record<string, Schema.Json>> = {
+					a: { name: "Alice", email: "alice@example.com" },
+					b: { name: "Bob", email: "bob@example.com", referrerName: "Alice" },
+				};
+
+				for (const row of snapshotRows) {
+					checkRow(
+						JSON.parse(row.payload) as Record<string, Schema.Json>,
+						(path) => [path],
+						{
+							kind: "snapshot",
+							aggregateType: "Customer",
+							aggregateId: row.aggregate_id,
+							schemaVersion: Number(row.schema_version),
+							version: Number(row.version),
+						},
+						expectedSnapshots[row.aggregate_id]!,
+					);
 				}
 
 				const seen: string[] = [];

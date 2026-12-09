@@ -109,6 +109,12 @@ export interface PayloadEntry {
 	readonly context: EventPayloadContext;
 }
 
+/** One payload of a load, as `decodeLoad` is given it: a snapshot beside its tail. */
+export interface SyncLoadEntry {
+	readonly payload: Schema.Json;
+	readonly context: PayloadContext;
+}
+
 /**
  * Rewrites a payload on its way into the store and back: field encryption
  * under a subject's key, values kept apart from the log, an index row.
@@ -180,8 +186,22 @@ export interface SyncPayloadDecoder {
 		payload: Schema.Json,
 		context: PayloadContext,
 	) => DecodedPayload;
+	/**
+	 * Every event of a load or of a reader's page at once, in the order
+	 * given: only event entries, never the snapshot, which always goes
+	 * through `decode`.
+	 */
 	readonly decodeMany?:
 		| ((entries: ReadonlyArray<PayloadEntry>) => ReadonlyArray<DecodedPayload>)
+		| undefined;
+	/**
+	 * A load's snapshot followed by its tail, so one key scope covers both:
+	 * a bound protection implements it, and a store calls it on the
+	 * transform. Handwritten callbacks leave it out and keep the contract
+	 * above.
+	 */
+	readonly decodeLoad?:
+		| ((entries: ReadonlyArray<SyncLoadEntry>) => ReadonlyArray<DecodedPayload>)
 		| undefined;
 }
 

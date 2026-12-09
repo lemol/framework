@@ -51,10 +51,7 @@ const target = {
 	snapshots: CustomerState,
 };
 
-const bound = (options?: EncryptedOptions) =>
-	options?.cipher === undefined
-		? encrypted().bind(target)
-		: encrypted({ cipher: options.cipher }).bind(target);
+const bound = (options?: EncryptedOptions) => encrypted(options).bind(target);
 
 const syncBound = () => encrypted().bind(target);
 

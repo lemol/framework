@@ -33,6 +33,7 @@ import {
 	type TaggedEventStore,
 	type TaggedSequencedEvent,
 	type DecodedPayload,
+	type SyncLoadEntry,
 	type UpcasterRegistry,
 	aggregateIdFormatterOf,
 	aggregateSpanAttributes,
@@ -549,7 +550,7 @@ export class SQLiteRepository<
 		let decodedPayloads: ReadonlyArray<DecodedPayload> | undefined;
 
 		if (
-			payloads?.decodeMany !== undefined &&
+			payloads !== undefined &&
 			(snapshotRow !== undefined || rows.success.length > 0)
 		) {
 			const seedAndTail = this.decodeSeedAndTail(id, snapshotRow, rows.success);
@@ -938,9 +939,12 @@ export class SQLiteRepository<
 	}
 
 	/**
-	 * One decode plan for a load's snapshot and its tail, so a key they name
-	 * opens once. The sharing ends with this load: a key destroyed
-	 * afterwards still opens forgotten on the next one.
+	 * One decode plan for a load's snapshot and its tail. A bound protection
+	 * decodes both through `decodeLoad`, so a key they name opens once; the
+	 * sharing ends with this load, and a key destroyed afterwards still
+	 * opens forgotten on the next one. Handwritten callbacks keep their
+	 * contract: the snapshot goes through `decode`, the tail through
+	 * `decodeMany`, each called on the transform.
 	 */
 	private decodeSeedAndTail(
 		id: Id,
@@ -957,19 +961,87 @@ export class SQLiteRepository<
 		},
 		DataError
 	> {
-		const snapshots = this.config.snapshots;
-		const decodeMany = this.config.payload?.decodeMany as unknown as (
-			entries: ReadonlyArray<{
-				readonly payload: Schema.Json;
-				readonly context: PayloadContext;
-			}>,
-		) => ReadonlyArray<DecodedPayload>;
-
+		const payload = this.config.payload;
 		const storedEvents = eventRows.map(toStoredEvent);
-		const entries: Array<{
-			readonly payload: Schema.Json;
-			readonly context: PayloadContext;
-		}> = [];
+
+		if (payload?.decodeLoad !== undefined) {
+			return this.decodeSeedAndTailTogether(id, snapshotRow, storedEvents);
+		}
+
+		const seed = this.decodeSeedAlone(id, snapshotRow);
+
+		if (Result.isFailure(seed)) return Result.fail(seed.failure);
+
+		const tail = this.decodeTailBatched(storedEvents);
+
+		if (Result.isFailure(tail)) return Result.fail(tail.failure);
+
+		return Result.succeed({
+			state: seed.success.state,
+			version: seed.success.version,
+			storedEvents,
+			decodedTail: tail.success,
+		});
+	}
+
+	/** The tail beside no snapshot, or beside one: only event entries. */
+	private decodeTailBatched(
+		storedEvents: ReadonlyArray<StoredEvent>,
+	): Result.Result<ReadonlyArray<DecodedPayload>, DataError> {
+		const payload = this.config.payload;
+
+		if (payload?.decodeMany !== undefined) {
+			// Called on the transform, so a method's receiver holds.
+			const decoded = payload.decodeMany(
+				storedEvents.map((stored) => ({
+					payload: stored.payload,
+					context: eventPayloadContext(stored),
+				})),
+			);
+
+			if (decoded.length !== storedEvents.length) {
+				return Result.fail(
+					storageError(
+						"decodeMany returned the wrong number of payloads",
+						undefined,
+					),
+				);
+			}
+
+			return Result.succeed(decoded);
+		}
+
+		return Result.succeed(
+			storedEvents.map((stored) =>
+				payload === undefined
+					? stored.payload
+					: payload.decode(stored.payload, eventPayloadContext(stored)),
+			),
+		);
+	}
+
+	/**
+	 * A bound protection's load: the snapshot followed by its tail, through
+	 * one `decodeLoad`, so one key scope covers both.
+	 */
+	private decodeSeedAndTailTogether(
+		id: Id,
+		snapshotRow:
+			| { readonly raw: Schema.Json; readonly version: number }
+			| undefined,
+		storedEvents: ReadonlyArray<StoredEvent>,
+	): Result.Result<
+		{
+			readonly state: State;
+			readonly version: number;
+			readonly storedEvents: ReadonlyArray<StoredEvent>;
+			readonly decodedTail: ReadonlyArray<DecodedPayload>;
+		},
+		DataError
+	> {
+		const snapshots = this.config.snapshots;
+		const payload = this.config.payload!;
+		const entries: Array<SyncLoadEntry> = [];
 
 		if (snapshotRow !== undefined && snapshots !== undefined) {
 			entries.push({
@@ -993,12 +1065,13 @@ export class SQLiteRepository<
 
 		// A transform's synchronous decode throws its failure; the
 		// transaction around the load turns it into one, as for one decode.
-		const decoded = decodeMany(entries);
+		// Called on the transform, so a method's receiver holds.
+		const decoded = payload.decodeLoad!(entries);
 
 		if (decoded.length !== entries.length) {
 			return Result.fail(
 				storageError(
-					"decodeMany returned the wrong number of payloads",
+					"decodeLoad returned the wrong number of payloads",
 					undefined,
 				),
 			);

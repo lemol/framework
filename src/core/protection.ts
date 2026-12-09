@@ -48,23 +48,37 @@ export interface SyncProtection<R = never, S = never> extends Protection<R> {
 	};
 }
 
-/** What a source's protection requires, read off its type. */
-export type ProtectionServices<S> = S extends {
-	readonly protect: Protection<infer R>;
-}
-	? R
+/**
+ * What a source's protection requires, read off its type, including an
+ * annotated source whose protection only may be there: an unknown
+ * requirement refuses to run until the caller states what it provides.
+ */
+export type ProtectionServices<S> = "protect" extends keyof S
+	? S extends { readonly protect?: infer P }
+		? Exclude<P, undefined> extends Protection<infer R>
+			? R
+			: Exclude<P, undefined> extends never
+				? never
+				: unknown
+		: never
 	: never;
 
 /**
  * What a source's synchronous protection requires: the synchronous face
  * (`S`), for a projection or a repository that reads it inside a
  * synchronous transaction and cannot wait for the effectful one. Sources
- * without a synchronous protection need nothing extra.
+ * without a synchronous protection need nothing extra; a source whose
+ * protection only may be there refuses to run until the caller states
+ * what it provides.
  */
-export type SyncProtectionServices<S> = S extends {
-	readonly protect: SyncProtection<any, infer SyncServices>;
-}
-	? SyncServices
+export type SyncProtectionServices<S> = "protect" extends keyof S
+	? S extends { readonly protect?: infer P }
+		? Exclude<P, undefined> extends SyncProtection<any, infer SyncServices>
+			? SyncServices
+			: Exclude<P, undefined> extends never
+				? never
+				: unknown
+		: never
 	: never;
 
 /**

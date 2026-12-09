@@ -14,8 +14,14 @@ import { layerSqlite as bunSqlite } from "@lemol/framework/eventstore-sqlite/bun
 import { layerSqlite as nodeSqlite } from "@lemol/framework/eventstore-sqlite/node-sqlite";
 import {
 	SubjectKeys,
+	SyncSubjectKeys,
+	associatedDataOf,
+	bytesJson,
+	defaultFieldCipher,
 	encrypted,
+	isSyncFieldCipher,
 	layerLocalKeyWrap,
+	parseProtectedValue,
 } from "@lemol/framework/privacy";
 import {
 	installSqliteSubjectKeys,
@@ -130,14 +136,120 @@ const program = Effect.gen(function* () {
 			throw new Error("Expected both customers in directory before destroy");
 		}
 
-		const raw = JSON.stringify(
-			database.all(
-				"SELECT payload FROM events UNION ALL SELECT payload FROM snapshots",
-			),
-		);
+		// The table never holds a name. Each row parses as JSON, the
+		// name holds a well-formed protected string that opens to its
+		// expected cleartext, and every other string is allowlisted. No
+		// substring search: base64url ciphertext can spell a name by chance.
+		const cipher = defaultFieldCipher();
 
-		if (raw.includes("Alice") || raw.includes("Bob")) {
-			throw new Error("Plaintext in store");
+		if (!isSyncFieldCipher(cipher)) {
+			throw new Error("expected a synchronous cipher");
+		}
+
+		const syncKeys = yield* SyncSubjectKeys;
+		const expected = new Map([
+			["a", "Alice"],
+			["b", "Bob"],
+		]);
+
+		const eventRows = database.all(
+			"SELECT aggregate_id, event_id, payload FROM events",
+		) as Array<{ aggregate_id: string; event_id: string; payload: string }>;
+
+		const snapshotRows = database.all(
+			"SELECT aggregate_id, payload FROM snapshots",
+		) as Array<{ aggregate_id: string; payload: string }>;
+
+		if (
+			snapshotRows.length !== 2 ||
+			!snapshotRows.every((row) => expected.has(row.aggregate_id))
+		) {
+			throw new Error("Expected one snapshot per customer");
+		}
+
+		const checkName = (
+			name: unknown,
+			aggregateId: string,
+			context:
+				| {
+						readonly kind: "event";
+						readonly aggregateType: string;
+						readonly aggregateId: string;
+						readonly eventType: string;
+						readonly schemaVersion: number;
+						readonly eventId: string;
+				  }
+				| {
+						readonly kind: "snapshot";
+						readonly aggregateType: string;
+						readonly aggregateId: string;
+						readonly schemaVersion: number;
+						readonly version: number;
+				  },
+		): void => {
+			if (typeof name !== "string") {
+				throw new Error("Expected the name at rest to be a string");
+			}
+
+			const parsed = parseProtectedValue(name);
+
+			if (typeof parsed === "string") {
+				throw new Error(`malformed protected value: ${parsed}`);
+			}
+
+			const cleartext = bytesJson(
+				cipher.openSync(
+					syncKeys.open(parsed.keyId, parsed.version),
+					{ nonce: parsed.nonce, ciphertext: parsed.ciphertext },
+					associatedDataOf(parsed, ["name"], context),
+				),
+			);
+
+			if (cleartext !== expected.get(aggregateId)) {
+				throw new Error("Protected value does not round-trip");
+			}
+		};
+
+		const checkRow = (
+			payload: Record<string, unknown>,
+			aggregateId: string,
+			name: unknown,
+			context: Parameters<typeof checkName>[2],
+		): void => {
+			checkName(name, aggregateId, context);
+
+			for (const value of Object.values(payload)) {
+				if (typeof value !== "string" || value === name) continue;
+
+				if (value !== "Registered" && value !== aggregateId) {
+					throw new Error(`Unexpected cleartext: ${value}`);
+				}
+			}
+		};
+
+		for (const row of eventRows) {
+			const payload = JSON.parse(row.payload) as Record<string, unknown>;
+
+			checkRow(payload, row.aggregate_id, payload["name"], {
+				kind: "event",
+				aggregateType: "Customer",
+				aggregateId: row.aggregate_id,
+				eventType: "Registered",
+				schemaVersion: 1,
+				eventId: row.event_id,
+			});
+		}
+
+		for (const row of snapshotRows) {
+			const payload = JSON.parse(row.payload) as Record<string, unknown>;
+
+			checkRow(payload, row.aggregate_id, payload["name"], {
+				kind: "snapshot",
+				aggregateType: "Customer",
+				aggregateId: row.aggregate_id,
+				schemaVersion: 1,
+				version: 1,
+			});
 		}
 
 		yield* keys.destroy("a");

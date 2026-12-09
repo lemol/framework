@@ -137,17 +137,31 @@ type HandlerServices<Handler> = Handler extends (
  * requirements without anyone writing them down. A key that is no event of
  * the source is an error, which is what catches a misspelt tag.
  */
-type SourceMode<S> = S extends { readonly protect: Protection<any> }
-	? "effect"
-	: S extends { readonly payload: infer P }
+type PayloadSourceMode<S> = S extends { readonly payload: infer P }
+	? P extends SyncPayloadDecoder | undefined
+		? "sync"
+		: "effect"
+	: S extends { readonly payload?: infer P }
 		? P extends SyncPayloadDecoder | undefined
 			? "sync"
-			: "effect"
-		: S extends { readonly payload?: infer P }
-			? P extends SyncPayloadDecoder | undefined
-				? "sync"
-				: PayloadMode
-			: "sync";
+			: PayloadMode
+		: "sync";
+
+/**
+ * A source that may state a protection reads through its effectful face,
+ * even when annotated so the property looks optional: `on` and
+ * `projectionSource` always run it. Only a source with no protection at
+ * all reads synchronously.
+ */
+type SourceMode<S> = "protect" extends keyof S
+	? S extends { readonly protect: Protection<any> }
+		? "effect"
+		: S extends { readonly protect?: infer P }
+			? Exclude<P, undefined> extends never
+				? PayloadSourceMode<S>
+				: "effect"
+			: PayloadSourceMode<S>
+	: PayloadSourceMode<S>;
 
 export function on<
 	Event extends Tagged,
@@ -185,7 +199,7 @@ export function projectionSource<
 	options?: ProjectionSourceOptions,
 ): ProjectionSource<E, R | P, "effect">;
 export function projectionSource<Event extends Tagged, E = never, R = never>(
-	source: EventSource<Event, "sync">,
+	source: EventSource<Event, "sync"> & { readonly protect?: undefined },
 	handlers: ProjectionHandlers<Event, E, R>,
 	options?: ProjectionSourceOptions,
 ): ProjectionSource<E, R, "sync">;
@@ -266,7 +280,8 @@ export function projectionSourceSync<
 	E = never,
 	R = never,
 >(
-	source: EventSource<Event> & Source,
+	source: EventSource<Event> &
+		Source & { readonly payload?: SyncPayloadDecoder | undefined },
 	handlers: ProjectionHandlers<Event, E, R>,
 	options: ProjectionSourceOptions = {},
 ): ProjectionSource<E, R | SyncProtectionServices<Source>, "sync"> {
@@ -329,7 +344,8 @@ export function onSync<
 	const Source extends EventSource<Event>,
 	Handlers extends ProjectionHandlers<Event, any, any>,
 >(
-	source: EventSource<Event> & Source,
+	source: EventSource<Event> &
+		Source & { readonly payload?: SyncPayloadDecoder | undefined },
 	handlers: Handlers & Record<Exclude<keyof Handlers, Event["_tag"]>, never>,
 	options?: ProjectionSourceOptions,
 ): ProjectionSource<

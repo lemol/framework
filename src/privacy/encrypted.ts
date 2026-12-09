@@ -8,6 +8,7 @@ import {
 	type Protection,
 	type SyncProtection,
 	type SyncPayloadTransform,
+	type SyncLoadEntry,
 	type ProtectionTarget,
 	PersonalDeclarationError,
 	aggregateSubject,
@@ -348,6 +349,7 @@ export function encrypted(options?: {
 export function encrypted(options: {
 	readonly cipher: FieldCipher;
 }): Protection<SubjectKeys>;
+export function encrypted(options?: EncryptedOptions): Protection<SubjectKeys>;
 export function encrypted(
 	options: EncryptedOptions = {},
 ): SyncProtection<SubjectKeys, SyncSubjectKeys> | Protection<SubjectKeys> {
@@ -419,6 +421,9 @@ export function encrypted(
 							decode: (payload, context) =>
 								run(transform.decode(payload, context)),
 							decodeMany: (entries) => run(transform.decodeMany!(entries)),
+							// The snapshot and the tail share one key scope: one
+							// open per key they name together.
+							decodeLoad: (entries) => run(transform.decodeMany(entries)),
 						} satisfies SyncPayloadTransform;
 					});
 
@@ -445,7 +450,11 @@ const makeTransform = (
 	cipher: FieldCipher,
 	events: Plan,
 	snapshots: Plan | undefined,
-): PayloadTransform => {
+): PayloadTransform & {
+	readonly decodeMany: (
+		entries: ReadonlyArray<SyncLoadEntry>,
+	) => Effect.Effect<ReadonlyArray<DecodedPayload>, DataError>;
+} => {
 	const encode: PayloadTransform["encode"] = (payload, context) =>
 		Effect.gen(function* () {
 			if (protectedStrings(payload).length > 0) {
