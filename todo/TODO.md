@@ -6,7 +6,6 @@
 
 ## Consistency boundaries
 
-- [ ] [15 - A SQLite dispatch or catch-up waits for another connection's write instead of failing](./consistency-boundaries/15-a-sqlite-dispatch-or-catch-up-waits-for-another-connection-s.md)
 - [ ] [27 - A decision over tagged events runs through the command bus, with retries and idempotency](./consistency-boundaries/27-a-decision-over-tagged-events-runs-through-the-command-bus.md)
 
 ## Retention and privacy
