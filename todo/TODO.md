@@ -4,8 +4,6 @@
 
 ## Projections and consumers
 
-- [ ] [22 - A lag warning names a transaction only when it holds the subscription's events back](./projections-and-consumers/22-a-lag-warning-names-a-transaction-only-when-it-holds-the.md)
-
 ## Consistency boundaries
 
 - [ ] [07 - A conditional append on SQLite and D1, under the same conformance suite](./consistency-boundaries/07-a-conditional-append-on-sqlite-and-d1-under-the-same.md)
