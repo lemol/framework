@@ -1,5 +1,8 @@
 ---
 title: A field of an event is declared personal data, with whose it is and what kind
+group: Retention and privacy
+completed_at: 2026-12-09T06:18:23Z
+outcome: completed
 ---
 **Why.** Everything that protects personal data has to know which fields are personal and whose they are: encrypting a field, keeping it out of the log, exporting a subject's data, listing what the system holds. Today nothing says so — a codec is a `Schema.Codec<Event, Schema.Json>` and the store treats the payload as opaque. Axon marks fields with `@PersonalData` and the owner with `@DataSubjectId`, Patchlevel with `#[PersonalData]` and `#[DataSubjectId]`, Cratis Chronicle with `[PII]`, Rails Event Store with an `encryption_schema` beside the event, Akka with a wrapper type. Here the schema is already the one description of an event, so the declaration is an annotation on the field.
 
@@ -73,3 +76,13 @@ Add the declarations to `examples/bank/domain.ts` — an account holder's name �
 
 **Out of scope.** Protecting, erasing or exporting anything, which the tasks after this one do; finding personal data nobody declared.
 
+## Comments
+
+### @agent at 2026-12-09 06:18:23 +00:00
+
+Done in 3 slices (split by the splitter, split#1):
+- declaration  Finalize personal data declaration API and types                landed 3882c38
+- walker       Walk Effect ASTs and validate personal declarations             landed 63e298c
+- integration  Describe sources, update examples and docs, and verify storage  this change
+
+run 01M9CKK7JB2XKZDE775QTQ76RB
