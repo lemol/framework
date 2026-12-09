@@ -1,5 +1,9 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { type DataError, storageError } from "@lemol/framework/core";
+import {
+	type BatchStatement,
+	type DataError,
+	storageError,
+} from "@lemol/framework/core";
 import {
 	Clock,
 	Context,
@@ -101,6 +105,25 @@ export interface SyncSubjectKeys {
 
 export const SyncSubjectKeys = Context.Service<SyncSubjectKeys>(
 	"@lemol/framework/privacy/SyncSubjectKeys",
+);
+
+/** A subject key prepared before an atomic batch, with statements that mint and guard it. */
+export interface PreparedBatchKey extends SubjectKey {
+	readonly statements: ReadonlyArray<BatchStatement>;
+}
+
+/** Batch key access for transforms on an asynchronous SQLite store (D1 among them). */
+export interface BatchSubjectKeys {
+	readonly prepare: (
+		subject: string,
+	) => Effect.Effect<
+		PreparedBatchKey,
+		SubjectForgotten | KeyWrapError | DataError
+	>;
+}
+
+export const BatchSubjectKeys = Context.Service<BatchSubjectKeys>(
+	"@lemol/framework/privacy/BatchSubjectKeys",
 );
 
 /**

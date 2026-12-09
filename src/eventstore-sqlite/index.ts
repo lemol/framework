@@ -3,6 +3,9 @@ import {
 	type AggregateIdFormatter,
 	type AppendCondition,
 	type AppendConditionFailed,
+	type BatchEncodedPayload,
+	type BatchPayloadTransform,
+	type BatchProtection,
 	type BatchStatement,
 	type BatchStatementResult,
 	type ConditionTooLarge,
@@ -21,9 +24,7 @@ import {
 	type SyncProtection,
 	type PersonalSubject,
 	refuseProtectWithPayload,
-	type PayloadDecoder,
 	type PayloadContext,
-	type Forgotten,
 	isForgotten,
 	readablePayload,
 	subjectForgotten,
@@ -33,6 +34,8 @@ import {
 	type TaggedEventStore,
 	type TaggedSequencedEvent,
 	type DecodedPayload,
+	type LoadEntry,
+	type PayloadEntry,
 	type SyncLoadEntry,
 	type UpcasterRegistry,
 	aggregateIdFormatterOf,
@@ -125,20 +128,7 @@ export interface SnapshotConfig<State> {
 /** Synchronous callbacks run while the SQLite transaction is open. */
 export type SqlitePayloadTransform = SyncPayloadTransform;
 
-/**
- * What a batch transform's `encode` answers: the payload to store, and the
- * statements to commit beside it — a key, a value kept apart, an index row.
- */
-export interface BatchEncodedPayload {
-	readonly payload: Schema.Json;
-	/**
-	 * Run in the append's batch, after the event's own insert, so they can
-	 * refer to its row; for a snapshot, in the batch that writes it. They
-	 * commit with it or not at all, and a statement that fails refuses the
-	 * whole batch.
-	 */
-	readonly statements?: ReadonlyArray<BatchStatement> | undefined;
-}
+export type { BatchEncodedPayload };
 
 /**
  * `PayloadTransform` for a SQLite reached asynchronously, D1 among them.
@@ -147,12 +137,7 @@ export interface BatchEncodedPayload {
  * Decoding is the same as everywhere else, so the repository's config still
  * serves as a projection's source.
  */
-export interface SqliteBatchPayloadTransform extends PayloadDecoder {
-	readonly encode: (
-		payload: Schema.Json,
-		context: PayloadContext,
-	) => Effect.Effect<BatchEncodedPayload | Forgotten, DataError>;
-}
+export type SqliteBatchPayloadTransform = BatchPayloadTransform;
 
 /**
  * The statements of an append, in batch order: each event's insert, then the
@@ -1194,8 +1179,9 @@ export interface AsyncSQLiteRepositoryConfig<
 	Id extends string,
 	State,
 	Event,
+	R = never,
 > extends Omit<
-	SQLiteRepositoryConfig<Id, State, Event>,
+	SQLiteRepositoryConfig<Id, State, Event, R>,
 	"payload" | "protect"
 > {
 	/**
@@ -1204,6 +1190,7 @@ export interface AsyncSQLiteRepositoryConfig<
 	 * the append's batch. A load decodes its events with one `decodeMany`.
 	 */
 	readonly payload?: SqliteBatchPayloadTransform | undefined;
+	readonly protect?: BatchProtection<any, R> | undefined;
 }
 
 export class AsyncSQLiteRepository<Id extends string, State, Event> {
@@ -1212,8 +1199,14 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 
 	constructor(
 		private readonly db: SqliteAsyncDatabase,
-		private readonly config: AsyncSQLiteRepositoryConfig<Id, State, Event>,
+		private readonly config: AsyncSQLiteRepositoryConfig<Id, State, Event, any>,
 	) {
+		if (config.protect !== undefined) {
+			throw new Error(
+				`${config.aggregateType} states protect: bind it with makeAsyncSQLiteRepository before constructing a repository, so declared fields are never stored in the clear`,
+			);
+		}
+
 		this.upcasters = config.upcasters ?? {};
 		this.formatId = aggregateIdFormatterOf(db);
 		bindAggregateIdFormatter(this, this.formatId);
@@ -1227,7 +1220,8 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 		const db = this.db;
 		const config = this.config;
 		const upcasters = this.upcasters;
-		const readSnapshot = this.readSnapshot.bind(this);
+		const readSnapshotRow = this.readSnapshotRow.bind(this);
+		const decodeSnapshotPayload = this.decodeSnapshotPayload.bind(this);
 		const writeSnapshot = this.writeSnapshot.bind(this);
 		const isTombstoned = this.isTombstoned.bind(this);
 		const formatId = this.formatId;
@@ -1243,8 +1237,8 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 				return yield* Effect.fail(streamDeleted(id));
 			}
 
-			const seed = yield* readSnapshot(id);
-			const { state: baseState, version: baseVersion } = seed;
+			const snapshotRow = yield* readSnapshotRow(id);
+			const baseVersion = snapshotRow?.version ?? 0;
 
 			const rows = yield* Effect.tryPromise({
 				try: () =>
@@ -1260,11 +1254,90 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 					storageError(`Failed to read events for aggregate ${id}`, err),
 			});
 
-			let state = baseState;
-			let version = baseVersion;
-
 			const storedEvents = rows.map(toStoredEvent);
-			const readable = yield* decodePayloads(config.payload, storedEvents);
+			const snapshots = config.snapshots;
+			const payload = config.payload;
+
+			let state: State;
+			let version = baseVersion;
+			let readable: ReadonlyArray<StoredEvent | undefined>;
+
+			if (payload?.decodeLoad !== undefined) {
+				const entries: Array<LoadEntry> = [];
+
+				if (snapshotRow !== undefined && snapshots !== undefined) {
+					entries.push({
+						payload: snapshotRow.raw,
+						context: {
+							kind: "snapshot",
+							aggregateType: config.aggregateType,
+							aggregateId: id,
+							schemaVersion: snapshots.schemaVersion,
+							version: snapshotRow.version,
+						},
+					});
+				}
+
+				for (const stored of storedEvents) {
+					entries.push({
+						payload: stored.payload,
+						context: eventPayloadContext(stored),
+					});
+				}
+
+				const decoded =
+					entries.length === 0 ? [] : yield* payload.decodeLoad(entries);
+
+				if (decoded.length !== entries.length) {
+					return yield* Effect.fail(
+						storageError(
+							`decodeLoad answered ${decoded.length} payloads for ${entries.length} entries`,
+							undefined,
+						),
+					);
+				}
+
+				const offset =
+					snapshotRow !== undefined && snapshots !== undefined ? 1 : 0;
+
+				state =
+					snapshotRow !== undefined && snapshots !== undefined
+						? yield* decodeSnapshotPayload(id, snapshots, decoded[0]!)
+						: config.initial(id);
+
+				readable = storedEvents.map((stored, index) => {
+					const opened = readablePayload(decoded[index + offset]!);
+
+					return opened === undefined
+						? undefined
+						: {
+								...stored,
+								payload: opened.payload,
+								...(opened.erased.length === 0
+									? {}
+									: { erased: opened.erased }),
+							};
+				});
+			} else {
+				state =
+					snapshotRow !== undefined && snapshots !== undefined
+						? yield* decodeSnapshotPayload(
+								id,
+								snapshots,
+								payload === undefined
+									? snapshotRow.raw
+									: yield* payload.decode(snapshotRow.raw, {
+											kind: "snapshot",
+											aggregateType: config.aggregateType,
+											aggregateId: id,
+											schemaVersion: snapshots.schemaVersion,
+											version: snapshotRow.version,
+										}),
+							)
+						: config.initial(id);
+
+				readable = yield* decodePayloads(payload, storedEvents);
+			}
 
 			for (const [index, stored] of storedEvents.entries()) {
 				const payloadOf = readable[index];
@@ -1293,8 +1366,6 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 				state = config.evolve(state, decoded.success);
 				version = stored.version;
 			}
-
-			const snapshots = config.snapshots;
 
 			if (snapshots && rows.length >= snapshots.every) {
 				yield* writeSnapshot(snapshots, id, version, state);
@@ -1381,6 +1452,79 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 		return Effect.gen(function* () {
 			const statements: BatchStatement[] = [];
 			const inserts: number[] = [];
+
+			if (transform.encodeMany !== undefined) {
+				const entries: Array<PayloadEntry> = [];
+				const prepared: Array<{
+					readonly eventId: string;
+					readonly version: number;
+					readonly event: Event;
+				}> = [];
+
+				let version = expectedVersion;
+
+				for (const event of events) {
+					version += 1;
+					const encoded = encodeEvent(id, event);
+
+					if (Result.isFailure(encoded)) {
+						return yield* Effect.fail(encoded.failure);
+					}
+
+					const eventId = crypto.randomUUID();
+
+					entries.push({
+						payload: encoded.success,
+						context: {
+							kind: "event",
+							aggregateType: config.aggregateType,
+							aggregateId: id,
+							eventType: eventTypeOf(event),
+							schemaVersion: config.schemaVersion,
+							eventId,
+						},
+					});
+					prepared.push({ eventId, version, event });
+				}
+
+				const transformed =
+					entries.length === 0 ? [] : yield* transform.encodeMany(entries);
+
+				if (transformed.length !== entries.length) {
+					return yield* Effect.fail(
+						storageError(
+							`encodeMany answered ${transformed.length} payloads for ${entries.length} events`,
+							undefined,
+						),
+					);
+				}
+
+				for (const [index, each] of transformed.entries()) {
+					const item = prepared[index]!;
+
+					if (isForgotten(each)) {
+						return yield* Effect.fail(
+							subjectForgotten(config.aggregateType, id, item.eventId),
+						);
+					}
+
+					inserts.push(statements.length);
+					statements.push(
+						insertStatement(
+							item.eventId,
+							id,
+							item.version,
+							item.event,
+							each.payload,
+							metadata,
+						),
+						...(each.statements ?? []),
+					);
+				}
+
+				return { statements, inserts };
+			}
+
 			let version = expectedVersion;
 
 			for (const event of events) {
@@ -1666,17 +1810,17 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 		return checkAsyncLifecycleSchema(this.db, this.config.tableName);
 	}
 
-	private readSnapshot(
+	private readSnapshotRow(
 		id: Id,
-	): Effect.Effect<{ state: State; version: number }, DataError> {
+	): Effect.Effect<
+		{ readonly raw: Schema.Json; readonly version: number } | undefined,
+		DataError
+	> {
 		const snapshots = this.config.snapshots;
 
-		if (!snapshots) {
-			return Effect.succeed({ state: this.config.initial(id), version: 0 });
-		}
+		if (!snapshots) return Effect.succeed(undefined);
 
 		const db = this.db;
-		const config = this.config;
 
 		return Effect.gen(function* () {
 			const row = yield* Effect.tryPromise({
@@ -1694,49 +1838,44 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 					storageError(`Failed to read snapshot for aggregate ${id}`, err),
 			});
 
-			if (!row) {
-				return { state: config.initial(id), version: 0 };
-			}
+			if (!row) return undefined;
 
 			const schemaVersion = toSafeInteger(row.schema_version, "schema_version");
 
-			if (schemaVersion !== snapshots.schemaVersion) {
-				return { state: config.initial(id), version: 0 };
-			}
+			if (schemaVersion !== snapshots.schemaVersion) return undefined;
 
 			const version = toSafeInteger(row.version, "version");
 			const raw = JSON.parse(row.payload) as Schema.Json;
-			const readable = readablePayload(
-				config.payload === undefined
-					? raw
-					: yield* config.payload.decode(raw, {
-							kind: "snapshot",
-							aggregateType: config.aggregateType,
-							aggregateId: id,
-							schemaVersion: snapshots.schemaVersion,
-							version,
-						}),
-			);
 
-			if (readable === undefined) {
-				return yield* Effect.fail(subjectForgotten(config.aggregateType, id));
-			}
-
-			const decoded = Schema.decodeUnknownResult(snapshots.codec)(
-				readable.payload,
-			);
-
-			if (Result.isFailure(decoded)) {
-				return yield* Effect.fail(
-					serializationError(
-						`Failed to decode snapshot for aggregate ${id}: ${decoded.failure.message}`,
-						decoded.failure,
-					),
-				);
-			}
-
-			return { state: decoded.success, version };
+			return { raw, version };
 		});
+	}
+
+	private decodeSnapshotPayload(
+		id: Id,
+		snapshots: SnapshotConfig<State>,
+		decodedPayload: DecodedPayload,
+	): Effect.Effect<State, DataError> {
+		const readable = readablePayload(decodedPayload);
+
+		if (readable === undefined) {
+			return Effect.fail(subjectForgotten(this.config.aggregateType, id));
+		}
+
+		const decoded = Schema.decodeUnknownResult(snapshots.codec)(
+			readable.payload,
+		);
+
+		if (Result.isFailure(decoded)) {
+			return Effect.fail(
+				serializationError(
+					`Failed to decode snapshot for aggregate ${id}: ${decoded.failure.message}`,
+					decoded.failure,
+				),
+			);
+		}
+
+		return Effect.succeed(decoded.success);
 	}
 
 	private writeSnapshot(
@@ -1808,17 +1947,53 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 	}
 }
 
-export function makeAsyncSQLiteRepository<Id extends string, State, Event>(
-	config: AsyncSQLiteRepositoryConfig<Id, State, Event>,
+export function makeAsyncSQLiteRepository<
+	Id extends string,
+	State,
+	Event,
+	R = never,
+>(
+	config: AsyncSQLiteRepositoryConfig<Id, State, Event, R>,
 ): Effect.Effect<
 	AsyncSQLiteRepository<Id, State, Event>,
 	never,
-	SqliteAsyncDatabase
+	SqliteAsyncDatabase | R
 > {
-	return Effect.map(
-		Effect.service(SqliteAsyncDatabase),
-		(db) => new AsyncSQLiteRepository(db, config),
-	);
+	refuseProtectWithPayload(config);
+	const bound = config.protect?.bind({
+		aggregateType: config.aggregateType,
+		events: config.events,
+		subject: config.subject,
+		snapshots: config.snapshots?.codec,
+	});
+
+	if (bound !== undefined && !("batchTransform" in bound)) {
+		throw new Error(
+			`${config.aggregateType} states a protection without a batch face: an asynchronous SQLite repository cannot run its transaction transform`,
+		);
+	}
+
+	return Effect.gen(function* () {
+		const db = yield* SqliteAsyncDatabase;
+		const payload =
+			bound === undefined
+				? config.payload
+				: yield* (
+						bound as {
+							readonly batchTransform: Effect.Effect<
+								SqliteBatchPayloadTransform,
+								never,
+								R
+							>;
+						}
+					).batchTransform;
+
+		return new AsyncSQLiteRepository(db, {
+			...config,
+			protect: undefined,
+			payload,
+		});
+	});
 }
 
 /**

@@ -1,14 +1,18 @@
 import {
+	type BatchEncodedPayload,
+	type BatchPayloadTransform,
+	type BatchProtection,
+	type BatchStatement,
 	type DataError,
 	type DecodedPayload,
+	type Forgotten,
+	type LoadEntry,
 	type PayloadContext,
 	type PayloadEntry,
 	type PayloadTransform,
 	type PersonalSubject,
-	type Protection,
-	type SyncProtection,
+	type SyncBatchProtection,
 	type SyncPayloadTransform,
-	type SyncLoadEntry,
 	type ProtectionTarget,
 	PersonalDeclarationError,
 	aggregateSubject,
@@ -28,6 +32,8 @@ import {
 	isSyncFieldCipher,
 } from "./cipher";
 import {
+	BatchSubjectKeys,
+	type PreparedBatchKey,
 	type SubjectKey,
 	type SubjectForgotten,
 	SubjectKeys,
@@ -345,14 +351,26 @@ export interface EncryptedOptions {
  */
 export function encrypted(options?: {
 	readonly cipher?: SyncFieldCipher | undefined;
-}): SyncProtection<SubjectKeys, SyncSubjectKeys>;
+}): SyncBatchProtection<
+	SubjectKeys,
+	SyncSubjectKeys,
+	SubjectKeys | BatchSubjectKeys
+>;
 export function encrypted(options: {
 	readonly cipher: FieldCipher;
-}): Protection<SubjectKeys>;
-export function encrypted(options?: EncryptedOptions): Protection<SubjectKeys>;
+}): BatchProtection<SubjectKeys, SubjectKeys | BatchSubjectKeys>;
+export function encrypted(
+	options?: EncryptedOptions,
+): BatchProtection<SubjectKeys, SubjectKeys | BatchSubjectKeys>;
 export function encrypted(
 	options: EncryptedOptions = {},
-): SyncProtection<SubjectKeys, SyncSubjectKeys> | Protection<SubjectKeys> {
+):
+	| SyncBatchProtection<
+			SubjectKeys,
+			SyncSubjectKeys,
+			SubjectKeys | BatchSubjectKeys
+	  >
+	| BatchProtection<SubjectKeys, SubjectKeys | BatchSubjectKeys> {
 	const requested = options.cipher ?? defaultFieldCipher();
 	const syncCapable = isSyncFieldCipher(requested);
 
@@ -431,6 +449,13 @@ export function encrypted(
 				makeTransform(keys, cipher, events, snapshots),
 			);
 
+			const batchTransform = Effect.gen(function* () {
+				const keys = yield* Effect.service(SubjectKeys);
+				const batchKeys = yield* Effect.service(BatchSubjectKeys);
+
+				return makeBatchTransform(keys, batchKeys, cipher, events, snapshots);
+			});
+
 			// The effectful face, whatever the cipher: an effect projection with
 			// an asynchronous-only cipher keeps working even when synchronous
 			// keys are in scope. The synchronous face is `syncTransform`, which a
@@ -439,11 +464,183 @@ export function encrypted(
 			const projectionTransform = transform;
 
 			return syncTransform === undefined
-				? { transform, projectionTransform }
-				: { transform, syncTransform, projectionTransform };
+				? { transform, batchTransform, projectionTransform }
+				: { transform, syncTransform, batchTransform, projectionTransform };
 		},
 	};
 }
+
+const sealLocated = (
+	payload: Schema.Json,
+	context: PayloadContext,
+	located: ReadonlyArray<{
+		readonly field: PlannedField;
+		readonly at: Location;
+		readonly value: Schema.Json;
+	}>,
+	keyBySubject: ReadonlyMap<string, SubjectKey | undefined>,
+	cipher: FieldCipher,
+): Effect.Effect<Schema.Json, DataError> =>
+	Effect.gen(function* () {
+		let out = structuredClone(payload);
+
+		for (const { field, at, value } of located) {
+			const key = keyBySubject.get(subjectOf(field, payload, context)!);
+
+			if (key === undefined) {
+				out = setAt(out, at, field.erased);
+
+				continue;
+			}
+
+			const header = {
+				keyId: key.keyId,
+				version: key.version,
+				labelSegment: field.labelSegment,
+				erasedSegment: field.erasedSegment,
+			};
+
+			const sealed = yield* cipher
+				.seal(key.key, jsonBytes(value), associatedDataOf(header, at, context))
+				.pipe(
+					Effect.mapError((error) =>
+						serializationError(
+							`Failed to seal protected field ${field.label} of ${describe(context)}`,
+							error,
+						),
+					),
+				);
+
+			out = setAt(out, at, formatProtectedValue({ ...header, ...sealed }));
+		}
+
+		return out;
+	});
+
+const makeBatchTransform = (
+	keys: Pick<SubjectKeys, "keyFor" | "open">,
+	batchKeys: BatchSubjectKeys,
+	cipher: FieldCipher,
+	events: Plan,
+	snapshots: Plan | undefined,
+): BatchPayloadTransform => {
+	const base = makeTransform(keys, cipher, events, snapshots);
+
+	const encodeOne = (
+		payload: Schema.Json,
+		context: PayloadContext,
+		preparedBySubject: Map<string, PreparedBatchKey | undefined>,
+	): Effect.Effect<BatchEncodedPayload | Forgotten, DataError> =>
+		Effect.gen(function* () {
+			if (protectedStrings(payload).length > 0) {
+				return yield* Effect.fail(
+					serializationError(
+						`${describe(context)} holds a string that reads as a protected value, and was not sealed here`,
+						undefined,
+					),
+				);
+			}
+
+			const plan = context.kind === "event" ? events : snapshots;
+
+			if (plan === undefined) return { payload };
+
+			const located = fieldsFor(plan, payload).flatMap((field) =>
+				locate(payload, field.steps).map((each) => ({ field, ...each })),
+			);
+
+			if (located.length === 0) return { payload };
+
+			const statements: Array<BatchStatement> = [];
+
+			for (const { field } of located) {
+				const subject = subjectOf(field, payload, context);
+
+				if (subject === undefined) {
+					return yield* Effect.fail(
+						serializationError(
+							`Protected field ${field.label} of ${describe(context)} names a subject field that holds no id`,
+							undefined,
+						),
+					);
+				}
+
+				if (preparedBySubject.has(subject)) {
+					if (
+						preparedBySubject.get(subject) === undefined &&
+						context.kind === "event"
+					) {
+						return forgotten;
+					}
+
+					continue;
+				}
+
+				const prepared = yield* batchKeys.prepare(subject).pipe(
+					Effect.map((key): PreparedBatchKey | undefined => key),
+					Effect.catchTag("SubjectForgotten", () => Effect.succeed(undefined)),
+					Effect.catchTag("KeyWrapError", (error) =>
+						Effect.fail(keyWrapFailed(error)),
+					),
+				);
+
+				if (prepared === undefined && context.kind === "event") {
+					return forgotten;
+				}
+
+				if (prepared !== undefined && !isWritableKeyId(prepared.keyId)) {
+					return yield* Effect.fail(
+						storageError(
+							"A subject key's id holds characters a protected value cannot carry",
+							undefined,
+						),
+					);
+				}
+
+				preparedBySubject.set(subject, prepared);
+
+				if (prepared !== undefined) {
+					statements.push(...prepared.statements);
+				}
+			}
+
+			const out = yield* sealLocated(
+				payload,
+				context,
+				located,
+				preparedBySubject,
+				cipher,
+			);
+
+			return statements.length === 0
+				? { payload: out }
+				: { payload: out, statements };
+		});
+
+	return {
+		encode: (payload, context) => encodeOne(payload, context, new Map()),
+		encodeMany: (entries) =>
+			Effect.gen(function* () {
+				const preparedBySubject = new Map<
+					string,
+					PreparedBatchKey | undefined
+				>();
+
+				const encoded: Array<BatchEncodedPayload | Forgotten> = [];
+
+				for (const entry of entries) {
+					encoded.push(
+						yield* encodeOne(entry.payload, entry.context, preparedBySubject),
+					);
+				}
+
+				return encoded;
+			}),
+		decode: base.decode,
+		decodeMany: base.decodeMany,
+		decodeLoad: base.decodeMany,
+	};
+};
 
 const makeTransform = (
 	keys: Pick<SubjectKeys, "keyFor" | "open">,
@@ -452,7 +649,7 @@ const makeTransform = (
 	snapshots: Plan | undefined,
 ): PayloadTransform & {
 	readonly decodeMany: (
-		entries: ReadonlyArray<SyncLoadEntry>,
+		entries: ReadonlyArray<LoadEntry>,
 	) => Effect.Effect<ReadonlyArray<DecodedPayload>, DataError>;
 } => {
 	const encode: PayloadTransform["encode"] = (payload, context) =>
@@ -516,43 +713,13 @@ const makeTransform = (
 				keyBySubject.set(subject, key);
 			}
 
-			let out = structuredClone(payload);
-
-			for (const { field, at, value } of located) {
-				const key = keyBySubject.get(subjectOf(field, payload, context)!);
-
-				if (key === undefined) {
-					out = setAt(out, at, field.erased);
-
-					continue;
-				}
-
-				const header = {
-					keyId: key.keyId,
-					version: key.version,
-					labelSegment: field.labelSegment,
-					erasedSegment: field.erasedSegment,
-				};
-
-				const sealed = yield* cipher
-					.seal(
-						key.key,
-						jsonBytes(value),
-						associatedDataOf(header, at, context),
-					)
-					.pipe(
-						Effect.mapError((error) =>
-							serializationError(
-								`Failed to seal protected field ${field.label} of ${describe(context)}`,
-								error,
-							),
-						),
-					);
-
-				out = setAt(out, at, formatProtectedValue({ ...header, ...sealed }));
-			}
-
-			return out;
+			return yield* sealLocated(
+				payload,
+				context,
+				located,
+				keyBySubject,
+				cipher,
+			);
 		});
 
 	const decodeMany = (

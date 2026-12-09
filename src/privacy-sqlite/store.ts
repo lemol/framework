@@ -5,6 +5,7 @@ import {
 	SqliteDatabase,
 } from "@lemol/framework/eventstore-sqlite";
 import {
+	BatchSubjectKeys,
 	KeyWrap,
 	SubjectKeyStore,
 	SyncSubjectKeys,
@@ -13,7 +14,7 @@ import {
 	layerSubjectKeys,
 } from "@lemol/framework/privacy";
 import { Effect, Layer } from "effect";
-import { makeSqliteKeyAccess } from "./append";
+import { makeSqliteKeyAccess, prepareSqliteBatchKey } from "./append";
 import {
 	type Row,
 	type SqliteSubjectKeysSchemaOptions,
@@ -206,10 +207,24 @@ export const layerSqliteSubjectKeys = (
 export const layerSqliteAsyncSubjectKeys = (
 	options: SqliteSubjectKeysOptions = {},
 ): Layer.Layer<
-	SubjectKeys | SubjectKeyStore,
+	SubjectKeys | SubjectKeyStore | BatchSubjectKeys,
 	never,
 	SqliteAsyncDatabase | KeyWrap
 > =>
-	layerSubjectKeys(options).pipe(
-		Layer.provideMerge(layerSqliteAsyncSubjectKeyStore(options)),
+	Layer.merge(
+		layerSubjectKeys(options).pipe(
+			Layer.provideMerge(layerSqliteAsyncSubjectKeyStore(options)),
+		),
+		Layer.effect(
+			BatchSubjectKeys,
+			Effect.gen(function* () {
+				const db = yield* SqliteAsyncDatabase;
+				const wrap = yield* KeyWrap;
+
+				return {
+					prepare: (subject: string) =>
+						prepareSqliteBatchKey(db, wrap, subject, options),
+				};
+			}),
+		),
 	);

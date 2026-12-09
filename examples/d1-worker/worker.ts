@@ -7,7 +7,14 @@
  * then commits the events, and whatever else must be consistent with them,
  * as one batch. The domain is the same file the other examples use.
  */
-import { CommandBus, statementEventHandler } from "@lemol/framework/core";
+import {
+	CommandBus,
+	defineProjection,
+	emptyMetadata,
+	on,
+	personal,
+	statementEventHandler,
+} from "@lemol/framework/core";
 import {
 	type D1DatabaseLike,
 	installD1EventStore,
@@ -20,8 +27,20 @@ import {
 	makeAsyncSQLiteRepository,
 } from "@lemol/framework/eventstore-sqlite";
 import { makeBatchCommandBusLayer } from "@lemol/framework/monolith-sqlite";
-import { makeSqliteBatchProjector } from "@lemol/framework/utils-sqlite";
-import { Context, Effect, Layer } from "effect";
+import {
+	SubjectKeys,
+	encrypted,
+	layerLocalKeyWrap,
+} from "@lemol/framework/privacy";
+import {
+	installSqliteAsyncSubjectKeys,
+	layerSqliteAsyncSubjectKeys,
+} from "@lemol/framework/privacy-sqlite";
+import {
+	execute,
+	makeSqliteBatchProjector,
+} from "@lemol/framework/utils-sqlite";
+import { Config, Context, Effect, Layer, Redacted, Schema } from "effect";
 import {
 	BALANCES_TABLE_SQL,
 	type BalanceRow,
@@ -41,7 +60,61 @@ import { campusSource, register } from "../campus/domain";
 export interface Env {
 	/** The D1 binding, as `wrangler.toml` names it. */
 	readonly DB: D1DatabaseLike;
+	/** Base64-encoded 32-byte master key for wrapping per-subject keys. */
+	readonly MASTER_KEY: string;
 }
+
+const customerName = personal(Schema.String, { category: "name", erased: "" });
+
+const CustomerRegistered = Schema.TaggedStruct("CustomerRegistered", {
+	id: Schema.String,
+	name: customerName,
+});
+
+type CustomerEvent = Schema.Schema.Type<typeof CustomerRegistered>;
+
+const CustomerState = Schema.toCodecJson(
+	Schema.Struct({ id: Schema.String, name: customerName }),
+);
+
+type Customer = Schema.Schema.Type<typeof CustomerState>;
+
+const customerSource = {
+	aggregateType: "Customer",
+	events: Schema.toCodecJson(CustomerRegistered),
+	schemaVersion: 1,
+	subject: "id",
+	protect: encrypted(),
+} as const;
+
+type CustomerRepository = AsyncSQLiteRepository<
+	string,
+	Customer,
+	CustomerEvent
+>;
+
+const CustomerRepository = Context.Service<CustomerRepository>(
+	"examples/CustomerRepository",
+);
+
+const directory = defineProjection({
+	name: "customer-directory",
+	on: [
+		on(
+			customerSource,
+			{
+				CustomerRegistered: (event) =>
+					execute(
+						"INSERT INTO customer_directory (id, name) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+						event.id,
+						event.name,
+					),
+			},
+			{ erased: "skip" },
+		),
+	],
+	reset: execute("DELETE FROM customer_directory"),
+});
 
 type AccountRepository = AsyncSQLiteRepository<string, Account, AccountEvent>;
 
@@ -70,8 +143,32 @@ const BusLive = makeBatchCommandBusLayer<
 	],
 });
 
-const app = (env: Env) =>
-	BusLive.pipe(
+const app = (env: Env) => {
+	const wrap = layerLocalKeyWrap(
+		Config.succeed(Redacted.make(env.MASTER_KEY)),
+		"master",
+	).pipe(Layer.orDie);
+
+	const keys = layerSqliteAsyncSubjectKeys().pipe(Layer.provide(wrap));
+
+	const customers = Layer.effect(
+		CustomerRepository,
+		makeAsyncSQLiteRepository({
+			...customerSource,
+			tableName: "events",
+			initial: (id: string) => ({ id, name: "" }),
+			evolve: (_state, event) => ({ id: event.id, name: event.name }),
+			snapshots: {
+				tableName: "customer_snapshots",
+				codec: CustomerState,
+				schemaVersion: 1,
+				every: 1,
+			},
+		}),
+	);
+
+	return Layer.merge(BusLive, customers).pipe(
+		Layer.provideMerge(keys),
 		Layer.provideMerge(
 			Layer.effect(
 				AccountRepository,
@@ -83,6 +180,7 @@ const app = (env: Env) =>
 		),
 		Layer.provideMerge(layerD1(env.DB)),
 	);
+};
 
 /**
  * The balances follow the log behind a checkpoint. Any number of requests may
@@ -94,12 +192,17 @@ const catchUp = Effect.flatMap(
 	(projector) => projector.catchUp,
 );
 
-const install = installD1EventStore({
-	statements: [
-		BALANCES_TABLE_SQL,
-		"CREATE TABLE IF NOT EXISTS account_owners (owner TEXT PRIMARY KEY, id TEXT NOT NULL)",
-	],
-});
+const install = Effect.andThen(
+	installD1EventStore({
+		snapshotTables: ["customer_snapshots"],
+		statements: [
+			BALANCES_TABLE_SQL,
+			"CREATE TABLE IF NOT EXISTS account_owners (owner TEXT PRIMARY KEY, id TEXT NOT NULL)",
+			"CREATE TABLE IF NOT EXISTS customer_directory (id TEXT PRIMARY KEY, name TEXT NOT NULL)",
+		],
+	}),
+	installSqliteAsyncSubjectKeys(),
+);
 
 const json = (body: unknown, status = 200) =>
 	new Response(JSON.stringify(body), {
@@ -169,6 +272,96 @@ const handle = Effect.fnUntraced(function* (request: Request) {
 		const projector = yield* makeSqliteBatchProjector(balances);
 
 		return json({ replayed: yield* projector.rebuild });
+	}
+
+	if (request.method === "POST" && pathname === "/customers") {
+		const body = (yield* Effect.promise(() => request.json())) as Record<
+			string,
+			unknown
+		>;
+
+		const id = String(body.id);
+		const name = String(body.name);
+		const customers = yield* Effect.service(CustomerRepository);
+
+		yield* customers.save(
+			id,
+			0,
+			[{ _tag: "CustomerRegistered", id, name }],
+			emptyMetadata,
+		);
+		yield* customers.load(id);
+
+		return json({ ok: true, id }, 201);
+	}
+
+	if (request.method === "GET" && pathname === "/customers-stored") {
+		const events = yield* Effect.promise(() =>
+			db.all<{ aggregate_id: string; payload: string }>(
+				"SELECT aggregate_id, payload FROM events WHERE aggregate_type = 'Customer' ORDER BY aggregate_id",
+			),
+		);
+
+		const snapshots = yield* Effect.promise(() =>
+			db.all<{ aggregate_id: string; payload: string }>(
+				"SELECT aggregate_id, payload FROM customer_snapshots ORDER BY aggregate_id",
+			),
+		);
+
+		return json({ events, snapshots });
+	}
+
+	if (request.method === "GET" && pathname.startsWith("/customers/")) {
+		const id = pathname.slice("/customers/".length);
+		const customers = yield* Effect.service(CustomerRepository);
+		const loaded = yield* customers.load(id);
+
+		return json({
+			id: loaded.id,
+			version: loaded.version,
+			name: loaded.state.name,
+		});
+	}
+
+	if (
+		request.method === "POST" &&
+		pathname.startsWith("/customers/") &&
+		pathname.endsWith("/forget")
+	) {
+		const id = pathname.slice("/customers/".length, -"/forget".length);
+		const keys = yield* Effect.service(SubjectKeys);
+
+		yield* keys.destroy(id);
+
+		return json({ ok: true });
+	}
+
+	if (request.method === "GET" && pathname === "/directory") {
+		const projector = yield* makeSqliteBatchProjector(directory);
+
+		yield* projector.catchUp;
+
+		return json(
+			yield* Effect.promise(() =>
+				db.all<{ id: string; name: string }>(
+					"SELECT id, name FROM customer_directory ORDER BY id",
+				),
+			),
+		);
+	}
+
+	if (request.method === "POST" && pathname === "/directory/rebuild") {
+		const projector = yield* makeSqliteBatchProjector(directory);
+
+		yield* projector.rebuild;
+
+		return json(
+			yield* Effect.promise(() =>
+				db.all<{ id: string; name: string }>(
+					"SELECT id, name FROM customer_directory ORDER BY id",
+				),
+			),
+		);
 	}
 
 	// A username with no aggregate to own it: the same campus decision the

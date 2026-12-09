@@ -1,5 +1,9 @@
 import type { Effect, Schema } from "effect";
-import type { PayloadTransform, SyncPayloadTransform } from "./payload";
+import type {
+	BatchPayloadTransform,
+	PayloadTransform,
+	SyncPayloadTransform,
+} from "./payload";
 import type { PersonalSubject } from "./personal";
 
 /**
@@ -41,10 +45,29 @@ export interface Protection<R = never> {
 	readonly bind: (target: ProtectionTarget) => BoundProtection<R>;
 }
 
+/** A protection that can also prepare statements for an atomic batch. */
+export interface BatchProtection<R = never, B = never> extends Protection<R> {
+	readonly bind: (target: ProtectionTarget) => BoundProtection<R> & {
+		readonly batchTransform: Effect.Effect<BatchPayloadTransform, never, B>;
+	};
+}
+
 /** A protection that can also run inside a synchronous transaction. */
 export interface SyncProtection<R = never, S = never> extends Protection<R> {
 	readonly bind: (target: ProtectionTarget) => BoundProtection<R> & {
 		readonly syncTransform: Effect.Effect<SyncPayloadTransform, never, S>;
+	};
+}
+
+/** A protection with both the synchronous and the batch faces. */
+export interface SyncBatchProtection<
+	R = never,
+	S = never,
+	B = never,
+> extends Protection<R> {
+	readonly bind: (target: ProtectionTarget) => BoundProtection<R> & {
+		readonly syncTransform: Effect.Effect<SyncPayloadTransform, never, S>;
+		readonly batchTransform: Effect.Effect<BatchPayloadTransform, never, B>;
 	};
 }
 

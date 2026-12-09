@@ -134,6 +134,9 @@ describe("examples", () => {
 
 		expect(result.output).toContain("told to retry (409)");
 		expect(result.output).toContain("exactly one registers");
+		expect(result.output).toContain(
+			"forgotten customer erased; other customer intact",
+		);
 		expect(result.exitCode).toBe(0);
 	}, 60_000);
 

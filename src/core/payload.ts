@@ -1,5 +1,5 @@
 import { Effect, type Schema } from "effect";
-import type { StoredEvent } from "./stored";
+import type { BatchStatement, StoredEvent } from "./stored";
 import { type DataError, storageError } from "./types";
 
 /**
@@ -110,9 +110,64 @@ export interface PayloadEntry {
 }
 
 /** One payload of a load, as `decodeLoad` is given it: a snapshot beside its tail. */
-export interface SyncLoadEntry {
+export interface LoadEntry {
 	readonly payload: Schema.Json;
 	readonly context: PayloadContext;
+}
+
+/** One payload of a load, as `decodeLoad` is given it: a snapshot beside its tail. */
+export type SyncLoadEntry = LoadEntry;
+
+/**
+ * What a batch transform's `encode` answers: the payload to store, and the
+ * statements to commit beside it — a key, a value kept apart, an index row.
+ */
+export interface BatchEncodedPayload {
+	readonly payload: Schema.Json;
+	/**
+	 * Run in the append's batch, after the event's own insert, so they can
+	 * refer to its row; for a snapshot, in the batch that writes it. They
+	 * commit with it or not at all, and a statement that fails refuses the
+	 * whole batch.
+	 */
+	readonly statements?: ReadonlyArray<BatchStatement> | undefined;
+}
+
+/**
+ * `PayloadTransform` for a SQLite reached asynchronously, D1 among them.
+ * There is no transaction for `encode` to write in: it reads what it needs
+ * and answers the payload with the statements to add to the append's batch.
+ * Decoding is the same as everywhere else, so the repository's config still
+ * serves as a projection's source.
+ */
+export interface BatchPayloadTransform extends PayloadDecoder {
+	readonly encode: (
+		payload: Schema.Json,
+		context: PayloadContext,
+	) => Effect.Effect<BatchEncodedPayload | Forgotten, DataError>;
+	/**
+	 * Every event of an append at once, so keys or rows prepared before the
+	 * batch are prepared once per subject and their statements emitted once.
+	 * Answers in the order given, one result per entry.
+	 */
+	readonly encodeMany?:
+		| ((
+				entries: ReadonlyArray<PayloadEntry>,
+		  ) => Effect.Effect<
+				ReadonlyArray<BatchEncodedPayload | Forgotten>,
+				DataError
+		  >)
+		| undefined;
+	/**
+	 * A load's snapshot followed by its tail, so one key scope covers both:
+	 * a bound protection implements it, and a store calls it on the
+	 * transform. Handwritten callbacks leave it out and keep `decode` + `decodeMany`.
+	 */
+	readonly decodeLoad?:
+		| ((
+				entries: ReadonlyArray<LoadEntry>,
+		  ) => Effect.Effect<ReadonlyArray<DecodedPayload>, DataError>)
+		| undefined;
 }
 
 /**
