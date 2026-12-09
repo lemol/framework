@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, it } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { forgotten, emptyMetadata } from "@lemol/framework/core";
@@ -18,7 +19,7 @@ import { sqliteDrivers } from "../support/sqlite";
 for (const name of ["bun:sqlite", "node:sqlite"] as const) {
 	for (const transformed of [false, true]) {
 		it(`loads during a concurrent writer on ${name} with payload ${transformed}`, () => {
-			const dir = mkdtempSync(join(process.env.TMPDIR!, "framework-load-"));
+			const dir = mkdtempSync(join(tmpdir(), "framework-load-"));
 			const path = join(dir, "events.db");
 
 			const holder = new Database(path);
