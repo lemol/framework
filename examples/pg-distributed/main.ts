@@ -249,18 +249,23 @@ const dispatchCount = () =>
 
 await Effect.runPromise(resetSchema(SCHEMA));
 
-// A node that only accepts work: it has the write side but runs nothing.
-const api = ManagedRuntime.make(node("api"));
+// Idempotent, safe on every start and from every node at once. It comes
+// before any node is built: a node's housekeeping starts as it is built, and
+// would find no table to prune.
+const installer = ManagedRuntime.make(Layer.orDie(layerSchema(SCHEMA)));
 
-await api.runPromise(
+await installer.runPromise(
 	Effect.gen(function* () {
-		// Idempotent, safe on every start and from every node at once.
 		yield* installPgEventStore();
 		yield* installPgCommandBus();
 		yield* installPgSubscriptions();
 		yield* installSchema([BALANCES_TABLE_SQL]);
 	}),
 );
+await installer.dispose();
+
+// A node that only accepts work: it has the write side but runs nothing.
+const api = ManagedRuntime.make(node("api"));
 
 const workers = [worker("node-a"), worker("node-b")];
 
@@ -429,7 +434,7 @@ const result = await api.runPromise(
 		// Every command and mail done, and none of them left behind.
 		const rows = yield* eventually(
 			queueRows,
-			(counts) => (counts.completed ?? 0) === 0,
+			(counts) => Object.keys(counts).length === 0,
 		);
 
 		yield* say(

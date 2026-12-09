@@ -81,12 +81,12 @@ describe.skipIf(!pgAvailable)("layerPgQueues cleanup", () => {
 		});
 	}, 15_000);
 
-	it("prunes nothing unless asked to", async () => {
-		const node = await pg.node(
+	it("prunes nothing unless asked to, and a week by default when asked", async () => {
+		const writer = await pg.node(
 			Layer.orDie(layerPgQueues({ pollInterval: "20 millis" })),
 		);
 
-		const result = await node.run(
+		await writer.run(
 			Effect.gen(function* () {
 				const notes = yield* makeOutbox({ name: "notes", schema: Note });
 
@@ -94,14 +94,41 @@ describe.skipIf(!pgAvailable)("layerPgQueues cleanup", () => {
 				yield* Effect.forkScoped(notes.relay(() => Effect.void));
 
 				yield* eventually(states, (counts) => counts["notes completed"] === 1);
-
-				// Older than any retention the test above sets, and still there.
-				yield* Effect.sleep("1500 millis");
-
-				return yield* states;
 			}).pipe(Effect.scoped),
 		);
 
-		expect(result).toEqual({ "notes completed": 1 });
+		await writer.dispose();
+
+		// Completed eight days ago: past the default week, inside Effect's own
+		// default of 30 days.
+		await pg.run(
+			Effect.flatMap(
+				Effect.service(SqlClient),
+				(sql) =>
+					sql`UPDATE effect_queue SET updated_at = updated_at - interval '8 days'`,
+			),
+		);
+
+		for (const cleanup of [undefined, false] as const) {
+			const node = await pg.node(
+				Layer.orDie(layerPgQueues({ pollInterval: "20 millis", cleanup })),
+			);
+
+			// A cleanup layer prunes as it starts; give it longer than that.
+			await node.run(Effect.sleep("300 millis"));
+			await node.dispose();
+
+			expect(await pg.run(states)).toEqual({ "notes completed": 1 });
+		}
+
+		const enabled = await pg.node(
+			Layer.orDie(layerPgQueues({ pollInterval: "20 millis", cleanup: true })),
+		);
+
+		const left = await enabled.run(
+			eventually(states, (counts) => Object.keys(counts).length === 0),
+		);
+
+		expect(left).toEqual({});
 	}, 15_000);
 });

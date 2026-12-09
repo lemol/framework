@@ -37,6 +37,10 @@ import { type SqlError, isSqlError } from "effect/sql/SqlError";
 
 export const DEFAULT_IDEMPOTENCY_TABLE = "command_idempotency";
 
+/** A string as a SQL literal, for DDL that takes no parameters. */
+const quoteLiteral = (value: string): string =>
+	`'${value.replaceAll("'", "''")}'`;
+
 /**
  * One row per idempotency key, written in the transaction of the dispatch it
  * guards, and an index by age for the pruner.
@@ -44,15 +48,32 @@ export const DEFAULT_IDEMPOTENCY_TABLE = "command_idempotency";
  * The index came after 0.3.0, and a table created by it gains it here.
  * `CREATE INDEX IF NOT EXISTS` takes its lock on the table before it looks
  * for the index, waiting for every dispatch in flight and holding up every
- * one behind it; so it runs only when the index is missing.
+ * one behind it; so the catalog is asked first, about the table the name
+ * resolves to, and the index built only when that table has no valid,
+ * unconditional B-tree index leading with `created_at` — whatever it is
+ * called. One left invalid by a failed concurrent build does not count.
+ * Postgres names the new one, `<table>_created_at_idx` when that is free,
+ * so a long table name or a name already taken never makes it skip.
  */
 export function makePgIdempotencyTableSql(
 	tableName = DEFAULT_IDEMPOTENCY_TABLE,
 ): ReadonlyArray<string> {
 	const table = quoteIdentifier(tableName);
-	const index = `${tableName}_created_at_idx`;
-	const indexName = index.split(".").at(-1) ?? index;
-	const qualified = quoteIdentifier(index).replaceAll("'", "''");
+
+	const body = `BEGIN
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indexrelid
+      JOIN pg_am am ON am.oid = c.relam
+      JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+      WHERE i.indrelid = ${quoteLiteral(table)}::regclass
+        AND a.attname = 'created_at'
+        AND am.amname = 'btree'
+        AND i.indisvalid AND i.indisready AND i.indpred IS NULL
+    ) THEN
+      CREATE INDEX ON ${table} (created_at);
+    END IF;
+  END`;
 
 	return [
 		`CREATE TABLE IF NOT EXISTS ${table} (
@@ -60,13 +81,7 @@ export function makePgIdempotencyTableSql(
     result TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   )`,
-		`DO $do$
-  BEGIN
-    IF to_regclass('${qualified}') IS NULL THEN
-      CREATE INDEX IF NOT EXISTS ${quoteIdentifier(indexName)} ON ${table} (created_at);
-    END IF;
-  END
-  $do$`,
+		`DO ${quoteLiteral(body)}`,
 	];
 }
 
@@ -402,6 +417,13 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 			 * A concurrent dispatch with the same key blocks on the insert until
 			 * the first one commits or rolls back, so there is no window in
 			 * which both run.
+			 *
+			 * The pruner may delete an expired key between the insert that
+			 * found it and the read of its result. The key is then free, and
+			 * claiming it again succeeds: the next insert reads a fresh
+			 * snapshot, and the pruner deletes only keys older than this one
+			 * would be, so the loop ends on the next round; a
+			 * tenth is a defect.
 			 */
 			const claim = Effect.fnUntraced(function* (
 				key: string,
@@ -409,19 +431,29 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 				{ readonly claimed: true } | { readonly claimed: false; id: string },
 				SqlError
 			> {
-				const inserted = yield* sql`
-					INSERT INTO ${idempotency} (key) VALUES (${key})
-					ON CONFLICT (key) DO NOTHING
-					RETURNING key
-				`;
+				for (let round = 1; ; round++) {
+					const inserted = yield* sql`
+						INSERT INTO ${idempotency} (key) VALUES (${key})
+						ON CONFLICT (key) DO NOTHING
+						RETURNING key
+					`;
 
-				if (inserted.length > 0) return { claimed: true };
+					if (inserted.length > 0) return { claimed: true };
 
-				const rows = yield* sql<{ readonly result: string }>`
-					SELECT result FROM ${idempotency} WHERE key = ${key}
-				`;
+					const rows = yield* sql<{ readonly result: string }>`
+						SELECT result FROM ${idempotency} WHERE key = ${key}
+					`;
 
-				return { claimed: false, id: rows[0]?.result ?? "" };
+					const found = rows[0];
+
+					if (found !== undefined) return { claimed: false, id: found.result };
+
+					if (round >= 10) {
+						return yield* Effect.die(
+							new Error(`The idempotency key ${key} neither claims nor reads`),
+						);
+					}
+				}
 			});
 
 			/** `joined`: inside a caller's transaction, whose commit is not this one's. */

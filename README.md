@@ -511,21 +511,40 @@ const Housekeeping = Layer.mergeAll(
 ```
 
 - **The retention has to outlast the longest redelivery.** A pruned key lets
-  its command run again. A queued command is redelivered for as long as its
-  queue retries it: `maxAttempts` across its `retrySchedule` — with the
-  defaults, 10 attempts backing off from one second, eight and a half minutes —
-  plus a worker's `lockExpiration` after a crash. A key guarding an HTTP
-  request has to outlast the client's retries. The default, 30 days, is
-  far beyond either.
+  its command run again. The two retentions run on different clocks: a key
+  ages from the start of the transaction that claimed it, a queue message
+  from when it was completed, failed or last retried. So a key's retention
+  has to cover everything between that start and the last time the command
+  can arrive again: the handler's own time and the commit, the
+  acknowledgement, the queue's `maxAttempts` across its `retrySchedule`, a
+  worker's `lockExpiration` after each crash, and how long a node may be down
+  with a message claimed. With the defaults, the retries alone wait 511
+  seconds — nine waits doubling from one second, about eight and a half
+  minutes — and each crash adds up to two minutes before the message is
+  claimed again; an outage has no bound of its own. A key guarding an HTTP
+  request has to outlast the client's retries. The default, 30 days, is far
+  beyond the retries; choose it from the longest outage you would recover
+  from by redelivery.
 - **A completed message stops deduplicating once pruned.** Publishing its id
-  again then enqueues it again; for a command, its key still makes the
-  dispatch a no-op, so keep keys at least as long as completed messages.
+  again then enqueues it again, and its command runs again unless its key is
+  still there. Keys age from an earlier moment than completed messages do,
+  and the defaults — 30 days for keys, a week for messages — leave a key
+  well past its message; a key retention shorter than a message's leaves a
+  republished command nothing to stop it.
 - **Dead letters are kept.** A message that failed its last attempt is a
   record of something that went wrong, not a cache; neither prune touches
   it, nor events, snapshots or a subscription's dead letters.
+- **Install first.** Both prunes start as their layer is built. Build them
+  after the schema is installed, as `examples/pg-distributed` does; a round
+  that finds no table logs a warning, and the next one tries again.
 - `prunePgIdempotencyKeys` prunes once and resolves to how many keys went,
-  for a scheduler of your own. Each batch is its own statement, which skips
-  keys another pruner holds, so a dispatch waits on one batch at most.
+  for a scheduler of your own. Run it outside a transaction: each batch is
+  then a statement of its own, which skips keys another pruner holds, so a
+  dispatch waits on one batch at most. Inside a caller's transaction every
+  batch joins it and holds its keys until it commits. An infinite
+  `olderThan` keeps every key; a `batchSize` that is not a positive whole
+  number, or an `every` that is zero or infinite, is refused with a
+  `RangeError`.
 
 ### Rules across entities: tags and a conditional append
 
@@ -874,8 +893,11 @@ run again, so editing an old one changes nothing. `installPgCommandBus` adds
 an index on `command_idempotency (created_at)`, which the pruner reads by;
 with migrations of your own, `makePgIdempotencyTableSql` is a fifth. On a
 large table, building it holds up dispatches until it is done: create it
-first with `CREATE INDEX CONCURRENTLY command_idempotency_created_at_idx`
-and the migration finds it there.
+first with `CREATE INDEX CONCURRENTLY command_idempotency_created_at_idx ON
+command_idempotency (created_at)`, and the migration finds it there, under
+any name. A concurrent build that fails leaves an invalid index behind:
+drop it with `DROP INDEX CONCURRENTLY` and build again. The migration does
+not count an invalid index, and builds a valid one beside it.
 
 - `makePgEventTagsTableSql`: the tags of events, and a row to lock per tag
   value (`events_tags`, `events_tag_locks`). Without them a tagged store's
