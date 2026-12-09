@@ -185,6 +185,13 @@ export interface PersonalField {
  */
 export interface DeclaredPersonalField extends PersonalField {
 	readonly schema: Schema.Top;
+	/**
+	 * The path of the nearest node above the field whose encoding transforms
+	 * it — a key rename, a value stored as a JSON string — when there is one.
+	 * The field's path then names its place in the decoded value only, not in
+	 * the encoded one.
+	 */
+	readonly transformedAt: string | undefined;
 }
 
 /** What personalFields needs from a source: the subject it states. */
@@ -220,6 +227,7 @@ interface WalkState {
 	readonly sourceSubject: PersonalSubject | undefined;
 	readonly inDeclared: boolean;
 	readonly outerPath: string;
+	readonly transformedAt: string | undefined;
 	readonly ancestors: Set<SchemaAST.AST>;
 }
 
@@ -425,6 +433,7 @@ const collectField = (
 		erased: declaration.erased,
 		label: resolvePersonalLabel(declaration, path === "" ? state.event : leaf),
 		schema: Schema.make(ast),
+		transformedAt: state.transformedAt,
 	});
 };
 
@@ -592,7 +601,12 @@ const walkNode = (
 	const declaration = readDeclaration(ast);
 
 	if (declaration === undefined) {
-		walkChildren(ast, path, leaf, state, fields);
+		const childState =
+			ast.encoding !== undefined && state.transformedAt === undefined
+				? { ...state, transformedAt: path }
+				: state;
+
+		walkChildren(ast, path, leaf, childState, fields);
 
 		return;
 	}
@@ -643,7 +657,7 @@ export const personalFields = (
 	options?: PersonalFieldsOptions | undefined,
 ): ReadonlyArray<PersonalField> =>
 	declaredPersonalFields(codec, options).map(
-		({ schema: _schema, ...field }) => field,
+		({ schema: _schema, transformedAt: _transformedAt, ...field }) => field,
 	);
 
 /** `personalFields`, with the schema each field was declared on. */
@@ -663,6 +677,7 @@ export const declaredPersonalFields = (
 		sourceSubject: options?.subject,
 		inDeclared: false,
 		outerPath: "",
+		transformedAt: undefined,
 		ancestors: new Set<SchemaAST.AST>(),
 	};
 

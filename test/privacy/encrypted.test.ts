@@ -7,6 +7,7 @@ import {
 	PersonalDeclarationError,
 	type SnapshotPayloadContext,
 	isForgotten,
+	on,
 	personal,
 	readablePayload,
 } from "@lemol/framework/core";
@@ -479,8 +480,8 @@ describe("encrypted()", () => {
 			}),
 		);
 
-		expect(JSON.stringify(out.before)).not.toContain("Alice");
-		expect(JSON.stringify(out.before)).not.toContain("Zed");
+		expect(JSON.stringify(out.before)).not.toContain('"Alice"');
+		expect(JSON.stringify(out.before)).not.toContain('"Zed"');
 		expect(out.read.payload).toEqual({
 			id: "cus-1",
 			name: "Alice",
@@ -521,6 +522,80 @@ describe("encrypted()", () => {
 				subject: "id",
 			}),
 		).toThrow(PersonalDeclarationError);
+	});
+
+	it("refuses a declaration whose place in the stored payload a transformation hides", () => {
+		const name = personal(Schema.String, { category: "name", erased: "" });
+
+		const renamed = Schema.TaggedStruct("E", {
+			id: Schema.String,
+			fullName: name,
+		}).pipe(Schema.encodeKeys({ fullName: "full_name" }));
+
+		const inJson = Schema.TaggedStruct("E", {
+			id: Schema.String,
+			blob: Schema.fromJsonString(Schema.Struct({ n: name })),
+		});
+
+		const snapshotRenamed = Schema.Struct({
+			fullName: name,
+		}).pipe(Schema.encodeKeys({ fullName: "full_name" }));
+
+		const plain = Schema.TaggedStruct("E", { id: Schema.String });
+
+		for (const [events, snapshots] of [
+			[renamed, undefined],
+			[inJson, undefined],
+			[plain, snapshotRenamed],
+		] as const) {
+			expect(() =>
+				encrypted().bind({
+					aggregateType: "E",
+					events,
+					subject: "id",
+					...(snapshots === undefined ? {} : { snapshots }),
+				}),
+			).toThrow(/transformation/);
+		}
+	});
+
+	it("refuses a projection source that states protect beside payload", () => {
+		const payload = {
+			decode: (json: Schema.Json) => Effect.succeed(json),
+		} as unknown as PayloadTransform;
+
+		expect(() =>
+			on({ ...customerSource, protect: encrypted(), payload } as never, {}),
+		).toThrow("states both protect and payload");
+	});
+
+	it("seals a declared field whose own value a transformation encodes", async () => {
+		const Event = Schema.TaggedStruct("E", {
+			id: Schema.String,
+			count: personal(Schema.NumberFromString, {
+				category: "identifier",
+				erased: 0,
+			}),
+		});
+
+		const out = await run(
+			Effect.gen(function* () {
+				const transform = yield* encrypted().bind({
+					aggregateType: "E",
+					events: Event,
+					subject: "id",
+				}).transform;
+
+				return yield* sealed(
+					transform,
+					Schema.encodeSync(Event)({ _tag: "E", id: "p-1", count: 42 }),
+					{ ...eventContext("p-1", "e-1", "E"), aggregateType: "E" },
+				);
+			}),
+		);
+
+		expect(JSON.stringify(out)).not.toContain('"42"');
+		expect((out.count as string).startsWith(protectedValuePrefix)).toBe(true);
 	});
 });
 

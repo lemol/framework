@@ -104,6 +104,14 @@ const planOf = (codec: Schema.Top, subject: PersonalSubject): Plan => {
 			);
 		}
 
+		if (field.transformedAt !== undefined) {
+			throw new PersonalDeclarationError(
+				field.event,
+				field.path,
+				`a transformation at ${field.transformedAt === "" ? "the root" : `"${field.transformedAt}"`} encodes the field somewhere its path does not name, so it cannot be sealed; declare the transformed value itself`,
+			);
+		}
+
 		const erased = (() => {
 			try {
 				return Schema.encodeUnknownSync(
