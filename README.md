@@ -241,9 +241,9 @@ const CustomerRepositoryLive = Layer.effect(
 		evolve,
 		initial,
 		payload: {
-			// One key per customer, kept in a table of the application's.
+			// One key per customer, managed by SubjectKeys.
 			encode: (json, context) => encryptFor(context, json),
-			// Answers `forgotten` when the key is gone.
+			// Answers `forgotten` when the key is destroyed.
 			decode: (json, context) => decryptFor(context, json),
 			// Optional: decrypts a whole load or projector page in one lookup.
 			decodeMany: (entries) => decryptMany(entries),
@@ -251,8 +251,8 @@ const CustomerRepositoryLive = Layer.effect(
 	}),
 );
 
-// Forgetting a customer rewrites no event:
-yield* sql`DELETE FROM subject_keys WHERE subject = ${customerId}`;
+// Forgetting a customer destroys the key (leaving an erasure fence) and rewrites no event:
+yield* keys.destroy(customerId);
 ```
 
 - **Where it runs.** `encode` runs after the event's codec and `decode` runs
@@ -266,7 +266,8 @@ yield* sql`DELETE FROM subject_keys WHERE subject = ${customerId}`;
   table. A snapshot's `encode` (given `kind: "snapshot"` and `version`) must
   not create a missing key: answering `forgotten` stops a load that raced a
   forgetting from writing a readable snapshot.
-- **Answering `forgotten`.** When a subject's key is gone, `decode` answers the
+- **Answering `forgotten`.** When a subject's key is destroyed (see
+  [Per-subject keys](#per-subject-keys)), `decode` answers the
   `forgotten` sentinel from `@lemol/framework/core`. `load` then fails with
   `SubjectForgotten` (`eventId` set for an event, `undefined` for a snapshot);
   projections and tagged queries skip the event, so `rebuild` omits the
@@ -291,7 +292,7 @@ yield* sql`DELETE FROM subject_keys WHERE subject = ${customerId}`;
     insert or snapshot write. `EventSource` needs only the decoding half
     (`PayloadDecoder` / `SyncPayloadDecoder`), so a repository's config still
     serves as a projection's source.
-- **What stays the application's job.** Deleting a key makes the event log and
+- **What stays the application's job.** Destroying a key makes the event log and
   snapshots unreadable and keeps future rebuilds clean, but it does not erase
   copies that already exist outside them:
   - Read models already projected still hold the forgotten subject's rows until
@@ -417,12 +418,14 @@ is complete only when the last copy of the key has aged out**:
   copies survive until that database's backups expire.
 - **Replicas.** Read replicas (including delayed replicas) hold the wrapped key
   until the destroy replicates onto them.
-- **Write-ahead logs (WAL) and PITR archives.** Postgres WAL archives and SQLite
-  WAL files retain pre-destroy key pages until archived segments expire or
-  checkpoints reclaim them.
-- **Cloudflare D1 Time Travel.** D1 Time Travel retains 30 days of database
-  history and is always on. A destroyed key remains recoverable from Time Travel
-  for up to 30 days, so on D1 an erasure is not complete until that 30-day
+- **Write-ahead logs (WAL), PITR archives and freed storage.** Postgres WAL
+  archives and SQLite WAL files retain pre-destroy key pages until archived
+  segments expire or checkpoints reclaim them. On disk, Postgres keeps the old
+  tuple holding `wrapped_key` until `VACUUM` reclaims it, and SQLite keeps freed
+  pages until overwritten unless `PRAGMA secure_delete = ON` is enabled.
+- **Cloudflare D1 Time Travel.** D1 Time Travel retains up to 30 days of
+  database history and is always on. A destroyed key remains recoverable from
+  Time Travel for up to 30 days, so on D1 an erasure is not complete until that
   window has passed.
 
 #### Cryptographic modules and `KeyWrap`
