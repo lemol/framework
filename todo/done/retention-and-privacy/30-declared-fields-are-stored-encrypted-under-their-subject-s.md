@@ -2,6 +2,9 @@
 title: Declared fields are stored encrypted under their subject's key and read as
   erased once it is destroyed
 depends_on: [10, 28, 29]
+group: Retention and privacy
+completed_at: 2026-12-09T23:11:34Z
+outcome: completed
 ---
 **Why.** With fields declared, a seam in the repository and a key per subject, the protection most frameworks ship can be one line of wiring: each declared field stored encrypted under its subject's key, and unreadable once that key is destroyed. Axon, Patchlevel, Rails Event Store, Akka and Cratis Chronicle all do it at the field, and all read an erased field as a replacement value — an empty string, a fallback, a null object — instead of failing. It is also the argument PCI DSS makes against relying on an encrypted disk (3.5.1.2), and the condition under which a breach of the database need not be told to the people in it (GDPR Art. 34(3)(a)): the data was unintelligible and the key was elsewhere.
 
@@ -81,3 +84,14 @@ Rewrite `examples/pg-forget/main.ts` on it, and add `examples/sqlite-forget/main
 
 **Out of scope.** Finding by an encrypted value; encrypting metadata, tags or ids; re-encrypting stored events under a new key.
 
+## Comments
+
+### @agent at 2026-12-09 23:11:34 +00:00
+
+Done in 4 slices (split by the splitter, split#1):
+- pg-encrypted     encrypted() and its core seam, on PostgreSQL repositories, snapshots and projections  landed ea2e2f3
+- sqlite-sync      Encrypted declared fields on synchronous SQLite, both drivers                         landed 41b7fba
+- sqlite-batch-d1  Encrypted declared fields on asynchronous SQLite and D1                               landed 8449886
+- tagged-docs      Tagged events take protect in their store's config, and the README documents it       this change
+
+run 01M9DW87AC4DV89JCQKAM6BA8E

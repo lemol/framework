@@ -8,7 +8,6 @@
 
 ## Retention and privacy
 
-- [ ] [30 - Declared fields are stored encrypted under their subject's key and read as erased once it is destroyed](./retention-and-privacy/30-declared-fields-are-stored-encrypted-under-their-subject-s.md)
 - [ ] [31 - Events are indexed by the subjects they hold, and what is held about one can be exported](./retention-and-privacy/31-events-are-indexed-by-the-subjects-they-hold-and-what-is.md)
 - [ ] [32 - Forgetting a subject is an event in the log, and every consumer follows it](./retention-and-privacy/32-forgetting-a-subject-is-an-event-in-the-log-and-every.md)
 - [ ] [33 - Declared fields can be kept out of the log, in a table that is erased and corrected](./retention-and-privacy/33-declared-fields-can-be-kept-out-of-the-log-in-a-table-that.md)
