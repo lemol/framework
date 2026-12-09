@@ -1,0 +1,60 @@
+---
+title: Declared fields can be kept out of the log, in a table that is erased and
+  corrected
+depends_on: [10, 28, 32]
+---
+**Why.** Not everyone accepts a destroyed key as erasure. The EDPB's guidelines on append-only ledgers (02/2025) say that encrypted personal data is still personal data and that every cipher has a limited life; the CNIL says such techniques come close to erasure without having strictly the same effect. And under encryption a correction (GDPR Art. 16) is a rewrite of history. Verraes's "forgettable payload" answers both: the event holds a reference, the value lives in a table that can change, erasure is a `DELETE` and correction an `UPDATE`. The price is a log that no longer stands alone — a second read on every decode, and a backup of the events without that table is missing the values.
+
+**What to build.**
+- A second protection for declared fields, chosen per source or per field, with the same declarations and the same reading after erasure as encryption: the erased value.
+- **Writing.** Each declared field's value goes to a row of a values table, keyed by subject and event, and the stored payload holds a reference in its place. The row commits with the event: in the append's transaction on Postgres and SQLite, in its batch on D1.
+- **Reading.** References are resolved for a whole load or a whole page of a reader with one query, not one per event.
+- **`forget`** deletes the subject's rows, in the same transaction as its marker.
+- **`correct(subject, …)`** replaces a value in every event that holds it, or in one event, and appends a `SubjectCorrected` marker to the framework's stream so that read models and snapshots follow, as they follow `forget`.
+- Snapshots and queued commands take the same protection as they do under encryption.
+- The subject index and the export work unchanged.
+
+**Decide first.**
+- One row per field, or one row per event and subject holding that subject's fields as an object. The second is one insert and one lookup per event.
+- What `correct` is addressed by: a category ("every `name` of this subject"), an event and a path, or both.
+- Whether the values table may live in another database. It then cannot commit with the event, and a crash between the two leaves a reference to nothing, which has to read as erased.
+- Whether a value may be both: kept in the table and encrypted there under the subject's key.
+
+Record the choices in this task before building.
+
+**Tests first.**
+- The stored payload holds no declared value, on any store.
+- After `forget` the rows are gone, `load` gives the erased values, and another subject is untouched.
+- After `correct`, every load, a rebuild and a read model behind a checkpoint show the new value, and the old one is in no table.
+- A failed append leaves no row; a row with no event is never left behind by a retry.
+- A load of an aggregate with five hundred events runs a bounded number of queries.
+- Upcasters still run on a payload with its values put back.
+- On both Postgres drivers, on SQLite and on D1.
+
+**Example.** The shape intended; names may change in the building.
+
+```ts
+const CustomerRepositoryLive = Layer.effect(
+	CustomerRepository,
+	makePgRepository({
+		...customerSource,
+		evolve,
+		initial,
+		// Declared fields go to `personal_values`; the log keeps references.
+		protect: keptApart({ table: "personal_values" }),
+	}),
+);
+
+// events.payload: { "_tag": "CustomerRegistered", "id": "cus-1", "name": "pv1:8f2c…", "email": "pv1:8f2c…" }
+
+yield* correct("cus-1", { category: "name", value: "Ada King" });
+yield* forget("cus-1", { reason: "erasure request" });
+```
+
+Ship it as `examples/pg-kept-apart/main.ts`: the customers of the forgetting example under this protection, one corrected and one forgotten, with checks that the events table never held a name and that the read model follows both.
+
+**Docs.** README: the two protections side by side — what each costs on a read, what a backup of each holds, which survives a broken cipher, which allows correction — and how to choose.
+
+**Done when.** Personal data can be kept out of the log altogether, erased by deleting it and corrected in place, with the same declarations as encryption, and `bun run check` passes.
+
+**Out of scope.** Moving a source from one protection to the other, which is a rewrite of stored payloads; a values store outside the database, such as a token vault service.

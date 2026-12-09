@@ -1,0 +1,62 @@
+---
+title: A policy says what each category of data requires, and a model that breaks it
+  is refused at start
+depends_on: [33, 34, 38, 43, 39]
+---
+**Why.** The parts are options, and options can be left off: a new event adds an `email` field and nobody declares it; a health field is declared and its source is wired without encryption; a card's security code is stored, which PCI DSS forbids even encrypted (3.3.1). What a team needs is to say once what each kind of data requires and have the wiring checked against it at start. The presets filed after this — `gdpr()`, `hipaa()`, `pciDss()` — are built on it: each sets what a regime asks for and hands this check the policy to hold the result to. No library makes an application compliant, and the documentation has to say what remains.
+
+**What to build.**
+- **`definePolicy`:** for each category, what it requires — protection (encrypted, kept apart, either, or none), whether its consumers keep only safe failure text, whether reads are recorded, a retention rule with or without a minimum, whether erasure is allowed, deferred or never — and categories that may not be stored at all.
+- **`checkPolicy(policy, wiring)`,** run where the layers are built: every declared field's category has an entry; every source, snapshot, queue and read model that carries it is wired to satisfy it; a forbidden category appears in no schema. A failure names the source, the event, the path and the rule.
+- **Categories, protections and rules of the application's own.** The set of categories is open: a policy may name one the framework has never seen. A payload transform the application wrote is given a name where it is wired, and a policy can require it by that name as it requires `encrypted`. And a policy takes rules beside its categories — functions given the declared fields and the wiring, answering with findings in the form the built-in checks use — so a requirement the framework has no setting for is still checked at start.
+- **Completeness.** In strict mode every field that could hold free text or an identifier — a string, a record, unknown JSON — is declared `personal(…)` or `notPersonal(…)`, so adding a field is a decision someone made.
+- **`describePersonalData`** takes the policy and answers with each field's protection, retention and status against it.
+- **A guide,** a document of its own linked from the README:
+  - one table from obligation to capability — GDPR Art. 5, 15 to 21, 25, 30, 32 to 34; HIPAA 164.312, 164.316, 164.524 to 164.528; PCI DSS 3 and 10; CCPA's delete, correct and know — each row naming the function and what is left to the application;
+  - how to choose between encrypting a field and keeping it apart;
+  - what stays the application's or its operator's: a lawful basis, consent, verifying who asks, notices, agreements with processors, backups and their retention, read models and logs it writes itself, what was sent to other systems, key custody;
+  - what to tell an auditor a destroyed key is, and is not.
+
+**Decide first.**
+- Whether a failed check stops the application or warns, and whether that differs by environment.
+- The words. The guide says "helps implement" and names clauses; it never says "compliant", "validated" or "anonymised".
+
+Record the choices in this task before building.
+
+**Tests first.**
+- Under a policy that requires health data encrypted, a source with a health field and no encryption fails, naming the path; the same source wired with it passes.
+- A schema with a field in a forbidden category fails whatever its wiring.
+- A category of the application's own, required to use a protection of the application's own, passes when a source is wired with it and fails, by its name, when not.
+- A rule of the application's own that answers with a finding stops the start with that finding beside the built-in ones.
+- In strict mode an undeclared string field fails, and passes once declared either way.
+- Under a policy that allows erasure, a projection over a declared source with no `forget` fails.
+- A consumer of a declared source left on the full failure text fails a policy that requires the safe one.
+- The guide's table has a row for every exported capability, checked by a test that reads both.
+
+**Example.** The shape intended; names may change in the building.
+
+```ts
+const policy = definePolicy({
+	strict: true,
+	erasure: "allowed",
+	categories: {
+		name: { protection: "either", failureText: "safe" },
+		contact: { protection: "either", failureText: "safe" },
+		health: { protection: "encrypted", reads: "recorded", special: true },
+		"card-verification": { forbidden: true },
+	},
+});
+
+yield* checkPolicy(policy, { sources, projections, queues });
+// fails: Patient.DiagnosisRecorded "diagnosis" is declared health,
+// which this policy requires encrypted; its source has no protection.
+```
+
+Run `checkPolicy` in every example that declares a field, with a policy written out in the example.
+
+**Docs.** The guide above, and the README's personal data section reduced to an overview that points to it.
+
+**Done when.** A team states what each category requires, gets told at start what its model lacks, and can read what the framework does for each obligation and what it does not, and `bun run check` passes.
+
+**Out of scope.** Presets per regime, which the next task builds on this; legal advice; certifying anything; detecting personal data in values at run time.
+
