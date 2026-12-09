@@ -110,6 +110,7 @@ export interface TaggedEvent<Event> {
 /** An event as it lies in the log: its tags sorted, each once. */
 export interface SequencedEvent<Event, Position> {
 	readonly event: Event;
+	readonly stored?: StoredEvent | undefined;
 	readonly tags: ReadonlyArray<string>;
 	readonly position: Position;
 }

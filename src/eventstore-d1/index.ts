@@ -197,12 +197,15 @@ export const D1_MAX_STATEMENT_PARAMS = 100;
  * is refused whole otherwise. A payload transform's statements go in the
  * same batch.
  */
-export function makeD1TaggedEventStore<Event>(
-	config: Omit<SqliteAsyncTaggedEventStoreConfig<Event>, "maxStatementParams">,
+export function makeD1TaggedEventStore<Event, R = never>(
+	config: Omit<
+		SqliteAsyncTaggedEventStoreConfig<Event, R>,
+		"maxStatementParams"
+	>,
 ): Effect.Effect<
 	SqliteAsyncTaggedEventStore<Event>,
 	DataError,
-	SqliteAsyncDatabase
+	SqliteAsyncDatabase | R
 > {
 	return makeSqliteAsyncTaggedEventStore({
 		...config,

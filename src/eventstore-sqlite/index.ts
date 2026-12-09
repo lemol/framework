@@ -2495,7 +2495,9 @@ export function makeEventTagsTableSql(eventsTable = "events"): string {
 export type { SqliteTaggedStatement, SqliteTaggedTables } from "./tagged-query";
 export { matchingGlobalSeqsSql, taggedConditionSql } from "./tagged-query";
 
-export interface SqliteTaggedEventStoreConfig<Event> {
+export interface SqliteTaggedEventStoreConfig<Event, R = never> {
+	readonly protect?: SyncProtection<any, R> | undefined;
+	readonly subject?: PersonalSubject | undefined;
 	readonly payload?: SqlitePayloadTransform | undefined;
 	readonly tableName?: string | undefined;
 	/**
@@ -2601,7 +2603,35 @@ const chunkItems = <
 	return chunks.length > 0 ? chunks : [items];
 };
 
-export function makeSqliteTaggedEventStore<Event>(
+export function makeSqliteTaggedEventStore<Event, R = never>(
+	config: SqliteTaggedEventStoreConfig<Event, R>,
+): Effect.Effect<SqliteTaggedEventStore<Event>, DataError, SqliteDatabase | R> {
+	refuseProtectWithPayload(config);
+	const bound = config.protect?.bind({
+		aggregateType: config.aggregateType,
+		events: config.events,
+		subject: config.subject,
+	});
+
+	if (bound !== undefined && !("syncTransform" in bound)) {
+		throw new Error(
+			`${config.aggregateType} states a protection without a synchronous face`,
+		);
+	}
+
+	return Effect.gen(function* () {
+		const payload =
+			bound === undefined ? config.payload : yield* bound.syncTransform;
+
+		return yield* makeSqliteTaggedStore({
+			...config,
+			protect: undefined,
+			payload,
+		});
+	});
+}
+
+function makeSqliteTaggedStore<Event>(
 	config: SqliteTaggedEventStoreConfig<Event>,
 ): Effect.Effect<SqliteTaggedEventStore<Event>, DataError, SqliteDatabase> {
 	return Effect.gen(function* () {
@@ -2798,6 +2828,11 @@ export function makeSqliteTaggedEventStore<Event>(
 						// sorts UTF-16 code units, so re-sort here.
 						events.push({
 							event: decoded.success,
+							stored: {
+								...stored,
+								payload: readable.payload,
+								...(readable.erased.length ? { erased: readable.erased } : {}),
+							},
 							tags: [...(tagsBySeq.get(stored.globalSeq) ?? [])].toSorted(),
 							position: stored.globalSeq,
 						});
@@ -3027,10 +3062,11 @@ export function makeSqliteTaggedEventStore<Event>(
 	});
 }
 
-export interface SqliteAsyncTaggedEventStoreConfig<Event> extends Omit<
-	SqliteTaggedEventStoreConfig<Event>,
-	"payload"
-> {
+export interface SqliteAsyncTaggedEventStoreConfig<
+	Event,
+	R = never,
+> extends Omit<SqliteTaggedEventStoreConfig<Event>, "payload" | "protect"> {
+	readonly protect?: BatchProtection<any, R> | undefined;
 	/**
 	 * Rewrites each event's payload on its way in and out: see
 	 * `SqliteBatchPayloadTransform`. Its statements go in the append's batch,
@@ -3065,7 +3101,39 @@ export type SqliteAsyncTaggedEventStore<Event> = TaggedEventStore<
 	number
 >;
 
-export function makeSqliteAsyncTaggedEventStore<Event>(
+export function makeSqliteAsyncTaggedEventStore<Event, R = never>(
+	config: SqliteAsyncTaggedEventStoreConfig<Event, R>,
+): Effect.Effect<
+	SqliteAsyncTaggedEventStore<Event>,
+	DataError,
+	SqliteAsyncDatabase | R
+> {
+	refuseProtectWithPayload(config);
+	const bound = config.protect?.bind({
+		aggregateType: config.aggregateType,
+		events: config.events,
+		subject: config.subject,
+	});
+
+	if (bound !== undefined && !("batchTransform" in bound)) {
+		throw new Error(
+			`${config.aggregateType} states a protection without a batch face`,
+		);
+	}
+
+	return Effect.gen(function* () {
+		const payload =
+			bound === undefined ? config.payload : yield* bound.batchTransform;
+
+		return yield* makeSqliteAsyncTaggedStore({
+			...config,
+			protect: undefined,
+			payload,
+		});
+	});
+}
+
+function makeSqliteAsyncTaggedStore<Event>(
 	config: SqliteAsyncTaggedEventStoreConfig<Event>,
 ): Effect.Effect<
 	SqliteAsyncTaggedEventStore<Event>,
@@ -3257,6 +3325,7 @@ export function makeSqliteAsyncTaggedEventStore<Event>(
 
 					events.push({
 						event: decoded.success,
+						stored: payloadOf,
 						tags: [...(tagsBySeq.get(stored.globalSeq) ?? [])].toSorted(),
 						position: stored.globalSeq,
 					});
@@ -3288,6 +3357,11 @@ export function makeSqliteAsyncTaggedEventStore<Event>(
 				const pending: Array<PendingTaggedEvent> = [];
 				const sideStatements = new Map<string, ReadonlyArray<BatchStatement>>();
 
+				const entries: Array<{
+					payload: Schema.Json;
+					context: Extract<PayloadContext, { kind: "event" }>;
+				}> = [];
+
 				for (const [ordinal, { event, tags }] of events.entries()) {
 					const encoded = Schema.encodeResult(config.events)(event);
 
@@ -3301,27 +3375,58 @@ export function makeSqliteAsyncTaggedEventStore<Event>(
 					}
 
 					const eventId = crypto.randomUUID();
-					const transformed =
-						config.payload === undefined
-							? { payload: encoded.success, statements: [] }
-							: yield* encodeForBatch(config.payload, encoded.success, {
-									kind: "event",
-									aggregateType,
-									aggregateId: eventId,
-									eventType: eventTypeOf(event),
-									schemaVersion: config.schemaVersion,
-									eventId,
-								});
 
+					entries.push({
+						payload: encoded.success,
+						context: {
+							kind: "event",
+							aggregateType,
+							aggregateId: eventId,
+							eventType: eventTypeOf(event),
+							schemaVersion: config.schemaVersion,
+							eventId,
+						},
+					});
 					pending.push({
 						ordinal,
 						event_id: eventId,
 						event_type: eventTypeOf(event),
-						payload: transformed.payload,
+						payload: encoded.success,
 						occurred_at: (config.occurredAt?.(event) ?? now).toISOString(),
 						tags: uniqueSortedTags(tags),
 					});
-					sideStatements.set(eventId, transformed.statements);
+				}
+
+				if (config.payload !== undefined) {
+					const transform = config.payload;
+					const transformed =
+						transform.encodeMany === undefined
+							? yield* Effect.forEach(entries, (entry) =>
+									transform.encode(entry.payload, entry.context),
+								)
+							: yield* transform.encodeMany(entries);
+
+					if (transformed.length !== entries.length) {
+						return yield* Effect.fail(
+							storageError(
+								"encodeMany returned the wrong number of payloads",
+								undefined,
+							),
+						);
+					}
+
+					for (const [index, result] of transformed.entries()) {
+						const each = pending[index]!;
+
+						if (isForgotten(result)) {
+							return yield* Effect.fail(
+								subjectForgotten(aggregateType, each.event_id, each.event_id),
+							);
+						}
+
+						pending[index] = { ...each, payload: result.payload };
+						sideStatements.set(each.event_id, result.statements ?? []);
+					}
 				}
 
 				const storedMetadata = JSON.parse(

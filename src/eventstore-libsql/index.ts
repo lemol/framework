@@ -215,12 +215,12 @@ export const makeLibsqlLifecycleMigrationSql = makeSqliteLifecycleMigrationSql;
  * same batch. A remote database may take fewer bound parameters in one
  * statement than the default budget; pass `maxStatementParams` then.
  */
-export function makeLibsqlTaggedEventStore<Event>(
-	config: SqliteAsyncTaggedEventStoreConfig<Event>,
+export function makeLibsqlTaggedEventStore<Event, R = never>(
+	config: SqliteAsyncTaggedEventStoreConfig<Event, R>,
 ): Effect.Effect<
 	SqliteAsyncTaggedEventStore<Event>,
 	DataError,
-	SqliteAsyncDatabase
+	SqliteAsyncDatabase | R
 > {
 	return makeSqliteAsyncTaggedEventStore(config);
 }

@@ -298,6 +298,31 @@ configured stores byte for byte what it stored before. Encrypting a field,
 keeping it out of the log, exporting a subject's data and forgetting it are
 separate tasks that read these declarations.
 
+### Encrypt declared fields
+
+Add `protect: encrypted()` from `@lemol/framework/privacy` to a repository,
+tagged event store, or projection source and provide its subject-key service.
+This works on Postgres, synchronous and asynchronous SQLite, D1, and libSQL.
+The source's `subject` identifies the default subject; individual declarations
+can name another. The declared values in event payloads and snapshot state are
+encrypted separately with AES-256-GCM. Undeclared fields, an aggregate's id,
+an event's type, metadata, and tags remain in the clear. Keep personal data out
+of those places.
+
+Each protected value is a string of the form
+`pd1.A256GCM.<key id>.<key version>.<label>.<erased>.<nonce>.<ciphertext>`.
+The encoded erased fallback travels with the value so old events keep their
+original fallback. When a key is destroyed, reads replace its fields with those
+fallbacks and list their labels in `stored.erased`; tagged queries return the
+stored row alongside the decoded event. Authentication failures are errors.
+Projections apply erased events by default; pass `{ erased: "skip" }` to `on`
+or `projectionSource` to skip them instead.
+
+Destroying a key makes the protected values unintelligible, a strong measure
+but not by itself anonymisation: clear identifiers and other copies can still
+identify a person. The EDPB discusses these limits for immutable records in
+[Guidelines 02/2025](https://www.edpb.europa.eu/documents/guideline/guidelines-022025-on-processing-of-personal-data-through-blockchain_en).
+
 ### Payload transforms
 
 An event log is immutable, so personal data is erased by losing the key that
@@ -338,9 +363,8 @@ yield* keys.destroy(customerId);
   encryption data to the event before it is inserted.
 - **Snapshots go through the same transform.** A snapshot holds decoded state,
   so without this a forgotten subject would stay readable in the snapshots
-  table. A snapshot's `encode` (given `kind: "snapshot"` and `version`) must
-  not create a missing key: answering `forgotten` stops a load that raced a
-  forgetting from writing a readable snapshot.
+  table. A snapshot's `encode` receives `kind: "snapshot"` and `version`;
+  key stores fence destroyed subjects so a new key cannot resurrect them.
 - **Answering `forgotten`.** When a subject's key is destroyed (see
   [Per-subject keys](#per-subject-keys)), `decode` answers the
   `forgotten` sentinel from `@lemol/framework/core`. `load` then fails with

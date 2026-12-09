@@ -10,6 +10,9 @@ import {
 	type TaggedEventStore,
 	type TaggedSequencedEvent,
 	type PayloadTransform,
+	type Protection,
+	type PersonalSubject,
+	refuseProtectWithPayload,
 	type UpcasterRegistry,
 	appendConditionFailed,
 	conditionTags,
@@ -38,7 +41,9 @@ import {
 } from "./schema";
 import { transactional } from "./transaction";
 
-export interface PgTaggedEventStoreConfig<Event> {
+export interface PgTaggedEventStoreConfig<Event, R = never> {
+	readonly protect?: Protection<R> | undefined;
+	readonly subject?: PersonalSubject | undefined;
 	readonly tableName?: string | undefined;
 	/**
 	 * What the events are filed under in the log, each as a stream of its own:
@@ -92,7 +97,28 @@ interface AppendedRow {
 const uniqueSorted = (values: Iterable<string>): ReadonlyArray<string> =>
 	[...new Set(values)].toSorted();
 
-export const makePgTaggedEventStore = Effect.fnUntraced(function* <Event>(
+export const makePgTaggedEventStore = <Event, R = never>(
+	config: PgTaggedEventStoreConfig<Event, R>,
+): Effect.Effect<PgTaggedEventStore<Event>, DataError, SqlClient | R> =>
+	Effect.suspend(() => {
+		refuseProtectWithPayload(config);
+
+		if (config.protect === undefined) {
+			return makePgTaggedStore({ ...config, protect: undefined });
+		}
+
+		const bound = config.protect.bind({
+			aggregateType: config.aggregateType,
+			events: config.events,
+			subject: config.subject,
+		});
+
+		return Effect.flatMap(bound.transform, (payload) =>
+			makePgTaggedStore({ ...config, protect: undefined, payload }),
+		);
+	});
+
+const makePgTaggedStore = Effect.fnUntraced(function* <Event>(
 	config: PgTaggedEventStoreConfig<Event>,
 ): Effect.fn.Return<PgTaggedEventStore<Event>, DataError, SqlClient> {
 	const client = yield* SqlClient;
@@ -149,6 +175,7 @@ export const makePgTaggedEventStore = Effect.fnUntraced(function* <Event>(
 
 			events.push({
 				event: decoded.success,
+				stored,
 				tags: stored.tags,
 				position: positionOf(stored),
 			});
