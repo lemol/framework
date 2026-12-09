@@ -1039,6 +1039,120 @@ describe.skipIf(!pgAvailable)("PgRepository", () => {
 			}
 		});
 
+		it("shares one lock across sessions with different search_path", async () => {
+			const aggregate = id();
+
+			const outcome = await pg.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+					const plain = yield* repository;
+					const qualified = yield* makePgRepository<
+						string,
+						Counter,
+						CounterEvent
+					>({
+						...counterConfig,
+						tableName: `${pg.schema}.events`,
+						snapshots: {
+							tableName: `${pg.schema}.snapshots`,
+							codec: CounterSnapshot,
+							schemaVersion: 1,
+							every: 1,
+						},
+					});
+
+					const reader = yield* makePgEventStoreReader();
+
+					yield* plain.save(aggregate, 0, [counted(aggregate, 1n)], metadata);
+
+					const saved = yield* Deferred.make<void>();
+					const proceed = yield* Deferred.make<void>();
+
+					// Holds a save uncommitted with the schema in its
+					// search_path.
+					const holder = yield* Effect.forkChild(
+						sql.withTransaction(
+							Effect.gen(function* () {
+								yield* plain.save(
+									aggregate,
+									1,
+									[counted(aggregate, 2n)],
+									metadata,
+								);
+								yield* Deferred.succeed(saved, undefined);
+								yield* Deferred.await(proceed);
+							}),
+						),
+					);
+
+					yield* Deferred.await(saved);
+
+					// A second session without the schema in its path names
+					// the same tables qualified. One OID key means this parks
+					// on the holder's lock; split keys would let it commit
+					// straight through, leaving its marker beside the save.
+					const finished = yield* Deferred.make<void>();
+
+					const stoner = yield* Effect.forkChild(
+						Effect.result(
+							sql.withTransaction(
+								Effect.gen(function* () {
+									yield* sql`SET LOCAL search_path TO public`;
+
+									return yield* qualified.tombstone(aggregate);
+								}),
+							),
+						).pipe(Effect.ensuring(Deferred.succeed(finished, undefined))),
+					);
+
+					yield* Effect.retry(
+						Effect.gen(function* () {
+							if (yield* Deferred.isDone(finished)) {
+								return yield* Effect.void;
+							}
+
+							const rows = yield* sql<{ readonly waiting: string }>`
+								SELECT count(*)::text AS waiting FROM pg_locks
+								WHERE locktype = 'advisory'
+									AND NOT granted
+									AND pid <> pg_backend_pid()
+							`;
+
+							return yield* rows[0]?.waiting !== "0"
+								? Effect.void
+								: Effect.fail("not yet" as const);
+						}),
+						Schedule.spaced("10 millis"),
+					).pipe(Effect.timeout("8 seconds"));
+
+					yield* Deferred.succeed(proceed, undefined);
+
+					const tombstoned = yield* Fiber.join(stoner);
+
+					yield* Fiber.join(holder);
+
+					const loaded = yield* Effect.result(plain.load(aggregate));
+					const live = yield* reader.readAll(startPosition);
+
+					return { tombstoned, loaded, live };
+				}),
+			);
+
+			// The tombstone always lands; the save landed first and was
+			// deleted with the rest. Split keys would leave its row beside
+			// the marker instead.
+			expect(outcome.tombstoned._tag).toBe("Success");
+			expect(outcome.loaded._tag).toBe("Failure");
+
+			if (outcome.loaded._tag === "Failure") {
+				expect(outcome.loaded.failure._tag).toBe("StreamDeleted");
+			}
+
+			expect(
+				outcome.live.events.filter((event) => event.aggregateId === aggregate),
+			).toHaveLength(0);
+		});
+
 		it("refuses writes from a fixed-snapshot transaction", async () => {
 			const aggregate = id();
 			const other = id();
@@ -1090,8 +1204,10 @@ describe.skipIf(!pgAvailable)("PgRepository", () => {
 
 							const tombstoned = yield* Effect.result(repo.tombstone(third));
 
-							// The load replays one event, so it owes a snapshot
-							// write, which is a lifecycle write too.
+							// The load replays one event, so it owes a
+							// snapshot write — but a snapshot is a cache, and
+							// under a fixed snapshot the write is skipped
+							// rather than refused, so the load still succeeds.
 							const stale = yield* Effect.result(
 								snapshotting.load(snapshotted),
 							);
@@ -1105,7 +1221,12 @@ describe.skipIf(!pgAvailable)("PgRepository", () => {
 			expect(outcome.saved._tag).toBe("Failure");
 			expect(outcome.empty._tag).toBe("Failure");
 			expect(outcome.tombstoned._tag).toBe("Failure");
-			expect(outcome.stale._tag).toBe("Failure");
+			expect(outcome.stale._tag).toBe("Success");
+
+			if (outcome.stale._tag === "Success") {
+				expect(outcome.stale.success.version).toBe(1);
+				expect(outcome.stale.success.state.total).toBe(1n);
+			}
 
 			const rows = await pg.run(
 				Effect.gen(function* () {

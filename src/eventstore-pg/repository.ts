@@ -143,30 +143,37 @@ export const makePgRepository = Effect.fnUntraced(function* <
 	 * or waits and is refused. A lock in the statement itself would not do:
 	 * Postgres takes the statement's snapshot before waiting on it.
 	 *
-	 * The relation half of the key is the resolved table, not the configured
-	 * spelling: `events` and `myschema.events` are one relation through one
-	 * `search_path`, and the lock has to be one too. `to_regclass` resolves
-	 * the quoted name the way the statements do, and its text is the same
-	 * from either spelling; when the table is gone there is nothing to race
-	 * on, and the key falls back to the spelling.
+	 * The relation half of the key is the resolved relation's OID, not its
+	 * name: `to_regclass(...)::text` spells the same table `events` through
+	 * one `search_path` and `myschema.events` through another, but the OID
+	 * is one number either way. When the table is gone there is nothing to
+	 * race on, and the key falls back to the spelling.
+	 *
+	 * The same statement reads the transaction's isolation level, so the hot
+	 * path pays no second round trip for it.
 	 */
 	const acquireAggregateLock = Effect.fnUntraced(function* (
 		id: Id,
 		exclusive: boolean,
-	): Effect.fn.Return<void, DataError> {
+	): Effect.fn.Return<string, DataError> {
 		const key = `${aggregateType}:${id}`;
 		const relation = sql.literal(
 			`'${quoteIdentifier(eventsTableName).replaceAll("'", "''")}'`,
 		);
 
-		yield* (
+		const rows = yield* (
 			exclusive
-				? sql`SELECT pg_advisory_xact_lock(hashtext(coalesce(to_regclass(${relation}::text)::text, ${eventsTableName})), hashtext(${key}))`
-				: sql`SELECT pg_advisory_xact_lock_shared(hashtext(coalesce(to_regclass(${relation}::text)::text, ${eventsTableName})), hashtext(${key}))`
-		).pipe(
-			Effect.mapError(toDataError(`Failed to lock aggregate ${id}`)),
-			Effect.asVoid,
-		);
+				? sql<{ readonly transaction_isolation: string }>`
+					SELECT current_setting('transaction_isolation') AS transaction_isolation,
+						pg_advisory_xact_lock(hashtext(coalesce(to_regclass(${relation}::text)::oid::text, ${eventsTableName})), hashtext(${key})) AS locked
+				`
+				: sql<{ readonly transaction_isolation: string }>`
+					SELECT current_setting('transaction_isolation') AS transaction_isolation,
+						pg_advisory_xact_lock_shared(hashtext(coalesce(to_regclass(${relation}::text)::oid::text, ${eventsTableName})), hashtext(${key})) AS locked
+				`
+		).pipe(Effect.mapError(toDataError(`Failed to lock aggregate ${id}`)));
+
+		return rows[0]?.transaction_isolation ?? "read committed";
 	});
 
 	/**
@@ -174,9 +181,23 @@ export const makePgRepository = Effect.fnUntraced(function* <
 	 * committed: under `REPEATABLE READ` or `SERIALIZABLE` its snapshot is
 	 * fixed when the transaction starts, so a tombstone that commits after
 	 * that stays invisible and a version-zero save lands on a reserved id.
-	 * Refused before any lifecycle write, while the check still runs in the
-	 * caller's own transaction.
+	 * Refused, while the check still runs in the caller's own transaction:
+	 * on the lock paths the level comes back with the lock statement, and
+	 * `archive` — which takes no lock — reads it on its own.
 	 */
+	const refuseUnlessReadCommitted = (
+		id: Id,
+		isolation: string | undefined,
+	): Effect.Effect<void, DataError> =>
+		isolation !== undefined && isolation !== "read committed"
+			? Effect.fail(
+					storageError(
+						`Cannot write aggregate ${id} from a ${isolation} transaction: lifecycle writes need READ COMMITTED, so a tombstone that commits first stays visible`,
+						undefined,
+					),
+				)
+			: Effect.void;
+
 	const refuseFixedSnapshot = Effect.fnUntraced(function* (
 		id: Id,
 	): Effect.fn.Return<void, DataError> {
@@ -186,16 +207,7 @@ export const makePgRepository = Effect.fnUntraced(function* <
 			Effect.mapError(toDataError(`Failed to save events for aggregate ${id}`)),
 		);
 
-		if (
-			(rows[0]?.transaction_isolation ?? "read committed") !== "read committed"
-		) {
-			return yield* Effect.fail(
-				storageError(
-					`Cannot write aggregate ${id} from a ${rows[0]?.transaction_isolation} transaction: lifecycle writes need READ COMMITTED, so a tombstone that commits first stays visible`,
-					undefined,
-				),
-			);
-		}
+		yield* refuseUnlessReadCommitted(id, rows[0]?.transaction_isolation);
 	});
 
 	/** Whether the id is reserved by a tombstone. */
@@ -286,13 +298,20 @@ export const makePgRepository = Effect.fnUntraced(function* <
 		// a load that started before a tombstone never resurrects its snapshot
 		// row. When the tombstone won, the load fails with `StreamDeleted`
 		// rather than returning events that are gone.
+		//
+		// A snapshot is a cache: under a fixed snapshot the write is skipped
+		// rather than refused, so a plain `load` keeps working there — it
+		// simply rebuilds from the log again next time.
 		yield* transactional(
 			sql,
 			`Failed to write snapshot for aggregate ${id}`,
 		)(
 			Effect.gen(function* () {
-				yield* refuseFixedSnapshot(id);
-				yield* acquireAggregateLock(id, false);
+				const isolation = yield* acquireAggregateLock(id, false);
+
+				if (isolation !== "read committed") {
+					return;
+				}
 
 				yield* sql`
 					INSERT INTO ${snapshotTable} (aggregate_type, aggregate_id, version, schema_version, payload, created_at)
@@ -329,10 +348,6 @@ export const makePgRepository = Effect.fnUntraced(function* <
 			[SpanAttributes.aggregateType]: aggregateType,
 			[SpanAttributes.aggregateId]: id,
 		});
-
-		if (yield* isTombstoned(id)) {
-			return yield* Effect.fail(streamDeleted(id));
-		}
 
 		const seed = yield* readSnapshot(id);
 
@@ -375,10 +390,11 @@ export const makePgRepository = Effect.fnUntraced(function* <
 			yield* writeSnapshot(snapshots, id, version, state);
 		}
 
-		// The marker check above ran before the stream was read: a tombstone
-		// that committed between the two leaves no events behind, and without
-		// this look the load would return the initial state for an aggregate
-		// that had events. Read again, after every write, before reporting.
+		// A tombstone that committed while the stream was read leaves no
+		// events behind, and without this look the load would return the
+		// initial state for an aggregate that had events. Read the marker
+		// after the stream — and after every snapshot write — before
+		// reporting.
 		if (yield* isTombstoned(id)) {
 			return yield* Effect.fail(streamDeleted(id));
 		}
@@ -443,7 +459,9 @@ export const makePgRepository = Effect.fnUntraced(function* <
 			`Failed to save events for aggregate ${id}`,
 		)(
 			Effect.gen(function* () {
-				yield* refuseFixedSnapshot(id);
+				const isolation = yield* acquireAggregateLock(id, false);
+
+				yield* refuseUnlessReadCommitted(id, isolation);
 
 				// An empty batch writes nothing, but it still writes to the
 				// id: the tombstone guard below has to refuse it, or a
@@ -455,8 +473,6 @@ export const makePgRepository = Effect.fnUntraced(function* <
 
 					return [];
 				}
-
-				yield* acquireAggregateLock(id, false);
 
 				return yield* sql<AppendedRow>`
 					INSERT INTO ${table}
@@ -583,8 +599,9 @@ export const makePgRepository = Effect.fnUntraced(function* <
 			`Failed to tombstone aggregate ${id}`,
 		)(
 			Effect.gen(function* () {
-				yield* refuseFixedSnapshot(id);
-				yield* acquireAggregateLock(id, true);
+				const isolation = yield* acquireAggregateLock(id, true);
+
+				yield* refuseUnlessReadCommitted(id, isolation);
 
 				yield* sql`
 					INSERT INTO ${tombstones} (aggregate_type, aggregate_id)

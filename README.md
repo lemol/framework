@@ -291,6 +291,12 @@ What the Postgres modules guarantee:
   one that dies releases it with its connection.
 - **Read your writes.** `projector.catchUp` returns once everything committed
   before the call has been applied, by this instance or another.
+- **Repository writes need `READ COMMITTED`.** `save`, `archive` and
+  `tombstone` fail in a stricter transaction, like the tagged appends and
+  the projection versions below: the checks after the locks have to see
+  what the writers they waited for committed, and a tombstone that lands
+  after a fixed snapshot stays invisible to it. A `load` under a fixed
+  snapshot keeps working; it only skips its snapshot write.
 
 ### Subscriptions and dead letters
 
