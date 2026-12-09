@@ -28,8 +28,6 @@
 
 ## Drivers
 
-- [ ] [13 - A driver for libSQL](./drivers/13-a-driver-for-libsql.md)
-
 ## Audit and integrity
 
 - [ ] [41 - A dispatch says why as well as who: its context is stored with every event](./audit-and-integrity/41-a-dispatch-says-why-as-well-as-who-its-context-is-stored.md)
