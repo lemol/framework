@@ -7,7 +7,7 @@ import {
 import {
 	SqliteAsyncDatabase,
 	type SqliteAsyncTaggedEventStore,
-	type SqliteTaggedEventStoreConfig,
+	type SqliteAsyncTaggedEventStoreConfig,
 	makeEventTagsTableSql,
 	makeEventsArchiveIndexSql,
 	makeEventsTableSql,
@@ -183,10 +183,11 @@ export const D1_MAX_STATEMENT_PARAMS = 100;
  * Tagged events on D1, with the same contract as the SQLite stores: the
  * condition travels as guard statements of the batch, so the events are
  * inserted only if no matching event lies after the position, and the batch
- * is refused whole otherwise.
+ * is refused whole otherwise. A payload transform's statements go in the
+ * same batch.
  */
 export function makeD1TaggedEventStore<Event>(
-	config: SqliteTaggedEventStoreConfig<Event>,
+	config: Omit<SqliteAsyncTaggedEventStoreConfig<Event>, "maxStatementParams">,
 ): Effect.Effect<
 	SqliteAsyncTaggedEventStore<Event>,
 	DataError,

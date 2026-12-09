@@ -73,11 +73,19 @@ export interface PayloadEntry {
  * A transform that erases field by field never answers `forgotten`: it hands
  * back a payload with the erased values in place, and nothing fails.
  */
-export interface PayloadTransform {
+export interface PayloadTransform extends PayloadDecoder {
 	readonly encode: (
 		payload: Schema.Json,
 		context: PayloadContext,
 	) => Effect.Effect<Schema.Json | Forgotten, DataError>;
+}
+
+/**
+ * The reading half of a transform: all a projection needs, and the same on
+ * every store whose transform can wait for an `Effect`, whatever its
+ * `encode` answers.
+ */
+export interface PayloadDecoder {
 	readonly decode: (
 		payload: Schema.Json,
 		context: PayloadContext,
@@ -96,11 +104,15 @@ export interface PayloadTransform {
 }
 
 /** A transform that completes synchronously inside a SQLite transaction. */
-export interface SyncPayloadTransform {
+export interface SyncPayloadTransform extends SyncPayloadDecoder {
 	readonly encode: (
 		payload: Schema.Json,
 		context: PayloadContext,
 	) => Schema.Json | Forgotten;
+}
+
+/** `PayloadDecoder`, for a store whose reads cannot wait for an `Effect`. */
+export interface SyncPayloadDecoder {
 	readonly decode: (
 		payload: Schema.Json,
 		context: PayloadContext,
@@ -112,32 +124,35 @@ export interface SyncPayloadTransform {
 		| undefined;
 }
 
+const lift = <A>(
+	run: () => A | Effect.Effect<A, DataError>,
+): Effect.Effect<A, DataError> =>
+	Effect.suspend(() => {
+		const value = run();
+
+		return Effect.isEffect(value) ? value : Effect.succeed(value);
+	});
+
 /** Lift synchronous callbacks lazily, so they run where the effect runs. */
+export const effectPayloadDecoder = (
+	decoder: PayloadDecoder | SyncPayloadDecoder,
+): PayloadDecoder => ({
+	decode: (payload, context) => lift(() => decoder.decode(payload, context)),
+	...(decoder.decodeMany === undefined
+		? {}
+		: {
+				decodeMany: (entries: ReadonlyArray<PayloadEntry>) =>
+					lift(() => decoder.decodeMany!(entries)),
+			}),
+});
+
+/** `effectPayloadDecoder`, with `encode` lifted as well. */
 export const effectPayloadTransform = (
 	transform: PayloadTransform | SyncPayloadTransform,
-): PayloadTransform => {
-	const lift = <A>(
-		run: () => A | Effect.Effect<A, DataError>,
-	): Effect.Effect<A, DataError> =>
-		Effect.suspend(() => {
-			const value = run();
-
-			return Effect.isEffect(value) ? value : Effect.succeed(value);
-		});
-
-	return {
-		encode: (payload, context) =>
-			lift(() => transform.encode(payload, context)),
-		decode: (payload, context) =>
-			lift(() => transform.decode(payload, context)),
-		...(transform.decodeMany === undefined
-			? {}
-			: {
-					decodeMany: (entries: ReadonlyArray<PayloadEntry>) =>
-						lift(() => transform.decodeMany!(entries)),
-				}),
-	};
-};
+): PayloadTransform => ({
+	encode: (payload, context) => lift(() => transform.encode(payload, context)),
+	...effectPayloadDecoder(transform),
+});
 
 /**
  * The payload's subject was forgotten: its events, or its snapshot, can no
@@ -188,7 +203,7 @@ export const eventPayloadContext = (
  * transform, the events come back as they are.
  */
 export const decodePayloads = <S extends StoredEvent>(
-	transform: PayloadTransform | undefined,
+	transform: PayloadDecoder | undefined,
 	events: ReadonlyArray<S>,
 ): Effect.Effect<ReadonlyArray<S | undefined>, DataError> => {
 	if (transform === undefined || events.length === 0) {

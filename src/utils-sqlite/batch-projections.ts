@@ -7,7 +7,7 @@ import {
 	SpanAttributes,
 	Spans,
 	type SubscriptionRemoved,
-	applyProjection,
+	prepareProjection,
 	constraintViolation,
 	count,
 	isSubscriptionRemoved,
@@ -191,9 +191,12 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 
 		const statements = [checkpoints.guardStatement(name, from)];
 		let handled = 0;
+		// A source with a payload transform decodes the page with one
+		// `decodeMany`, before any handler runs.
+		const apply = yield* prepareProjection(projection, rows);
 
 		for (const stored of rows) {
-			if (yield* collect(applyProjection(projection, stored), statements)) {
+			if (yield* collect(apply(stored), statements)) {
 				handled += 1;
 			}
 		}

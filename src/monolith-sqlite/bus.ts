@@ -155,9 +155,12 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 					const actor = options?.actor ?? null;
 					const allEvents: unknown[] = [];
 					const statements: BatchStatement[] = [];
+					// Where each event's insert is: the statements between are a
+					// transform's, a handler's or the checkpoint's, which may
+					// change nothing.
+					const inserts: number[] = [];
 					const postCommit: Array<Effect.Effect<void, never, R>> = [];
 					const appended = new Map<string, number>();
-					let eventCount = 0;
 					let rootId = "";
 
 					const run = (
@@ -197,19 +200,17 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 
 									// Suspended, so the span times the work.
 									const saved = yield* Effect.suspend(() =>
-										Effect.fromResult(
-											repo.saveStatements(
-												output.aggregate.id,
-												output.aggregate.version,
-												output.events,
-												{
-													correlationId,
-													causationId:
-														(isRoot ? options?.causationId : undefined) ??
-														command._tag,
-													actor,
-												},
-											),
+										repo.appendStatements(
+											output.aggregate.id,
+											output.aggregate.version,
+											output.events,
+											{
+												correlationId,
+												causationId:
+													(isRoot ? options?.causationId : undefined) ??
+													command._tag,
+												actor,
+											},
 										),
 									).pipe(
 										Effect.withSpan(Spans.append, {
@@ -223,8 +224,10 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 										}),
 									);
 
-									statements.push(...saved);
-									eventCount += saved.length;
+									inserts.push(
+										...saved.inserts.map((index) => statements.length + index),
+									);
+									statements.push(...saved.statements);
 									allEvents.push(...output.events);
 									tally(appended, repo.aggregateType, output.events.length);
 
@@ -295,11 +298,7 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 							}),
 						);
 
-						if (
-							results
-								.slice(0, eventCount)
-								.some((result) => result.affectedRows === 0)
-						) {
+						if (inserts.some((index) => results[index]?.affectedRows === 0)) {
 							return yield* Effect.fail(
 								concurrencyConflict(
 									rootId,

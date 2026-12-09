@@ -1,9 +1,10 @@
 import { Effect, Predicate, Result, type Schema } from "effect";
 import type { Tagged } from "./event";
 import {
-	type PayloadTransform,
-	type SyncPayloadTransform,
-	effectPayloadTransform,
+	type PayloadContext,
+	type PayloadDecoder,
+	type SyncPayloadDecoder,
+	effectPayloadDecoder,
 	decodePayloads,
 	eventPayloadContext,
 	isForgotten,
@@ -28,9 +29,22 @@ export interface EventSource<
 	/**
 	 * Rewrites each payload on its way in and out, before the upcasters: see
 	 * `PayloadTransform`. A projection skips an event it answers is forgotten.
+	 * Reading needs only its decoding half, so a repository's transform serves
+	 * whatever its store's `encode` answers.
 	 */
 	readonly payload?:
-		| (Mode extends "sync" ? SyncPayloadTransform : PayloadTransform)
+		| ((Mode extends "sync" ? SyncPayloadDecoder : PayloadDecoder) &
+				SourceEncode)
+		| undefined;
+}
+
+/**
+ * Whatever the store's `encode` answers, a projection never calls it; it is
+ * typed here only so an inline transform's parameters are.
+ */
+interface SourceEncode {
+	readonly encode?:
+		| ((payload: Schema.Json, context: PayloadContext) => unknown)
 		| undefined;
 }
 
@@ -99,11 +113,11 @@ type HandlerServices<Handler> = Handler extends (
  * the source is an error, which is what catches a misspelt tag.
  */
 type SourceMode<S> = S extends { readonly payload: infer P }
-	? P extends SyncPayloadTransform | undefined
+	? P extends SyncPayloadDecoder | undefined
 		? "sync"
 		: "effect"
 	: S extends { readonly payload?: infer P }
-		? P extends SyncPayloadTransform | undefined
+		? P extends SyncPayloadDecoder | undefined
 			? "sync"
 			: PayloadMode
 		: "sync";
@@ -137,7 +151,7 @@ export function projectionSource<Event extends Tagged, E = never, R = never>(
 	handlers: ProjectionHandlers<Event, E, R>,
 ): ProjectionSource<E, R, "sync">;
 export function projectionSource<Event extends Tagged, E = never, R = never>(
-	source: EventSource<Event, "effect"> & { readonly payload: PayloadTransform },
+	source: EventSource<Event, "effect"> & { readonly payload: PayloadDecoder },
 	handlers: ProjectionHandlers<Event, E, R>,
 ): ProjectionSource<E, R, "effect">;
 export function projectionSource<Event extends Tagged, E = never, R = never>(
@@ -165,7 +179,7 @@ export function projectionSource<
 	const transform =
 		source.payload === undefined
 			? undefined
-			: effectPayloadTransform(source.payload);
+			: effectPayloadDecoder(source.payload);
 
 	/** The handler is given the event as stored, its payload as written. */
 	const run = (
