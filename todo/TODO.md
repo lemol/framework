@@ -30,7 +30,6 @@
 
 ## Drivers
 
-- [ ] [12 - A driver for the SQLite of a Durable Object](./drivers/12-a-driver-for-the-sqlite-of-a-durable-object.md)
 - [ ] [13 - A driver for libSQL](./drivers/13-a-driver-for-libsql.md)
 
 ## Audit and integrity
