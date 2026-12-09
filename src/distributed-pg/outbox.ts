@@ -75,9 +75,13 @@ const layerPgQueueDepth = (
 export interface PgQueueCleanupOptions {
 	/**
 	 * How long a completed message — or a moved or cancelled scheduled
-	 * message — is kept. While it is, publishing its id again is dropped;
-	 * after, the message is delivered again, and only its handler's own guard
-	 * — a command's idempotency key — keeps that a no-op. Defaults to 7 days.
+	 * message — is kept, measured from when it completed, moved or was
+	 * cancelled. While it is kept, publishing its id again is dropped.
+	 *
+	 * Once pruned, publishing its id again re-enqueues it: for a completed or
+	 * moved command its idempotency key still keeps that a no-op, whereas a
+	 * cancelled command never ran and has no idempotency key, so re-issuing its
+	 * id after pruning will schedule or run it again. Defaults to 7 days.
 	 */
 	readonly olderThan?: Duration.Input | undefined;
 	/** How often to prune. Defaults to an hour. */
@@ -86,10 +90,11 @@ export interface PgQueueCleanupOptions {
 
 export interface PgQueuesOptions extends PgQueueStoreOptions {
 	/**
-	 * Prunes completed messages for as long as the layer lives, on Effect's
-	 * `PersistedQueue.layerCleanup`. Failed ones are kept: they are the record
-	 * of what went wrong. Off unless given; `true` takes the defaults. Safe on
-	 * every instance at once.
+	 * Prunes completed messages (on Effect's `PersistedQueue.layerCleanup`) and
+	 * moved or cancelled scheduled rows (`layerPgScheduledCleanup`) for as long
+	 * as the layer lives. Failed messages and pending scheduled rows are kept.
+	 * Off unless given; `true` takes the defaults. Safe on every instance at
+	 * once.
 	 */
 	readonly cleanup?: PgQueueCleanupOptions | boolean | undefined;
 }
@@ -282,21 +287,38 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 		const deliverAt = publishOptions?.deliverAt;
 
 		if (deliverAt === undefined) {
-			return queue
-				.offer(message, { id: publishOptions?.id })
+			const id = publishOptions?.id;
+
+			const offer = queue
+				.offer(message, { id })
 				.pipe(
 					Effect.mapError((error) =>
 						storageError(`Failed to enqueue on ${options.name}`, error),
 					),
 				);
+
+			if (id === undefined || Option.isNone(scheduled)) return offer;
+
+			return scheduled.value.exists({ queue: options.name, id }).pipe(
+				Effect.mapError((error) =>
+					storageError(`Failed to enqueue on ${options.name}`, error),
+				),
+				Effect.flatMap((seen) => (seen ? Effect.succeed(id) : offer)),
+			);
 		}
 
-		if (Option.isNone(scheduled)) {
+		if (Option.isNone(scheduled) || Option.isNone(store)) {
 			return Effect.fail(
 				storageError(
 					`Scheduling on ${options.name} needs the store layerPgQueues builds`,
 					undefined,
 				),
+			);
+		}
+
+		if (Number.isNaN(deliverAt.getTime())) {
+			return Effect.fail(
+				storageError(`Invalid deliverAt for ${options.name}`, undefined),
 			);
 		}
 

@@ -12,18 +12,53 @@ const CLEANUP_BATCH_SIZE = 1000;
 export const scheduledTableName = (tableName = DEFAULT_QUEUE_TABLE): string =>
 	`${tableName}_scheduled`;
 
+/** A string as a SQL literal, for DDL that takes no parameters. */
+const quoteLiteral = (value: string): string =>
+	`'${value.replaceAll("'", "''")}'`;
+
+/**
+ * The schedule table and its partial indexes for due polling and cleanup.
+ *
+ * `CREATE INDEX IF NOT EXISTS` takes a `SHARE` lock on the table before
+ * checking whether the index exists, which waits behind open writers and
+ * blocks writers queued behind it. The catalog is checked first so repeated
+ * installs on running nodes take no table lock.
+ */
 export function makePgScheduledTableSql(
 	tableName = DEFAULT_QUEUE_TABLE,
 ): ReadonlyArray<string> {
 	const scheduled = scheduledTableName(tableName);
 	const table = quoteIdentifier(scheduled);
-	const dueIndex = quoteIdentifier(`${scheduled}_due_idx`);
-	const cleanupIndex = quoteIdentifier(`${scheduled}_cleanup_idx`);
+	const dueIndexName = `${scheduled}_due_idx`;
+	const cleanupIndexName = `${scheduled}_cleanup_idx`;
+	const dueIndex = quoteIdentifier(dueIndexName);
+	const cleanupIndex = quoteIdentifier(cleanupIndexName);
+
+	const body = `BEGIN
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indexrelid
+      WHERE i.indrelid = ${quoteLiteral(table)}::regclass
+        AND c.relname = ${quoteLiteral(dueIndexName)}::name
+        AND i.indisvalid AND i.indisready
+    ) THEN
+      CREATE INDEX ${dueIndex} ON ${table} (queue_name, deliver_at, id) WHERE state = 'pending';
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indexrelid
+      WHERE i.indrelid = ${quoteLiteral(table)}::regclass
+        AND c.relname = ${quoteLiteral(cleanupIndexName)}::name
+        AND i.indisvalid AND i.indisready
+    ) THEN
+      CREATE INDEX ${cleanupIndex} ON ${table} (updated_at) WHERE state <> 'pending';
+    END IF;
+  END`;
 
 	return [
 		`CREATE TABLE IF NOT EXISTS ${table} (
-			queue_name TEXT NOT NULL,
-			id TEXT NOT NULL,
+			queue_name VARCHAR(255) NOT NULL,
+			id VARCHAR(255) NOT NULL,
 			element TEXT NOT NULL,
 			deliver_at TIMESTAMPTZ NOT NULL,
 			state TEXT NOT NULL CHECK (state IN ('pending', 'moved', 'cancelled')),
@@ -31,8 +66,7 @@ export function makePgScheduledTableSql(
 			updated_at TIMESTAMPTZ NOT NULL,
 			PRIMARY KEY (queue_name, id)
 		)`,
-		`CREATE INDEX IF NOT EXISTS ${dueIndex} ON ${table} (queue_name, deliver_at, id) WHERE state = 'pending'`,
-		`CREATE INDEX IF NOT EXISTS ${cleanupIndex} ON ${table} (updated_at) WHERE state <> 'pending'`,
+		`DO ${quoteLiteral(body)}`,
 	];
 }
 
@@ -50,6 +84,10 @@ export const installPgScheduledQueue = (options?: {
 export interface PgScheduledQueue {
 	readonly pollInterval: Duration.Duration;
 	readonly batchSize: number;
+	readonly exists: (options: {
+		readonly queue: string;
+		readonly id: string;
+	}) => Effect.Effect<boolean, SqlError>;
 	readonly schedule: (options: {
 		readonly queue: string;
 		readonly id: string;
@@ -86,6 +124,7 @@ export const layerPgScheduledQueue = (options?: {
 		PgScheduledQueue,
 		Effect.map(SqlClient, (client) => {
 			const sql = client.withoutTransforms();
+			const queueTable = sql(options?.tableName ?? DEFAULT_QUEUE_TABLE);
 			const table = sql(scheduledTableName(options?.tableName));
 			const pollInterval = Duration.max(
 				options?.pollInterval !== undefined
@@ -94,6 +133,20 @@ export const layerPgScheduledQueue = (options?: {
 				Duration.millis(1),
 			);
 
+			const exists: PgScheduledQueue["exists"] = Effect.fnUntraced(function* ({
+				queue,
+				id,
+			}) {
+				const rows = yield* sql<{ readonly present: number }>`
+					SELECT 1 AS present
+					FROM ${table}
+					WHERE queue_name = ${queue} AND id = ${id}
+					LIMIT 1
+				`;
+
+				return rows.length > 0;
+			});
+
 			const schedule: PgScheduledQueue["schedule"] = Effect.fnUntraced(
 				function* ({ queue, id, element, deliverAt }) {
 					const now = new Date(yield* Clock.currentTimeMillis).toISOString();
@@ -101,7 +154,7 @@ export const layerPgScheduledQueue = (options?: {
 					yield* sql`
 						INSERT INTO ${table}
 							(queue_name, id, element, deliver_at, state, created_at, updated_at)
-						VALUES (
+						SELECT
 							${queue},
 							${id},
 							${JSON.stringify(element)},
@@ -109,6 +162,9 @@ export const layerPgScheduledQueue = (options?: {
 							'pending',
 							${now}::timestamptz,
 							${now}::timestamptz
+						WHERE NOT EXISTS (
+							SELECT 1 FROM ${queueTable}
+							WHERE id = ${id} AND queue_name = ${queue}
 						)
 						ON CONFLICT (queue_name, id) DO NOTHING
 					`;
@@ -128,6 +184,10 @@ export const layerPgScheduledQueue = (options?: {
 						AND id = ${id}
 						AND state = 'pending'
 						AND deliver_at > ${now}::timestamptz
+						AND NOT EXISTS (
+							SELECT 1 FROM ${queueTable}
+							WHERE id = ${id} AND queue_name = ${queue}
+						)
 					RETURNING id
 				`;
 
@@ -213,6 +273,7 @@ export const layerPgScheduledQueue = (options?: {
 			return {
 				pollInterval,
 				batchSize: DEFAULT_RELAY_BATCH_SIZE,
+				exists,
 				schedule,
 				cancel,
 				moveDue,

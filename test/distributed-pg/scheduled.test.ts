@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
+	installPgQueues,
 	layerCommandWorkers,
 	layerPgQueues,
 	makeCommandQueue,
@@ -403,23 +404,45 @@ describe.skipIf(!pgAvailable)("distributed-pg scheduled commands", () => {
 			clock.withLive(movedLatch.await.pipe(Effect.timeout("5 seconds"))),
 		);
 
-		// Node B starts while Node A holds the uncommitted lock: SKIP LOCKED skips it.
+		// Node B starts while Node A holds the uncommitted lock on "handoff".
+		// Enqueue a second due row after Node A's batch was taken: with SKIP
+		// LOCKED, Node B skips the locked row and dispatches "second" before
+		// Node A is disposed.
+		await setup.run(
+			Effect.gen(function* () {
+				const queue = yield* commands;
+				const now = yield* Clock.currentTimeMillis;
+
+				yield* queue.enqueue(
+					{ _tag: "Deposit", id: "acc-0", amount: 5n },
+					{ id: "second", deliverAt: new Date(now + 1000) },
+				);
+			}),
+		);
+
+		await Effect.runPromise(clock.adjust("2 seconds"));
+
 		const nodeB = await pg.node(nodeBLayer);
 
 		await nodeB.run(Effect.void);
-		await nodeB.run(settleWithClock(clock, 3));
 
-		const whileLocked = await nodeB.run(readBalances(["acc-0"]));
+		const whileLocked = await nodeB.run(
+			waitWithClock(
+				clock,
+				readBalances(["acc-0"]),
+				(rows) => rows[0]?.balance === 5n,
+			),
+		);
 
 		// Interrupt Node A (disposing its runtime rolls back its open transaction).
 		await nodeA.dispose();
 
-		// Node B now picks up the row, commits it, and dispatches it once.
+		// Node B now picks up the rolled-back row, commits it, and dispatches it once.
 		const afterHandoff = await nodeB.run(
 			waitWithClock(
 				clock,
 				readBalances(["acc-0"]),
-				(rows) => rows[0]?.balance === 15n,
+				(rows) => rows[0]?.balance === 20n,
 			),
 		);
 
@@ -428,10 +451,10 @@ describe.skipIf(!pgAvailable)("distributed-pg scheduled commands", () => {
 		const settled = await nodeB.run(readBalances(["acc-0"]));
 
 		expect(whileLocked).toEqual([
-			{ id: "acc-0", owner: "O", balance: 0n, events: 1 },
+			{ id: "acc-0", owner: "O", balance: 5n, events: 2 },
 		]);
 		expect(afterHandoff).toEqual([
-			{ id: "acc-0", owner: "O", balance: 15n, events: 2 },
+			{ id: "acc-0", owner: "O", balance: 20n, events: 3 },
 		]);
 		expect(settled).toEqual(afterHandoff);
 	});
@@ -502,6 +525,209 @@ describe.skipIf(!pgAvailable)("distributed-pg scheduled commands", () => {
 		]);
 		expect(result.balances).toEqual([
 			{ id: "acc-0", owner: "O", balance: 10n, events: 2 },
+		]);
+	});
+
+	it("shares one id namespace across scheduled, cancelled, and immediate enqueues", async () => {
+		const node = await pg.node(makeWriteSide());
+
+		const result = await node.run(
+			Effect.gen(function* () {
+				const sql = yield* SqlClient;
+				const queue = yield* commands;
+				const bus = yield* Effect.service(Bus);
+
+				yield* bus.dispatch({ _tag: "OpenAccount", id: "acc-0", owner: "O" });
+
+				const now = yield* Clock.currentTimeMillis;
+				const later = new Date(now + 10 * 60_000);
+
+				// 1. Schedule, cancel, then immediate enqueue: must not resurrect.
+				yield* queue.enqueue(
+					{ _tag: "Deposit", id: "acc-0", amount: 11n },
+					{ id: "cancel-then-now", deliverAt: later },
+				);
+
+				const cancelledFirst = yield* queue.cancel("cancel-then-now");
+
+				yield* queue.enqueue(
+					{ _tag: "Deposit", id: "acc-0", amount: 11n },
+					{ id: "cancel-then-now" },
+				);
+
+				// 2. Immediate enqueue, then schedule, then cancel: cancel must report false.
+				yield* queue.enqueue(
+					{ _tag: "Deposit", id: "acc-0", amount: 7n },
+					{ id: "now-then-sched" },
+				);
+				yield* queue.enqueue(
+					{ _tag: "Deposit", id: "acc-0", amount: 70n },
+					{ id: "now-then-sched", deliverAt: later },
+				);
+
+				const cancelledImmediate = yield* queue.cancel("now-then-sched");
+
+				// 3. Pending scheduled, then immediate enqueue: must wait until due.
+				yield* queue.enqueue(
+					{ _tag: "Deposit", id: "acc-0", amount: 3n },
+					{ id: "pending-then-now", deliverAt: later },
+				);
+				yield* queue.enqueue(
+					{ _tag: "Deposit", id: "acc-0", amount: 30n },
+					{ id: "pending-then-now" },
+				);
+
+				const queuedBeforeWork = yield* sql<{ readonly id: string }>`
+					SELECT id FROM effect_queue ORDER BY id
+				`;
+
+				yield* Effect.forkScoped(queue.work(bus));
+
+				const afterImmediate = yield* waitWithClock(
+					clock,
+					readBalances(["acc-0"]),
+					(rows) => rows[0]?.balance === 7n,
+				);
+
+				yield* settleWithClock(clock);
+
+				const beforeDue = yield* readBalances(["acc-0"]);
+
+				yield* clock.adjust("10 minutes");
+
+				const afterDue = yield* waitWithClock(
+					clock,
+					readBalances(["acc-0"]),
+					(rows) => rows[0]?.balance === 10n,
+				);
+
+				yield* settleWithClock(clock);
+
+				return {
+					cancelledFirst,
+					cancelledImmediate,
+					queuedBeforeWork,
+					afterImmediate,
+					beforeDue,
+					afterDue,
+					settled: yield* readBalances(["acc-0"]),
+				};
+			}).pipe(Effect.scoped),
+		);
+
+		expect(result.cancelledFirst).toBe(true);
+		expect(result.cancelledImmediate).toBe(false);
+		expect(result.queuedBeforeWork).toEqual([{ id: "now-then-sched" }]);
+		expect(result.afterImmediate).toEqual([
+			{ id: "acc-0", owner: "O", balance: 7n, events: 2 },
+		]);
+		expect(result.beforeDue).toEqual(result.afterImmediate);
+		expect(result.afterDue).toEqual([
+			{ id: "acc-0", owner: "O", balance: 10n, events: 3 },
+		]);
+		expect(result.settled).toEqual(result.afterDue);
+	});
+
+	it("installs again without waiting for an in-flight scheduled enqueue", async () => {
+		const holder = await pg.node(makeWriteSide());
+		const inserted = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+
+		// Hold an uncommitted scheduled enqueue open on the schedule table.
+		const open = holder.run(
+			Effect.gen(function* () {
+				const sql = yield* SqlClient;
+				const queue = yield* commands;
+				const now = yield* Clock.currentTimeMillis;
+
+				yield* sql.withTransaction(
+					Effect.gen(function* () {
+						yield* queue.enqueue(
+							{ _tag: "Deposit", id: "acc-0", amount: 1n },
+							{ id: "in-flight", deliverAt: new Date(now + 60_000) },
+						);
+						inserted.resolve();
+						yield* Effect.promise(() => release.promise);
+					}),
+				);
+			}),
+		);
+
+		await inserted.promise;
+
+		try {
+			await pg.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					yield* sql.withTransaction(
+						Effect.andThen(
+							sql`SET LOCAL lock_timeout = '1s'`,
+							installPgQueues(),
+						),
+					);
+				}),
+			);
+		} finally {
+			release.resolve();
+			await open;
+		}
+	});
+
+	it("rejects an id longer than 255 characters and an invalid deliverAt at schedule time", async () => {
+		const working = layerCommandWorkers(queueOptions, Bus).pipe(
+			Layer.provideMerge(makeWriteSide()),
+		);
+
+		const node = await pg.node(working);
+
+		const result = await node.run(
+			Effect.gen(function* () {
+				const queue = yield* commands;
+				const bus = yield* Effect.service(Bus);
+
+				yield* bus.dispatch({ _tag: "OpenAccount", id: "acc-0", owner: "O" });
+
+				const now = yield* Clock.currentTimeMillis;
+
+				const longIdError = yield* queue
+					.enqueue(
+						{ _tag: "Deposit", id: "acc-0", amount: 99n },
+						{ id: "x".repeat(256), deliverAt: new Date(now) },
+					)
+					.pipe(Effect.flip);
+
+				const invalidDateError = yield* queue
+					.enqueue(
+						{ _tag: "Deposit", id: "acc-0", amount: 99n },
+						{ id: "bad-date", deliverAt: new Date(Number.NaN) },
+					)
+					.pipe(Effect.flip);
+
+				// A valid due command is not blocked behind the rejected ones.
+				yield* queue.enqueue(
+					{ _tag: "Deposit", id: "acc-0", amount: 8n },
+					{ id: "valid-due", deliverAt: new Date(now) },
+				);
+
+				const balances = yield* waitWithClock(
+					clock,
+					readBalances(["acc-0"]),
+					(rows) => rows[0]?.balance === 8n,
+				);
+
+				return {
+					longIdTag: longIdError._tag,
+					invalidDateTag: invalidDateError._tag,
+					balances,
+				};
+			}),
+		);
+
+		expect(result.longIdTag).toBe("StorageError");
+		expect(result.invalidDateTag).toBe("StorageError");
+		expect(result.balances).toEqual([
+			{ id: "acc-0", owner: "O", balance: 8n, events: 2 },
 		]);
 	});
 });

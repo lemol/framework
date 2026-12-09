@@ -199,4 +199,17 @@ describe.skipIf(!pgAvailable)("layerPgQueues cleanup", () => {
 
 		expect(result).toEqual({ pending: 1 });
 	}, 15_000);
+
+	it("validates cleanup retention and interval options", () => {
+		expect(() => layerPgQueues({ cleanup: { olderThan: -1 } })).toThrow(
+			RangeError,
+		);
+		expect(() => layerPgQueues({ cleanup: { every: 0 } })).toThrow(RangeError);
+		expect(() =>
+			layerPgQueues({ cleanup: { every: Number.POSITIVE_INFINITY } }),
+		).toThrow(RangeError);
+		expect(() =>
+			layerPgQueues({ cleanup: { olderThan: Number.POSITIVE_INFINITY } }),
+		).not.toThrow();
+	});
 });

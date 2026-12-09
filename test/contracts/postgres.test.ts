@@ -1,14 +1,21 @@
 import { describe, expect, it } from "bun:test";
 import {
+	PgScheduledQueue,
+	installPgQueues,
+	installPgScheduledQueue,
 	layerCommandWorkers,
 	layerPartitionedProjector,
 	layerPgQueues,
+	layerPgScheduledCleanup,
+	layerPgScheduledQueue,
 	layerProcessManager,
 	makeCommandQueue,
 	makeOutbox,
 	makePartitionedProjector,
+	makePgScheduledTableSql,
 	makeProcessManager,
 	react,
+	scheduledTableName,
 } from "@lemol/framework/distributed-pg";
 import {
 	EventNotifications,
@@ -93,7 +100,14 @@ describe("@lemol/framework/utils-pg", () => {
 
 describe("@lemol/framework/distributed-pg", () => {
 	it("exports queues, process managers and partitions", () => {
+		expect(typeof installPgQueues).toBe("function");
+		expect(typeof installPgScheduledQueue).toBe("function");
 		expect(typeof layerPgQueues).toBe("function");
+		expect(typeof layerPgScheduledQueue).toBe("function");
+		expect(typeof layerPgScheduledCleanup).toBe("function");
+		expect(PgScheduledQueue).toBeDefined();
+		expect(scheduledTableName()).toBe("effect_queue_scheduled");
+		expect(makePgScheduledTableSql().join("\n")).toContain("CREATE TABLE");
 		expect(typeof makeOutbox).toBe("function");
 		expect(typeof makeCommandQueue).toBe("function");
 		expect(typeof layerCommandWorkers).toBe("function");

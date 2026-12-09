@@ -474,14 +474,19 @@ const Workers = Layer.mergeAll(
 ```
 
 - **Outbox.** `makeOutbox(...).publish` inside a transaction enqueues only if
-  that transaction commits; `relay` delivers at least once, with retries and a
-  failed state after `maxAttempts`.
-- **Command queue.** `enqueue` is the outbox for commands. A worker
-  dispatches with `<queue>:<message id>` as idempotency key, so a redelivery
-  after a crash changes nothing. A command the domain refuses is handed to
-  `onRejected` and not retried; so is one that fails on its last attempt,
-  which the queue then keeps as failed. `queue.bus` is the queue behind the
-  `CommandBus` contract.
+  that transaction commits; `publish(message, { deliverAt })` holds it in
+  `effect_queue_scheduled` until due, `cancel(id)` withdraws one that is not
+  yet due and reports whether it did, and `relay` moves due rows with
+  `SKIP LOCKED` and delivers at least once, with retries and a failed state
+  after `maxAttempts`. `installPgQueues` (and `layerPgQueues`) creates both
+  `effect_queue` and `effect_queue_scheduled`; `makePgScheduledTableSql` gives
+  the schedule table's DDL for migrations run out of band.
+- **Command queue.** `enqueue` is the outbox for commands, with the same
+  `deliverAt` and `cancel(id)`. A worker dispatches with `<queue>:<message id>`
+  as idempotency key, so a redelivery after a crash changes nothing. A command
+  the domain refuses is handed to `onRejected` and not retried; so is one that
+  fails on its last attempt, which the queue then keeps as failed. `queue.bus`
+  is the queue behind the `CommandBus` contract.
 - **Process managers.** Command ids derive from the event that caused them,
   so even a rewound process cannot issue one twice.
 - **Partitions.** A subscription, projector or process manager given a
@@ -504,8 +509,8 @@ import { layerPgIdempotencyCleanup } from "@lemol/framework/monolith-pg";
 const Housekeeping = Layer.mergeAll(
 	// Keys older than 30 days, in batches of 1000, every hour.
 	layerPgIdempotencyCleanup({ olderThan: "30 days", every: "1 hour" }),
-	// Completed messages older than 7 days, every hour; on Effect's
-	// `PersistedQueue.layerCleanup`.
+	// Completed messages and moved or cancelled scheduled rows older than 7
+	// days, every hour.
 	layerPgQueues({ cleanup: { olderThan: "7 days", every: "1 hour" } }),
 );
 ```
@@ -530,10 +535,14 @@ const Housekeeping = Layer.mergeAll(
   still there. Keys age from an earlier moment than completed messages do,
   and the defaults — 30 days for keys, a week for messages — leave a key
   well past its message; a key retention shorter than a message's leaves a
-  republished command nothing to stop it.
-- **Dead letters are kept.** A message that failed its last attempt is a
-  record of something that went wrong, not a cache; neither prune touches
-  it, nor events, snapshots or a subscription's dead letters.
+  republished command nothing to stop it. Moved and cancelled scheduled rows
+  age from when they moved or were cancelled: a cancelled command never ran
+  and has no idempotency key, so re-issuing its id after pruning schedules or
+  runs it again.
+- **Dead letters and pending schedules are kept.** A message that failed its
+  last attempt is a record of something that went wrong, not a cache; neither
+  prune touches it, nor pending scheduled rows, events, snapshots or a
+  subscription's dead letters.
 - **Install first.** Both prunes start as their layer is built. Build them
   after the schema is installed, as `examples/pg-distributed` does; a round
   that finds no table logs a warning, and the next one tries again.
