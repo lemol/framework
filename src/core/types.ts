@@ -41,11 +41,24 @@ export interface ConstraintViolation {
 	readonly cause: unknown;
 }
 
+/**
+ * An aggregate's events — and its snapshot — are gone for good: it was
+ * tombstoned, and the id is reserved. The domain should have said goodbye
+ * with an event of its own before the tombstone; the store does not check
+ * for one, since it cannot know the domain's closing shape.
+ */
+export interface StreamDeleted {
+	readonly _tag: "StreamDeleted";
+	readonly message: string;
+	readonly aggregateId: string;
+}
+
 export type DataError =
 	| ConcurrencyConflict
 	| SerializationError
 	| StorageError
-	| ConstraintViolation;
+	| ConstraintViolation
+	| StreamDeleted;
 
 export const concurrencyConflict = (
 	aggregateId: string,
@@ -82,6 +95,15 @@ export const constraintViolation = (
 export const isConcurrencyConflict = (
 	error: DataError,
 ): error is ConcurrencyConflict => error._tag === "ConcurrencyConflict";
+
+export const streamDeleted = (aggregateId: string): StreamDeleted => ({
+	_tag: "StreamDeleted",
+	message: `Aggregate ${aggregateId} was tombstoned: its events are gone and its id is reserved`,
+	aggregateId,
+});
+
+export const isStreamDeleted = (error: DataError): error is StreamDeleted =>
+	error._tag === "StreamDeleted";
 
 /**
  * Stored alongside every event: `correlationId` groups everything caused by one

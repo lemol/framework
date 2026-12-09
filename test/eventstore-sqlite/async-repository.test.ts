@@ -117,7 +117,7 @@ describe("AsyncSQLiteRepository", () => {
 		// Mock a database where batch returns affectedRows: 0 for the insert
 		const mockDb = {
 			...makeBunSqliteAsyncDatabase(raw),
-			batch: async () => [{ affectedRows: 0 }],
+			batch: async () => [{ affectedRows: 0 }, { affectedRows: 0 }],
 		};
 
 		const repoWithMock = new AsyncSQLiteRepository<string, Counter, Counted>(

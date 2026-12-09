@@ -28,6 +28,7 @@ import {
 	eventTypeOf,
 	serializationError,
 	storageError,
+	streamDeleted,
 	toSafeInteger,
 	untaggedConditionItem,
 } from "@lemol/framework/core";
@@ -347,6 +348,12 @@ export class SQLiteRepository<
 	}
 
 	load(id: Id): RepositoryResult<Aggregate<Id, State>> {
+		const tombstoned = this.isTombstoned(id);
+
+		if (Result.isFailure(tombstoned)) return Result.fail(tombstoned.failure);
+
+		if (tombstoned.success) return Result.fail(streamDeleted(id));
+
 		const seed = this.readSnapshot(id);
 
 		if (Result.isFailure(seed)) return Result.fail(seed.failure);
@@ -406,9 +413,175 @@ export class SQLiteRepository<
 	): RepositoryResult<void> {
 		if (events.length === 0) return Result.succeed(undefined);
 
-		return this.transaction(() =>
-			this.saveEvents(id, expectedVersion, events, metadata),
-		);
+		return this.transaction(() => {
+			const tombstoned = this.isTombstoned(id);
+
+			if (Result.isFailure(tombstoned)) return Result.fail(tombstoned.failure);
+
+			if (tombstoned.success) return Result.fail(streamDeleted(id));
+
+			return this.saveEvents(id, expectedVersion, events, metadata);
+		});
+	}
+
+	/**
+	 * Marks an aggregate's events archived: readers and subscriptions skip
+	 * them unless asked, while `load` still reads them. The flag is per
+	 * event, so events appended afterwards stay live. Fails with
+	 * `StreamDeleted` on a tombstoned id; archiving an unknown id is a
+	 * no-op.
+	 */
+	archive(id: Id): RepositoryResult<void> {
+		const ensured = this.ensureLifecycleSchema();
+
+		if (Result.isFailure(ensured)) return Result.fail(ensured.failure);
+
+		return this.transaction(() => {
+			const tombstoned = this.isTombstoned(id);
+
+			if (Result.isFailure(tombstoned)) return Result.fail(tombstoned.failure);
+
+			if (tombstoned.success) return Result.fail(streamDeleted(id));
+
+			return Result.try({
+				try: () =>
+					this.db.run(
+						`UPDATE ${this.config.tableName} SET archived = 1
+             WHERE aggregate_type = ? AND aggregate_id = ? AND archived = 0`,
+						this.config.aggregateType,
+						id,
+					),
+				catch: (err): DataError =>
+					storageError(`Failed to archive aggregate ${id}`, err),
+			});
+		});
+	}
+
+	/**
+	 * Deletes an aggregate's events and its snapshot row, and leaves a
+	 * marker row so the id cannot be used again: `load`, `save` and
+	 * `archive` fail with `StreamDeleted` from then on. Say goodbye with
+	 * an event of the consumer's own first — a tombstoned consumer that is
+	 * still behind never sees what it missed, and the store does not check
+	 * for that farewell. Idempotent.
+	 */
+	tombstone(id: Id): RepositoryResult<void> {
+		const ensured = this.ensureLifecycleSchema();
+
+		if (Result.isFailure(ensured)) return Result.fail(ensured.failure);
+
+		return this.transaction(() => {
+			const tombstones = tombstonesTableName(this.config.tableName);
+
+			const marked = Result.try({
+				try: () =>
+					this.db.run(
+						`INSERT OR IGNORE INTO ${tombstones} (aggregate_type, aggregate_id, tombstoned_at)
+             VALUES (?, ?, ?)`,
+						this.config.aggregateType,
+						id,
+						new Date().toISOString(),
+					),
+				catch: (err): DataError =>
+					storageError(`Failed to tombstone aggregate ${id}`, err),
+			});
+
+			if (Result.isFailure(marked)) return Result.fail(marked.failure);
+
+			const events = Result.try({
+				try: () =>
+					this.db.run(
+						`DELETE FROM ${this.config.tableName}
+             WHERE aggregate_type = ? AND aggregate_id = ?`,
+						this.config.aggregateType,
+						id,
+					),
+				catch: (err): DataError =>
+					storageError(`Failed to tombstone aggregate ${id}`, err),
+			});
+
+			if (Result.isFailure(events)) return Result.fail(events.failure);
+
+			const snapshots = this.config.snapshots;
+
+			if (!snapshots) return Result.succeed(undefined);
+
+			return Result.try({
+				try: () =>
+					this.db.run(
+						`DELETE FROM ${snapshots.tableName} WHERE aggregate_id = ?`,
+						id,
+					),
+				catch: (err): DataError =>
+					storageError(`Failed to tombstone aggregate ${id}`, err),
+			});
+		});
+	}
+
+	/** Whether the id is reserved by a tombstone. A store without the marker
+	 * table holds no tombstones, so a missing table is false, not a fault. */
+	private isTombstoned(id: Id): Result.Result<boolean, DataError> {
+		const tombstones = tombstonesTableName(this.config.tableName);
+
+		try {
+			// `bun:sqlite` answers a missing row with `null`.
+			const row = this.db.get(
+				`SELECT 1 AS tombstoned FROM ${tombstones}
+         WHERE aggregate_type = ? AND aggregate_id = ?`,
+				this.config.aggregateType,
+				id,
+			) as { tombstoned: unknown } | undefined | null;
+
+			return Result.succeed(row != null);
+		} catch (err) {
+			if (/no such table/i.test((err as Error)?.message ?? "")) {
+				return Result.succeed(false);
+			}
+
+			return Result.fail(
+				storageError(`Failed to read tombstones for aggregate ${id}`, err),
+			);
+		}
+	}
+
+	/** Creates the marker table on a store made before it, and adds the
+	 * archive flag to its events; both are no-ops once in place. */
+	private ensureLifecycleSchema(): Result.Result<void, DataError> {
+		const created = Result.try({
+			try: () =>
+				this.db.exec(makeSqliteTombstonesTableSql(this.config.tableName)),
+			catch: (err): DataError =>
+				storageError(
+					`Failed to create the tombstones table for aggregate archive support`,
+					err,
+				),
+		});
+
+		if (Result.isFailure(created)) return Result.fail(created.failure);
+
+		try {
+			this.db.exec(
+				`ALTER TABLE ${this.config.tableName} ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`,
+			);
+		} catch (err) {
+			if (!/duplicate column/i.test((err as Error)?.message ?? "")) {
+				return Result.fail(
+					storageError(
+						`Failed to add the archive flag to ${this.config.tableName}`,
+						err,
+					),
+				);
+			}
+		}
+
+		return Result.try({
+			try: () => this.db.exec(makeEventsArchiveIndexSql(this.config.tableName)),
+			catch: (err): DataError =>
+				storageError(
+					`Failed to create the live events index on ${this.config.tableName}`,
+					err,
+				),
+		});
 	}
 
 	private saveEvents(
@@ -576,6 +749,24 @@ export function makeCheckpointStatement(
 	};
 }
 
+/**
+ * A statement to put first in a batch that must not commit for a tombstoned
+ * aggregate. When the marker exists it attempts a row that breaks a
+ * constraint, refusing the batch whole; when it does not, it selects no
+ * rows and commits nothing. The same compare-and-swap idea as the
+ * checkpoint's `guardStatement`, for a store with no transaction to hold.
+ */
+export function tombstoneGuardStatement(
+	tombstonesTable: string,
+	aggregateType: string,
+	aggregateId: string,
+): BatchStatement {
+	return {
+		sql: `INSERT INTO ${tombstonesTable} (aggregate_type, aggregate_id, tombstoned_at) SELECT ?, ?, NULL WHERE EXISTS (SELECT 1 FROM ${tombstonesTable} WHERE aggregate_type = ? AND aggregate_id = ?)`,
+		params: [aggregateType, aggregateId, aggregateType, aggregateId],
+	};
+}
+
 export interface AsyncSQLiteRepositoryConfig<
 	Id extends string,
 	State,
@@ -602,8 +793,13 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 		const upcasters = this.upcasters;
 		const readSnapshot = this.readSnapshot.bind(this);
 		const writeSnapshot = this.writeSnapshot.bind(this);
+		const isTombstoned = this.isTombstoned.bind(this);
 
 		return Effect.gen(function* () {
+			if (yield* isTombstoned(id)) {
+				return yield* Effect.fail(streamDeleted(id));
+			}
+
 			const seed = yield* readSnapshot(id);
 			const { state: baseState, version: baseVersion } = seed;
 
@@ -710,10 +906,19 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 		metadata: EventMetadata,
 	): Effect.Effect<void, DataError> {
 		const db = this.db;
+		const config = this.config;
 		const saveStatements = this.saveStatements.bind(this);
+		const ensureLifecycleSchema = this.ensureLifecycleSchema();
+		const isTombstoned = this.isTombstoned.bind(this);
 
 		return Effect.gen(function* () {
 			if (events.length === 0) return;
+
+			yield* ensureLifecycleSchema;
+
+			if (yield* isTombstoned(id)) {
+				return yield* Effect.fail(streamDeleted(id));
+			}
 
 			const statements = saveStatements(id, expectedVersion, events, metadata);
 
@@ -721,15 +926,37 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 				return yield* Effect.fail(statements.failure);
 			}
 
+			// The guard refuses the batch when a tombstone landed since the
+			// read above: without a transaction to hold, the check cannot be
+			// part of the commit any other way.
+			const guarded: ReadonlyArray<BatchStatement> = [
+				tombstoneGuardStatement(
+					tombstonesTableName(config.tableName),
+					config.aggregateType,
+					id,
+				),
+				...statements.success,
+			];
+
 			const results = yield* Effect.tryPromise({
-				try: () => db.batch(statements.success),
+				try: () => db.batch(guarded),
 				catch: (err): DataError =>
 					uniqueConstraintOf(err) !== undefined
 						? concurrencyConflict(id, expectedVersion, err)
 						: storageError(`Failed to save events for aggregate ${id}`, err),
-			});
+			}).pipe(
+				// The guard breaks the batch when a tombstone landed after
+				// the read above; whatever the driver calls that failure, a
+				// marker now present says what it was.
+				Effect.catch((failure) =>
+					Effect.flatMap(isTombstoned(id), (tombstoned) =>
+						tombstoned ? Effect.fail(streamDeleted(id)) : Effect.fail(failure),
+					),
+				),
+			);
 
-			for (const res of results) {
+			// Past the guard, whose own row count is always zero.
+			for (const res of results.slice(1)) {
 				if (res.affectedRows === 0) {
 					return yield* Effect.fail(
 						concurrencyConflict(
@@ -750,6 +977,170 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 				},
 			}),
 		);
+	}
+
+	/**
+	 * Marks an aggregate's events archived: readers and subscriptions skip
+	 * them unless asked, while `load` still reads them. The flag is per
+	 * event, so events appended afterwards stay live. Fails with
+	 * `StreamDeleted` on a tombstoned id; archiving an unknown id is a
+	 * no-op.
+	 */
+	archive(id: Id): Effect.Effect<void, DataError> {
+		const db = this.db;
+		const config = this.config;
+		const ensureLifecycleSchema = this.ensureLifecycleSchema();
+		const isTombstoned = this.isTombstoned.bind(this);
+
+		return Effect.gen(function* () {
+			yield* ensureLifecycleSchema;
+
+			if (yield* isTombstoned(id)) {
+				return yield* Effect.fail(streamDeleted(id));
+			}
+
+			yield* Effect.tryPromise({
+				try: () =>
+					db.batch([
+						tombstoneGuardStatement(
+							tombstonesTableName(config.tableName),
+							config.aggregateType,
+							id,
+						),
+						{
+							sql: `UPDATE ${config.tableName} SET archived = 1
+                 WHERE aggregate_type = ? AND aggregate_id = ? AND archived = 0`,
+							params: [config.aggregateType, id],
+						},
+					]),
+				catch: (err): DataError =>
+					storageError(`Failed to archive aggregate ${id}`, err),
+			}).pipe(
+				Effect.catch((failure) =>
+					Effect.flatMap(isTombstoned(id), (tombstoned) =>
+						tombstoned ? Effect.fail(streamDeleted(id)) : Effect.fail(failure),
+					),
+				),
+			);
+		});
+	}
+
+	/**
+	 * Deletes an aggregate's events and its snapshot row, and leaves a
+	 * marker row so the id cannot be used again: `load`, `save` and
+	 * `archive` fail with `StreamDeleted` from then on. Say goodbye with
+	 * an event of the consumer's own first — a tombstoned consumer that is
+	 * still behind never sees what it missed, and the store does not check
+	 * for that farewell. Idempotent.
+	 */
+	tombstone(id: Id): Effect.Effect<void, DataError> {
+		const db = this.db;
+		const config = this.config;
+		const ensureLifecycleSchema = this.ensureLifecycleSchema();
+
+		return Effect.gen(function* () {
+			yield* ensureLifecycleSchema;
+
+			const tombstones = tombstonesTableName(config.tableName);
+
+			const statements: Array<BatchStatement> = [
+				{
+					sql: `INSERT OR IGNORE INTO ${tombstones} (aggregate_type, aggregate_id, tombstoned_at)
+             VALUES (?, ?, ?)`,
+					params: [config.aggregateType, id, new Date().toISOString()],
+				},
+				{
+					sql: `DELETE FROM ${config.tableName}
+             WHERE aggregate_type = ? AND aggregate_id = ?`,
+					params: [config.aggregateType, id],
+				},
+			];
+
+			if (config.snapshots) {
+				statements.push({
+					sql: `DELETE FROM ${config.snapshots.tableName} WHERE aggregate_id = ?`,
+					params: [id],
+				});
+			}
+
+			yield* Effect.tryPromise({
+				try: () => db.batch(statements),
+				catch: (err): DataError =>
+					storageError(`Failed to tombstone aggregate ${id}`, err),
+			});
+		});
+	}
+
+	/** Whether the id is reserved by a tombstone. A store without the marker
+	 * table holds no tombstones, so a missing table is false, not a fault. */
+	private isTombstoned(id: Id): Effect.Effect<boolean, DataError> {
+		const db = this.db;
+		const config = this.config;
+
+		return Effect.tryPromise({
+			try: async () => {
+				try {
+					const row = await db.get<{ tombstoned: unknown }>(
+						`SELECT 1 AS tombstoned FROM ${tombstonesTableName(config.tableName)}
+             WHERE aggregate_type = ? AND aggregate_id = ?`,
+						config.aggregateType,
+						id,
+					);
+
+					return row != null;
+				} catch (err) {
+					if (/no such table/i.test((err as Error)?.message ?? "")) {
+						return false;
+					}
+
+					throw err;
+				}
+			},
+			catch: (err): DataError =>
+				storageError(`Failed to read tombstones for aggregate ${id}`, err),
+		});
+	}
+
+	/** Creates the marker table on a store made before it, and adds the
+	 * archive flag to its events; both are no-ops once in place. */
+	private ensureLifecycleSchema(): Effect.Effect<void, DataError> {
+		const db = this.db;
+		const table = this.config.tableName;
+
+		return Effect.gen(function* () {
+			yield* Effect.tryPromise({
+				try: () => db.exec(makeSqliteTombstonesTableSql(table)),
+				catch: (err): DataError =>
+					storageError(
+						`Failed to create the tombstones table for aggregate archive support`,
+						err,
+					),
+			});
+
+			yield* Effect.tryPromise(() =>
+				db.exec(
+					`ALTER TABLE ${table} ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`,
+				),
+			).pipe(
+				Effect.catchIf(
+					(err) => !/duplicate column/i.test((err as Error)?.message ?? ""),
+					(err) =>
+						Effect.fail(
+							storageError(`Failed to add the archive flag to ${table}`, err),
+						),
+				),
+				Effect.ignore,
+			);
+
+			yield* Effect.tryPromise({
+				try: () => db.exec(makeEventsArchiveIndexSql(table)),
+				catch: (err): DataError =>
+					storageError(
+						`Failed to create the live events index on ${table}`,
+						err,
+					),
+			});
+		});
 	}
 
 	private readSnapshot(
@@ -876,16 +1267,22 @@ export class SQLiteEventStoreReader {
 		private readonly tableName = "events",
 	) {}
 
+	/**
+	 * Events after `fromGlobalSeq`, in log order. Archived ones are skipped
+	 * unless `includeArchived` is set; `load` reads an aggregate's own
+	 * events either way.
+	 */
 	readAll(
 		fromGlobalSeq: number,
 		limit = 1000,
+		includeArchived = false,
 	): RepositoryResult<ReadonlyArray<StoredEvent>> {
 		return Result.try({
 			try: () =>
 				(
 					this.db.all(
 						`SELECT ${EVENT_COLUMNS} FROM ${this.tableName}
-             WHERE global_seq > ? ORDER BY ${this.tableName}.global_seq ASC LIMIT ?`,
+             WHERE global_seq > ?${includeArchived ? "" : " AND archived = 0"} ORDER BY ${this.tableName}.global_seq ASC LIMIT ?`,
 						fromGlobalSeq,
 						limit,
 					) as ReadonlyArray<EventRow>
@@ -1040,16 +1437,22 @@ export class AsyncSQLiteEventStoreReader {
 		private readonly tableName = "events",
 	) {}
 
+	/**
+	 * Events after `fromGlobalSeq`, in log order. Archived ones are skipped
+	 * unless `includeArchived` is set; `load` reads an aggregate's own
+	 * events either way.
+	 */
 	readAll(
 		fromGlobalSeq: number,
 		limit = 1000,
+		includeArchived = false,
 	): Effect.Effect<ReadonlyArray<StoredEvent>, DataError> {
 		return Effect.tryPromise({
 			try: async () =>
 				(
 					await this.db.all<EventRow>(
 						`SELECT ${EVENT_COLUMNS} FROM ${this.tableName}
-             WHERE global_seq > ? ORDER BY ${this.tableName}.global_seq ASC LIMIT ?`,
+             WHERE global_seq > ?${includeArchived ? "" : " AND archived = 0"} ORDER BY ${this.tableName}.global_seq ASC LIMIT ?`,
 						fromGlobalSeq,
 						limit,
 					)
@@ -1170,6 +1573,11 @@ export class AsyncSQLiteProjectionCheckpoints {
  * One table for every aggregate type: `global_seq` gives a total order, and the
  * `(aggregate_type, aggregate_id, version)` unique index is what turns a stale
  * writer into a constraint violation instead of a lost update.
+ *
+ * `archived` is the flag `archive` sets: readers and subscriptions skip those
+ * rows unless asked, while `load` still reads them. It defaults to 0, and a
+ * partial index keeps the live path — everything not archived — as fast as
+ * the unfiltered scan was.
  */
 export function makeEventsTableSql(tableName = "events"): string {
 	return `CREATE TABLE IF NOT EXISTS ${tableName} (
@@ -1183,7 +1591,35 @@ export function makeEventsTableSql(tableName = "events"): string {
     payload TEXT NOT NULL,
     metadata TEXT NOT NULL,
     occurred_at TEXT NOT NULL,
+    archived INTEGER NOT NULL DEFAULT 0,
     UNIQUE (aggregate_type, aggregate_id, version)
+  );`;
+}
+
+/**
+ * The live path's index: every reader and subscription asks for rows that are
+ * not archived, and the partial index answers without touching archived ones.
+ */
+export function makeEventsArchiveIndexSql(tableName = "events"): string {
+	return `CREATE INDEX IF NOT EXISTS ${tableName}_live_seq_idx ON ${tableName} (global_seq) WHERE archived = 0;`;
+}
+
+/**
+ * Where an events table's tombstones live, one row per deleted aggregate.
+ * Derived from the events table, the way the tags table is, so two logs in
+ * one database never share one. The row is the marker that keeps a deleted
+ * id reserved: its events and snapshot are gone, the marker is not.
+ */
+export const tombstonesTableName = (eventsTable: string): string =>
+	`${eventsTable}_tombstones`;
+
+/** One row per tombstoned aggregate: the marker that reserves its id. */
+export function makeSqliteTombstonesTableSql(eventsTable = "events"): string {
+	return `CREATE TABLE IF NOT EXISTS ${tombstonesTableName(eventsTable)} (
+    aggregate_type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    tombstoned_at TEXT NOT NULL,
+    PRIMARY KEY (aggregate_type, aggregate_id)
   );`;
 }
 

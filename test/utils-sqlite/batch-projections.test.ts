@@ -250,6 +250,33 @@ describe.each(asyncSqliteDrivers)(
 			expect(await readTotals()).toEqual([{ id: "a", total: 7, events: 2 }]);
 		});
 
+		it("catch-up and rebuild skip an archived aggregate", async () => {
+			await save("a", 0, counted("a", 1n), counted("a", 2n));
+			await save("b", 0, counted("b", 10n));
+			await run(repository.archive("a"));
+
+			const result = await run(
+				Effect.gen(function* () {
+					const projector = yield* makeSqliteBatchProjector(totals);
+
+					const caughtUp = yield* projector.catchUp;
+					const rows = yield* Effect.promise(() => readTotals());
+					const rebuilt = yield* projector.rebuild;
+					const afterRebuild = yield* Effect.promise(() => readTotals());
+
+					return { caughtUp, rows, rebuilt, afterRebuild };
+				}),
+			);
+
+			expect(result.rows).toEqual([{ id: "b", total: 10, events: 1 }]);
+			expect(result.afterRebuild).toEqual(result.rows);
+
+			const loaded = await run(repository.load("a"));
+
+			expect(loaded.version).toBe(2);
+			expect(loaded.state.total).toBe(3n);
+		});
+
 		it("writes nothing when a handler fails, and says that handlers cannot read", async () => {
 			await save("a", 0, counted("a", 1n));
 

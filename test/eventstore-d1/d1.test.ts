@@ -220,7 +220,7 @@ describe("the event store on D1", () => {
 			statements: ["CREATE TABLE IF NOT EXISTS extra (id TEXT)"],
 		});
 
-		expect(statements).toHaveLength(5);
+		expect(statements).toHaveLength(7);
 		expect(statements.every((sql) => sql.includes("IF NOT EXISTS"))).toBe(true);
 	});
 

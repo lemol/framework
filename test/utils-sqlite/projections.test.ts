@@ -232,6 +232,56 @@ describe("makeSqliteProjector", () => {
 		expect(result.rows).toEqual([{ id: "a", total: 3n, events: 2n }]);
 	});
 
+	it("catch-up and rebuild skip an archived aggregate while load still returns it", async () => {
+		save("a", 0, counted("a", 1n), counted("a", 2n));
+		save("b", 0, counted("b", 10n));
+
+		Result.getOrThrow(repository.archive("a"));
+
+		const result = await run(
+			Effect.gen(function* () {
+				const projector = yield* makeSqliteProjector(totals);
+
+				const caughtUp = yield* projector.catchUp;
+				const rows = yield* readTotals;
+				const rebuilt = yield* projector.rebuild;
+				const afterRebuild = yield* readTotals;
+
+				return { caughtUp, rows, rebuilt, afterRebuild };
+			}),
+		);
+
+		expect(result.caughtUp).toBe(1);
+		expect(result.rows).toEqual([{ id: "b", total: 10n, events: 1n }]);
+		expect(result.rebuilt).toBe(1);
+		expect(result.afterRebuild).toEqual(result.rows);
+
+		const loaded = Result.getOrThrow(repository.load("a"));
+
+		expect(loaded.version).toBe(2);
+		expect(loaded.state.total).toBe(3n);
+	});
+
+	it("replays archived events when asked", async () => {
+		save("a", 0, counted("a", 4n));
+
+		Result.getOrThrow(repository.archive("a"));
+
+		const rows = await run(
+			Effect.gen(function* () {
+				const projector = yield* makeSqliteProjector(totals, {
+					includeArchived: true,
+				});
+
+				yield* projector.catchUp;
+
+				return yield* readTotals;
+			}),
+		);
+
+		expect(rows).toEqual([{ id: "a", total: 4n, events: 1n }]);
+	});
+
 	it("reports a handler that suspends instead of hanging or corrupting", async () => {
 		save("a", 0, counted("a", 1n));
 

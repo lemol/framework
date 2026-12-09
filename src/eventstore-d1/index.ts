@@ -9,10 +9,12 @@ import {
 	type SqliteAsyncTaggedEventStore,
 	type SqliteTaggedEventStoreConfig,
 	makeEventTagsTableSql,
+	makeEventsArchiveIndexSql,
 	makeEventsTableSql,
 	makeProjectionCheckpointsTableSql,
 	makeSnapshotsTableSql,
 	makeSqliteAsyncTaggedEventStore,
+	makeSqliteTombstonesTableSql,
 	sqliteUniqueViolation,
 } from "@lemol/framework/eventstore-sqlite";
 import { Effect, Layer } from "effect";
@@ -159,6 +161,8 @@ export function makeD1EventStoreSchemaSql(
 ): ReadonlyArray<string> {
 	return [
 		makeEventsTableSql(options.eventsTable),
+		makeEventsArchiveIndexSql(options.eventsTable),
+		makeSqliteTombstonesTableSql(options.eventsTable),
 		makeEventTagsTableSql(options.eventsTable),
 		makeProjectionCheckpointsTableSql(options.checkpointsTable),
 		...(options.snapshotTables ?? []).map(makeSnapshotsTableSql),

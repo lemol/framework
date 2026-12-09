@@ -6,10 +6,12 @@ import {
 import {
 	SqliteDatabase,
 	makeEventTagsTableSql,
+	makeEventsArchiveIndexSql,
 	makeEventsTableSql,
 	makeProjectionCheckpointsTableSql,
 	makeProjectionVersionsTableSql,
 	makeSnapshotsTableSql,
+	makeSqliteTombstonesTableSql,
 	uniqueConstraintOf,
 } from "@lemol/framework/eventstore-sqlite";
 import { Effect } from "effect";
@@ -66,6 +68,8 @@ export function makeSqliteEventStoreSchemaSql(
 ): ReadonlyArray<string> {
 	return [
 		makeEventsTableSql(options.eventsTable),
+		makeEventsArchiveIndexSql(options.eventsTable),
+		makeSqliteTombstonesTableSql(options.eventsTable),
 		makeEventTagsTableSql(options.eventsTable),
 		makeProjectionCheckpointsTableSql(options.checkpointsTable),
 		makeProjectionVersionsTableSql(options.projectionVersionsTable),

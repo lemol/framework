@@ -44,6 +44,11 @@ export interface SqliteProjectorOptions {
 	readonly checkpointsTable?: string | undefined;
 	/** Where `goLive` marks a version inline. The batch projector has none. */
 	readonly projectionVersionsTable?: string | undefined;
+	/**
+	 * Replay archived events too, instead of skipping them. Applies to
+	 * `catchUp`, `rebuild` and the inline listener alike.
+	 */
+	readonly includeArchived?: boolean | undefined;
 }
 
 export interface SqliteProjector<E = never, R = never> {
@@ -237,7 +242,11 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 					return Result.fail(subscriptionRemoved(name));
 				}
 
-				const rows = reader.readAll(from.success, batchSize);
+				const rows = reader.readAll(
+					from.success,
+					batchSize,
+					options.includeArchived ?? false,
+				);
 
 				if (Result.isFailure(rows)) return Result.fail(rows.failure);
 

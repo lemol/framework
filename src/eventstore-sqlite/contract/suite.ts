@@ -202,7 +202,7 @@ export function runEventStoreContractSuite(
 		it("proves stale-write conflict failure shape 2: zero affected rows on expected-version insert", async () => {
 			const mockDb = {
 				...fixture.db,
-				batch: async () => [{ affectedRows: 0 }],
+				batch: async () => [{ affectedRows: 0 }, { affectedRows: 0 }],
 			};
 
 			const repo = new AsyncSQLiteRepository<string, Counter, Counted>(mockDb, {

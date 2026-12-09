@@ -179,7 +179,12 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 			return yield* Effect.fail(subscriptionRemoved(name));
 		}
 
-		const rows = yield* reader.readAll(from, batchSize);
+		const rows = yield* reader.readAll(
+			from,
+			batchSize,
+			options.includeArchived ?? false,
+		);
+
 		const last = rows.at(-1);
 
 		if (last === undefined) return 0;
