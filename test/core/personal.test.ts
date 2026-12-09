@@ -208,6 +208,62 @@ describe("personal declarations", () => {
 		});
 	});
 
+	test("reserves built-in category names and enforces their classification", () => {
+		const healthAsNonSpecial = {
+			name: "health" as string,
+			special: false,
+		};
+
+		const biometricAsNonSpecial = {
+			name: "biometric" as string,
+			special: false,
+		};
+
+		const contactAsSpecial = {
+			name: "contact" as string,
+			special: true,
+		};
+
+		expect(() =>
+			personal(Schema.String, {
+				category: healthAsNonSpecial,
+				erased: "",
+			}),
+		).toThrow(/health/);
+
+		expect(() =>
+			personal(Schema.String, {
+				category: biometricAsNonSpecial,
+				erased: "",
+			}),
+		).toThrow(/biometric/);
+
+		expect(() =>
+			personal(Schema.String, {
+				category: contactAsSpecial,
+				erased: "",
+			}),
+		).toThrow(/contact/);
+
+		expect(classifyPersonalCategory(healthAsNonSpecial)).toEqual({
+			name: "health",
+			special: true,
+		});
+		expect(isSpecialPersonalCategory(healthAsNonSpecial)).toBe(true);
+
+		expect(classifyPersonalCategory(biometricAsNonSpecial)).toEqual({
+			name: "biometric",
+			special: true,
+		});
+		expect(isSpecialPersonalCategory(biometricAsNonSpecial)).toBe(true);
+
+		expect(classifyPersonalCategory(contactAsSpecial)).toEqual({
+			name: "contact",
+			special: false,
+		});
+		expect(isSpecialPersonalCategory(contactAsSpecial)).toBe(false);
+	});
+
 	test("represents aggregate-level subject distinctly from any field name", () => {
 		expect(isAggregateSubject(aggregateSubject)).toBe(true);
 		expect(isAggregateSubject("id")).toBe(false);
@@ -265,55 +321,80 @@ describe("personal declarations", () => {
 });
 
 // Compile-time checks: invalid categories and mismatched erased types must not compile.
+void (() => {
+	// @ts-expect-error erased must match the field type (number for string)
+	personal(Schema.String, { category: "name", erased: 1 });
 
-// @ts-expect-error erased must match the field type (number for string)
-personal(Schema.String, { category: "name", erased: 1 });
+	// @ts-expect-error erased must match the field type (string for number)
+	personal(Schema.Number, { category: "financial", erased: "0" });
 
-// @ts-expect-error erased must match the field type (string for number)
-personal(Schema.Number, { category: "financial", erased: "0" });
+	// @ts-expect-error erased must match the decoded type of a transformation, not the encoded type
+	personal(Schema.NumberFromString, { category: "financial", erased: "0" });
 
-// @ts-expect-error erased must match the decoded type of a transformation, not the encoded type
-personal(Schema.NumberFromString, { category: "financial", erased: "0" });
+	// @ts-expect-error erased must match the array element type
+	personal(Schema.Array(Schema.String), { category: "contact", erased: [1] });
 
-// @ts-expect-error erased must match the array element type
-personal(Schema.Array(Schema.String), { category: "contact", erased: [1] });
+	personal(Schema.Struct({ street: Schema.String }), {
+		category: "address",
+		// @ts-expect-error erased must match the struct field types
+		erased: { street: 42 },
+	});
 
-personal(Schema.Struct({ street: Schema.String }), {
-	category: "address",
-	// @ts-expect-error erased must match the struct field types
-	erased: { street: 42 },
+	// @ts-expect-error erased must match the optional field type
+	personal(Schema.optional(Schema.String), { category: "contact", erased: 42 });
+
+	// @ts-expect-error category must be a known category or an explicitly defined custom category
+	personal(Schema.String, { category: 123, erased: "" });
+
+	// @ts-expect-error unknown string category is rejected
+	personal(Schema.String, { category: "unknown", erased: "" });
+
+	// @ts-expect-error custom category must specify special: boolean
+	personal(Schema.String, { category: { name: "custom" }, erased: "" });
+
+	// @ts-expect-error custom category must specify name: string
+	personal(Schema.String, { category: { special: true }, erased: "" });
+
+	personal(Schema.String, {
+		// @ts-expect-error custom category special must be boolean
+		category: { name: "custom", special: "yes" },
+		erased: "",
+	});
+
+	personal(Schema.String, {
+		// @ts-expect-error built-in special category health cannot be declared as a custom category
+		category: { name: "health", special: false },
+		erased: "",
+	});
+
+	personal(Schema.String, {
+		// @ts-expect-error built-in special category biometric cannot be declared as a custom category
+		category: { name: "biometric", special: false },
+		erased: "",
+	});
+
+	personal(Schema.String, {
+		// @ts-expect-error built-in special category health is reserved even when special is true
+		category: { name: "health", special: true },
+		erased: "",
+	});
+
+	personal(Schema.String, {
+		// @ts-expect-error built-in non-special category contact cannot be declared as a custom category
+		category: { name: "contact", special: true },
+		erased: "",
+	});
+
+	// @ts-expect-error subject must be a field name or aggregateSubject
+	personal(Schema.String, { category: "name", subject: 123, erased: "" });
+
+	personal(Schema.String, {
+		category: "name",
+		// @ts-expect-error subject object must be AggregateSubject
+		subject: { _tag: "Other" },
+		erased: "",
+	});
+
+	// @ts-expect-error label must be a string
+	personal(Schema.String, { category: "name", label: 123, erased: "" });
 });
-
-// @ts-expect-error erased must match the optional field type
-personal(Schema.optional(Schema.String), { category: "contact", erased: 42 });
-
-// @ts-expect-error category must be a known category or an explicitly defined custom category
-personal(Schema.String, { category: 123, erased: "" });
-
-// @ts-expect-error unknown string category is rejected
-personal(Schema.String, { category: "unknown", erased: "" });
-
-// @ts-expect-error custom category must specify special: boolean
-personal(Schema.String, { category: { name: "custom" }, erased: "" });
-
-// @ts-expect-error custom category must specify name: string
-personal(Schema.String, { category: { special: true }, erased: "" });
-
-personal(Schema.String, {
-	// @ts-expect-error custom category special must be boolean
-	category: { name: "custom", special: "yes" },
-	erased: "",
-});
-
-// @ts-expect-error subject must be a field name or aggregateSubject
-personal(Schema.String, { category: "name", subject: 123, erased: "" });
-
-personal(Schema.String, {
-	category: "name",
-	// @ts-expect-error subject object must be AggregateSubject
-	subject: { _tag: "Other" },
-	erased: "",
-});
-
-// @ts-expect-error label must be a string
-personal(Schema.String, { category: "name", label: 123, erased: "" });

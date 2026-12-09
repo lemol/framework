@@ -58,6 +58,8 @@ export interface PersonalOptions<A> {
 	readonly label?: string | undefined;
 }
 
+const knownCategorySet: ReadonlySet<string> = new Set(knownPersonalCategories);
+
 const specialCategorySet: ReadonlySet<string> = new Set(
 	specialPersonalCategories,
 );
@@ -76,6 +78,13 @@ export const classifyPersonalCategory = (
 		return {
 			name: category,
 			special: specialCategorySet.has(category),
+		};
+	}
+
+	if (knownCategorySet.has(category.name)) {
+		return {
+			name: category.name,
+			special: specialCategorySet.has(category.name),
 		};
 	}
 
@@ -106,10 +115,31 @@ declare module "effect/Schema" {
 	}
 }
 
+type RejectBuiltInCustomCategory<C extends PersonalCategory> = C extends {
+	readonly name: KnownPersonalCategory;
+}
+	? never
+	: C;
+
 /** Declare personal data without changing the schema's encoding. */
-export function personal<S extends Schema.Top>(
+export function personal<
+	S extends Schema.Top,
+	const C extends PersonalCategory = PersonalCategory,
+>(
 	schema: S,
-	options: PersonalOptions<S["Type"]>,
+	options: PersonalOptions<S["Type"]> & {
+		readonly category: C & RejectBuiltInCustomCategory<C>;
+	},
 ): S["Rebuild"] {
+	if (
+		typeof options.category === "object" &&
+		options.category !== null &&
+		knownCategorySet.has(options.category.name)
+	) {
+		throw new RangeError(
+			`Personal category "${options.category.name}" is a built-in category; pass "${options.category.name}" directly instead of a custom category object`,
+		);
+	}
+
 	return schema.annotate({ [personalAnnotationKey]: options });
 }
