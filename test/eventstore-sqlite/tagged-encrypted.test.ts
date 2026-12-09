@@ -60,8 +60,13 @@ for (const [name, open] of sqliteDrivers) {
 					expect(result.events[0]?.event).toMatchObject({
 						name: "",
 						email: "erased@invalid.example",
+						since: new Date(0),
 					});
-					expect(result.events[0]?.stored?.erased).toContain("name");
+					expect(result.events[0]?.stored?.erased?.toSorted()).toEqual([
+						"email",
+						"name",
+						"registeredAt",
+					]);
 				}).pipe(Effect.provide(layer)),
 			);
 		} finally {

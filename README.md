@@ -311,12 +311,32 @@ of those places.
 
 Each protected value is a string of the form
 `pd1.A256GCM.<key id>.<key version>.<label>.<erased>.<nonce>.<ciphertext>`.
-The encoded erased fallback travels with the value so old events keep their
-original fallback. When a key is destroyed, reads replace its fields with those
+The label and encoded erased fallback are in cleartext, not encrypted; do not
+put personal data in either. The fallback travels with the value so old events
+keep their original fallback. When a key is destroyed, reads replace its fields with those
 fallbacks and list their labels in `stored.erased`; tagged queries return the
 stored row alongside the decoded event. Authentication failures are errors.
-Projections apply erased events by default; pass `{ erased: "skip" }` to `on`
-or `projectionSource` to skip them instead.
+Projections apply erased events by default. Pass `{ erased: "skip" }` to
+`onSync` or `projectionSourceSync` for synchronous SQLite projectors, or to
+`on` or `projectionSource` for effectful projectors, to skip them instead.
+
+Tagged stores take the same source config, including a stable payload subject:
+
+```ts
+const source = { aggregateType: "Customer", events: CustomerEvents,
+  schemaVersion: 1, subject: "id", protect: encrypted() } as const;
+const tagged = yield* makeSqliteTaggedEventStore(source);
+```
+
+Provide the matching subject-key layer and its key-wrap service when constructing
+the store, as in `examples/sqlite-forget`. Use `makePgTaggedEventStore` with
+`layerPgSubjectKeys` for Postgres, `makeSqliteTaggedEventStore` with
+`layerSqliteSubjectKeys` for synchronous SQLite, and
+`makeSqliteAsyncTaggedEventStore`, `makeD1TaggedEventStore`, or
+`makeLibsqlTaggedEventStore` with `layerSqliteAsyncSubjectKeys` for asynchronous
+SQLite, D1, or libSQL respectively. Install the corresponding key tables first.
+The subject field must identify the same person on every event whose fields
+should share a key; tags and generated tagged-event IDs do not supply it.
 
 Destroying a key makes the protected values unintelligible, a strong measure
 but not by itself anonymisation: clear identifiers and other copies can still

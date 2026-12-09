@@ -9,6 +9,7 @@ import {
 import {
 	SqliteDatabase,
 	makeSQLiteRepository,
+	makeSqliteTaggedEventStore,
 } from "@lemol/framework/eventstore-sqlite";
 import { layerSqlite as bunSqlite } from "@lemol/framework/eventstore-sqlite/bun-sqlite";
 import { layerSqlite as nodeSqlite } from "@lemol/framework/eventstore-sqlite/node-sqlite";
@@ -252,7 +253,27 @@ const program = Effect.gen(function* () {
 			});
 		}
 
+		const tagged = yield* makeSqliteTaggedEventStore({
+			...source,
+			aggregateType: "TaggedCustomer",
+		});
+
+		yield* tagged.appendIf([
+			{
+				event: { _tag: "Registered", id: "a", name: "Alice" },
+				tags: ["customer"],
+			},
+		]);
 		yield* keys.destroy("a");
+		const taggedRead = yield* tagged.query({ items: [{ tags: ["customer"] }] });
+
+		if (
+			taggedRead.events[0]?.event.name !== "" ||
+			!taggedRead.events[0]?.stored?.erased?.includes("name")
+		) {
+			throw new Error("Expected the tagged customer to be erased");
+		}
+
 		const alice = Result.getOrThrow(repository.load("a"));
 		const bob = Result.getOrThrow(repository.load("b"));
 

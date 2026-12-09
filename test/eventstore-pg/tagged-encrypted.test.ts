@@ -62,8 +62,13 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 					expect(result.events[0]?.event).toMatchObject({
 						name: "",
 						email: "erased@invalid.example",
+						since: new Date(0),
 					});
-					expect(result.events[0]?.stored?.erased).toContain("name");
+					expect(result.events[0]?.stored?.erased?.toSorted()).toEqual([
+						"email",
+						"name",
+						"registeredAt",
+					]);
 				}),
 			);
 		});

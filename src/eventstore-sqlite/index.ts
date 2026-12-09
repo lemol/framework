@@ -3376,35 +3376,45 @@ function makeSqliteAsyncTaggedStore<Event>(
 
 					const eventId = crypto.randomUUID();
 
-					entries.push({
-						payload: encoded.success,
-						context: {
-							kind: "event",
-							aggregateType,
-							aggregateId: eventId,
-							eventType: eventTypeOf(event),
-							schemaVersion: config.schemaVersion,
-							eventId,
-						},
-					});
+					const context: Extract<PayloadContext, { kind: "event" }> = {
+						kind: "event",
+						aggregateType,
+						aggregateId: eventId,
+						eventType: eventTypeOf(event),
+						schemaVersion: config.schemaVersion,
+						eventId,
+					};
+
+					let payload = encoded.success;
+
+					if (
+						config.payload !== undefined &&
+						config.payload.encodeMany === undefined
+					) {
+						const transformed = yield* encodeForBatch(
+							config.payload,
+							payload,
+							context,
+						);
+
+						payload = transformed.payload;
+						sideStatements.set(eventId, transformed.statements);
+					} else if (config.payload?.encodeMany !== undefined) {
+						entries.push({ payload, context });
+					}
+
 					pending.push({
 						ordinal,
 						event_id: eventId,
 						event_type: eventTypeOf(event),
-						payload: encoded.success,
+						payload,
 						occurred_at: (config.occurredAt?.(event) ?? now).toISOString(),
 						tags: uniqueSortedTags(tags),
 					});
 				}
 
-				if (config.payload !== undefined) {
-					const transform = config.payload;
-					const transformed =
-						transform.encodeMany === undefined
-							? yield* Effect.forEach(entries, (entry) =>
-									transform.encode(entry.payload, entry.context),
-								)
-							: yield* transform.encodeMany(entries);
+				if (config.payload?.encodeMany !== undefined) {
+					const transformed = yield* config.payload.encodeMany(entries);
 
 					if (transformed.length !== entries.length) {
 						return yield* Effect.fail(
