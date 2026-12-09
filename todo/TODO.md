@@ -12,7 +12,6 @@
 
 ## Retention and privacy
 
-- [ ] [08 - Idempotency keys and completed queue rows are pruned](./retention-and-privacy/08-idempotency-keys-and-completed-queue-rows-are-pruned.md)
 - [ ] [09 - An aggregate's events can be archived, and an aggregate tombstoned](./retention-and-privacy/09-an-aggregate-s-events-can-be-archived-and-an-aggregate.md)
 - [ ] [10 - A payload transform lets personal data be encrypted per subject and forgotten](./retention-and-privacy/10-a-payload-transform-lets-personal-data-be-encrypted-per.md)
 
