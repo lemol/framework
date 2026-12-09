@@ -45,6 +45,7 @@ import {
 	untaggedConditionItem,
 } from "@lemol/framework/core";
 import { Clock, Context, Effect, Result, Schema } from "effect";
+import { rememberSqliteError } from "../core/diagnostics";
 import {
 	type SqliteTaggedTables,
 	matchingGlobalSeqsSql,
@@ -336,9 +337,9 @@ export function uniqueConstraintOf(err: unknown): string | undefined {
 
 	if (typeof message !== "string") return undefined;
 
-	const match = message.match(/UNIQUE constraint failed:\s*(.+)$/);
+	const match = message.match(/UNIQUE constraint failed: (.+)$/);
 
-	return match?.[1]?.trim();
+	return match?.[1];
 }
 
 const SQLITE_CONSTRAINT_UNIQUE = 2067;
@@ -349,10 +350,12 @@ const SQLITE_CONSTRAINT_UNIQUE = 2067;
  * wording, `table.column, table.column`.
  */
 export function sqliteUniqueViolation(columns: string, cause: unknown): Error {
-	return Object.assign(
-		new Error(`UNIQUE constraint failed: ${columns}`, { cause }),
-		{ code: "SQLITE_CONSTRAINT_UNIQUE" },
-	);
+	return rememberSqliteError(
+		Object.assign(
+			new Error(`UNIQUE constraint failed: ${columns}`, { cause }),
+			{ code: "SQLITE_CONSTRAINT_UNIQUE" },
+		),
+	) as Error;
 }
 
 /** What every driver's `layerSqlite` takes, so that they are interchangeable. */

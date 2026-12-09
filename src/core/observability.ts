@@ -9,6 +9,7 @@ import {
 	Redacted,
 } from "effect";
 import { UniqueViolation, isSqlError } from "effect/sql/SqlError";
+import { isFrameworkError, sqliteDiagnosticOf } from "./diagnostics";
 
 /**
  * Every span a store records, by the same name on every store. An exporter
@@ -184,9 +185,9 @@ export const countAppended = (
  * - `"full"` (default): `Cause.pretty(cause)`. A consumer of protected data
  *   left on `"full"` can still store values from a driver's error (such as a
  *   failed cast or unique-constraint detail) or a handler's error message.
- * - `"safe"`: keeps only what cannot hold a value — error tags, framework
- *   messages that hold no personal data, a SQL error's SQLSTATE/code and
- *   constraint name without its detail, and for anything else its class name.
+ * - `"safe"`: keeps only what cannot hold a value — error tags, static framework
+ *   state diagnostics, a SQL error's SQLSTATE/code and a constraint name
+ *   only for a driver-verified uniqueness violation, without its detail, and for anything else its class name.
  * - `(cause) => string`: custom formatter.
  */
 export type FailureText =
@@ -248,8 +249,7 @@ const sqlCodeOf = (value: unknown, depth = 0): string | undefined => {
 /**
  * A constraint name the driver itself supplied (`constraint` or
  * `constraint_name`), without ever reparsing a message. Kept verbatim —
- * quoted identifiers carry whitespace and punctuation — except for the
- * driver's own placeholder for "no name".
+ * quoted identifiers carry whitespace and punctuation.
  */
 const constraintFieldOf = (value: unknown, depth = 0): string | undefined => {
 	if (!Predicate.isObject(value) || depth > 2) return undefined;
@@ -262,84 +262,11 @@ const constraintFieldOf = (value: unknown, depth = 0): string | undefined => {
 
 	for (const candidate of [fields.constraint, fields.constraint_name]) {
 		if (Predicate.isString(candidate)) {
-			const trimmed = candidate.trim();
-
-			if (trimmed.length > 0 && trimmed !== "unknown") return trimmed;
+			if (candidate.length > 0) return candidate;
 		}
 	}
 
 	return constraintFieldOf(fields.cause, depth + 1);
-};
-
-const SQLITE_UNIQUE_STRING_CODES = new Set([
-	"SQLITE_CONSTRAINT_UNIQUE",
-	"SQLITE_CONSTRAINT_PRIMARYKEY",
-]);
-
-const SQLITE_UNIQUE_NUMERIC_CODES = new Set([2067, 1555]);
-
-const SQLITE_UNIQUE_PREFIX = "UNIQUE constraint failed:";
-
-const sqliteNumericCodeOf = (value: object): number | undefined => {
-	const fields = value as {
-		readonly errcode?: unknown;
-		readonly errno?: unknown;
-	};
-
-	for (const candidate of [fields.errcode, fields.errno]) {
-		if (typeof candidate === "number" && Number.isInteger(candidate)) {
-			return candidate;
-		}
-	}
-
-	return undefined;
-};
-
-/**
- * Whether the error is a driver-verified SQLite uniqueness failure: the
- * extended code says unique (2067) or primary key (1555), the way
- * `uniqueConstraintOf` reads it. `bun:sqlite` reports the code by name and
- * the extended result in `errno`; `node:sqlite` reports `ERR_SQLITE_ERROR`
- * with the extended result in `errcode`. Anything else — a trigger's
- * `RAISE(ABORT, ...)` (1811), a PG-shaped code on a plain error — is not
- * one, even when its message repeats the unique-violation wording.
- */
-const isVerifiedSqliteUnique = (value: unknown): value is object => {
-	if (!Predicate.isObject(value)) return false;
-
-	const fields = value as { readonly code?: unknown };
-
-	if (
-		Predicate.isString(fields.code) &&
-		SQLITE_UNIQUE_STRING_CODES.has(fields.code)
-	) {
-		return true;
-	}
-
-	const numeric = sqliteNumericCodeOf(value);
-
-	return numeric !== undefined && SQLITE_UNIQUE_NUMERIC_CODES.has(numeric);
-};
-
-/**
- * The constraint a verified SQLite failure names: everything after the
- * `UNIQUE constraint failed:` prefix, verbatim. The driver spells quoted
- * identifiers without their quotes but with their whitespace and punctuation
- * intact (`customer table.customer email`, `customers2.email:primary`), and
- * a compound unique lists every column (`pair.a, pair.b`).
- */
-const sqliteConstraintFromMessage = (value: object): string | undefined => {
-	const message = (value as { readonly message?: unknown }).message;
-
-	if (!Predicate.isString(message)) return undefined;
-
-	const index = message.indexOf(SQLITE_UNIQUE_PREFIX);
-
-	if (index === -1) return undefined;
-
-	const trimmed = message.slice(index + SQLITE_UNIQUE_PREFIX.length).trim();
-
-	return trimmed.length > 0 ? trimmed : undefined;
 };
 
 const classNameOf = (value: object): string => {
@@ -367,21 +294,13 @@ const formatSafeValue = (value: unknown, depth = 0): string => {
 	if (isSqlError(value)) {
 		const reason = value.reason;
 
-		if (reason instanceof UniqueViolation) {
-			const code = sqlCodeOf(reason) ?? "23505";
-			const constraint =
-				constraintFieldOf(reason) ??
-				(isVerifiedSqliteUnique(reason.cause)
-					? sqliteConstraintFromMessage(reason.cause)
-					: undefined);
-
-			return ["SqlError", code, constraint].filter(Boolean).join(" ");
-		}
-
 		const code = sqlCodeOf(reason);
-		const constraint = constraintFieldOf(reason);
+		const constraint =
+			reason instanceof UniqueViolation && code === "23505"
+				? constraintFieldOf(reason.cause)
+				: undefined;
 
-		if (code !== undefined || constraint !== undefined) {
+		if (code !== undefined) {
 			return ["SqlError", code, constraint].filter(Boolean).join(" ");
 		}
 
@@ -395,43 +314,38 @@ const formatSafeValue = (value: unknown, depth = 0): string => {
 	}
 
 	if (Predicate.isTagged(value, "ConstraintViolation")) {
-		const fields = value as {
-			readonly constraint?: unknown;
-			readonly cause?: unknown;
-		};
+		if (!isFrameworkError(value)) return "ConstraintViolation";
 
-		const cause = fields.cause;
+		const cause = (value as { cause?: unknown }).cause;
+		const diagnostic = Predicate.isObject(cause)
+			? sqliteDiagnosticOf(cause)
+			: undefined;
 
-		const verified =
-			(cause !== undefined &&
-				isSqlError(cause) &&
-				cause.reason instanceof UniqueViolation) ||
-			isVerifiedSqliteUnique(cause);
+		if (diagnostic !== undefined) {
+			return `ConstraintViolation ${diagnostic.code} ${diagnostic.constraint}`;
+		}
 
-		if (!verified) return "ConstraintViolation";
+		if (
+			isSqlError(cause) &&
+			cause.reason instanceof UniqueViolation &&
+			sqlCodeOf(cause.reason) === "23505"
+		) {
+			return [
+				"ConstraintViolation",
+				"23505",
+				constraintFieldOf(cause.reason.cause),
+			]
+				.filter(Boolean)
+				.join(" ");
+		}
 
-		const code = isSqlError(cause)
-			? (sqlCodeOf(cause.reason) ?? "23505")
-			: sqlCodeOf(cause);
-
-		const constraint =
-			Predicate.isString(fields.constraint) &&
-			fields.constraint.trim().length > 0 &&
-			fields.constraint.trim() !== "unknown"
-				? fields.constraint.trim()
-				: isSqlError(cause)
-					? constraintFieldOf(cause.reason)
-					: Predicate.isObject(cause)
-						? sqliteConstraintFromMessage(cause)
-						: undefined;
-
-		return ["ConstraintViolation", code, constraint].filter(Boolean).join(" ");
+		return "ConstraintViolation";
 	}
 
 	if (Predicate.isTagged(value, "StorageError")) {
-		const cause = (value as { readonly cause?: unknown }).cause;
+		const cause = (value as { cause?: unknown }).cause;
 
-		if (cause !== undefined && depth < 3) {
+		if (isFrameworkError(value) && cause !== undefined && depth < 3) {
 			return `StorageError: ${formatSafeValue(cause, depth + 1)}`;
 		}
 
@@ -439,8 +353,9 @@ const formatSafeValue = (value: unknown, depth = 0): string => {
 	}
 
 	if (Predicate.isTagged(value, "ConcurrencyConflict")) {
-		const expected = (value as { readonly expectedVersion?: unknown })
-			.expectedVersion;
+		if (!isFrameworkError(value)) return "ConcurrencyConflict";
+
+		const expected = (value as { expectedVersion?: unknown }).expectedVersion;
 
 		return Predicate.isNumber(expected)
 			? `ConcurrencyConflict: expected version ${expected}`
@@ -462,13 +377,10 @@ const formatSafeValue = (value: unknown, depth = 0): string => {
 	// constraint, but only when the extended code verifies it as a uniqueness
 	// failure. Anything else — including a PG-shaped code on a plain error —
 	// keeps only its class name.
-	if (isVerifiedSqliteUnique(value) && Predicate.isObject(value)) {
-		const code = sqlCodeOf(value);
-		const constraint = sqliteConstraintFromMessage(value);
+	const diagnostic = sqliteDiagnosticOf(value);
 
-		if (code !== undefined || constraint !== undefined) {
-			return [classNameOf(value), code, constraint].filter(Boolean).join(" ");
-		}
+	if (diagnostic !== undefined) {
+		return `${classNameOf(value)} ${diagnostic.code} ${diagnostic.constraint}`;
 	}
 
 	return classNameOf(value);

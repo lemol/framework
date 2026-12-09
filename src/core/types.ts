@@ -1,4 +1,5 @@
 import type { Context, Effect, Result, Schema } from "effect";
+import { rememberFrameworkError } from "./diagnostics";
 import type { SubjectForgotten } from "./payload";
 
 export interface Aggregate<Id, State> {
@@ -79,33 +80,33 @@ export const concurrencyConflict = (
 	aggregateId: string,
 	expectedVersion: number,
 	cause: unknown,
-): ConcurrencyConflict => ({
-	_tag: "ConcurrencyConflict",
-	message: `Concurrency conflict on aggregate ${aggregateId}: expected version ${expectedVersion}`,
-	aggregateId,
-	expectedVersion,
-	cause,
-});
+): ConcurrencyConflict =>
+	rememberFrameworkError({
+		_tag: "ConcurrencyConflict",
+		message: `Concurrency conflict on aggregate ${aggregateId}: expected version ${expectedVersion}`,
+		aggregateId,
+		expectedVersion,
+		cause,
+	});
 
 export const serializationError = (
 	message: string,
 	cause: unknown,
 ): SerializationError => ({ _tag: "SerializationError", message, cause });
 
-export const storageError = (
-	message: string,
-	cause: unknown,
-): StorageError => ({ _tag: "StorageError", message, cause });
+export const storageError = (message: string, cause: unknown): StorageError =>
+	rememberFrameworkError({ _tag: "StorageError", message, cause });
 
 export const constraintViolation = (
 	constraint: string,
 	cause: unknown,
-): ConstraintViolation => ({
-	_tag: "ConstraintViolation",
-	message: `Constraint violated: ${constraint}`,
-	constraint,
-	cause,
-});
+): ConstraintViolation =>
+	rememberFrameworkError({
+		_tag: "ConstraintViolation",
+		message: `Constraint violated: ${constraint}`,
+		constraint,
+		cause,
+	});
 
 export const isConcurrencyConflict = (
 	error: DataError,

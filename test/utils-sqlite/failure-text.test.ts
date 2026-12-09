@@ -1,5 +1,11 @@
-import { describe, expect, it } from "bun:test";
-import { defineProjection, on } from "@lemol/framework/core";
+import { afterAll, describe, expect, it } from "bun:test";
+import {
+	constraintViolation,
+	defineProjection,
+	formatFailure,
+	on,
+} from "@lemol/framework/core";
+import { makeD1Database } from "@lemol/framework/eventstore-d1";
 import {
 	AsyncSQLiteRepository,
 	SQLiteRepository,
@@ -14,7 +20,7 @@ import {
 } from "@lemol/framework/utils-sqlite";
 import { Cause, Effect, Schema } from "effect";
 import { eventually } from "../support/eventually";
-import { sqliteDrivers } from "../support/sqlite";
+import { closeD1, openD1, sqliteDrivers } from "../support/sqlite";
 import { makeTelemetry } from "../support/telemetry";
 
 class CustomerRegistered extends Schema.Class<CustomerRegistered>(
@@ -64,6 +70,43 @@ describe.each(sqliteDrivers)("failureText on %s", (_name, open) => {
 
 		return handle;
 	};
+
+	it("preserves real quoted SQLite constraint identifiers", () => {
+		const handle = open();
+
+		for (const [table, column] of [
+			["customer table", "customer email"],
+			["customers", "email:primary "],
+		]) {
+			handle.db.exec(`CREATE TABLE "${table}" ("${column}" TEXT UNIQUE)`);
+			handle.db.run(`INSERT INTO "${table}" VALUES (?)`, "ada@example.org");
+
+			try {
+				handle.db.run(`INSERT INTO "${table}" VALUES (?)`, "ada@example.org");
+				throw new Error("expected unique failure");
+			} catch (error) {
+				const text = formatFailure(
+					Cause.fail(constraintViolation("forged@example.org", error)),
+					"safe",
+				);
+
+				expect(text).toEndWith(`${table}.${column}`);
+				expect(text).not.toContain("@example.org");
+				expect(
+					formatFailure(
+						Cause.fail({
+							_tag: "ConstraintViolation",
+							cause: error,
+							constraint: "ada@example.org",
+						}),
+						"safe",
+					),
+				).toBe("ConstraintViolation");
+			}
+		}
+
+		handle.close();
+	});
 
 	it("sanitizes unique-constraint and thrown-Error logs on sync SQLite projector under safe", async () => {
 		const handle = setUp();
@@ -405,4 +448,74 @@ describe.each(sqliteDrivers)("failureText on %s", (_name, open) => {
 		expect(warn?.cause).not.toContain(email);
 		expect(seenCauses.length).toBeGreaterThan(0);
 	});
+});
+
+afterAll(() => closeD1());
+
+it("keeps D1 trigger values out of safe batch projector logs", async () => {
+	const db = makeD1Database(await openD1());
+
+	for (const statement of makeSqliteEventStoreSchemaSql()) {
+		await db.exec(statement);
+	}
+
+	await db.exec("CREATE TABLE customers (id TEXT PRIMARY KEY, email TEXT)");
+	await db.exec(
+		"CREATE TRIGGER customers_abort BEFORE INSERT ON customers BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: ' || NEW.email); END",
+	);
+	const email = "ada@example.org";
+	const repo = new AsyncSQLiteRepository(db, {
+		...customerConfig,
+		tableName: "events",
+	});
+
+	await Effect.runPromise(
+		repo.save(
+			"cus-1",
+			0,
+			[
+				new CustomerRegistered({
+					_tag: "CustomerRegistered",
+					id: "cus-1",
+					email,
+				}),
+			],
+			metadata,
+		),
+	);
+	const projection = defineProjection({
+		name: "trigger",
+		on: [
+			on(customerSource, {
+				CustomerRegistered: (event) =>
+					execute("INSERT INTO customers VALUES (?, ?)", event.id, event.email),
+			}),
+		],
+	});
+
+	const telemetry = makeTelemetry();
+
+	await Effect.runPromise(
+		Effect.scoped(
+			Effect.gen(function* () {
+				const projector = yield* makeSqliteBatchProjector(projection);
+
+				yield* Effect.forkScoped(
+					projector.run({ pollInterval: "5 millis", failureText: "safe" }),
+				);
+				yield* eventually(
+					Effect.sync(() => telemetry.logs.some((log) => log.level === "Warn")),
+					Boolean,
+				);
+			}),
+		).pipe(
+			Effect.provideService(SqliteAsyncDatabase, db),
+			Effect.provide(telemetry.layer),
+		),
+	);
+	const warn = telemetry.logs.find((log) => log.level === "Warn");
+
+	expect(warn?.message).toContain("StorageError");
+	expect(warn?.message).not.toContain(email);
+	expect(warn?.cause).not.toContain(email);
 });

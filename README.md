@@ -577,9 +577,9 @@ yield* Effect.forkScoped(
   `subscription_dead_letters.error`, `subscription_parked_aggregates.error`,
   `effect_queue.last_failure` and the logs.
 - **`"safe"`** keeps only what cannot hold a value: the error's `_tag` (not
-  the `message` of an application-declared tagged error), framework messages
-  that carry no values (such as subscription-state or migration errors), a SQL
-  error's SQLSTATE or SQLite code and constraint name without its detail (for
+  the `message` of an application-declared tagged error), static framework state diagnostics, a SQL
+  error's SQLSTATE or SQLite code, and a constraint name only for a
+  driver-verified unique or primary-key violation, without its detail (for
   example `SqlError 23505 customers_email_key` or
   `ConstraintViolation 23505 customers_email_key`), and for anything else its
   class name (`Error`, `TypeError`).

@@ -5,7 +5,6 @@ import {
 	SpanAttributes,
 	aggregateSpanAttributes,
 	concurrencyConflict,
-	constraintViolation,
 	formatFailure,
 	layerObservability,
 	lifecycleMigrationRequired,
@@ -24,6 +23,31 @@ import {
 } from "effect/sql/SqlError";
 
 describe("formatFailure", () => {
+	it("does not trust application objects with driver or framework fields", () => {
+		const email = "ada@example.org";
+
+		for (const fields of [
+			{ code: "SQLITE_CONSTRAINT_UNIQUE" },
+			{ code: "ERR_SQLITE_ERROR", errcode: 2067 },
+			{ code: "SQLITE_CONSTRAINT_UNIQUE", errno: 1811 },
+		]) {
+			const error = Object.assign(
+				new Error(`UNIQUE constraint failed: ${email}`),
+				fields,
+			);
+
+			expect(formatFailure(Cause.fail(error), "safe")).toBe("Error");
+		}
+
+		for (const value of [
+			{ _tag: "StorageError", cause: { _tag: email } },
+			{ _tag: "ConcurrencyConflict", expectedVersion: 123456789 },
+			{ _tag: "ConstraintViolation", constraint: email },
+		]) {
+			expect(formatFailure(Cause.fail(value), "safe")).toBe(value._tag);
+		}
+	});
+
 	it("returns Cause.pretty under full (the default)", () => {
 		const cause = Cause.die(new Error("no such customer ada@example.org"));
 
@@ -100,7 +124,7 @@ describe("formatFailure", () => {
 
 		const text = formatFailure(Cause.fail(error), "safe");
 
-		expect(text).toBe("SqlError 23503 orders_customer_fkey");
+		expect(text).toBe("SqlError 23503");
 		expect(text).not.toContain("ada@example.org");
 	});
 
@@ -117,22 +141,6 @@ describe("formatFailure", () => {
 
 		expect(text).toBe("SqlError ConnectionError");
 		expect(text).not.toContain("ada@example.org");
-	});
-
-	it("keeps code and constraint on ConstraintViolation without raw detail", () => {
-		const sqliteErr = Object.assign(
-			new Error("UNIQUE constraint failed: customers.email"),
-			{ code: "SQLITE_CONSTRAINT_UNIQUE" },
-		);
-
-		const text = formatFailure(
-			Cause.fail(constraintViolation("customers.email", sqliteErr)),
-			"safe",
-		);
-
-		expect(text).toBe(
-			"ConstraintViolation SQLITE_CONSTRAINT_UNIQUE customers.email",
-		);
 	});
 
 	it("never reparses a trigger ABORT message that repeats the unique wording", () => {
@@ -173,46 +181,6 @@ describe("formatFailure", () => {
 		expect(text).not.toContain(email);
 		expect(text).not.toContain("23505");
 		expect(text).not.toContain("customers_email_key");
-	});
-
-	it("keeps quoted SQLite identifiers with whitespace and punctuation intact", () => {
-		const bunQuoted = Object.assign(
-			new Error("UNIQUE constraint failed: customer table.customer email"),
-			{ code: "SQLITE_CONSTRAINT_UNIQUE", errno: 2067 },
-		);
-
-		const nodeQuoted = Object.assign(
-			new Error("UNIQUE constraint failed: customers2.email:primary"),
-			{ code: "ERR_SQLITE_ERROR", errcode: 2067 },
-		);
-
-		const bunText = formatFailure(
-			Cause.fail(
-				constraintViolation("customer table.customer email", bunQuoted),
-			),
-			"safe",
-		);
-
-		const nodeText = formatFailure(
-			Cause.fail(constraintViolation("customers2.email:primary", nodeQuoted)),
-			"safe",
-		);
-
-		expect(bunText).toContain("customer table.customer email");
-		expect(nodeText).toContain("customers2.email:primary");
-		expect(bunText).not.toContain("ada@example.org");
-		expect(nodeText).not.toContain("ada@example.org");
-
-		for (const raw of [bunQuoted, nodeQuoted]) {
-			const wrapped = formatFailure(
-				Cause.fail(storageError("Statement failed", raw)),
-				"safe",
-			);
-
-			expect(wrapped).toContain(
-				raw.message.slice("UNIQUE constraint failed: ".length),
-			);
-		}
 	});
 
 	it("keeps a driver-supplied PG constraint with whitespace and quotes intact", () => {

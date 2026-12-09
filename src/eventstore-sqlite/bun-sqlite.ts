@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { layerObservability } from "@lemol/framework/core";
 import { Context, Effect, Layer } from "effect";
+import { rememberSqliteError } from "../core/diagnostics";
 import {
 	type BatchStatement,
 	type BatchStatementResult,
@@ -10,6 +11,14 @@ import {
 	type SqliteConnectOptions,
 	SqliteDatabase,
 } from "./index";
+
+const driverAttempt = <A>(run: () => A): A => {
+	try {
+		return run();
+	} catch (error) {
+		throw rememberSqliteError(error);
+	}
+};
 
 /** `@types/bun` 1.3.14 omits `Statement.safeIntegers`, which Bun does implement. */
 interface SafeIntegerStatement {
@@ -31,13 +40,15 @@ export function makeBunSqliteDatabase(db: Database): SqliteDatabase {
 
 	return {
 		all: (sql: string, ...params: ReadonlyArray<unknown>) => {
-			return read(sql).all(...params);
+			return driverAttempt(() => read(sql).all(...params));
 		},
 		get: (sql: string, ...params: ReadonlyArray<unknown>) => {
-			return read(sql).get(...params);
+			return driverAttempt(() => read(sql).get(...params));
 		},
 		run: (sql: string, ...params: ReadonlyArray<unknown>) => {
-			db.prepare(sql).run(...(params as ReadonlyArray<never>));
+			driverAttempt(() =>
+				db.prepare(sql).run(...(params as ReadonlyArray<never>)),
+			);
 		},
 		transaction: <A>(
 			fn: () => A,
@@ -48,7 +59,7 @@ export function makeBunSqliteDatabase(db: Database): SqliteDatabase {
 			return mode === "immediate" ? transaction.immediate : transaction;
 		},
 		exec: (sql: string) => {
-			db.exec(sql);
+			driverAttempt(() => db.exec(sql));
 		},
 	};
 }
@@ -59,12 +70,14 @@ export function makeBunSqliteAsyncDatabase(db: Database): SqliteAsyncDatabase {
 
 	return {
 		all: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) =>
-			read(sql).all(...params) as ReadonlyArray<T>,
+			driverAttempt(() => read(sql).all(...params)) as ReadonlyArray<T>,
 		get: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) =>
 			// `bun:sqlite` answers a missing row with `null`.
-			(read(sql).get(...params) ?? undefined) as T | undefined,
+			(driverAttempt(() => read(sql).get(...params)) ?? undefined) as
+				| T
+				| undefined,
 		exec: async (sql) => {
-			db.exec(sql);
+			driverAttempt(() => db.exec(sql));
 		},
 		batch: async (
 			statements: ReadonlyArray<BatchStatement>,
@@ -77,7 +90,7 @@ export function makeBunSqliteAsyncDatabase(db: Database): SqliteAsyncDatabase {
 				})),
 			);
 
-			return run(statements);
+			return driverAttempt(() => run(statements));
 		},
 	};
 }
@@ -103,7 +116,7 @@ export function initSqliteDb(config: SqliteConnectOptions): Database {
 	}
 
 	for (const sql of config.schemaStatements ?? []) {
-		db.exec(sql);
+		driverAttempt(() => db.exec(sql));
 	}
 
 	return db;

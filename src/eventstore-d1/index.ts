@@ -73,20 +73,18 @@ const bindable = (value: unknown): unknown => {
  * A primary key breaks with the same wording, and is not a unique constraint
  * to the stores, which is what the extended code is read for.
  */
-const UNIQUE = /UNIQUE constraint failed:\s*(.+?)(?::\s*SQLITE_CONSTRAINT.*)?$/;
+const UNIQUE =
+	/UNIQUE constraint failed: (.+): SQLITE_CONSTRAINT \(extended: SQLITE_CONSTRAINT_UNIQUE\)$/;
 
 const readable = (error: unknown): unknown => {
 	const message = error instanceof Error ? error.message : "";
 	const columns = message.match(UNIQUE)?.[1];
 
-	if (
-		columns === undefined ||
-		message.includes("SQLITE_CONSTRAINT_PRIMARYKEY")
-	) {
+	if (columns === undefined) {
 		return error;
 	}
 
-	return sqliteUniqueViolation(columns.trim(), error);
+	return sqliteUniqueViolation(columns, error);
 };
 
 /**

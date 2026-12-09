@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import {
 	defineProjection,
+	formatFailure,
 	layerObservability,
 	on,
 } from "@lemol/framework/core";
@@ -81,6 +82,44 @@ describe.skipIf(!pgAvailable)("failureText on Postgres consumers", () => {
 	});
 
 	afterAll(() => pg.teardown());
+
+	it("preserves real unique constraint names and omits check constraint names", async () => {
+		const errors = await pg.run(
+			Effect.gen(function* () {
+				const sql = yield* SqlClient;
+
+				yield* sql.unsafe(
+					'CREATE TABLE diagnostic_names (email text CONSTRAINT " email:primary " UNIQUE, other text CONSTRAINT "unknown" UNIQUE, value int CONSTRAINT "email check:test" CHECK (value > 0))',
+				);
+
+				yield* sql`INSERT INTO diagnostic_names VALUES ('ada@example.org', 'first', 1)`;
+
+				const spaced = yield* Effect.flip(
+					sql`INSERT INTO diagnostic_names VALUES ('ada@example.org', 'second', 1)`,
+				);
+
+				const unknown = yield* Effect.flip(
+					sql`INSERT INTO diagnostic_names VALUES ('other', 'first', 1)`,
+				);
+
+				const check = yield* Effect.flip(
+					sql`INSERT INTO diagnostic_names VALUES ('third', 'third', -1)`,
+				);
+
+				return { spaced, unknown, check };
+			}),
+		);
+
+		expect(formatFailure(Cause.fail(errors.spaced), "safe")).toBe(
+			"SqlError 23505  email:primary ",
+		);
+		expect(formatFailure(Cause.fail(errors.unknown), "safe")).toBe(
+			"SqlError 23505 unknown",
+		);
+		expect(formatFailure(Cause.fail(errors.check), "safe")).toBe(
+			"SqlError 23514",
+		);
+	});
 
 	it("keeps SQLSTATE and constraint name without the value in last_error, dead letter, parked aggregate and logs under safe", async () => {
 		const email = `ada-${crypto.randomUUID()}@example.org`;

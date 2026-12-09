@@ -117,7 +117,7 @@ const assertSafeRow = <T>(row: T): T => {
  * unique constraint on any valid column identifier still matches.
  */
 const UNIQUE =
-	/^UNIQUE constraint failed:\s*(.+):\s*SQLITE_CONSTRAINT\s*\(extended:\s*SQLITE_CONSTRAINT_UNIQUE\)$/;
+	/^UNIQUE constraint failed: (.+): SQLITE_CONSTRAINT \(extended: SQLITE_CONSTRAINT_UNIQUE\)$/;
 
 const readable = (error: unknown): unknown => {
 	if (uniqueConstraintOf(error) !== undefined) return error;
@@ -127,7 +127,7 @@ const readable = (error: unknown): unknown => {
 
 	if (columns === undefined) return error;
 
-	return sqliteUniqueViolation(columns.trim(), error);
+	return sqliteUniqueViolation(columns, error);
 };
 
 const attempt = <A>(run: () => A): A => {

@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { layerObservability } from "@lemol/framework/core";
 import { Context, Effect, Layer } from "effect";
+import { rememberSqliteError } from "../core/diagnostics";
 import {
 	type BatchStatement,
 	type BatchStatementResult,
@@ -10,6 +11,14 @@ import {
 	type SqliteConnectOptions,
 	SqliteDatabase,
 } from "./index";
+
+const driverAttempt = <A>(run: () => A): A => {
+	try {
+		return run();
+	} catch (error) {
+		throw rememberSqliteError(error);
+	}
+};
 
 /** `node:sqlite` binds neither; SQLite itself has no boolean either. */
 const bind = (params: ReadonlyArray<unknown>): Array<SQLInputValue> =>
@@ -76,14 +85,16 @@ export function makeNodeSqliteDatabase(db: DatabaseSync): SqliteDatabase {
 	const read = reader(db);
 
 	return {
-		all: (sql, ...params) => read(sql).all(...bind(params)),
-		get: (sql, ...params) => read(sql).get(...bind(params)),
+		all: (sql, ...params) =>
+			driverAttempt(() => read(sql).all(...bind(params))),
+		get: (sql, ...params) =>
+			driverAttempt(() => read(sql).get(...bind(params))),
 		run: (sql, ...params) => {
-			db.prepare(sql).run(...bind(params));
+			driverAttempt(() => db.prepare(sql).run(...bind(params)));
 		},
 		transaction: transactionOver(db),
 		exec: (sql) => {
-			db.exec(sql);
+			driverAttempt(() => db.exec(sql));
 		},
 	};
 }
@@ -96,25 +107,27 @@ export function makeNodeSqliteAsyncDatabase(
 
 	return {
 		all: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) =>
-			read(sql).all(
-				...bind(params),
+			driverAttempt(() =>
+				read(sql).all(...bind(params)),
 			) as ReadonlyArray<unknown> as ReadonlyArray<T>,
 		get: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) =>
-			read(sql).get(...bind(params)) as T | undefined,
+			driverAttempt(() => read(sql).get(...bind(params))) as T | undefined,
 		exec: async (sql) => {
-			db.exec(sql);
+			driverAttempt(() => db.exec(sql));
 		},
 		batch: async (
 			statements: ReadonlyArray<BatchStatement>,
 		): Promise<ReadonlyArray<BatchStatementResult>> =>
-			transaction(() =>
-				statements.map((statement) => ({
-					affectedRows: Number(
-						db.prepare(statement.sql).run(...bind(statement.params ?? []))
-							.changes,
-					),
-				})),
-			)(),
+			driverAttempt(() =>
+				transaction(() =>
+					statements.map((statement) => ({
+						affectedRows: Number(
+							db.prepare(statement.sql).run(...bind(statement.params ?? []))
+								.changes,
+						),
+					})),
+				)(),
+			),
 	};
 }
 
@@ -139,7 +152,7 @@ export function initNodeSqliteDb(config: SqliteConnectOptions): DatabaseSync {
 	}
 
 	for (const sql of config.schemaStatements ?? []) {
-		db.exec(sql);
+		driverAttempt(() => db.exec(sql));
 	}
 
 	return db;
