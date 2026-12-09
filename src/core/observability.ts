@@ -338,18 +338,13 @@ const formatSafeValue = (value: unknown, depth = 0): string => {
 	}
 
 	if (Predicate.isTagged(value, "StorageError")) {
-		const fields = value as {
-			readonly message?: unknown;
-			readonly cause?: unknown;
-		};
+		const cause = (value as { readonly cause?: unknown }).cause;
 
-		if (fields.cause !== undefined && depth < 3) {
-			return `StorageError: ${formatSafeValue(fields.cause, depth + 1)}`;
+		if (cause !== undefined && depth < 3) {
+			return `StorageError: ${formatSafeValue(cause, depth + 1)}`;
 		}
 
-		return Predicate.isString(fields.message) && fields.message.length > 0
-			? `StorageError: ${fields.message}`
-			: "StorageError";
+		return "StorageError";
 	}
 
 	if (Predicate.isTagged(value, "ConcurrencyConflict")) {

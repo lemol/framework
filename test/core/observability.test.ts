@@ -147,6 +147,18 @@ describe("formatFailure", () => {
 		expect(text).not.toContain("ada@example.org");
 	});
 
+	it("omits message on a causeless StorageError under safe", () => {
+		const causeless = storageError(
+			"Cannot write aggregate ada@example.org from a serializable transaction",
+			undefined,
+		);
+
+		const text = formatFailure(Cause.fail(causeless), "safe");
+
+		expect(text).toBe("StorageError");
+		expect(text).not.toContain("ada@example.org");
+	});
+
 	it("keeps framework-authored messages that carry no values", () => {
 		const decode = serializationError(
 			'Failed to decode CustomerRegistered (event e-1): Expected string at ["name"]',
