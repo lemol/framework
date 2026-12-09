@@ -1,6 +1,9 @@
 ---
 title: "The log is tamper-evident: events are hashed and sealed, and a verifier says
   where it breaks"
+group: Audit and integrity
+completed_at: 2026-12-09T18:40:52Z
+outcome: completed
 ---
 **Why.** An event log is offered as an audit trail, and it is one only if a row changed behind the application's back can be found. Today any role that may `UPDATE events` can change history and nothing notices. Rules that ask for a record's integrity ask for exactly this: HIPAA's integrity and audit controls (45 CFR 164.312(b), (c)), 21 CFR Part 11's audit trails, PCI DSS requirement 10 on protecting audit logs, and the audit-trail alternative of SEC rule 17a-4. Certificate Transparency and immudb chain hashes; Azure SQL Ledger keeps a digest outside the database.
 
@@ -57,3 +60,13 @@ Ship it as `examples/pg-tamper/main.ts`: a few accounts, a seal, then a balance 
 
 **Out of scope.** Preventing a change by a database superuser; write-once storage; proofs for a single event without the rest of the log (Merkle inclusion proofs).
 
+## Comments
+
+### @agent at 2026-12-09 18:40:52 +00:00
+
+Done in 3 slices (split by the splitter, split#1):
+- integrity-pg         Postgres log sealer, verifier, and role-hardening migration  landed b36de50
+- integrity-sqlite-d1  SQLite and D1 log sealer and verifier                        landed e3ff482
+- example-docs         Tamper-detection example and README documentation            this change
+
+run 01M9DZ2RQP7VNWXFKW1PKYFDP9

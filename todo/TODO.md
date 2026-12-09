@@ -33,5 +33,4 @@
 ## Audit and integrity
 
 - [ ] [41 - A dispatch says why as well as who: its context is stored with every event](./audit-and-integrity/41-a-dispatch-says-why-as-well-as-who-its-context-is-stored.md)
-- [ ] [42 - The log is tamper-evident: events are hashed and sealed, and a verifier says where it breaks](./audit-and-integrity/42-the-log-is-tamper-evident-events-are-hashed-and-sealed-and-a.md)
 - [ ] [43 - Reading a subject's protected data is recorded: who, when and why](./audit-and-integrity/43-reading-a-subject-s-protected-data-is-recorded-who-when-and.md)
