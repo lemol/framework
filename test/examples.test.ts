@@ -52,6 +52,21 @@ const runOnPg = async (path: string, schema: string, driver: string) => {
 
 describe("examples", () => {
 	it.each(["bun", "node"])(
+		"sqlite-forget runs on the %s driver",
+		async (driver) => {
+			const result = await run("examples/sqlite-forget/main.ts", {
+				SQLITE_DRIVER: driver,
+			});
+
+			expect(result.output).toContain(
+				"forgotten customer erased; other customer intact",
+			);
+			expect(result.exitCode).toBe(0);
+		},
+		30_000,
+	);
+
+	it.each(["bun", "node"])(
 		"sqlite-monolith runs on the %s driver",
 		async (driver) => {
 			const result = await run("examples/sqlite-monolith/main.ts", {

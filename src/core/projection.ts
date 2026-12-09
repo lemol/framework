@@ -10,7 +10,11 @@ import {
 	readablePayload,
 } from "./payload";
 import type { PersonalSubject } from "./personal";
-import type { Protection, ProtectionServices } from "./protection";
+import type {
+	Protection,
+	ProtectionServices,
+	SyncProtection,
+} from "./protection";
 import { refuseProtectWithPayload } from "./protection";
 import { type StoredEvent, decodeStoredEvent } from "./stored";
 import type { DataError, UpcasterRegistry } from "./types";
@@ -133,17 +137,19 @@ type HandlerServices<Handler> = Handler extends (
  * requirements without anyone writing them down. A key that is no event of
  * the source is an error, which is what catches a misspelt tag.
  */
-type SourceMode<S> = S extends { readonly protect: Protection<any> }
-	? "effect"
-	: S extends { readonly payload: infer P }
-		? P extends SyncPayloadDecoder | undefined
-			? "sync"
-			: "effect"
-		: S extends { readonly payload?: infer P }
+type SourceMode<S> = S extends { readonly protect: SyncProtection<any, any> }
+	? "sync"
+	: S extends { readonly protect: Protection<any> }
+		? "effect"
+		: S extends { readonly payload: infer P }
 			? P extends SyncPayloadDecoder | undefined
 				? "sync"
-				: PayloadMode
-			: "sync";
+				: "effect"
+			: S extends { readonly payload?: infer P }
+				? P extends SyncPayloadDecoder | undefined
+					? "sync"
+					: PayloadMode
+				: "sync";
 
 export function on<
 	Event extends Tagged,
@@ -170,6 +176,19 @@ export function on<
 }
 
 /** `on`, with the error and the services stated instead of inferred. */
+export function projectionSource<
+	Event extends Tagged,
+	E = never,
+	R = never,
+	P = never,
+	S = never,
+>(
+	source: EventSource<Event, "sync"> & {
+		readonly protect: SyncProtection<P, S>;
+	},
+	handlers: ProjectionHandlers<Event, E, R>,
+	options?: ProjectionSourceOptions,
+): ProjectionSource<E, R | P, "sync">;
 export function projectionSource<
 	Event extends Tagged,
 	E = never,
@@ -227,7 +246,11 @@ export function projectionSource<
 
 	const transform: Effect.Effect<PayloadDecoder | undefined, never, R> =
 		bound !== undefined
-			? (bound.transform as Effect.Effect<PayloadDecoder, never, R>)
+			? ((bound.projectionTransform ?? bound.transform) as Effect.Effect<
+					PayloadDecoder,
+					never,
+					R
+				>)
 			: Effect.succeed(
 					source.payload === undefined
 						? undefined

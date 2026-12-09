@@ -18,6 +18,9 @@ import {
 	type SequencedEvent,
 	type StoredEvent,
 	type SyncPayloadTransform,
+	type SyncProtection,
+	type PersonalSubject,
+	refuseProtectWithPayload,
 	type PayloadDecoder,
 	type PayloadContext,
 	type Forgotten,
@@ -189,7 +192,12 @@ const encodeForBatch = (
 				}),
 	);
 
-export interface SQLiteRepositoryConfig<Id extends string, State, Event> {
+export interface SQLiteRepositoryConfig<
+	Id extends string,
+	State,
+	Event,
+	R = never,
+> {
 	readonly tableName: string;
 	readonly aggregateType: string;
 	readonly events: Schema.Codec<Event, Schema.Json>;
@@ -205,16 +213,38 @@ export interface SQLiteRepositoryConfig<Id extends string, State, Event> {
 	 */
 	readonly occurredAt?: (event: Event) => Date;
 	readonly snapshots?: SnapshotConfig<State>;
-	readonly payload?: SqlitePayloadTransform;
+	readonly payload?: SqlitePayloadTransform | undefined;
+	readonly protect?: SyncProtection<any, R> | undefined;
+	readonly subject?: PersonalSubject | undefined;
 }
 
-export function makeSQLiteRepository<Id extends string, State, Event>(
-	config: SQLiteRepositoryConfig<Id, State, Event>,
-): Effect.Effect<SQLiteRepository<Id, State, Event>, never, SqliteDatabase> {
-	return Effect.map(
-		Effect.service(SqliteDatabase),
-		(db) => new SQLiteRepository(db, config),
-	);
+export function makeSQLiteRepository<
+	Id extends string,
+	State,
+	Event,
+	R = never,
+>(
+	config: SQLiteRepositoryConfig<Id, State, Event, R>,
+): Effect.Effect<
+	SQLiteRepository<Id, State, Event>,
+	never,
+	SqliteDatabase | R
+> {
+	refuseProtectWithPayload(config);
+	const bound = config.protect?.bind({
+		aggregateType: config.aggregateType,
+		events: config.events,
+		subject: config.subject,
+		snapshots: config.snapshots?.codec,
+	});
+
+	return Effect.gen(function* () {
+		const db = yield* SqliteDatabase;
+		const payload =
+			bound === undefined ? config.payload : yield* bound.syncTransform;
+
+		return new SQLiteRepository(db, { ...config, protect: undefined, payload });
+	});
 }
 
 const ROLLBACK = Symbol("transaction.rollback");
@@ -241,6 +271,15 @@ export function runSqliteTransaction<A, E>(
 		}, mode)();
 	} catch (err) {
 		if (err !== ROLLBACK) {
+			if (
+				typeof err === "object" &&
+				err !== null &&
+				"_tag" in err &&
+				(err._tag === "SerializationError" || err._tag === "StorageError")
+			) {
+				return Result.fail(err as DataError);
+			}
+
 			const constraint = uniqueConstraintOf(err);
 
 			return Result.fail(
@@ -931,7 +970,10 @@ export interface AsyncSQLiteRepositoryConfig<
 	Id extends string,
 	State,
 	Event,
-> extends Omit<SQLiteRepositoryConfig<Id, State, Event>, "payload"> {
+> extends Omit<
+	SQLiteRepositoryConfig<Id, State, Event>,
+	"payload" | "protect"
+> {
 	/**
 	 * Rewrites each event's payload on its way in and out, and each
 	 * snapshot's: see `SqliteBatchPayloadTransform`. Its statements go in

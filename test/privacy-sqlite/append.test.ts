@@ -129,7 +129,21 @@ for (const [name, open] of sqliteDrivers) {
 		);
 
 		expect(again).toEqual(minted);
+		expect(access.open(minted.keyId, minted.version)).toEqual(minted.key);
 		expect(opened).toEqual(minted.key);
+		expect(thrownTag(() => access.open("missing", 1))).toBe("StorageError");
+		await Effect.runPromise(
+			Effect.flatMap(SubjectKeys, (keys) => keys.destroy("one")).pipe(
+				Effect.provide(
+					layerSqliteSubjectKeys().pipe(
+						Layer.provide(Layer.merge(db, wrapLayer)),
+					),
+				),
+			),
+		);
+		expect(thrownTag(() => access.open(minted.keyId, minted.version))).toBe(
+			"SubjectForgotten",
+		);
 		handle.close();
 	});
 }
@@ -185,6 +199,24 @@ it("rejects a network-only wrapper for synchronous access", async () => {
 			unwrapSync: undefined,
 		}),
 	).toThrow("synchronous KeyWrap");
+	const layer = layerSqliteSubjectKeys().pipe(
+		Layer.provide(
+			Layer.merge(
+				Layer.succeed(SqliteDatabase, handle.db),
+				Layer.succeed(KeyWrap, {
+					...wrap,
+					wrapSync: undefined,
+					unwrapSync: undefined,
+				}),
+			),
+		),
+	);
+
+	const exit = await Effect.runPromiseExit(
+		Effect.provide(Effect.service(SubjectKeys), layer),
+	);
+
+	expect(String(exit)).toContain("synchronous KeyWrap");
 	handle.close();
 });
 

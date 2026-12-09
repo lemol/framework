@@ -93,6 +93,16 @@ export const SubjectKeys = Context.Service<SubjectKeys>(
 	"@lemol/framework/privacy/SubjectKeys",
 );
 
+/** Synchronous key access for transforms inside a SQLite transaction. */
+export interface SyncSubjectKeys {
+	readonly keyFor: (subject: string) => SubjectKey;
+	readonly open: (keyId: string, version: number) => Uint8Array;
+}
+
+export const SyncSubjectKeys = Context.Service<SyncSubjectKeys>(
+	"@lemol/framework/privacy/SyncSubjectKeys",
+);
+
 /**
  * How a destroy reaches every instance at once. On Postgres this is
  * LISTEN/NOTIFY over the key table; elsewhere the cache bound is the whole of

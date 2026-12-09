@@ -188,11 +188,10 @@ export interface SyncPayloadDecoder {
 const lift = <A>(
 	run: () => A | Effect.Effect<A, DataError>,
 ): Effect.Effect<A, DataError> =>
-	Effect.suspend(() => {
-		const value = run();
-
-		return Effect.isEffect(value) ? value : Effect.succeed(value);
-	});
+	Effect.flatMap(
+		Effect.try({ try: run, catch: (error) => error as DataError }),
+		(value) => (Effect.isEffect(value) ? value : Effect.succeed(value)),
+	);
 
 /** Lift synchronous callbacks lazily, so they run where the effect runs. */
 export const effectPayloadDecoder = (

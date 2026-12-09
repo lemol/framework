@@ -61,6 +61,25 @@ export function makeSqliteKeyAccess(
 	const table = tableOf(options.table);
 
 	return {
+		open(keyId: string, version: number): Uint8Array {
+			const raw = db.get(
+				`SELECT * FROM ${table} WHERE key_id = ? AND version = ?`,
+				keyId,
+				version,
+			) as Row | null | undefined;
+
+			if (raw == null) {
+				throw storageError(`No subject key ${keyId} v${version}`, undefined);
+			}
+
+			const row = rowOf(raw);
+
+			if (isGone(row, Date.now()) || row.wrappedKey === undefined) {
+				throw subjectKeyForgotten(row.subject, row.destroyedAt);
+			}
+
+			return unwrapSync(row.keyId, row.version, row.wrappedKey);
+		},
 		/** Throws `SubjectForgotten` for a destroyed or expired subject. */
 		keyFor(
 			subject: string,

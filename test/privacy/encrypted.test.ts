@@ -14,6 +14,7 @@ import {
 import {
 	type FieldCipher,
 	SubjectKeys,
+	SyncSubjectKeys,
 	defaultFieldCipher,
 	encrypted,
 	layerMemorySubjectKeyStore,
@@ -649,4 +650,34 @@ describe("field ciphers", () => {
 		).toBe("hello");
 		expect(webCryptoFieldCipher().sealSync).toBeUndefined();
 	});
+});
+
+it("offers a synchronous transform with one key open per load", () => {
+	const key = new Uint8Array(32);
+	let opens = 0;
+	const transform = Effect.runSync(
+		Effect.provideService(bound().syncTransform, SyncSubjectKeys, {
+			keyFor: () => ({ keyId: "key", version: 1, key }),
+			open: () => {
+				opens++;
+
+				return key;
+			},
+		}),
+	);
+
+	const context = eventContext("cus-1", "e-1");
+	const json = encodeEvent(["cus-1", "Alice", "alice@example.com"]);
+	const encoded = transform.encode(json, context);
+
+	if (isForgotten(encoded)) throw new Error("forgotten");
+
+	const decoded = transform.decodeMany!([
+		{ payload: encoded, context },
+		{ payload: encoded, context },
+	]);
+
+	expect(readable(decoded[0]!).payload).toEqual(json);
+	expect(readable(decoded[1]!).payload).toEqual(json);
+	expect(opens).toBe(1);
 });

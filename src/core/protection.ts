@@ -1,5 +1,5 @@
 import type { Effect, Schema } from "effect";
-import type { PayloadTransform } from "./payload";
+import type { PayloadTransform, SyncPayloadTransform } from "./payload";
 import type { PersonalSubject } from "./personal";
 
 /**
@@ -23,6 +23,9 @@ export interface BoundProtection<R = never> {
 	 * `evolve`.
 	 */
 	readonly transform: Effect.Effect<PayloadTransform, never, R>;
+	readonly projectionTransform?:
+		| Effect.Effect<PayloadTransform, never, R>
+		| undefined;
 }
 
 /**
@@ -36,6 +39,13 @@ export interface BoundProtection<R = never> {
 export interface Protection<R = never> {
 	readonly _tag: "Protection";
 	readonly bind: (target: ProtectionTarget) => BoundProtection<R>;
+}
+
+/** A protection that can also run inside a synchronous transaction. */
+export interface SyncProtection<R = never, S = never> extends Protection<R> {
+	readonly bind: (target: ProtectionTarget) => BoundProtection<R> & {
+		readonly syncTransform: Effect.Effect<SyncPayloadTransform, never, S>;
+	};
 }
 
 /** What a source's protection requires, read off its type. */

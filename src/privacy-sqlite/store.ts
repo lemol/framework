@@ -5,13 +5,15 @@ import {
 	SqliteDatabase,
 } from "@lemol/framework/eventstore-sqlite";
 import {
-	type KeyWrap,
+	KeyWrap,
 	SubjectKeyStore,
+	SyncSubjectKeys,
 	type SubjectKeys,
 	type SubjectKeysOptions,
 	layerSubjectKeys,
 } from "@lemol/framework/privacy";
 import { Effect, Layer } from "effect";
+import { makeSqliteKeyAccess } from "./append";
 import {
 	type Row,
 	type SqliteSubjectKeysSchemaOptions,
@@ -182,12 +184,23 @@ export const layerSqliteAsyncSubjectKeyStore = (
 export const layerSqliteSubjectKeys = (
 	options: SqliteSubjectKeysOptions = {},
 ): Layer.Layer<
-	SubjectKeys | SubjectKeyStore,
+	SubjectKeys | SubjectKeyStore | SyncSubjectKeys,
 	never,
 	SqliteDatabase | KeyWrap
 > =>
-	layerSubjectKeys(options).pipe(
-		Layer.provideMerge(layerSqliteSubjectKeyStore(options)),
+	Layer.merge(
+		layerSubjectKeys(options).pipe(
+			Layer.provideMerge(layerSqliteSubjectKeyStore(options)),
+		),
+		Layer.effect(
+			SyncSubjectKeys,
+			Effect.gen(function* () {
+				const db = yield* SqliteDatabase;
+				const wrap = yield* KeyWrap;
+
+				return makeSqliteKeyAccess(db, wrap, options);
+			}),
+		),
 	);
 
 export const layerSqliteAsyncSubjectKeys = (
