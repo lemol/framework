@@ -5,13 +5,17 @@ import {
 	type EventMetadata,
 	SpanAttributes,
 	Spans,
+	type PayloadTransform,
 	type UpcasterRegistry,
 	concurrencyConflict,
+	decodePayloads,
 	decodeStoredEvent,
 	eventTypeOf,
+	isForgotten,
 	serializationError,
 	storageError,
 	streamDeleted,
+	subjectForgotten,
 	toSafeInteger,
 } from "@lemol/framework/core";
 import { Clock, Effect, Result, Schema } from "effect";
@@ -47,6 +51,13 @@ export interface PgRepositoryConfig<Id extends string, State, Event> {
 	/** Stamped onto every event written from now on. */
 	readonly schemaVersion: number;
 	readonly upcasters?: UpcasterRegistry | undefined;
+	/**
+	 * Rewrites each payload after the codec and before the upcasters, and
+	 * each snapshot with it: see `PayloadTransform`. Its `encode` runs in the
+	 * append's transaction, so what it writes through the client commits with
+	 * the events or not at all.
+	 */
+	readonly payload?: PayloadTransform | undefined;
 	readonly evolve: (state: State, event: Event) => State;
 	readonly initial: (id: Id) => State;
 	/** Which instant the event happened at; the clock's now when omitted. */
@@ -62,7 +73,8 @@ export interface PgRepository<
 	/**
 	 * `save`, returning what was written. Everything a statement of the caller's
 	 * transaction does is atomic with it, so a bus appends here and hands the
-	 * stored events straight to projections in the same transaction.
+	 * stored events straight to projections in the same transaction. Their
+	 * payloads are as stored: after the payload transform, when there is one.
 	 *
 	 * Losing a race fails with `ConcurrencyConflict`. As with any failed
 	 * statement in Postgres, an enclosing transaction can then only roll back;
@@ -131,6 +143,7 @@ export const makePgRepository = Effect.fnUntraced(function* <
 	const upcasters = config.upcasters ?? {};
 	const aggregateType = config.aggregateType;
 	const snapshots = config.snapshots;
+	const transform = config.payload;
 
 	const snapshotTable = sql(snapshots?.tableName ?? DEFAULT_SNAPSHOTS_TABLE);
 	const tombstones = sql(tombstonesTableName(eventsTableName));
@@ -255,9 +268,27 @@ export const makePgRepository = Effect.fnUntraced(function* <
 			return fresh(id);
 		}
 
-		const decoded = Schema.decodeUnknownResult(snapshots.codec)(
-			JSON.parse(row.payload),
-		);
+		const version = toSafeInteger(row.version, "version");
+		const stored = JSON.parse(row.payload) as Schema.Json;
+
+		// The snapshot holds decoded state, so it went through the transform
+		// as the events did: a forgotten subject's is no more readable.
+		const payload =
+			transform === undefined
+				? stored
+				: yield* transform.decode(stored, {
+						kind: "snapshot",
+						aggregateType,
+						aggregateId: id,
+						schemaVersion: snapshots.schemaVersion,
+						version,
+					});
+
+		if (isForgotten(payload)) {
+			return yield* Effect.fail(subjectForgotten(aggregateType, id));
+		}
+
+		const decoded = Schema.decodeUnknownResult(snapshots.codec)(payload);
 
 		if (Result.isFailure(decoded)) {
 			return yield* Effect.fail(
@@ -268,10 +299,7 @@ export const makePgRepository = Effect.fnUntraced(function* <
 			);
 		}
 
-		return {
-			state: decoded.success,
-			version: toSafeInteger(row.version, "version"),
-		};
+		return { state: decoded.success, version };
 	});
 
 	const writeSnapshot = Effect.fnUntraced(function* (
@@ -313,9 +341,20 @@ export const makePgRepository = Effect.fnUntraced(function* <
 					return;
 				}
 
+				const payload =
+					transform === undefined
+						? encoded.success
+						: yield* transform.encode(encoded.success, {
+								kind: "snapshot",
+								aggregateType,
+								aggregateId: id,
+								schemaVersion: snapshots.schemaVersion,
+								version,
+							});
+
 				yield* sql`
 					INSERT INTO ${snapshotTable} (aggregate_type, aggregate_id, version, schema_version, payload, created_at)
-					SELECT ${aggregateType}, ${id}, ${version}, ${snapshots.schemaVersion}, ${JSON.stringify(encoded.success)}::text::jsonb, now()
+					SELECT ${aggregateType}, ${id}, ${version}, ${snapshots.schemaVersion}, ${JSON.stringify(payload)}::text::jsonb, now()
 					WHERE NOT EXISTS (
 						SELECT 1 FROM ${tombstones}
 						WHERE aggregate_type = ${aggregateType}::text
@@ -367,10 +406,19 @@ export const makePgRepository = Effect.fnUntraced(function* <
 			`Failed to read events for aggregate ${id}`,
 		);
 
+		// Every event of the load at once, before the upcasters.
+		const readable = yield* decodePayloads(transform, stored);
+
 		let state = seed.state;
 		let version = seed.version;
 
-		for (const event of stored) {
+		for (const [index, event] of readable.entries()) {
+			if (event === undefined) {
+				return yield* Effect.fail(
+					subjectForgotten(aggregateType, id, stored[index]?.eventId),
+				);
+			}
+
 			const decoded = decodeStoredEvent(
 				config.events,
 				config.schemaVersion,
@@ -454,7 +502,11 @@ export const makePgRepository = Effect.fnUntraced(function* <
 		// two race. The shared lock takes the aggregate's turn first: a racing
 		// tombstone either commits first and the guard refuses, or waits until
 		// the rows are committed and deletes them with the rest.
-		const inserted = yield* transactional(
+		//
+		// The transform encodes in the same transaction, after the lock: what
+		// it writes beside the events commits with them, and a conflict or a
+		// tombstone, refused below before the transaction ends, takes it back.
+		const [inserted, written] = yield* transactional(
 			sql,
 			`Failed to save events for aggregate ${id}`,
 		)(
@@ -471,15 +523,32 @@ export const makePgRepository = Effect.fnUntraced(function* <
 						return yield* Effect.fail(streamDeleted(id));
 					}
 
-					return [];
+					return [[], pending] as const;
 				}
 
-				return yield* sql<AppendedRow>`
+				const written: ReadonlyArray<PendingEvent> =
+					transform === undefined
+						? pending
+						: yield* Effect.forEach(pending, (event) =>
+								Effect.map(
+									transform.encode(event.payload, {
+										kind: "event",
+										aggregateType,
+										aggregateId: id,
+										eventType: event.event_type,
+										schemaVersion: config.schemaVersion,
+										eventId: event.event_id,
+									}),
+									(payload) => ({ ...event, payload }),
+								),
+							);
+
+				const rows = yield* sql<AppendedRow>`
 					INSERT INTO ${table}
 						(event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
 					SELECT e.event_id, ${aggregateType}::text, ${id}::text, e.version, e.event_type,
 						${config.schemaVersion}::integer, e.payload, ${JSON.stringify(metadata)}::text::jsonb, e.occurred_at
-					FROM jsonb_to_recordset(${JSON.stringify(pending)}::text::jsonb)
+					FROM jsonb_to_recordset(${JSON.stringify(written)}::text::jsonb)
 						AS e(event_id uuid, version integer, event_type text, payload jsonb, occurred_at timestamptz)
 					WHERE (
 						${expectedVersion}::integer = 0
@@ -507,28 +576,30 @@ export const makePgRepository = Effect.fnUntraced(function* <
 						),
 					),
 				);
+
+				if (rows.length !== written.length) {
+					if (yield* isTombstoned(id)) {
+						return yield* Effect.fail(streamDeleted(id));
+					}
+
+					return yield* Effect.fail(
+						concurrencyConflict(
+							id,
+							expectedVersion,
+							new Error("The stream is not at the expected version"),
+						),
+					);
+				}
+
+				return [rows, written] as const;
 			}),
 		);
-
-		if (inserted.length !== pending.length) {
-			if (yield* isTombstoned(id)) {
-				return yield* Effect.fail(streamDeleted(id));
-			}
-
-			return yield* Effect.fail(
-				concurrencyConflict(
-					id,
-					expectedVersion,
-					new Error("The stream is not at the expected version"),
-				),
-			);
-		}
 
 		const byEventId = new Map(inserted.map((row) => [row.event_id, row]));
 
 		return yield* Effect.try({
 			try: () =>
-				pending.map((event): PgStoredEvent => {
+				written.map((event): PgStoredEvent => {
 					const row = byEventId.get(event.event_id);
 
 					if (!row) throw new Error(`Event ${event.event_id} was not returned`);

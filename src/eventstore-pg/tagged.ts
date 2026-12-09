@@ -9,9 +9,11 @@ import {
 	type TaggedEvent,
 	type TaggedEventStore,
 	type TaggedSequencedEvent,
+	type PayloadTransform,
 	type UpcasterRegistry,
 	appendConditionFailed,
 	conditionTags,
+	decodePayloads,
 	decodeStoredEvent,
 	emptyMetadata,
 	eventTypeOf,
@@ -46,6 +48,13 @@ export interface PgTaggedEventStoreConfig<Event> {
 	/** Stamped onto every event written from now on. */
 	readonly schemaVersion: number;
 	readonly upcasters?: UpcasterRegistry | undefined;
+	/**
+	 * Rewrites each payload after the codec and before the upcasters, and
+	 * each snapshot with it: see `PayloadTransform`. Its `encode` runs in the
+	 * append's transaction, so what it writes through the client commits with
+	 * the events or not at all.
+	 */
+	readonly payload?: PayloadTransform | undefined;
 	/** Which instant the event happened at; the clock's now when omitted. */
 	readonly occurredAt?: ((event: Event) => Date) | undefined;
 }
@@ -111,6 +120,7 @@ export const makePgTaggedEventStore = Effect.fnUntraced(function* <Event>(
 	const locks = sql(tagLocksTableName(tableName));
 	const upcasters = config.upcasters ?? {};
 	const aggregateType = config.aggregateType;
+	const transform = config.payload;
 
 	const query = Effect.fn("TaggedEventStore.query")(function* (
 		eventQuery: EventQuery,
@@ -119,7 +129,13 @@ export const makePgTaggedEventStore = Effect.fnUntraced(function* <Event>(
 		const result = yield* reader.query(eventQuery, after);
 		const events: Array<SequencedEvent<Event, QueryPosition>> = [];
 
-		for (const stored of result.events) {
+		// The whole read at once, before the upcasters. An event whose
+		// subject is forgotten is left out of what the decision folds.
+		const readable = yield* decodePayloads(transform, result.events);
+
+		for (const stored of readable) {
+			if (stored === undefined) continue;
+
 			const decoded = decodeStoredEvent(
 				config.events,
 				config.schemaVersion,
@@ -254,9 +270,28 @@ export const makePgTaggedEventStore = Effect.fnUntraced(function* <Event>(
 				}
 			}
 
-			return yield* sql<AppendedRow>`
+			// After the condition, in the same transaction: what the transform
+			// writes beside the events commits with them, or not at all.
+			const written: ReadonlyArray<PendingEvent> =
+				transform === undefined
+					? pending
+					: yield* Effect.forEach(pending, (each) =>
+							Effect.map(
+								transform.encode(each.payload, {
+									kind: "event",
+									aggregateType,
+									aggregateId: each.event_id,
+									eventType: each.event_type,
+									schemaVersion: config.schemaVersion,
+									eventId: each.event_id,
+								}),
+								(payload) => ({ ...each, payload }),
+							),
+						);
+
+			const rows = yield* sql<AppendedRow>`
 				WITH pending AS (
-					SELECT * FROM jsonb_to_recordset(${JSON.stringify(pending)}::text::jsonb)
+					SELECT * FROM jsonb_to_recordset(${JSON.stringify(written)}::text::jsonb)
 						AS p(ordinal integer, event_id uuid, event_type text, payload jsonb, occurred_at timestamptz, tags jsonb)
 				), inserted AS (
 					INSERT INTO ${table}
@@ -276,9 +311,11 @@ export const makePgTaggedEventStore = Effect.fnUntraced(function* <Event>(
 				SELECT i.global_seq, i.transaction_id::text AS transaction_text, i.event_id::text AS event_id
 				FROM inserted AS i
 			`.pipe(Effect.mapError(mapError("Failed to append tagged events")));
+
+			return [rows, written] as const;
 		});
 
-		const inserted = yield* transactional(
+		const [inserted, written] = yield* transactional(
 			sql,
 			"Failed to append tagged events",
 		)(body);
@@ -287,7 +324,7 @@ export const makePgTaggedEventStore = Effect.fnUntraced(function* <Event>(
 
 		return yield* Effect.try({
 			try: () =>
-				pending.map((each): TaggedSequencedEvent<Event, QueryPosition> => {
+				written.map((each): TaggedSequencedEvent<Event, QueryPosition> => {
 					const row = byEventId.get(each.event_id);
 
 					if (!row) {

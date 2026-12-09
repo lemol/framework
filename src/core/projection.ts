@@ -1,5 +1,11 @@
 import { Effect, Predicate, Result, type Schema } from "effect";
 import type { Tagged } from "./event";
+import {
+	type PayloadTransform,
+	decodePayloads,
+	eventPayloadContext,
+	isForgotten,
+} from "./payload";
 import { type StoredEvent, decodeStoredEvent } from "./stored";
 import type { DataError, UpcasterRegistry } from "./types";
 
@@ -12,6 +18,11 @@ export interface EventSource<Event extends Tagged> {
 	readonly events: Schema.Codec<Event, Schema.Json>;
 	readonly schemaVersion: number;
 	readonly upcasters?: UpcasterRegistry | undefined;
+	/**
+	 * Rewrites each payload on its way in and out, before the upcasters: see
+	 * `PayloadTransform`. A projection skips an event it answers is forgotten.
+	 */
+	readonly payload?: PayloadTransform | undefined;
 }
 
 /**
@@ -26,14 +37,31 @@ export type ProjectionHandlers<Event extends Tagged, E, R> = {
 	) => Effect.Effect<unknown, E, R>;
 };
 
+/** Applies one stored event; resolves to whether a handler ran. */
+export type ApplyStored<E = never, R = never> = (
+	stored: StoredEvent,
+) => Effect.Effect<boolean, E | DataError, R>;
+
 /** One source with its handlers, with the event type erased. */
 export interface ProjectionSource<E = never, R = never> {
 	readonly aggregateType: string;
 	readonly eventTypes: ReadonlyArray<string>;
-	/** Resolves to whether a handler ran. */
-	readonly apply: (
-		stored: StoredEvent,
-	) => Effect.Effect<boolean, E | DataError, R>;
+	/**
+	 * Resolves to whether a handler ran. Through the source's payload
+	 * transform first, when it has one: an event whose subject is forgotten
+	 * runs no handler.
+	 */
+	readonly apply: ApplyStored<E, R>;
+	/**
+	 * Decodes the payloads of a page at once, with one `decodeMany`, and
+	 * answers how to apply each event of it. Left out by a source with no
+	 * payload transform, which has nothing to decode ahead.
+	 */
+	readonly prepare?:
+		| ((
+				page: ReadonlyArray<StoredEvent>,
+		  ) => Effect.Effect<ApplyStored<E, R>, DataError>)
+		| undefined;
 }
 
 type HandlerError<Handler> = Handler extends (
@@ -81,26 +109,77 @@ export function projectionSource<Event extends Tagged, E = never, R = never>(
 	>;
 
 	const upcasters = source.upcasters ?? {};
+	const transform = source.payload;
+
+	/** The handler is given the event as stored, its payload as written. */
+	const run = (
+		stored: StoredEvent,
+		payload: Schema.Json,
+	): Effect.Effect<boolean, E | DataError, R> => {
+		const handler = byTag[stored.eventType];
+
+		if (handler === undefined) return Effect.succeed(false);
+
+		const decoded = decodeStoredEvent(
+			source.events,
+			source.schemaVersion,
+			upcasters,
+			payload === stored.payload ? stored : { ...stored, payload },
+		);
+
+		if (Result.isFailure(decoded)) return Effect.fail(decoded.failure);
+
+		return Effect.as(handler(decoded.success, stored), true);
+	};
+
+	const apply: ApplyStored<E, R> = (stored) => {
+		// Skipped before it is decoded, as without a transform.
+		if (byTag[stored.eventType] === undefined) return Effect.succeed(false);
+
+		if (transform === undefined) return run(stored, stored.payload);
+
+		return Effect.flatMap(
+			transform.decode(stored.payload, eventPayloadContext(stored)),
+			(payload) =>
+				isForgotten(payload) ? Effect.succeed(false) : run(stored, payload),
+		);
+	};
+
+	const prepare =
+		transform === undefined
+			? undefined
+			: (page: ReadonlyArray<StoredEvent>) => {
+					const wanted = page.filter(
+						(stored) =>
+							stored.aggregateType === source.aggregateType &&
+							byTag[stored.eventType] !== undefined,
+					);
+
+					return Effect.map(
+						decodePayloads(transform, wanted),
+						(decoded): ApplyStored<E, R> => {
+							const byId = new Map(
+								wanted.map((stored, index) => [stored.eventId, decoded[index]]),
+							);
+
+							return (stored) => {
+								if (!byId.has(stored.eventId)) return apply(stored);
+
+								const readable = byId.get(stored.eventId);
+
+								return readable === undefined
+									? Effect.succeed(false)
+									: run(stored, readable.payload);
+							};
+						},
+					);
+				};
 
 	return {
 		aggregateType: source.aggregateType,
 		eventTypes: Object.keys(byTag).filter((tag) => byTag[tag] !== undefined),
-		apply: (stored) => {
-			const handler = byTag[stored.eventType];
-
-			if (handler === undefined) return Effect.succeed(false);
-
-			const decoded = decodeStoredEvent(
-				source.events,
-				source.schemaVersion,
-				upcasters,
-				stored,
-			);
-
-			if (Result.isFailure(decoded)) return Effect.fail(decoded.failure);
-
-			return Effect.as(handler(decoded.success, stored), true);
-		},
+		apply,
+		prepare,
 	};
 }
 
@@ -185,12 +264,14 @@ export function projectionInterest(
 	};
 }
 
-/** Runs every handler the projection has for one stored event, in order. */
-export function applyProjection<E, R>(
-	projection: Projection<E, R>,
+const applyEach = <E, R>(
+	sources: ReadonlyArray<{
+		readonly aggregateType: string;
+		readonly apply: ApplyStored<E, R>;
+	}>,
 	stored: StoredEvent,
-): Effect.Effect<boolean, E | DataError, R> {
-	const matching = projection.sources.filter(
+): Effect.Effect<boolean, E | DataError, R> => {
+	const matching = sources.filter(
 		(source) => source.aggregateType === stored.aggregateType,
 	);
 
@@ -200,7 +281,43 @@ export function applyProjection<E, R>(
 		Effect.forEach(matching, (source) => source.apply(stored)),
 		(handled) => handled.some(Boolean),
 	);
+};
+
+/** Runs every handler the projection has for one stored event, in order. */
+export function applyProjection<E, R>(
+	projection: Projection<E, R>,
+	stored: StoredEvent,
+): Effect.Effect<boolean, E | DataError, R> {
+	return applyEach(projection.sources, stored);
 }
+
+/**
+ * `applyProjection` for a page of events: each source with a payload
+ * transform decodes the page once, with one `decodeMany`, before any
+ * handler runs. An event outside the page is decoded on its own.
+ */
+export const prepareProjection = <E, R>(
+	projection: Projection<E, R>,
+	page: ReadonlyArray<StoredEvent>,
+): Effect.Effect<ApplyStored<E, R>, DataError> => {
+	if (projection.sources.every((source) => source.prepare === undefined)) {
+		return Effect.succeed((stored) => applyProjection(projection, stored));
+	}
+
+	return Effect.map(
+		Effect.forEach(projection.sources, (source) =>
+			source.prepare === undefined
+				? Effect.succeed(source)
+				: Effect.map(source.prepare(page), (apply) => ({
+						aggregateType: source.aggregateType,
+						apply,
+					})),
+		),
+		(prepared): ApplyStored<E, R> =>
+			(stored) =>
+				applyEach(prepared, stored),
+	);
+};
 
 /**
  * What a subscription or projector fails with once its checkpoint is gone, as

@@ -5,6 +5,7 @@ import {
 	type Projection,
 	applyProjection,
 	count,
+	prepareProjection,
 	projectionInterest,
 	projectionVersionName,
 	storageError,
@@ -164,6 +165,7 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 		makePgSubscription<E | DataError, R>({
 			name,
 			handle: (event) => applyProjection(projection, event),
+			prepare: (page) => prepareProjection(projection, page),
 			filter: {
 				aggregateTypes: interest.aggregateTypes,
 				eventTypes: interest.eventTypes,

@@ -1,0 +1,177 @@
+import { Effect, type Schema } from "effect";
+import type { StoredEvent } from "./stored";
+import { type DataError, storageError } from "./types";
+
+/**
+ * What an event's payload belongs to, as a transform is given it. The id is
+ * the event's own, minted before the payload is encoded, so what a transform
+ * writes beside the event can be bound to it.
+ */
+export interface EventPayloadContext {
+	readonly kind: "event";
+	readonly aggregateType: string;
+	readonly aggregateId: string;
+	readonly eventType: string;
+	/** The version the payload was, or is being, written at: before upcasting. */
+	readonly schemaVersion: number;
+	readonly eventId: string;
+}
+
+/** What a snapshot's payload belongs to: a snapshot has no event id. */
+export interface SnapshotPayloadContext {
+	readonly kind: "snapshot";
+	readonly aggregateType: string;
+	readonly aggregateId: string;
+	/** The snapshot codec's schema version. */
+	readonly schemaVersion: number;
+	/** The aggregate's version the snapshot holds. */
+	readonly version: number;
+}
+
+export type PayloadContext = EventPayloadContext | SnapshotPayloadContext;
+
+/**
+ * What `decode` answers when the payload's subject has been forgotten: its
+ * key is gone, so nothing can read it again. `load` then fails with
+ * `SubjectForgotten`, and a projection skips the event.
+ */
+export const forgotten: unique symbol = Symbol.for(
+	"@lemol/framework/core/forgotten",
+);
+
+export type Forgotten = typeof forgotten;
+
+export const isForgotten = (value: unknown): value is Forgotten =>
+	value === forgotten;
+
+/** One event's payload, as `decodeMany` is given it. */
+export interface PayloadEntry {
+	readonly payload: Schema.Json;
+	readonly context: EventPayloadContext;
+}
+
+/**
+ * Rewrites a payload on its way into the store and back: field encryption
+ * under a subject's key, values kept apart from the log, an index row.
+ *
+ * `encode` runs after the codec and `decode` before the upcasters, so an
+ * upcaster sees what the codec wrote at the event's own schema version. A
+ * snapshot goes through the same transform: it holds decoded state, and a
+ * forgotten subject must not stay readable there.
+ *
+ * On Postgres `encode` runs in the append's transaction: a row it writes
+ * through the client commits with the event, or not at all. Capture the
+ * client when the transform is made; the transaction travels with the effect.
+ *
+ * A transform that erases field by field never answers `forgotten`: it hands
+ * back a payload with the erased values in place, and nothing fails.
+ */
+export interface PayloadTransform {
+	readonly encode: (
+		payload: Schema.Json,
+		context: PayloadContext,
+	) => Effect.Effect<Schema.Json, DataError>;
+	readonly decode: (
+		payload: Schema.Json,
+		context: PayloadContext,
+	) => Effect.Effect<Schema.Json | Forgotten, DataError>;
+	/**
+	 * Every event of a load or of a reader's page at once, so a transform
+	 * that looks something up does so with one query. Answers in the order
+	 * given, one result per entry. Without it, `decode` runs per event.
+	 * Snapshots always go through `decode`.
+	 */
+	readonly decodeMany?:
+		| ((
+				entries: ReadonlyArray<PayloadEntry>,
+		  ) => Effect.Effect<ReadonlyArray<Schema.Json | Forgotten>, DataError>)
+		| undefined;
+}
+
+/**
+ * The payload's subject was forgotten: its events, or its snapshot, can no
+ * longer be read. Nothing was rewritten; the key that read them is gone.
+ */
+export interface SubjectForgotten {
+	readonly _tag: "SubjectForgotten";
+	readonly message: string;
+	readonly aggregateType: string;
+	readonly aggregateId: string;
+	/** The event that could not be read; absent for a snapshot. */
+	readonly eventId: string | undefined;
+}
+
+export const subjectForgotten = (
+	aggregateType: string,
+	aggregateId: string,
+	eventId?: string,
+): SubjectForgotten => ({
+	_tag: "SubjectForgotten",
+	message:
+		eventId === undefined
+			? `The snapshot of ${aggregateType} ${aggregateId} belongs to a forgotten subject`
+			: `Event ${eventId} of ${aggregateType} ${aggregateId} belongs to a forgotten subject`,
+	aggregateType,
+	aggregateId,
+	eventId,
+});
+
+export const isSubjectForgotten = (error: unknown): error is SubjectForgotten =>
+	(error as { readonly _tag?: unknown } | null)?._tag === "SubjectForgotten";
+
+export const eventPayloadContext = (
+	stored: StoredEvent,
+): EventPayloadContext => ({
+	kind: "event",
+	aggregateType: stored.aggregateType,
+	aggregateId: stored.aggregateId,
+	eventType: stored.eventType,
+	schemaVersion: stored.schemaVersion,
+	eventId: stored.eventId,
+});
+
+/**
+ * Each event's payload as it was before `encode`, in the order given, or
+ * `undefined` where its subject is forgotten. One `decodeMany` for all of
+ * them when the transform has it; none at all for an empty list. Without a
+ * transform, the events come back as they are.
+ */
+export const decodePayloads = <S extends StoredEvent>(
+	transform: PayloadTransform | undefined,
+	events: ReadonlyArray<S>,
+): Effect.Effect<ReadonlyArray<S | undefined>, DataError> => {
+	if (transform === undefined || events.length === 0) {
+		return Effect.succeed(events);
+	}
+
+	const entries = events.map((stored): PayloadEntry => ({
+		payload: stored.payload,
+		context: eventPayloadContext(stored),
+	}));
+
+	const decoded: Effect.Effect<
+		ReadonlyArray<Schema.Json | Forgotten>,
+		DataError
+	> = transform.decodeMany === undefined
+		? Effect.forEach(entries, (entry) =>
+				transform.decode(entry.payload, entry.context),
+			)
+		: Effect.flatMap(transform.decodeMany(entries), (payloads) =>
+				payloads.length === entries.length
+					? Effect.succeed(payloads)
+					: Effect.fail(
+							storageError(
+								`decodeMany answered ${payloads.length} payloads for ${entries.length} events`,
+								undefined,
+							),
+						),
+			);
+
+	return Effect.map(decoded, (payloads) =>
+		events.map((stored, index) => {
+			const payload = payloads[index] as Schema.Json | Forgotten;
+
+			return isForgotten(payload) ? undefined : { ...stored, payload };
+		}),
+	);
+};

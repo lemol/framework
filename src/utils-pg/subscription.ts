@@ -145,6 +145,21 @@ export interface PgSubscriptionConfig<E, R> {
 	 */
 	readonly handle: (event: PgStoredEvent) => Effect.Effect<unknown, E, R>;
 	/**
+	 * Readies a batch before any of it is handled, in the same transaction,
+	 * and answers the handler for its events: a projector decodes the page's
+	 * payloads here with one `decodeMany`. `handle` still serves what is
+	 * handled on its own, such as a retry.
+	 */
+	readonly prepare?:
+		| ((
+				events: ReadonlyArray<PgStoredEvent>,
+		  ) => Effect.Effect<
+				(event: PgStoredEvent) => Effect.Effect<unknown, E, R>,
+				E,
+				R
+		  >)
+		| undefined;
+	/**
 	 * Which events it handles. Kept with the checkpoint when the subscription
 	 * is made, so `listPgSubscriptions` can count what it is behind: the last
 	 * instance to make it is the one that counts.
@@ -662,23 +677,64 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 	/** The last event a handler was given, so a failure can be pinned on it. */
 	let attempted: PgStoredEvent | undefined;
 
-	const handle = (
-		event: PgStoredEvent,
-	): Effect.Effect<void, SubscriptionError<E>, R> =>
-		Effect.suspend(() => {
-			attempted = event;
+	const handleWith =
+		(handler: (event: PgStoredEvent) => Effect.Effect<unknown, E, R>) =>
+		(event: PgStoredEvent): Effect.Effect<void, SubscriptionError<E>, R> =>
+			Effect.suspend(() => {
+				attempted = event;
 
-			return config.handle(event) as Effect.Effect<unknown, E | SqlError, R>;
+				return handler(event) as Effect.Effect<unknown, E | SqlError, R>;
+			}).pipe(
+				Effect.catchIf(isSqlError, (error) =>
+					Effect.fail(
+						toDataError(
+							`Subscription ${name} failed on event ${event.eventId}`,
+						)(error),
+					),
+				),
+				Effect.asVoid,
+			) as Effect.Effect<void, SubscriptionError<E>, R>;
+
+	const handle = handleWith(config.handle);
+
+	/**
+	 * The handler for a batch. When readying it fails, the batch's first event
+	 * is the one a failure is pinned on: isolated to one event, it is that one.
+	 */
+	const prepareBatch = (
+		events: ReadonlyArray<PgStoredEvent>,
+	): Effect.Effect<
+		(event: PgStoredEvent) => Effect.Effect<void, SubscriptionError<E>, R>,
+		SubscriptionError<E>,
+		R
+	> => {
+		const prepare = config.prepare;
+
+		if (prepare === undefined || events.length === 0) {
+			return Effect.succeed(handle);
+		}
+
+		return Effect.suspend(() => {
+			attempted = events[0];
+
+			return prepare(events) as Effect.Effect<
+				(event: PgStoredEvent) => Effect.Effect<unknown, E, R>,
+				E | SqlError,
+				R
+			>;
 		}).pipe(
 			Effect.catchIf(isSqlError, (error) =>
 				Effect.fail(
-					toDataError(`Subscription ${name} failed on event ${event.eventId}`)(
-						error,
-					),
+					toDataError(`Subscription ${name} failed on a batch`)(error),
 				),
 			),
-			Effect.asVoid,
-		) as Effect.Effect<void, SubscriptionError<E>, R>;
+			Effect.map(handleWith),
+		) as Effect.Effect<
+			(event: PgStoredEvent) => Effect.Effect<void, SubscriptionError<E>, R>,
+			SubscriptionError<E>,
+			R
+		>;
+	};
 
 	/**
 	 * Inside a caller's transaction a batch commits only as a savepoint, and
@@ -863,18 +919,20 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 					const setAside =
 						batch.events.length === 0 ? new Set<string>() : yield* parkedKeys;
 
-					let handled = 0;
+					const owed = batch.events.filter(
+						(event) =>
+							!setAside.has(
+								aggregateKey(event.aggregateType, event.aggregateId),
+							),
+					);
 
-					for (const event of batch.events) {
-						if (
-							setAside.has(aggregateKey(event.aggregateType, event.aggregateId))
-						) {
-							continue;
-						}
+					const handleOwed = yield* prepareBatch(owed);
 
-						yield* handle(event);
-						handled += 1;
+					for (const event of owed) {
+						yield* handleOwed(event);
 					}
+
+					const handled = owed.length;
 
 					if (comparePositions(batch.next, claimed) > 0) {
 						yield* checkpoints.write(name, batch.next);

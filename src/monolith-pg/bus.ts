@@ -16,7 +16,7 @@ import {
 	type Tagged,
 	WorkflowInternalError,
 	type WorkflowRegistry,
-	applyProjection,
+	prepareProjection,
 	count,
 	countAppended,
 	isAppendConditionFailed,
@@ -307,11 +307,22 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 				stored: ReadonlyArray<StoredEvent>,
 				skipping: ReadonlySet<string>,
 			): Effect.fn.Return<void, DataError> {
-				for (const event of stored) {
-					for (const { projection, version } of projections) {
-						if (skipping.has(version)) continue;
+				const applying = projections.filter(
+					({ version }) => !skipping.has(version),
+				);
 
-						yield* applyProjection(projection, event).pipe(
+				// Each projection decodes what it reads of the batch at once.
+				const appliers = yield* Effect.forEach(
+					applying,
+					({ projection, version }) =>
+						prepareProjection(projection, stored).pipe(
+							Effect.map((apply) => ({ apply, version })),
+						),
+				);
+
+				for (const event of stored) {
+					for (const { apply, version } of appliers) {
+						yield* apply(event).pipe(
 							// The layer's context holds the client beside `R`.
 							Effect.provide(context as Context.Context<R | SqlClient>),
 							Effect.catchIf(isSqlError, (error) =>

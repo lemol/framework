@@ -27,6 +27,8 @@ export interface StoredEventsOptions {
  * its handlers write to is the caller's to set up.
  *
  * Throws when the source cannot encode an event, as a store would refuse it.
+ * The source's payload transform is not applied: give `applyProjection` the
+ * source without it, or the rows would be decoded as if transformed.
  */
 export function storedEvents<Event extends Tagged>(
 	source: EventSource<Event>,

@@ -1,4 +1,5 @@
 import type { Context, Effect, Result, Schema } from "effect";
+import type { SubjectForgotten } from "./payload";
 
 export interface Aggregate<Id, State> {
 	readonly id: Id;
@@ -71,7 +72,8 @@ export type DataError =
 	| StorageError
 	| ConstraintViolation
 	| StreamDeleted
-	| LifecycleMigrationRequired;
+	| LifecycleMigrationRequired
+	| SubjectForgotten;
 
 export const concurrencyConflict = (
 	aggregateId: string,

@@ -6,6 +6,7 @@ import {
 	type StoredEvent,
 	type Tagged,
 	applyProjection,
+	prepareProjection,
 	projectionSource,
 	projectionInterest,
 	storageError,
@@ -211,6 +212,7 @@ export const makeProcessManager = <Command, E = never, R = never>(
 	return makePgSubscription<E | DataError, R>({
 		name: config.name,
 		handle: (event) => applyProjection(process, event),
+		prepare: (page) => prepareProjection(process, page),
 		filter: {
 			aggregateTypes: interest.aggregateTypes,
 			eventTypes: interest.eventTypes,
