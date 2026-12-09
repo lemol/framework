@@ -23,11 +23,17 @@ const bind = (params: ReadonlyArray<unknown>): Array<SQLInputValue> =>
 const transactionOver = (db: DatabaseSync) => {
 	let depth = 0;
 
-	return <A>(fn: () => A) =>
+	return <A>(fn: () => A, mode: "deferred" | "immediate" = "deferred") =>
 		(): A => {
 			const savepoint = db.isTransaction ? `framework_${depth}` : undefined;
 
-			db.exec(savepoint === undefined ? "BEGIN" : `SAVEPOINT ${savepoint}`);
+			db.exec(
+				savepoint === undefined
+					? mode === "immediate"
+						? "BEGIN IMMEDIATE"
+						: "BEGIN"
+					: `SAVEPOINT ${savepoint}`,
+			);
 			depth += 1;
 
 			try {

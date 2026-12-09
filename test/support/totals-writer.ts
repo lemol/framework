@@ -66,8 +66,7 @@ let made = 0;
 let again = 0;
 
 for (let n = 0; n < Number(count); n += 1) {
-	// Another connection wrote since this one read, or wrote the same
-	// counter first: the dispatch rolled back whole, and runs again.
+	// A conflicting aggregate version can be retried after the dispatch rolls back.
 	while (true) {
 		const exit = await runtime.runPromiseExit(
 			Effect.flatMap(Effect.service(Bus), (bus) =>
@@ -83,10 +82,7 @@ for (let n = 0; n < Number(count); n += 1) {
 
 		const failure = `${Cause.pretty(exit.cause)} ${JSON.stringify(exit.cause)}`;
 
-		if (
-			!/SQLITE_BUSY|database is locked|ConcurrencyConflict/.test(failure) ||
-			again > 10_000
-		) {
+		if (!/ConcurrencyConflict/.test(failure) || again > 10_000) {
 			console.error(failure);
 			process.exit(1);
 		}

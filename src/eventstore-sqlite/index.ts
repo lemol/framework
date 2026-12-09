@@ -55,7 +55,10 @@ export interface SqliteDatabase {
 	) => ReadonlyArray<unknown>;
 	readonly get: (sql: string, ...params: ReadonlyArray<unknown>) => unknown;
 	readonly run: (sql: string, ...params: ReadonlyArray<unknown>) => void;
-	readonly transaction: <A>(fn: () => A) => () => A;
+	readonly transaction: <A>(
+		fn: () => A,
+		mode?: "deferred" | "immediate",
+	) => () => A;
 	readonly exec: (sql: string) => void;
 }
 
@@ -125,6 +128,7 @@ const ROLLBACK = Symbol("transaction.rollback");
 export function runSqliteTransaction<A, E>(
 	db: SqliteDatabase,
 	body: () => Result.Result<A, E>,
+	mode: "deferred" | "immediate" = "deferred",
 ): Result.Result<A, E | DataError> {
 	let inner: Result.Result<A, E> | undefined;
 
@@ -135,7 +139,7 @@ export function runSqliteTransaction<A, E>(
 			inner = result;
 
 			if (Result.isFailure(result)) throw ROLLBACK;
-		})();
+		}, mode)();
 	} catch (err) {
 		if (err !== ROLLBACK) {
 			const constraint = uniqueConstraintOf(err);
@@ -378,6 +382,17 @@ export class SQLiteRepository<
 		events: ReadonlyArray<Event>,
 		metadata: EventMetadata,
 	): RepositoryResult<void> {
+		return this.transaction(() =>
+			this.saveEvents(id, expectedVersion, events, metadata),
+		);
+	}
+
+	private saveEvents(
+		id: Id,
+		expectedVersion: number,
+		events: ReadonlyArray<Event>,
+		metadata: EventMetadata,
+	): RepositoryResult<void> {
 		const metadataJson = JSON.stringify(metadata);
 
 		let version = expectedVersion;
@@ -428,7 +443,7 @@ export class SQLiteRepository<
 	transaction<A, E>(
 		body: () => Result.Result<A, E>,
 	): Result.Result<A, E | DataError> {
-		return runSqliteTransaction(this.db, body);
+		return runSqliteTransaction(this.db, body, "immediate");
 	}
 
 	private readSnapshot(

@@ -38,8 +38,13 @@ export function makeBunSqliteDatabase(db: Database): SqliteDatabase {
 		run: (sql: string, ...params: ReadonlyArray<unknown>) => {
 			db.prepare(sql).run(...(params as ReadonlyArray<never>));
 		},
-		transaction: <A>(fn: () => A) => {
-			return db.transaction(fn);
+		transaction: <A>(
+			fn: () => A,
+			mode: "deferred" | "immediate" = "deferred",
+		) => {
+			const transaction = db.transaction(fn);
+
+			return mode === "immediate" ? transaction.immediate : transaction;
 		},
 		exec: (sql: string) => {
 			db.exec(sql);

@@ -224,6 +224,7 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 
 	const batch = (
 		context: Context.Context<R>,
+		locked = false,
 	): Result.Result<Stepped, E | DataError | SubscriptionRemoved> =>
 		runSqliteTransaction(
 			db,
@@ -264,6 +265,7 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 
 				return Result.succeed({ stepped: rows.success.length, handled });
 			},
+			locked ? "immediate" : "deferred",
 		);
 
 	/**
@@ -280,11 +282,7 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		Effect.gen(function* () {
 			const context = yield* Effect.context<R>();
 
-			const stepped = yield* Effect.fromResult(
-				locked
-					? runSqliteImmediateTransaction(db, () => batch(context))
-					: batch(context),
-			);
+			const stepped = yield* Effect.fromResult(batch(context, locked));
 
 			yield* Effect.annotateCurrentSpan({
 				[SpanAttributes.outcome]: stepped.stepped === 0 ? "idle" : "processed",
@@ -329,7 +327,7 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		});
 
 	const catchUp: Effect.Effect<number, E | DataError | SubscriptionRemoved, R> =
-		Effect.map(steps(false), (done) => done.stepped);
+		Effect.map(steps(false, true), (done) => done.stepped);
 
 	const applied = (): Result.Result<boolean, DataError> => {
 		if (live) return Result.succeed(true);
@@ -384,6 +382,7 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 
 						return checkpoints.write(name, 0);
 					},
+					"immediate",
 				),
 			);
 

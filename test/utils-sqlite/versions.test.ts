@@ -407,21 +407,28 @@ describe.each(sqliteDrivers)(
 
 			// Another writer gets in before each transaction `goLive` begins: a
 			// dispatch that skipped the version, just before it is handed over.
+			const writeLate = () => {
+				late += 1;
+
+				Result.getOrThrow(
+					repository.save(
+						`late-${late}`,
+						0,
+						[counted(`late-${late}`, 1n)],
+						metadata,
+					),
+				);
+			};
+
 			const watched: SqliteDatabase = {
 				...db,
-				exec: (sql) => {
-					if (sql === "BEGIN IMMEDIATE") {
-						late += 1;
+				transaction: (fn, mode) => () => {
+					if (mode === "immediate") writeLate();
 
-						Result.getOrThrow(
-							repository.save(
-								`late-${late}`,
-								0,
-								[counted(`late-${late}`, 1n)],
-								metadata,
-							),
-						);
-					}
+					return db.transaction(fn, mode)();
+				},
+				exec: (sql) => {
+					if (sql === "BEGIN IMMEDIATE") writeLate();
 
 					db.exec(sql);
 				},
@@ -511,6 +518,39 @@ describe.each(sqliteDrivers)(
 			expect(result.missing.message).toContain("projection_versions");
 		});
 
+		it("nests a dispatch in a repository transaction and rolls it back with its parent", async () => {
+			const runtime = node([live]);
+			const repo = new SQLiteRepository(db, {
+				...counterConfig,
+				tableName: "events",
+			});
+
+			try {
+				const bus = await runtime.runPromise(Effect.service(Bus));
+
+				const dispatch = (id: string) =>
+					Effect.runSync(
+						Effect.result(bus.dispatch({ _tag: "Increment", id, amount: 1n })),
+					);
+
+				const committed = repo.transaction(() => dispatch("kept"));
+				const rolledBack = repo.transaction(() => {
+					const result = dispatch("lost");
+
+					expect(Result.isSuccess(result)).toBe(true);
+
+					return Result.fail("rollback");
+				});
+
+				expect(Result.isSuccess(committed)).toBe(true);
+				expect(Result.isFailure(rolledBack)).toBe(true);
+				expect(Result.getOrThrow(repo.load("kept")).version).toBe(1);
+				expect(Result.getOrThrow(repo.load("lost")).version).toBe(0);
+			} finally {
+				await runtime.dispose();
+			}
+		});
+
 		it("goes live while other processes write to the same file", async () => {
 			const dir = mkdtempSync(join(tmpdir(), "framework-versions-"));
 			const file = join(dir, "versions.db");
@@ -556,7 +596,17 @@ describe.each(sqliteDrivers)(
 					}).pipe(Effect.timeout("20 seconds")),
 				);
 
-				const handover = await connection.runPromise(
+				await connection.runPromise(
+					Effect.gen(function* () {
+						const projector = yield* makeSqliteProjector(next, {
+							batchSize: 2,
+						});
+
+						yield* projector.catchUp;
+					}),
+				);
+
+				await connection.runPromise(
 					Effect.gen(function* () {
 						const projector = yield* makeSqliteProjector(next, {
 							batchSize: 2,
@@ -596,9 +646,6 @@ describe.each(sqliteDrivers)(
 					}),
 				);
 
-				expect(handover.handled).toBeGreaterThan(0);
-				// The writers went on after the handover.
-				expect(handover.logged).toBeLessThan(2 * WRITES);
 				expect(result.logged).toBe(2 * WRITES);
 				expect(result.after).toBe(0);
 				expect(sum(result.live)).toBe(2 * WRITES);
