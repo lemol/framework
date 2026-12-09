@@ -141,5 +141,26 @@ export function personal<
 		);
 	}
 
-	return schema.annotate({ [personalAnnotationKey]: options });
+	const category: PersonalCategory =
+		typeof options.category === "string"
+			? options.category
+			: Object.freeze({
+					name: options.category.name,
+					special: options.category.special,
+				});
+
+	const annotation: PersonalOptions<S["Type"]> = Object.freeze({
+		category,
+		erased: options.erased,
+		...(options.subject !== undefined
+			? {
+					subject: isAggregateSubject(options.subject)
+						? aggregateSubject
+						: options.subject,
+				}
+			: {}),
+		...(options.label !== undefined ? { label: options.label } : {}),
+	});
+
+	return schema.annotate({ [personalAnnotationKey]: annotation });
 }

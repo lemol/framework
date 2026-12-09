@@ -318,6 +318,69 @@ describe("personal declarations", () => {
 		expect(resolvePersonalLabel(unlabelledOptions ?? {}, "name")).toBe("name");
 		expect(resolvePersonalLabel({ label: undefined }, "email")).toBe("email");
 	});
+
+	test("captures declaration metadata independently of caller mutations", () => {
+		const options: {
+			category: "name" | "free-text";
+			subject?: string;
+			erased: string;
+			label?: string;
+		} = {
+			category: "name",
+			subject: "customerId",
+			erased: "",
+			label: "shipping_name",
+		};
+
+		const shipping = personal(Schema.String, options);
+
+		options.category = "free-text";
+		options.subject = "referrerId";
+		options.erased = "REDACTED";
+		options.label = "referrer_name";
+
+		const referrer = personal(Schema.String, options);
+
+		expect(
+			Schema.resolveAnnotations(shipping)?.[personalAnnotationKey],
+		).toEqual({
+			category: "name",
+			subject: "customerId",
+			erased: "",
+			label: "shipping_name",
+		});
+		expect(
+			Schema.resolveAnnotations(referrer)?.[personalAnnotationKey],
+		).toEqual({
+			category: "free-text",
+			subject: "referrerId",
+			erased: "REDACTED",
+			label: "referrer_name",
+		});
+
+		const customCategory = { name: "genetic", special: true };
+		const aggregateMarker = { _tag: "Aggregate" as const };
+		const geneticField = personal(Schema.String, {
+			category: customCategory,
+			subject: aggregateMarker,
+			erased: "",
+		});
+
+		customCategory.name = "loyalty-tier";
+		customCategory.special = false;
+		(aggregateMarker as { _tag: string })._tag = "Mutated";
+
+		const stored =
+			Schema.resolveAnnotations(geneticField)?.[personalAnnotationKey];
+
+		expect(stored).toEqual({
+			category: { name: "genetic", special: true },
+			subject: aggregateSubject,
+			erased: "",
+		});
+		expect(isSpecialPersonalCategory(stored!.category)).toBe(true);
+		expect(isAggregateSubject(stored!.subject!)).toBe(true);
+	});
 });
 
 // Compile-time checks: invalid categories and mismatched erased types must not compile.
