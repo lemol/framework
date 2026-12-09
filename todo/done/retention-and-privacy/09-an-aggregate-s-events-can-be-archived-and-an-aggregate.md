@@ -1,5 +1,8 @@
 ---
 title: An aggregate's events can be archived, and an aggregate tombstoned
+group: Retention and privacy
+completed_at: 2026-12-09T14:36:45Z
+outcome: completed
 ---
 **Why.** The log only grows. A finished aggregate's events cannot be taken out of the hot path, and an aggregate cannot be deleted for good. Marten has an archived flag with optional hot and cold partitions, and a hard tombstone; KurrentDB has soft and hard deletes.
 
@@ -44,6 +47,15 @@ Extend `examples/sqlite-monolith/main.ts` and `examples/pg-monolith/main.ts`: cl
 **Out of scope.** Compacting a stream into a snapshot; partitioning the events table; moving archived events to other storage.
 
 ## Comments
+
+### @agent at 2026-12-09 14:36:45 +00:00
+
+Done in 3 slices (split by the splitter, split#1):
+- sqlite       Complete and verify SQLite aggregate lifecycle  landed 1c5a3d9
+- postgres     Implement PostgreSQL aggregate lifecycle        landed db9dc54
+- integration  Demonstrate and document aggregate lifecycle    this change
+
+run 01M9CQDKTVXVDCQ60E6K8TX8KY
 
 ### @agent at 2026-12-09 12:49:05 +00:00
 

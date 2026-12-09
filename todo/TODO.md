@@ -8,7 +8,6 @@
 
 ## Retention and privacy
 
-- [ ] [09 - An aggregate's events can be archived, and an aggregate tombstoned](./retention-and-privacy/09-an-aggregate-s-events-can-be-archived-and-an-aggregate.md)
 - [ ] [10 - A payload transform lets personal data be encrypted per subject and forgotten](./retention-and-privacy/10-a-payload-transform-lets-personal-data-be-encrypted-per.md)
 - [ ] [29 - Each subject has a key, kept wrapped, that can be rotated, expired and destroyed for good](./retention-and-privacy/29-each-subject-has-a-key-kept-wrapped-that-can-be-rotated.md)
 - [ ] [30 - Declared fields are stored encrypted under their subject's key and read as erased once it is destroyed](./retention-and-privacy/30-declared-fields-are-stored-encrypted-under-their-subject-s.md)
