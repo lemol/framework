@@ -33,7 +33,9 @@ import {
 import {
 	PgCommandBus,
 	installPgCommandBus,
+	layerPgIdempotencyCleanup,
 	makePgCommandBusLayer,
+	prunePgIdempotencyKeys,
 } from "@lemol/framework/monolith-pg";
 import {
 	installPgSubscriptions,
@@ -69,10 +71,12 @@ describe("@lemol/framework/eventstore-pg drivers", () => {
 });
 
 describe("@lemol/framework/monolith-pg", () => {
-	it("exports the command bus", () => {
+	it("exports the command bus and its housekeeping", () => {
 		expect(typeof PgCommandBus).toBe("function");
 		expect(typeof makePgCommandBusLayer).toBe("function");
 		expect(typeof installPgCommandBus).toBe("function");
+		expect(typeof layerPgIdempotencyCleanup).toBe("function");
+		expect(typeof prunePgIdempotencyKeys).toBe("function");
 	});
 });
 

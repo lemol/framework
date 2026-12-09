@@ -37,16 +37,36 @@ import { type SqlError, isSqlError } from "effect/sql/SqlError";
 
 export const DEFAULT_IDEMPOTENCY_TABLE = "command_idempotency";
 
-/** One row per idempotency key, written in the transaction of the dispatch it guards. */
+/**
+ * One row per idempotency key, written in the transaction of the dispatch it
+ * guards, and an index by age for the pruner.
+ *
+ * The index came after 0.3.0, and a table created by it gains it here.
+ * `CREATE INDEX IF NOT EXISTS` takes its lock on the table before it looks
+ * for the index, waiting for every dispatch in flight and holding up every
+ * one behind it; so it runs only when the index is missing.
+ */
 export function makePgIdempotencyTableSql(
 	tableName = DEFAULT_IDEMPOTENCY_TABLE,
 ): ReadonlyArray<string> {
+	const table = quoteIdentifier(tableName);
+	const index = `${tableName}_created_at_idx`;
+	const indexName = index.split(".").at(-1) ?? index;
+	const qualified = quoteIdentifier(index).replaceAll("'", "''");
+
 	return [
-		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(tableName)} (
+		`CREATE TABLE IF NOT EXISTS ${table} (
     key TEXT PRIMARY KEY,
     result TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   )`,
+		`DO $do$
+  BEGIN
+    IF to_regclass('${qualified}') IS NULL THEN
+      CREATE INDEX IF NOT EXISTS ${quoteIdentifier(indexName)} ON ${table} (created_at);
+    END IF;
+  END
+  $do$`,
 	];
 }
 

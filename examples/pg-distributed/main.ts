@@ -10,8 +10,10 @@
  * redeliveries that change nothing; a process manager that answers events with
  * commands; an outbox whose messages exist only if the transaction that wrote
  * them committed; a read model split into partitions that both nodes
- * advance, each event applied once; and that read model paused from a node
- * that does not even run it, inspected, and resumed.
+ * advance, each event applied once; that read model paused from a node
+ * that does not even run it, inspected, and resumed; and housekeeping on every
+ * node, pruning idempotency keys and completed queue rows past a retention —
+ * seconds here, days in production.
  */
 import {
 	layerCommandWorkers,
@@ -33,6 +35,7 @@ import {
 import {
 	PgCommandBus,
 	installPgCommandBus,
+	layerPgIdempotencyCleanup,
 	makePgCommandBusLayer,
 } from "@lemol/framework/monolith-pg";
 import {
@@ -47,6 +50,7 @@ import {
 	Schedule,
 	Schema,
 } from "effect";
+import { SqlClient } from "effect/sql/SqlClient";
 import {
 	BALANCES_TABLE_SQL,
 	type BalanceRow,
@@ -137,7 +141,21 @@ const node = (name: string) => {
 			),
 		),
 		Layer.provideMerge(
-			Layer.orDie(layerPgQueues({ pollInterval: "50 millis" })),
+			Layer.orDie(
+				layerPgQueues({
+					pollInterval: "50 millis",
+					// Completed messages go; failed ones stay, as dead letters.
+					cleanup: { olderThan: "1 second", every: "200 millis" },
+				}),
+			),
+		),
+		// Keys go after a retention that has to outlast the longest
+		// redelivery: a pruned key lets its command run again.
+		Layer.provideMerge(
+			layerPgIdempotencyCleanup({
+				olderThan: "3 seconds",
+				every: "200 millis",
+			}),
 		),
 		Layer.provideMerge(Layer.orDie(layerSchema(SCHEMA))),
 	);
@@ -203,6 +221,28 @@ const eventually = <A, E, R>(
 
 const total = (rows: ReadonlyArray<BalanceRow>) =>
 	rows.reduce((sum, row) => sum + row.balance, 0n);
+
+/** Rows the queues hold, by state. */
+const queueRows = Effect.gen(function* () {
+	const sql = yield* SqlClient;
+
+	const rows = yield* sql<{ readonly state: string; readonly count: string }>`
+		SELECT state, count(*)::text AS count FROM effect_queue GROUP BY state
+	`;
+
+	return Object.fromEntries(rows.map((row) => [row.state, Number(row.count)]));
+});
+
+const hasKey = (key: string) =>
+	Effect.gen(function* () {
+		const sql = yield* SqlClient;
+
+		const rows = yield* sql`
+			SELECT 1 FROM command_idempotency WHERE key = ${key}
+		`;
+
+		return rows.length > 0;
+	});
 
 const dispatchCount = () =>
 	[...handled.values()].reduce((sum, count) => sum + count, 0);
@@ -360,7 +400,46 @@ const result = await api.runPromise(
 		);
 		yield* say(`    mail delivered to: ${delivered.toSorted().join(", ")}`);
 
-		return resumed;
+		yield* say("6. Housekeeping on every node");
+
+		const bus = yield* Effect.service(Bus);
+
+		// A request answered long ago: its key goes after the retention.
+		yield* bus.dispatch(
+			{ _tag: "Deposit", id: "alice", amount: 1n },
+			{ idempotencyKey: "request-old" },
+		);
+
+		const oldKeyLeft = yield* eventually(
+			hasKey("request-old"),
+			(present) => !present,
+		);
+
+		// A recent one, retried: the repeat gets the first one's answer.
+		const first = yield* bus.dispatch(
+			{ _tag: "Deposit", id: "bob", amount: 1n },
+			{ idempotencyKey: "request-recent" },
+		);
+
+		const repeat = yield* bus.dispatch(
+			{ _tag: "Deposit", id: "bob", amount: 1n },
+			{ idempotencyKey: "request-recent" },
+		);
+
+		// Every command and mail done, and none of them left behind.
+		const rows = yield* eventually(
+			queueRows,
+			(counts) => (counts.completed ?? 0) === 0,
+		);
+
+		yield* say(
+			`    old key ${oldKeyLeft ? "kept" : "pruned"}; recent key answered ${repeat} again`,
+		);
+		yield* say(
+			`    queue rows: ${Object.keys(rows).length === 0 ? "none" : JSON.stringify(rows)}`,
+		);
+
+		return { resumed, first, repeat, rows };
 	}),
 );
 
@@ -369,13 +448,17 @@ await api.dispose();
 
 const dispatches = dispatchCount();
 
-// 6 opened + 6 bonuses + 12 deposits + 1 transfer, each exactly once.
+// 6 opened + 6 bonuses + 12 deposits + 1 transfer, each exactly once, and
+// the two keyed deposits of housekeeping, the repeat not counted.
 if (
-	dispatches !== 25 ||
-	result.map((row) => row.balance).join() !== "6,26,16,16,16,16" ||
-	delivered.toSorted().join() !== owners.join()
+	dispatches !== 27 ||
+	result.resumed.map((row) => row.balance).join() !== "6,26,16,16,16,16" ||
+	delivered.toSorted().join() !== owners.join() ||
+	result.first !== "bob" ||
+	result.repeat !== "bob" ||
+	Object.keys(result.rows).length > 0
 ) {
 	throw new Error(
-		`Unexpected outcome: ${dispatches} dispatches, ${formatBalances(result)}, mail to ${delivered.join()}`,
+		`Unexpected outcome: ${dispatches} dispatches, ${formatBalances(result.resumed)}, mail to ${delivered.join()}, queue rows ${JSON.stringify(result.rows)}`,
 	);
 }

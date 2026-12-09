@@ -65,6 +65,28 @@ const layerPgQueueDepth = (
 		}),
 	);
 
+export interface PgQueueCleanupOptions {
+	/**
+	 * How long a completed message is kept. While it is, publishing its id
+	 * again is dropped; after, the message is delivered again, and only its
+	 * handler's own guard — a command's idempotency key — keeps that a no-op.
+	 * Defaults to 7 days.
+	 */
+	readonly olderThan?: Duration.Input | undefined;
+	/** How often to prune. Defaults to an hour. */
+	readonly every?: Duration.Input | undefined;
+}
+
+export interface PgQueuesOptions extends PgQueueStoreOptions {
+	/**
+	 * Prunes completed messages for as long as the layer lives, on Effect's
+	 * `PersistedQueue.layerCleanup`. Failed ones are kept: they are the record
+	 * of what went wrong. Off unless given; `true` takes the defaults. Safe on
+	 * every instance at once.
+	 */
+	readonly cleanup?: PgQueueCleanupOptions | boolean | undefined;
+}
+
 /**
  * Durable queues in the same Postgres database as the events, on Effect's
  * `PersistedQueue`. Sharing the database is the point: a message enqueued in a
@@ -74,16 +96,16 @@ const layerPgQueueDepth = (
  * deployment builds this layer as it starts.
  */
 export const layerPgQueues = (
-	options?: PgQueueStoreOptions,
+	options?: PgQueuesOptions,
 ): Layer.Layer<
 	| PersistedQueue.PersistedQueueFactory
 	| PersistedQueue.PersistedQueueStore
 	| PgQueueDepth,
 	SqlError,
 	SqlClient
-> =>
-	PersistedQueue.layer.pipe(
-		// The store stays visible, for `PersistedQueue.layerCleanup`.
+> => {
+	// The store stays visible, for `PersistedQueue.layerCleanup`.
+	const queues = PersistedQueue.layer.pipe(
 		Layer.provideMerge(
 			Layer.effect(
 				PersistedQueue.PersistedQueueStore,
@@ -95,6 +117,20 @@ export const layerPgQueues = (
 		),
 		Layer.merge(layerPgQueueDepth(options)),
 	);
+
+	const cleanup = options?.cleanup === true ? {} : options?.cleanup;
+
+	if (cleanup === undefined || cleanup === false) return queues;
+
+	return Layer.provideMerge(
+		// No `failedTimeToLive`: dead letters stay.
+		PersistedQueue.layerCleanup({
+			timeToLive: cleanup.olderThan ?? "7 days",
+			interval: cleanup.every ?? "1 hour",
+		}),
+		queues,
+	);
+};
 
 /**
  * Creates the queue table if it is missing, behind the lock the rest of the

@@ -489,11 +489,43 @@ const Workers = Layer.mergeAll(
   part of the name: changing it means building a new version, or `rebuild`
   for a model nobody reads meanwhile.
 
-The queues are Effect's `PersistedQueue` on its SQL store; `layerCleanup` from
-`effect/persistence/PersistedQueue` prunes completed messages, on top of
-`layerPgQueues`. For work that
+The queues are Effect's `PersistedQueue` on its SQL store. For work that
 must run on exactly one instance, Effect's cluster `Singleton` is the tool —
 nothing here needs it.
+
+#### Housekeeping
+
+Idempotency keys and completed queue messages are kept until pruned. Both
+prunes are safe on every instance at once, so every node may run them:
+
+```ts
+import { layerPgIdempotencyCleanup } from "@lemol/framework/monolith-pg";
+
+const Housekeeping = Layer.mergeAll(
+	// Keys older than 30 days, in batches of 1000, every hour.
+	layerPgIdempotencyCleanup({ olderThan: "30 days", every: "1 hour" }),
+	// Completed messages older than 7 days, every hour; on Effect's
+	// `PersistedQueue.layerCleanup`.
+	layerPgQueues({ cleanup: { olderThan: "7 days", every: "1 hour" } }),
+);
+```
+
+- **The retention has to outlast the longest redelivery.** A pruned key lets
+  its command run again. A queued command is redelivered for as long as its
+  queue retries it: `maxAttempts` across its `retrySchedule` — with the
+  defaults, 10 attempts backing off from one second, eight and a half minutes —
+  plus a worker's `lockExpiration` after a crash. A key guarding an HTTP
+  request has to outlast the client's retries. The default, 30 days, is
+  far beyond either.
+- **A completed message stops deduplicating once pruned.** Publishing its id
+  again then enqueues it again; for a command, its key still makes the
+  dispatch a no-op, so keep keys at least as long as completed messages.
+- **Dead letters are kept.** A message that failed its last attempt is a
+  record of something that went wrong, not a cache; neither prune touches
+  it, nor events, snapshots or a subscription's dead letters.
+- `prunePgIdempotencyKeys` prunes once and resolves to how many keys went,
+  for a scheduler of your own. Each batch is its own statement, which skips
+  keys another pruner holds, so a dispatch waits on one batch at most.
 
 ### Rules across entities: tags and a conditional append
 
@@ -808,7 +840,8 @@ that lasts.
 - **JSON goes in as text.** Bind `JSON.stringify(value)` and cast
   `::text::jsonb`: drivers disagree on what a string bound to a `jsonb`
   parameter means, and this is the one form they all read the same way.
-- `command_idempotency` and completed queue rows grow until pruned.
+- `command_idempotency` and completed queue rows grow until pruned: see
+  [Housekeeping](#housekeeping).
 
 ## Development
 
@@ -837,7 +870,12 @@ and tagged events read. An application that installs its schema at startup runs
 `installPgEventStore` and then `installPgSubscriptions`, as before, and they
 add it, keeping every row. One that writes its own migrations adds four new
 ones, and runs them before deploying; a migration that already ran is not
-run again, so editing an old one changes nothing:
+run again, so editing an old one changes nothing. `installPgCommandBus` adds
+an index on `command_idempotency (created_at)`, which the pruner reads by;
+with migrations of your own, `makePgIdempotencyTableSql` is a fifth. On a
+large table, building it holds up dispatches until it is done: create it
+first with `CREATE INDEX CONCURRENTLY command_idempotency_created_at_idx`
+and the migration finds it there.
 
 - `makePgEventTagsTableSql`: the tags of events, and a row to lock per tag
   value (`events_tags`, `events_tag_locks`). Without them a tagged store's

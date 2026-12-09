@@ -69,6 +69,8 @@ describe("examples", () => {
 				});
 
 				expect(result.output).toContain("mail delivered to: Alice, Bob");
+				expect(result.output).toContain("old key pruned");
+				expect(result.output).toContain("queue rows: none");
 				expect(result.exitCode).toBe(0);
 			}, 90_000);
 
