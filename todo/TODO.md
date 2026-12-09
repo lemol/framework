@@ -4,7 +4,6 @@
 
 ## Projections and consumers
 
-- [ ] [20 - Upgrading does not stop every Postgres consumer until the parked-aggregates table exists](./projections-and-consumers/20-upgrading-does-not-stop-every-postgres-consumer-until-the.md)
 - [ ] [21 - A paused subscription owed nothing past a full page of parked events still catches up](./projections-and-consumers/21-a-paused-subscription-owed-nothing-past-a-full-page-of.md)
 - [ ] [22 - A lag warning names a transaction only when it holds the subscription's events back](./projections-and-consumers/22-a-lag-warning-names-a-transaction-only-when-it-holds-the.md)
 - [ ] [26 - SQLite and D1 projectors refuse a retired version instead of replaying the log into it](./projections-and-consumers/26-sqlite-and-d1-projectors-refuse-a-retired-version-instead-of.md)
