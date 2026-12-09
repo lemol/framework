@@ -4,6 +4,8 @@
 
 ## Projections and consumers
 
+- [ ] [47 - A paused catch-up waits out a held-back horizon instead of failing with SubscriptionPaused](./projections-and-consumers/47-a-paused-catch-up-waits-out-a-held-back-horizon-instead-of.md)
+
 ## Consistency boundaries
 
 ## Retention and privacy
