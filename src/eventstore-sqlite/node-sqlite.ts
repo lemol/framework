@@ -1,7 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { layerObservability } from "@lemol/framework/core";
+import {
+	bindAggregateIdFormatter,
+	makeAggregateIdFormatter,
+} from "@lemol/framework/core";
 import { Context, Effect, Layer } from "effect";
 import { rememberSqliteError } from "../core/diagnostics";
 import {
@@ -167,20 +170,26 @@ export function initNodeSqliteDb(config: SqliteConnectOptions): DatabaseSync {
 export const layerSqlite = (
 	options: SqliteConnectOptions,
 ): Layer.Layer<SqliteDatabase | SqliteAsyncDatabase> => {
-	const base = Layer.effectContext(
+	return Layer.effectContext(
 		Effect.map(
 			Effect.acquireRelease(
 				Effect.sync(() => initNodeSqliteDb(options)),
 				(db) => Effect.sync(() => db.close()),
 			),
-			(db) =>
-				Context.make(SqliteDatabase, makeNodeSqliteDatabase(db)).pipe(
-					Context.add(SqliteAsyncDatabase, makeNodeSqliteAsyncDatabase(db)),
-				),
+			(db) => {
+				// One policy for the store, bound to both ways of reaching it.
+				const formatId = makeAggregateIdFormatter(options);
+
+				return Context.make(
+					SqliteDatabase,
+					bindAggregateIdFormatter(makeNodeSqliteDatabase(db), formatId),
+				).pipe(
+					Context.add(
+						SqliteAsyncDatabase,
+						bindAggregateIdFormatter(makeNodeSqliteAsyncDatabase(db), formatId),
+					),
+				);
+			},
 		),
 	);
-
-	return options.aggregateId === undefined
-		? base
-		: Layer.merge(base, layerObservability(options));
 };

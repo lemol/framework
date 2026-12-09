@@ -1,7 +1,10 @@
 import * as Pg from "@effect/sql-pg/PgClient";
-import { layerObservability } from "@lemol/framework/core";
-import { Effect, Layer, Queue, Redacted } from "effect";
-import type { SqlClient } from "effect/sql/SqlClient";
+import {
+	bindAggregateIdFormatter,
+	makeAggregateIdFormatter,
+} from "@lemol/framework/core";
+import { Context, Effect, Layer, Queue, Redacted } from "effect";
+import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 import type { PgConnectOptions } from "./driver";
 import {
@@ -37,11 +40,10 @@ export const layerEventNotifications = (
  */
 export const layerPg = (
 	options: PgConnectOptions,
-): Layer.Layer<SqlClient | Pg.PgClient, SqlError> => {
-	const base = (
-		options.notifications === false
-			? Layer.empty
-			: layerEventNotifications(options)
+): Layer.Layer<SqlClient | Pg.PgClient, SqlError> =>
+	(options.notifications === false
+		? Layer.empty
+		: layerEventNotifications(options)
 	).pipe(
 		Layer.provideMerge(
 			Pg.layer({
@@ -56,9 +58,14 @@ export const layerPg = (
 					: { startupParameters: { search_path: options.schema } }),
 			}),
 		),
+		// The store's policy, bound to the client its repositories and
+		// consumers read it from when they are built.
+		Layer.tap((context) =>
+			Effect.sync(() => {
+				bindAggregateIdFormatter(
+					Context.get(context, SqlClient),
+					makeAggregateIdFormatter(options),
+				);
+			}),
+		),
 	);
-
-	return options.aggregateId === undefined
-		? base
-		: Layer.merge(base, layerObservability(options));
-};

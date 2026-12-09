@@ -1,6 +1,6 @@
 import {
 	type Aggregate,
-	AggregateIdVisibility,
+	type AggregateIdFormatter,
 	type AppendCondition,
 	type AppendConditionFailed,
 	type BatchStatement,
@@ -29,7 +29,9 @@ import {
 	type TaggedEventStore,
 	type TaggedSequencedEvent,
 	type UpcasterRegistry,
+	aggregateIdFormatterOf,
 	aggregateSpanAttributes,
+	bindAggregateIdFormatter,
 	appendConditionFailed,
 	concurrencyConflict,
 	conditionTooLarge,
@@ -429,6 +431,9 @@ export class SQLiteRepository<
 		private readonly config: SQLiteRepositoryConfig<Id, State, Event>,
 	) {
 		this.upcasters = config.upcasters ?? {};
+		// The store's policy, read once: what is in context when a load runs
+		// does not change it.
+		bindAggregateIdFormatter(this, aggregateIdFormatterOf(db));
 	}
 
 	get aggregateType(): string {
@@ -932,12 +937,15 @@ export interface AsyncSQLiteRepositoryConfig<
 
 export class AsyncSQLiteRepository<Id extends string, State, Event> {
 	private readonly upcasters: UpcasterRegistry;
+	private readonly formatId: AggregateIdFormatter;
 
 	constructor(
 		private readonly db: SqliteAsyncDatabase,
 		private readonly config: AsyncSQLiteRepositoryConfig<Id, State, Event>,
 	) {
 		this.upcasters = config.upcasters ?? {};
+		this.formatId = aggregateIdFormatterOf(db);
+		bindAggregateIdFormatter(this, this.formatId);
 	}
 
 	get aggregateType(): string {
@@ -951,10 +959,9 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 		const readSnapshot = this.readSnapshot.bind(this);
 		const writeSnapshot = this.writeSnapshot.bind(this);
 		const isTombstoned = this.isTombstoned.bind(this);
+		const formatId = this.formatId;
 
 		return Effect.gen(function* () {
-			const formatId = yield* AggregateIdVisibility;
-
 			yield* Effect.annotateCurrentSpan(
 				aggregateSpanAttributes(formatId, id, {
 					[SpanAttributes.aggregateType]: config.aggregateType,
@@ -1196,10 +1203,9 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 		const appendStatements = this.appendStatements.bind(this);
 		const ensureLifecycleSchema = this.ensureLifecycleSchema();
 		const isTombstoned = this.isTombstoned.bind(this);
+		const formatId = this.formatId;
 
 		return Effect.gen(function* () {
-			const formatId = yield* AggregateIdVisibility;
-
 			yield* Effect.annotateCurrentSpan(
 				aggregateSpanAttributes(formatId, id, {
 					[SpanAttributes.aggregateType]: config.aggregateType,

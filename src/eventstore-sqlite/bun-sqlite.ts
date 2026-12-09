@@ -1,7 +1,10 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { layerObservability } from "@lemol/framework/core";
+import {
+	bindAggregateIdFormatter,
+	makeAggregateIdFormatter,
+} from "@lemol/framework/core";
 import { Context, Effect, Layer } from "effect";
 import { rememberSqliteError } from "../core/diagnostics";
 import {
@@ -131,20 +134,26 @@ export function initSqliteDb(config: SqliteConnectOptions): Database {
 export const layerSqlite = (
 	options: SqliteConnectOptions,
 ): Layer.Layer<SqliteDatabase | SqliteAsyncDatabase> => {
-	const base = Layer.effectContext(
+	return Layer.effectContext(
 		Effect.map(
 			Effect.acquireRelease(
 				Effect.sync(() => initSqliteDb(options)),
 				(db) => Effect.sync(() => db.close()),
 			),
-			(db) =>
-				Context.make(SqliteDatabase, makeBunSqliteDatabase(db)).pipe(
-					Context.add(SqliteAsyncDatabase, makeBunSqliteAsyncDatabase(db)),
-				),
+			(db) => {
+				// One policy for the store, bound to both ways of reaching it.
+				const formatId = makeAggregateIdFormatter(options);
+
+				return Context.make(
+					SqliteDatabase,
+					bindAggregateIdFormatter(makeBunSqliteDatabase(db), formatId),
+				).pipe(
+					Context.add(
+						SqliteAsyncDatabase,
+						bindAggregateIdFormatter(makeBunSqliteAsyncDatabase(db), formatId),
+					),
+				);
+			},
 		),
 	);
-
-	return options.aggregateId === undefined
-		? base
-		: Layer.merge(base, layerObservability(options));
 };

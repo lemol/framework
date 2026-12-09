@@ -1,13 +1,4 @@
-import {
-	Cause,
-	Context,
-	Duration,
-	Effect,
-	Layer,
-	Metric,
-	Predicate,
-	Redacted,
-} from "effect";
+import { Cause, Duration, Effect, Metric, Predicate, Redacted } from "effect";
 import { UniqueViolation, isSqlError } from "effect/sql/SqlError";
 import { isFrameworkError, sqliteDiagnosticOf } from "./diagnostics";
 
@@ -621,17 +612,25 @@ const keyBytesOf = (
 		return random;
 	}
 
-	if (key instanceof Uint8Array) return key;
+	// A copy: the caller's array may be refilled or zeroed after it is given,
+	// and the hashes must not move with it.
+	if (key instanceof Uint8Array) return key.slice();
 
 	return utf8.encode(Redacted.isRedacted(key) ? Redacted.value(key) : key);
 };
 
+const plain: AggregateIdFormatter = { mode: "plain", format: (id) => id };
+
+/**
+ * A formatter for one store. Its key — given or random — is fixed here: a
+ * key array the caller changes afterwards changes no hash.
+ */
 export const makeAggregateIdFormatter = (
 	options: ObservabilityOptions = {},
 ): AggregateIdFormatter => {
 	const mode = options.aggregateId ?? "plain";
 
-	if (mode === "plain") return { mode, format: (id) => id };
+	if (mode === "plain") return plain;
 
 	if (mode === "omit") return { mode, format: () => undefined };
 
@@ -640,22 +639,28 @@ export const makeAggregateIdFormatter = (
 	return { mode, format: (id) => hmacSha256Hex(key, id) };
 };
 
-export const AggregateIdVisibility = Context.Reference<AggregateIdFormatter>(
-	"@lemol/framework/core/AggregateIdVisibility",
-	{
-		defaultValue: () => ({ mode: "plain", format: (id) => id }),
-	},
-);
+const bound = new WeakMap<object, AggregateIdFormatter>();
 
 /**
- * Configures how aggregate ids appear in span attributes and log annotations.
- * Store layers (`layerPg`, `layerSqlite`) install this automatically when
- * given `aggregateId`.
+ * Binds a formatter to a store's own service — the `SqlClient`, the
+ * `SqliteDatabase` — or to what was built over one, such as a repository.
+ * The drivers' layers bind what they are given as `aggregateId`; a
+ * repository or a consumer reads it from its store once, when it is built, so
+ * no layer composition can drop it and no other store picks it up. Returns
+ * `owner`.
  */
-export const layerObservability = (
-	options: ObservabilityOptions = {},
-): Layer.Layer<never> =>
-	Layer.succeed(AggregateIdVisibility, makeAggregateIdFormatter(options));
+export const bindAggregateIdFormatter = <A extends object>(
+	owner: A,
+	formatter: AggregateIdFormatter,
+): A => {
+	bound.set(owner, formatter);
+
+	return owner;
+};
+
+/** The formatter bound to `owner`, or the plain one when none is. */
+export const aggregateIdFormatterOf = (owner: unknown): AggregateIdFormatter =>
+	(Predicate.isObjectKeyword(owner) ? bound.get(owner) : undefined) ?? plain;
 
 /**
  * Adds `aggregate.id` to a span's attributes according to `formatter`: plain,

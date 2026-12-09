@@ -1,10 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import {
-	defineProjection,
-	formatFailure,
-	layerObservability,
-	on,
-} from "@lemol/framework/core";
+import { defineProjection, formatFailure, on } from "@lemol/framework/core";
 import {
 	installPgEventStore,
 	installSchema,
@@ -329,7 +324,7 @@ describe.skipIf(!pgAvailable)("failureText on Postgres consumers", () => {
 					return { status, parked };
 				}),
 			).pipe(
-				Effect.provide(layerObservability({ aggregateId: "hashed" })),
+				Effect.provide(pg.store({ aggregateId: "hashed" })),
 				Effect.provide(pkTelemetry.layer),
 			),
 		);

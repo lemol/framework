@@ -1,5 +1,4 @@
 import {
-	AggregateIdVisibility,
 	type DataError,
 	type FailureText,
 	MetricAttributes,
@@ -7,6 +6,7 @@ import {
 	SpanAttributes,
 	Spans,
 	type SubscriptionRemoved,
+	aggregateIdFormatterOf,
 	count,
 	formatFailure,
 	isSubscriptionRemoved,
@@ -625,7 +625,10 @@ interface DeadLetterRow {
 export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 	config: PgSubscriptionConfig<E, R>,
 ): Effect.fn.Return<PgSubscription<E, R>, DataError, SqlClient> {
-	const sql = (yield* SqlClient).withoutTransforms();
+	const client = yield* SqlClient;
+	// The store's policy, read once, for what a parked aggregate's log names.
+	const formatId = aggregateIdFormatterOf(client);
+	const sql = client.withoutTransforms();
 
 	const reader = yield* makePgEventStoreReader(
 		config.eventsTable ?? DEFAULT_EVENTS_TABLE,
@@ -1185,7 +1188,6 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			let removed = false;
 
 			const failureText = options.failureText ?? "full";
-			const formatId = yield* AggregateIdVisibility;
 
 			const describeAggregate = (
 				aggregateType: string,

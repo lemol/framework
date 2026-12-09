@@ -61,6 +61,23 @@ describe("examples", () => {
 		30_000,
 	);
 
+	it.each(["bun", "node"])(
+		"sqlite-tracing runs on the %s driver",
+		async (driver) => {
+			const result = await run("examples/sqlite-tracing/main.ts", {
+				SQLITE_DRIVER: driver,
+			});
+
+			expect(result.output).toContain("south: 4 spans, 0 with aggregate.id");
+			expect(result.output).toContain("spans naming ada@example.org: 0");
+			expect(result.output).toContain(
+				"each store kept its own policy; the key held after it was cleared",
+			);
+			expect(result.exitCode).toBe(0);
+		},
+		30_000,
+	);
+
 	it("specs tests the bank with no event store", async () => {
 		const result = await run("examples/specs/main.ts");
 

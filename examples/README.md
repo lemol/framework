@@ -16,6 +16,7 @@ more domain, `campus/domain.ts`, keeps rules that no aggregate owns, and
 | [`sqlite-boundaries`](sqlite-boundaries/main.ts) | SQLite, in memory or a file | The same rules as `pg-boundaries`, on either SQLite driver: one transaction checks the condition and inserts, so the same race commits exactly one. |
 | [`d1-worker`](d1-worker/worker.ts) | Cloudflare D1 | A Worker over HTTP: events and an inline read model in one D1 batch, a read model caught up exactly once by concurrent requests, a cron trigger. |
 | [`do-worker`](do-worker/worker.ts) | Cloudflare Durable Objects | One Durable Object per branch of the bank: synchronous transactional dispatch, an inline read model whose handler reads before it writes, rollback on failed transfers, and rebuild. |
+| [`sqlite-tracing`](sqlite-tracing/main.ts) | SQLite, in memory | Accounts keyed by an email address, traced without it: one store hashes `aggregate.id` on its spans and another omits it, side by side in one runtime. |
 | [`specs`](specs/main.ts) | None; SQLite in memory for the read model | The bank's rules as given/when/then specs, the message a broken spec gives, and a read model fed stored events with no log. |
 
 Each one prints what it does, checks its own outcome, and exits non-zero if it
@@ -23,6 +24,7 @@ is not what it promises. `bun test test/examples.test.ts` runs them all.
 
 ```sh
 bun examples/sqlite-monolith/main.ts
+bun examples/sqlite-tracing/main.ts
 bun examples/pg-monolith/main.ts
 bun examples/pg-distributed/main.ts
 bun examples/pg-parking/main.ts

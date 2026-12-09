@@ -1,5 +1,4 @@
 import {
-	AggregateIdVisibility,
 	type AnyWorkflowDef,
 	type BatchStatement,
 	type BusError,
@@ -17,6 +16,7 @@ import {
 	type Tagged,
 	WorkflowInternalError,
 	type WorkflowRegistry,
+	aggregateIdFormatterOf,
 	aggregateSpanAttributes,
 	concurrencyConflict,
 	count,
@@ -201,7 +201,7 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 									const repo = yield* repositoryOf(workflow);
 
 									// Suspended, so the span times the work.
-									const formatId = yield* AggregateIdVisibility;
+									const formatId = aggregateIdFormatterOf(repo);
 
 									const saved = yield* Effect.suspend(() =>
 										repo.appendStatements(
@@ -518,7 +518,7 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					const aggregateType = repo.aggregateType ?? "unknown";
 
 					// Suspended, so the span times the write.
-					const formatId = yield* AggregateIdVisibility;
+					const formatId = aggregateIdFormatterOf(repo);
 
 					yield* Effect.suspend(() =>
 						Effect.fromResult(

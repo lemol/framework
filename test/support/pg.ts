@@ -1,3 +1,4 @@
+import type { ObservabilityOptions } from "@lemol/framework/core";
 import { layerPgDriverNotifications } from "@lemol/framework/eventstore-pg";
 import { layerPg as layerBunSql } from "@lemol/framework/eventstore-pg/bun-sql";
 import {
@@ -25,13 +26,17 @@ if (pgDriver !== "effect" && pgDriver !== "bun") {
 	throw new Error(`FRAMEWORK_PG_DRIVER must be effect or bun, not ${pgDriver}`);
 }
 
-const clientLayer = (schema?: string): Layer.Layer<SqlClient, unknown> =>
+const clientLayer = (
+	schema?: string,
+	observability: ObservabilityOptions = {},
+): Layer.Layer<SqlClient, unknown> =>
 	(pgDriver === "bun" ? layerBunSql : layerEffectPg)({
 		url: pgUrl,
 		schema,
 		maxConnections: 8,
 		// A suite that wants notifications adds `listening` itself.
 		notifications: false,
+		...observability,
 	});
 
 /**
@@ -87,6 +92,14 @@ export interface PgFixture extends PgNode {
 	readonly schema: string;
 	/** The client layer, for building a node with more on top of it. */
 	readonly layer: Layer.Layer<PgServices>;
+	/**
+	 * A store of its own on the same schema, through the driver under test,
+	 * with `aggregateId` and its key set as the driver's layer takes them.
+	 * Its connections close with the effect it is provided to.
+	 */
+	readonly store: (
+		observability: ObservabilityOptions,
+	) => Layer.Layer<PgServices>;
 	/**
 	 * Another process's worth of state on the same schema: its own connection
 	 * pool and its own copies of whatever the layer builds.
@@ -145,6 +158,7 @@ export async function makePgFixture(): Promise<PgFixture> {
 		...main,
 		schema,
 		layer,
+		store: (observability) => Layer.orDie(clientLayer(schema, observability)),
 		node,
 		closeNodes,
 		teardown: async () => {

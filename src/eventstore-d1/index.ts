@@ -3,7 +3,8 @@ import {
 	type BatchStatementResult,
 	type DataError,
 	type ObservabilityOptions,
-	layerObservability,
+	bindAggregateIdFormatter,
+	makeAggregateIdFormatter,
 	storageError,
 } from "@lemol/framework/core";
 import {
@@ -144,13 +145,13 @@ export function makeD1Database(d1: D1DatabaseLike): SqliteAsyncDatabase {
 export const layerD1 = (
 	d1: D1DatabaseLike,
 	options?: ObservabilityOptions,
-): Layer.Layer<SqliteAsyncDatabase> => {
-	const base = Layer.succeed(SqliteAsyncDatabase, makeD1Database(d1));
-
-	return options?.aggregateId === undefined
-		? base
-		: Layer.merge(base, layerObservability(options));
-};
+): Layer.Layer<SqliteAsyncDatabase> =>
+	Layer.sync(SqliteAsyncDatabase, () =>
+		bindAggregateIdFormatter(
+			makeD1Database(d1),
+			makeAggregateIdFormatter(options),
+		),
+	);
 
 export interface D1EventStoreSchemaOptions {
 	readonly eventsTable?: string | undefined;

@@ -1,19 +1,20 @@
 import { describe, expect, it } from "bun:test";
 import { createHmac } from "node:crypto";
 import {
-	AggregateIdVisibility,
 	SpanAttributes,
+	aggregateIdFormatterOf,
 	aggregateSpanAttributes,
+	bindAggregateIdFormatter,
 	concurrencyConflict,
 	formatFailure,
-	layerObservability,
 	lifecycleMigrationRequired,
+	makeAggregateIdFormatter,
 	serializationError,
 	storageError,
 	streamDeleted,
 	subscriptionRemoved,
 } from "@lemol/framework/core";
-import { Cause, Effect, Redacted, Schema } from "effect";
+import { Cause, Redacted, Schema } from "effect";
 import {
 	ConnectionError,
 	ConstraintError,
@@ -380,13 +381,9 @@ describe("formatFailure", () => {
 	});
 });
 
-describe("AggregateIdVisibility", () => {
-	it("defaults to plain", () => {
-		const formatter = Effect.runSync(
-			Effect.gen(function* () {
-				return yield* AggregateIdVisibility;
-			}),
-		);
+describe("aggregate id formatter", () => {
+	it("defaults to plain for a store with no policy bound", () => {
+		const formatter = aggregateIdFormatterOf({});
 
 		expect(formatter.mode).toBe("plain");
 		expect(formatter.format("ada@example.org")).toBe("ada@example.org");
@@ -401,11 +398,7 @@ describe("AggregateIdVisibility", () => {
 	});
 
 	it("omits aggregate.id under omit", () => {
-		const formatter = Effect.runSync(
-			Effect.gen(function* () {
-				return yield* AggregateIdVisibility;
-			}).pipe(Effect.provide(layerObservability({ aggregateId: "omit" }))),
-		);
+		const formatter = makeAggregateIdFormatter({ aggregateId: "omit" });
 
 		expect(formatter.mode).toBe("omit");
 		expect(formatter.format("ada@example.org")).toBeUndefined();
@@ -424,18 +417,10 @@ describe("AggregateIdVisibility", () => {
 			.update("ada@example.org")
 			.digest("hex");
 
-		const formatter = Effect.runSync(
-			Effect.gen(function* () {
-				return yield* AggregateIdVisibility;
-			}).pipe(
-				Effect.provide(
-					layerObservability({
-						aggregateId: "hashed",
-						aggregateIdKey: Redacted.make(key),
-					}),
-				),
-			),
-		);
+		const formatter = makeAggregateIdFormatter({
+			aggregateId: "hashed",
+			aggregateIdKey: Redacted.make(key),
+		});
 
 		const hashed = formatter.format("ada@example.org");
 
@@ -445,31 +430,50 @@ describe("AggregateIdVisibility", () => {
 		expect(formatter.format("grace@example.org")).not.toBe(hashed);
 	});
 
-	it("generates a per-layer random key when hashed without an explicit key", () => {
-		const layerA = layerObservability({ aggregateId: "hashed" });
-		const layerB = layerObservability({ aggregateId: "hashed" });
+	it("generates a random key per formatter when hashed without one", () => {
+		const a = makeAggregateIdFormatter({ aggregateId: "hashed" });
+		const b = makeAggregateIdFormatter({ aggregateId: "hashed" });
 
-		const [firstA, secondA] = Effect.runSync(
-			Effect.gen(function* () {
-				const formatter = yield* AggregateIdVisibility;
+		const first = a.format("ada@example.org");
 
-				return [
-					formatter.format("ada@example.org"),
-					formatter.format("ada@example.org"),
-				] as const;
-			}).pipe(Effect.provide(layerA)),
+		expect(a.format("ada@example.org")).toBe(first);
+		expect(b.format("ada@example.org")).not.toBe(first);
+		expect(first).not.toContain("ada@example.org");
+	});
+
+	it("copies the key, so a caller that changes its array changes no hash", () => {
+		const key = new Uint8Array(32).fill(1);
+		const expected = createHmac("sha256", Buffer.from(key))
+			.update("ada@example.org")
+			.digest("hex");
+
+		const formatter = makeAggregateIdFormatter({
+			aggregateId: "hashed",
+			aggregateIdKey: key,
+		});
+
+		const before = formatter.format("ada@example.org");
+
+		key.fill(7);
+
+		expect(before).toBe(expected);
+		expect(formatter.format("ada@example.org")).toBe(before);
+	});
+
+	it("binds a formatter to the store it was made for, and to nothing else", () => {
+		const hashedStore = {};
+		const omittedStore = {};
+		const hashed = makeAggregateIdFormatter({ aggregateId: "hashed" });
+
+		expect(bindAggregateIdFormatter(hashedStore, hashed)).toBe(hashedStore);
+		bindAggregateIdFormatter(
+			omittedStore,
+			makeAggregateIdFormatter({ aggregateId: "omit" }),
 		);
 
-		const firstB = Effect.runSync(
-			Effect.gen(function* () {
-				const formatter = yield* AggregateIdVisibility;
-
-				return formatter.format("ada@example.org");
-			}).pipe(Effect.provide(layerB)),
-		);
-
-		expect(firstA).toBe(secondA);
-		expect(firstA).not.toBe(firstB);
-		expect(firstA).not.toContain("ada@example.org");
+		expect(aggregateIdFormatterOf(hashedStore)).toBe(hashed);
+		expect(aggregateIdFormatterOf(omittedStore).mode).toBe("omit");
+		expect(aggregateIdFormatterOf({}).mode).toBe("plain");
+		expect(aggregateIdFormatterOf(undefined).mode).toBe("plain");
 	});
 });

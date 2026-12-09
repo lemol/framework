@@ -4,7 +4,6 @@ import {
 	Spans,
 	defineProjection,
 	eventHandler,
-	layerObservability,
 	on,
 } from "@lemol/framework/core";
 import { layerPgQueues, makeOutbox } from "@lemol/framework/distributed-pg";
@@ -356,68 +355,191 @@ describe.skipIf(!pgAvailable)("telemetry on Postgres", () => {
 		expect(telemetry.value("framework_queue_depth", { queue })).toBe(0);
 	});
 
-	it("hashes or omits aggregate.id across load and append spans", async () => {
-		const id = `ada-${crypto.randomUUID()}@example.org`;
-		const hashedTelemetry = makeTelemetry();
-		const omittedTelemetry = makeTelemetry();
+	describe("aggregate.id", () => {
+		const app = (identifier = "CommandBus", Repo = Repository) =>
+			makePgCommandBusLayer(
+				{ workflows: counterWorkflows(Repo) },
+				identifier,
+			).pipe(
+				Layer.provideMerge(Layer.effect(Repo, makePgRepository(counterConfig))),
+			);
 
-		const app = makePgCommandBusLayer({
-			workflows: counterWorkflows(Repository),
-		}).pipe(
-			Layer.provideMerge(
-				Layer.effect(Repository, makePgRepository(counterConfig)),
-			),
-		);
-
-		await pg.run(
+		const dispatchTwice = (id: string) =>
 			Effect.gen(function* () {
 				const bus = yield* Effect.service(Bus);
 
 				yield* bus.dispatch({ _tag: "Increment", id, amount: 1n });
 				yield* bus.dispatch({ _tag: "Increment", id, amount: 2n });
-			}).pipe(
-				Effect.provide(app),
-				Effect.provide(layerObservability({ aggregateId: "hashed" })),
-				Effect.provide(hashedTelemetry.layer),
-			),
-		);
+			});
 
-		const loads = hashedTelemetry.named(Spans.load);
-		const appends = hashedTelemetry.named(Spans.append);
+		const expectHashed = (
+			telemetry: ReturnType<typeof makeTelemetry>,
+			id: string,
+		) => {
+			const loads = telemetry.named(Spans.load);
+			const appends = telemetry.named(Spans.append);
 
-		expect(loads.length).toBe(2);
-		expect(appends.length).toBe(2);
+			expect(loads.length).toBe(2);
+			expect(appends.length).toBe(2);
 
-		for (const span of hashedTelemetry.spans) {
-			for (const value of span.attributes.values()) {
-				expect(String(value)).not.toContain(id);
+			for (const span of telemetry.spans) {
+				for (const value of span.attributes.values()) {
+					expect(String(value)).not.toContain(id);
+				}
 			}
-		}
 
-		const loadHash = loads[0]?.attributes.get(SpanAttributes.aggregateId);
-		const appendHash = appends[0]?.attributes.get(SpanAttributes.aggregateId);
+			const hash = loads[0]?.attributes.get(SpanAttributes.aggregateId);
 
-		expect(typeof loadHash).toBe("string");
-		expect(loadHash).toBe(appendHash);
-		expect(loads[1]?.attributes.get(SpanAttributes.aggregateId)).toBe(loadHash);
+			expect(typeof hash).toBe("string");
 
-		await pg.run(
-			Effect.gen(function* () {
-				const bus = yield* Effect.service(Bus);
+			for (const span of [...loads, ...appends]) {
+				expect(span.attributes.get(SpanAttributes.aggregateId)).toBe(hash);
+			}
+		};
 
-				yield* bus.dispatch({ _tag: "Increment", id, amount: 1n });
-			}).pipe(
-				Effect.provide(app),
-				Effect.provide(layerObservability({ aggregateId: "omit" })),
-				Effect.provide(omittedTelemetry.layer),
-			),
-		);
+		it("hashes it on a store's spans when its layer is given with Layer.provide", async () => {
+			const id = `ada-${crypto.randomUUID()}@example.org`;
+			const telemetry = makeTelemetry();
 
-		for (const span of [
-			...omittedTelemetry.named(Spans.load),
-			...omittedTelemetry.named(Spans.append),
-		]) {
-			expect(span.attributes.has(SpanAttributes.aggregateId)).toBe(false);
-		}
+			// The store's layer is not in what the program sees: its policy
+			// still applies, because the repository took it when it was built.
+			await pg.run(
+				dispatchTwice(id).pipe(
+					Effect.provide(
+						app().pipe(Layer.provide(pg.store({ aggregateId: "hashed" }))),
+					),
+					Effect.provide(telemetry.layer),
+				),
+			);
+
+			expectHashed(telemetry, id);
+		});
+
+		it("hashes it on a store's spans when its layer is given with Layer.provideMerge", async () => {
+			const id = `ada-${crypto.randomUUID()}@example.org`;
+			const telemetry = makeTelemetry();
+
+			await pg.run(
+				dispatchTwice(id).pipe(
+					Effect.provide(
+						app().pipe(Layer.provideMerge(pg.store({ aggregateId: "hashed" }))),
+					),
+					Effect.provide(telemetry.layer),
+				),
+			);
+
+			expectHashed(telemetry, id);
+		});
+
+		it("omits it on a store's spans under omit", async () => {
+			const id = `ada-${crypto.randomUUID()}@example.org`;
+			const telemetry = makeTelemetry();
+
+			await pg.run(
+				dispatchTwice(id).pipe(
+					Effect.provide(
+						app().pipe(Layer.provide(pg.store({ aggregateId: "omit" }))),
+					),
+					Effect.provide(telemetry.layer),
+				),
+			);
+
+			const spans = [
+				...telemetry.named(Spans.load),
+				...telemetry.named(Spans.append),
+			];
+
+			expect(spans.length).toBe(4);
+
+			for (const span of spans) {
+				expect(span.attributes.has(SpanAttributes.aggregateId)).toBe(false);
+			}
+		});
+
+		it("applies each store's own policy when two stores share a runtime", async () => {
+			const id = `ada-${crypto.randomUUID()}@example.org`;
+			const telemetry = makeTelemetry();
+
+			const HashedRepo =
+				Context.Service<PgRepository<string, Counter, CounterEvent>>(
+					"HashedRepo",
+				);
+
+			const OmittedRepo =
+				Context.Service<PgRepository<string, Counter, CounterEvent>>(
+					"OmittedRepo",
+				);
+
+			const HashedBus = PgCommandBus<CounterCommand>("HashedBus");
+			const OmittedBus = PgCommandBus<CounterCommand>("OmittedBus");
+
+			const stores = Layer.mergeAll(
+				app("HashedBus", HashedRepo).pipe(
+					Layer.provide(pg.store({ aggregateId: "hashed" })),
+				),
+				app("OmittedBus", OmittedRepo).pipe(
+					Layer.provide(pg.store({ aggregateId: "omit" })),
+				),
+			);
+
+			await pg.run(
+				Effect.gen(function* () {
+					const hashed = yield* Effect.service(HashedBus);
+					const omitted = yield* Effect.service(OmittedBus);
+
+					yield* hashed
+						.dispatch({ _tag: "Increment", id, amount: 1n })
+						.pipe(Effect.withSpan("hashed"));
+					yield* omitted
+						.dispatch({ _tag: "Increment", id, amount: 1n })
+						.pipe(Effect.withSpan("omitted"));
+					// The fixture's own client, which no policy was set for.
+					yield* Effect.service(Bus).pipe(
+						Effect.flatMap((bus) =>
+							bus.dispatch({ _tag: "Increment", id, amount: 1n }),
+						),
+						Effect.withSpan("plain"),
+						Effect.provide(
+							app().pipe(
+								Layer.provide(Layer.succeed(SqlClient, yield* SqlClient)),
+							),
+						),
+					);
+				}).pipe(Effect.provide(stores), Effect.provide(telemetry.layer)),
+			);
+
+			const under = (parent: string) => {
+				const root = telemetry.named(parent)[0]!;
+
+				return telemetry.spans.filter(
+					(span) =>
+						(span.name === Spans.load || span.name === Spans.append) &&
+						telemetry.within(span, root),
+				);
+			};
+
+			const hashed = under("hashed");
+			const omitted = under("omitted");
+			const plain = under("plain");
+
+			for (const spans of [hashed, omitted, plain]) {
+				expect(spans.length).toBe(2);
+			}
+
+			for (const span of hashed) {
+				const value = span.attributes.get(SpanAttributes.aggregateId);
+
+				expect(typeof value).toBe("string");
+				expect(value).not.toBe(id);
+			}
+
+			for (const span of omitted) {
+				expect(span.attributes.has(SpanAttributes.aggregateId)).toBe(false);
+			}
+
+			for (const span of plain) {
+				expect(span.attributes.get(SpanAttributes.aggregateId)).toBe(id);
+			}
+		});
 	});
 });

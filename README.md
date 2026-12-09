@@ -1319,8 +1319,8 @@ An exporter of spans or logs is one more place personal data is sent:
 `Repository.load` and `Repository.append` attach `aggregate.id` to every span
 (which is personal data whenever an id is a natural key such as an email
 address), and consumer logs carry failure text unless `failureText: "safe"` is
-set. Configure `aggregateId` once on a store layer (`layerPg`, `layerSqlite`,
-`layerD1`, `layerDurableObject`) or with `layerObservability`:
+set. Configure `aggregateId` once, on a store's layer (`layerPg`, `layerSqlite`,
+`layerD1`, `layerDurableObject`):
 
 ```ts
 const Store = layerPg({
@@ -1338,6 +1338,17 @@ const Store = layerPg({
   the id. Without `aggregateIdKey`, a random 32-byte key is generated once per
   store layer.
 - **`"omit"`** omits `aggregate.id` from spans and parking log lines.
+
+The policy belongs to the store, not to whatever is in context when a span
+starts: the layer binds it to the store's own `SqlClient` or
+`SqliteDatabase`, and a repository or a consumer takes it from there when it
+is built. So `Layer.provide` keeps it as well as `Layer.provideMerge` does,
+and two stores in one runtime each apply their own. The key is copied when the
+layer is built: filling or zeroing the array afterwards changes no hash. A
+database built by hand, with no layer, is `"plain"` unless
+`bindAggregateIdFormatter(db, makeAggregateIdFormatter(options))` binds one to
+it before its repositories are made. `examples/sqlite-tracing` runs a hashed
+store and an omitting one side by side.
 
 ### What holds the log back
 

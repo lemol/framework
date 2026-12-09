@@ -3,7 +3,8 @@ import {
 	type BatchStatementResult,
 	type DataError,
 	type ObservabilityOptions,
-	layerObservability,
+	bindAggregateIdFormatter,
+	makeAggregateIdFormatter,
 	storageError,
 } from "@lemol/framework/core";
 import {
@@ -284,17 +285,26 @@ export function makeDurableObjectAsyncDatabase(
 export const layerDurableObject = (
 	storage: DurableObjectStorageLike,
 	options?: ObservabilityOptions,
-): Layer.Layer<SqliteDatabase | SqliteAsyncDatabase> => {
-	const base = Layer.succeedContext(
-		Context.make(SqliteDatabase, makeDurableObjectDatabase(storage)).pipe(
-			Context.add(SqliteAsyncDatabase, makeDurableObjectAsyncDatabase(storage)),
-		),
-	);
+): Layer.Layer<SqliteDatabase | SqliteAsyncDatabase> =>
+	Layer.effectContext(
+		Effect.sync(() => {
+			// One policy for the store, bound to both ways of reaching it.
+			const formatId = makeAggregateIdFormatter(options);
 
-	return options?.aggregateId === undefined
-		? base
-		: Layer.merge(base, layerObservability(options));
-};
+			return Context.make(
+				SqliteDatabase,
+				bindAggregateIdFormatter(makeDurableObjectDatabase(storage), formatId),
+			).pipe(
+				Context.add(
+					SqliteAsyncDatabase,
+					bindAggregateIdFormatter(
+						makeDurableObjectAsyncDatabase(storage),
+						formatId,
+					),
+				),
+			);
+		}),
+	);
 
 export interface DurableObjectEventStoreSchemaOptions {
 	readonly eventsTable?: string | undefined;

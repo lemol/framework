@@ -1,6 +1,7 @@
 import {
 	type ObservabilityOptions,
-	layerObservability,
+	bindAggregateIdFormatter,
+	makeAggregateIdFormatter,
 } from "@lemol/framework/core";
 import {
 	Context,
@@ -303,7 +304,11 @@ export const layerPgDriver = <E, R>(
 ): Layer.Layer<SqlClient.SqlClient | PgDriver, E, Exclude<R, Scope.Scope>> => {
 	const client = Layer.effect(
 		SqlClient.SqlClient,
-		Effect.flatMap(Effect.service(PgDriver), makePgDriverClient),
+		Effect.flatMap(Effect.service(PgDriver), (driver) =>
+			Effect.map(makePgDriverClient(driver), (client) =>
+				bindAggregateIdFormatter(client, makeAggregateIdFormatter(options)),
+			),
+		),
 	).pipe(Layer.provide(Reactivity.layer));
 
 	const notifications =
@@ -311,12 +316,8 @@ export const layerPgDriver = <E, R>(
 			? Layer.empty
 			: layerPgDriverNotifications(options);
 
-	const base = Layer.provideMerge(
+	return Layer.provideMerge(
 		Layer.merge(client, Layer.provide(notifications, client)),
 		Layer.effect(PgDriver, acquire),
 	) as Layer.Layer<SqlClient.SqlClient | PgDriver, E, Exclude<R, Scope.Scope>>;
-
-	return options.aggregateId === undefined
-		? base
-		: Layer.merge(base, layerObservability(options));
 };

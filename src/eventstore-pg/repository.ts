@@ -1,6 +1,5 @@
 import {
 	type Aggregate,
-	AggregateIdVisibility,
 	type DataError,
 	type EffectRepository,
 	type EventMetadata,
@@ -8,7 +7,9 @@ import {
 	Spans,
 	type PayloadTransform,
 	type UpcasterRegistry,
+	aggregateIdFormatterOf,
 	aggregateSpanAttributes,
+	bindAggregateIdFormatter,
 	concurrencyConflict,
 	decodePayloads,
 	decodeStoredEvent,
@@ -144,7 +145,11 @@ export const makePgRepository = Effect.fnUntraced(function* <
 >(
 	config: PgRepositoryConfig<Id, State, Event>,
 ): Effect.fn.Return<PgRepository<Id, State, Event>, never, SqlClient> {
-	const sql = (yield* SqlClient).withoutTransforms();
+	const client = yield* SqlClient;
+	// The store's policy, read once: what is in context when a load runs
+	// does not change it.
+	const formatId = aggregateIdFormatterOf(client);
+	const sql = client.withoutTransforms();
 	const eventsTableName = config.tableName ?? DEFAULT_EVENTS_TABLE;
 	const table = sql(eventsTableName);
 	const columns = sql.literal(EVENT_COLUMNS);
@@ -408,8 +413,6 @@ export const makePgRepository = Effect.fnUntraced(function* <
 	const load = Effect.fn(Spans.load)(function* (
 		id: Id,
 	): Effect.fn.Return<Aggregate<Id, State>, DataError> {
-		const formatId = yield* AggregateIdVisibility;
-
 		yield* Effect.annotateCurrentSpan(
 			aggregateSpanAttributes(formatId, id, {
 				[SpanAttributes.aggregateType]: aggregateType,
@@ -484,8 +487,6 @@ export const makePgRepository = Effect.fnUntraced(function* <
 		events: ReadonlyArray<Event>,
 		metadata: EventMetadata,
 	): Effect.fn.Return<ReadonlyArray<PgStoredEvent>, DataError> {
-		const formatId = yield* AggregateIdVisibility;
-
 		yield* Effect.annotateCurrentSpan(
 			aggregateSpanAttributes(formatId, id, {
 				[SpanAttributes.aggregateType]: aggregateType,
@@ -730,13 +731,20 @@ export const makePgRepository = Effect.fnUntraced(function* <
 		);
 	});
 
-	return {
-		aggregateType,
-		load,
-		append,
-		save: (id, expectedVersion, events, metadata) =>
-			Effect.asVoid(append(id, expectedVersion, events, metadata)),
-		archive,
-		tombstone,
-	};
+	return bindAggregateIdFormatter(
+		{
+			aggregateType,
+			load,
+			append,
+			save: (
+				id: Id,
+				expectedVersion: number,
+				events: ReadonlyArray<Event>,
+				metadata: EventMetadata,
+			) => Effect.asVoid(append(id, expectedVersion, events, metadata)),
+			archive,
+			tombstone,
+		} satisfies PgRepository<Id, State, Event>,
+		formatId,
+	);
 });

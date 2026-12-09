@@ -5,7 +5,6 @@ import {
 	SpanAttributes,
 	Spans,
 	defineProjection,
-	layerObservability,
 	on,
 	storageError,
 } from "@lemol/framework/core";
@@ -14,6 +13,8 @@ import {
 	SQLiteRepository,
 	SqliteAsyncDatabase,
 	SqliteDatabase,
+	makeAsyncSQLiteRepository,
+	makeSQLiteRepository,
 } from "@lemol/framework/eventstore-sqlite";
 import {
 	makeBatchCommandBusLayer,
@@ -67,7 +68,7 @@ const schema = [
 	"CREATE TABLE totals (id TEXT PRIMARY KEY, total INTEGER NOT NULL)",
 ];
 
-describe.each(sqliteDrivers)("telemetry on %s", (_name, open) => {
+describe.each(sqliteDrivers)("telemetry on %s", (_name, open, layer) => {
 	const setUp = () => {
 		const handle = open();
 
@@ -406,12 +407,8 @@ describe.each(sqliteDrivers)("telemetry on %s", (_name, open) => {
 		).toBe(1);
 	});
 
-	it("hashes or omits aggregate.id on sync and async SQLite spans", async () => {
+	describe("aggregate.id", () => {
 		const id = "ada@example.org";
-		const handle = setUp();
-		const syncTelemetry = makeTelemetry();
-		const asyncTelemetry = makeTelemetry();
-		const omitTelemetry = makeTelemetry();
 
 		const SyncRepo =
 			Context.Service<SQLiteRepository<string, Counter, CounterEvent>>(
@@ -423,77 +420,38 @@ describe.each(sqliteDrivers)("telemetry on %s", (_name, open) => {
 				"AsyncRepo",
 			);
 
+		const repoConfig = { ...counterConfig, tableName: "events" };
 		const Bus = CommandBus<CounterCommand>();
 
-		const syncApp = makeCommandBusLayer({
-			workflows: counterWorkflows(SyncRepo),
-		}).pipe(
-			Layer.provideMerge(
-				Layer.succeed(
-					SyncRepo,
-					new SQLiteRepository(handle.db, {
-						...counterConfig,
-						tableName: "events",
-					}),
+		const store = (aggregateId: "plain" | "hashed" | "omit") =>
+			layer({ dbPath: ":memory:", schemaStatements: schema, aggregateId });
+
+		const syncApp = (identifier = "CommandBus", Repo = SyncRepo) =>
+			makeCommandBusLayer(
+				{ workflows: counterWorkflows(Repo) },
+				identifier,
+			).pipe(
+				Layer.provideMerge(
+					Layer.effect(Repo, makeSQLiteRepository(repoConfig)),
 				),
-			),
-		);
+			);
 
 		const asyncApp = makeBatchCommandBusLayer({
 			workflows: counterWorkflows(AsyncRepo),
 		}).pipe(
 			Layer.provideMerge(
-				Layer.succeed(
-					AsyncRepo,
-					new AsyncSQLiteRepository(handle.asyncDb, {
-						...counterConfig,
-						tableName: "events",
-					}),
-				),
+				Layer.effect(AsyncRepo, makeAsyncSQLiteRepository(repoConfig)),
 			),
 		);
 
-		await Effect.runPromise(
-			Effect.gen(function* () {
-				const bus = yield* Effect.service(Bus);
+		const dispatchTwice = Effect.gen(function* () {
+			const bus = yield* Effect.service(Bus);
 
-				yield* bus.dispatch({ _tag: "Increment", id, amount: 1n });
-				yield* bus.dispatch({ _tag: "Increment", id, amount: 2n });
-			}).pipe(
-				Effect.provide(syncApp),
-				Effect.provide(layerObservability({ aggregateId: "hashed" })),
-				Effect.provide(syncTelemetry.layer),
-			),
-		);
+			yield* bus.dispatch({ _tag: "Increment", id, amount: 1n });
+			yield* bus.dispatch({ _tag: "Increment", id, amount: 2n });
+		});
 
-		await Effect.runPromise(
-			Effect.gen(function* () {
-				const bus = yield* Effect.service(Bus);
-
-				yield* bus.dispatch({ _tag: "Increment", id, amount: 3n });
-			}).pipe(
-				Effect.provide(asyncApp),
-				Effect.provideService(SqliteAsyncDatabase, handle.asyncDb),
-				Effect.provide(layerObservability({ aggregateId: "hashed" })),
-				Effect.provide(asyncTelemetry.layer),
-			),
-		);
-
-		await Effect.runPromise(
-			Effect.gen(function* () {
-				const bus = yield* Effect.service(Bus);
-
-				yield* bus.dispatch({ _tag: "Increment", id, amount: 4n });
-			}).pipe(
-				Effect.provide(syncApp),
-				Effect.provide(layerObservability({ aggregateId: "omit" })),
-				Effect.provide(omitTelemetry.layer),
-			),
-		);
-
-		handle.close();
-
-		for (const telemetry of [syncTelemetry, asyncTelemetry]) {
+		const expectHashed = (telemetry: ReturnType<typeof makeTelemetry>) => {
 			const loads = telemetry.named(Spans.load);
 			const appends = telemetry.named(Spans.append);
 
@@ -511,13 +469,191 @@ describe.each(sqliteDrivers)("telemetry on %s", (_name, open) => {
 
 			expect(typeof loadHash).toBe("string");
 			expect(loadHash).toBe(appendHash);
-		}
 
-		for (const span of [
-			...omitTelemetry.named(Spans.load),
-			...omitTelemetry.named(Spans.append),
-		]) {
-			expect(span.attributes.has(SpanAttributes.aggregateId)).toBe(false);
-		}
+			for (const span of [...loads, ...appends]) {
+				expect(span.attributes.get(SpanAttributes.aggregateId)).toBe(loadHash);
+			}
+		};
+
+		const expectOmitted = (telemetry: ReturnType<typeof makeTelemetry>) => {
+			const spans = [
+				...telemetry.named(Spans.load),
+				...telemetry.named(Spans.append),
+			];
+
+			expect(spans.length).toBeGreaterThan(0);
+
+			for (const span of spans) {
+				expect(span.attributes.has(SpanAttributes.aggregateId)).toBe(false);
+			}
+		};
+
+		it("hashes it on a store's spans when its layer is given with Layer.provide", async () => {
+			const syncTelemetry = makeTelemetry();
+			const asyncTelemetry = makeTelemetry();
+
+			// The store's layer is not in what the program sees: its policy
+			// still applies, because the repository took it when it was built.
+			await Effect.runPromise(
+				dispatchTwice.pipe(
+					Effect.provide(syncApp().pipe(Layer.provide(store("hashed")))),
+					Effect.provide(syncTelemetry.layer),
+				),
+			);
+
+			await Effect.runPromise(
+				dispatchTwice.pipe(
+					Effect.provide(asyncApp.pipe(Layer.provide(store("hashed")))),
+					Effect.provide(asyncTelemetry.layer),
+				),
+			);
+
+			expectHashed(syncTelemetry);
+			expectHashed(asyncTelemetry);
+		});
+
+		it("hashes it on a store's spans when its layer is given with Layer.provideMerge", async () => {
+			const syncTelemetry = makeTelemetry();
+			const asyncTelemetry = makeTelemetry();
+
+			await Effect.runPromise(
+				dispatchTwice.pipe(
+					Effect.provide(syncApp().pipe(Layer.provideMerge(store("hashed")))),
+					Effect.provide(syncTelemetry.layer),
+				),
+			);
+
+			await Effect.runPromise(
+				dispatchTwice.pipe(
+					Effect.provide(asyncApp.pipe(Layer.provideMerge(store("hashed")))),
+					Effect.provide(asyncTelemetry.layer),
+				),
+			);
+
+			expectHashed(syncTelemetry);
+			expectHashed(asyncTelemetry);
+		});
+
+		it("omits it on a store's spans under omit", async () => {
+			const syncTelemetry = makeTelemetry();
+			const asyncTelemetry = makeTelemetry();
+
+			await Effect.runPromise(
+				dispatchTwice.pipe(
+					Effect.provide(syncApp().pipe(Layer.provide(store("omit")))),
+					Effect.provide(syncTelemetry.layer),
+				),
+			);
+
+			await Effect.runPromise(
+				dispatchTwice.pipe(
+					Effect.provide(asyncApp.pipe(Layer.provide(store("omit")))),
+					Effect.provide(asyncTelemetry.layer),
+				),
+			);
+
+			expectOmitted(syncTelemetry);
+			expectOmitted(asyncTelemetry);
+		});
+
+		it("applies each store's own policy when two stores share a runtime", async () => {
+			const telemetry = makeTelemetry();
+
+			const HashedRepo =
+				Context.Service<SQLiteRepository<string, Counter, CounterEvent>>(
+					"HashedRepo",
+				);
+
+			const OmittedRepo =
+				Context.Service<SQLiteRepository<string, Counter, CounterEvent>>(
+					"OmittedRepo",
+				);
+
+			const PlainRepo =
+				Context.Service<SQLiteRepository<string, Counter, CounterEvent>>(
+					"PlainRepo",
+				);
+
+			const HashedBus = CommandBus<CounterCommand>("HashedBus");
+			const OmittedBus = CommandBus<CounterCommand>("OmittedBus");
+			const PlainBus = CommandBus<CounterCommand>("PlainBus");
+
+			const app = Layer.mergeAll(
+				syncApp("HashedBus", HashedRepo).pipe(Layer.provide(store("hashed"))),
+				syncApp("OmittedBus", OmittedRepo).pipe(Layer.provide(store("omit"))),
+				syncApp("PlainBus", PlainRepo).pipe(Layer.provide(store("plain"))),
+			);
+
+			await Effect.runPromise(
+				Effect.gen(function* () {
+					for (const [tag, bus] of [
+						["hashed", HashedBus],
+						["omitted", OmittedBus],
+						["plain", PlainBus],
+					] as const) {
+						const service = yield* Effect.service(bus);
+
+						yield* service
+							.dispatch({ _tag: "Increment", id, amount: 1n })
+							.pipe(Effect.withSpan(tag));
+					}
+				}).pipe(Effect.provide(app), Effect.provide(telemetry.layer)),
+			);
+
+			const under = (parent: string) => {
+				const root = telemetry.named(parent)[0];
+
+				return telemetry.spans.filter(
+					(span) =>
+						(span.name === Spans.load || span.name === Spans.append) &&
+						telemetry.within(span, root!),
+				);
+			};
+
+			const hashed = under("hashed");
+			const omitted = under("omitted");
+			const plain = under("plain");
+
+			for (const spans of [hashed, omitted, plain]) {
+				expect(spans.length).toBe(2);
+			}
+
+			for (const span of hashed) {
+				const value = span.attributes.get(SpanAttributes.aggregateId);
+
+				expect(typeof value).toBe("string");
+				expect(value).not.toBe(id);
+			}
+
+			for (const span of omitted) {
+				expect(span.attributes.has(SpanAttributes.aggregateId)).toBe(false);
+			}
+
+			for (const span of plain) {
+				expect(span.attributes.get(SpanAttributes.aggregateId)).toBe(id);
+			}
+		});
+
+		it("keeps plain ids for a repository over a database no layer configured", async () => {
+			const handle = setUp();
+			const telemetry = makeTelemetry();
+
+			await Effect.runPromise(
+				dispatchTwice.pipe(
+					Effect.provide(
+						syncApp().pipe(
+							Layer.provide(Layer.succeed(SqliteDatabase, handle.db)),
+						),
+					),
+					Effect.provide(telemetry.layer),
+				),
+			);
+
+			handle.close();
+
+			for (const span of telemetry.named(Spans.load)) {
+				expect(span.attributes.get(SpanAttributes.aggregateId)).toBe(id);
+			}
+		});
 	});
 });
