@@ -1535,6 +1535,7 @@ layerSqlite({ dbPath: "app.db", schemaStatements });
 | `eventstore-sqlite/node-sqlite` | nothing | The module Node ships too; tested here on Bun. |
 | `eventstore-d1` | a D1 binding | Asynchronous only: batches instead of transactions. |
 | `eventstore-do` | `ctx.storage` | Synchronous (`SqliteDatabase`) and asynchronous (`SqliteAsyncDatabase`) on a SQLite-backed Durable Object. |
+| `eventstore-libsql` | `@libsql/client` (optional peer) | Asynchronous only: a write-mode batch is the unit of work; a local `file:` URL or Turso. |
 
 The Postgres modules are written against Effect's `SqlClient`, so any layer
 that provides one works. To bring another client — `pg`, `postgres` — without

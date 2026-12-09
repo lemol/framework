@@ -77,13 +77,7 @@ const BusLive = makeBatchCommandBusLayer<
 	],
 });
 
-const Database = layerLibsql({
-	url: `file:${dbPath}`,
-	schemaStatements: [
-		BALANCES_TABLE_SQL,
-		"CREATE TABLE IF NOT EXISTS account_owners (owner TEXT PRIMARY KEY, id TEXT NOT NULL)",
-	],
-});
+const Database = layerLibsql({ url: `file:${dbPath}` });
 
 const app = BusLive.pipe(
 	Layer.provideMerge(
