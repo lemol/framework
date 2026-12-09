@@ -32,8 +32,9 @@ one small bank running each way.
 Each step keeps the code of the one before it.
 
 1. **One process, one file.** `eventstore-sqlite` + `monolith-sqlite`. Read
-   models are updated in the command's transaction. On Cloudflare the file is
-   a D1 database and the transaction a batch: `eventstore-d1`.
+   models are updated in the command's transaction. On Cloudflare, use D1 with
+   batches (`eventstore-d1`), or one SQLite-backed Durable Object per boundary
+   with synchronous transactions (`eventstore-do`).
 2. **One process, Postgres.** `eventstore-pg` + `monolith-pg`. Same shape, with
    inline projections, optimistic concurrency retries and idempotent dispatch.
 3. **Several processes.** Run the same layers on every instance. Add
@@ -965,7 +966,11 @@ repository, `makeCommandBusLayer`, `makeSqliteProjector`, and
 
 - **One dispatch, one transaction.** `transactionSync` nests as savepoints and
   rolls back on failure, so multi-aggregate cascades, decision dispatches, and
-  inline read models commit or roll back together.
+  inline read models commit or roll back together. Open transaction state is
+  shared per `storage` across all framework wrappers; open transactions through
+  `SqliteDatabase.transaction` / `runSqliteTransaction` rather than nesting
+  framework immediate transactions inside a raw `storage.transactionSync` call
+  (which `DurableObjectStorage` does not expose to the driver).
 - **Projections that read before they write.** Because the transaction stays
   open, inline projection handlers can `query` current state before `execute` —
   what D1's batch-only projector cannot do. [`examples/do-worker`](examples/do-worker/worker.ts)
@@ -973,12 +978,16 @@ repository, `makeCommandBusLayer`, `makeSqliteProjector`, and
   summary projection.
 - **Schema.** `installDurableObjectEventStore` creates the tables (including
   `projection_versions` for `goLive`) inside one `transactionSync`;
-  `makeDurableObjectEventStoreSchemaSql` returns the `CREATE TABLE IF NOT EXISTS`
-  statements directly.
+  `makeDurableObjectEventStoreSchemaSql` returns the schema DDL entries
+  (tables, the tags table with its `CREATE INDEX IF NOT EXISTS` in one entry,
+  any snapshot tables, and caller-supplied `statements`).
 - **Integers.** Like D1, Durable Object SQLite returns integers as float64 and
-  binds no `bigint`. The stores read their own columns as text; a `bigint`
-  within `Number.MAX_SAFE_INTEGER` is bound as a number, and one outside is
-  refused with `RangeError` rather than rounded.
+  binds no `bigint`. The stores read their own columns as text; both inputs
+  (`bigint` or integer-valued `number`) and read results outside
+  `±Number.MAX_SAFE_INTEGER` are refused with `RangeError` rather than silently
+  rounded (conservatively on read, since Durable Object SQLite returns both
+  `INTEGER` and `REAL` as float64). Keep large integers in `TEXT` columns or
+  `CAST(... AS TEXT)` when querying them.
 
 ### Choosing between D1 and Durable Objects
 

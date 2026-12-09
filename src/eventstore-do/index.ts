@@ -22,6 +22,9 @@ import { Context, Effect, Layer } from "effect";
  * nothing here depends on the Workers types.
  */
 export interface SqlStorageCursorLike {
+	readonly next: () =>
+		| { readonly done?: false; readonly value: unknown }
+		| { readonly done: true; readonly value?: undefined };
 	readonly toArray: () => Array<unknown>;
 	readonly rowsWritten: number;
 }
@@ -45,15 +48,28 @@ export interface DurableObjectStorageLike {
 	readonly transactionSync: <T>(closure: () => T) => T;
 }
 
+const assertSafeNumber = (value: number): number => {
+	if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
+		throw new RangeError(
+			`Durable Object SQLite cannot hold the integer ${value} exactly; store it as text`,
+		);
+	}
+
+	return value;
+};
+
 /**
  * Durable Object SQLite binds no `bigint` and returns every integer as a
  * float64, and binds JS booleans as the text `"true"` / `"false"` rather than
  * `1` / `0`. Booleans become `1` / `0` (matching the other SQLite drivers);
- * a `bigint` that fits is bound as a number, and one that does not is refused
- * here before it can be silently rounded on the way back.
+ * `bigint` and integer-valued `number` inputs within `±Number.MAX_SAFE_INTEGER`
+ * bind as numbers, and values outside that range are refused with `RangeError`
+ * before they can be silently rounded.
  */
 const bindable = (value: unknown): unknown => {
 	if (typeof value === "boolean") return value ? 1 : 0;
+
+	if (typeof value === "number") return assertSafeNumber(value);
 
 	if (typeof value !== "bigint") return value;
 
@@ -70,12 +86,34 @@ const bindable = (value: unknown): unknown => {
 };
 
 /**
- * Durable Object SQLite reports a failure as a message alone, for example
- * `UNIQUE constraint failed: events.event_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_UNIQUE)`.
- * A primary key breaks with the same wording, and is not a unique constraint
- * to the stores, which is what the extended code is read for.
+ * Because Durable Object SQLite returns both `INTEGER` and `REAL` columns as
+ * JS float64 numbers, raw result values cannot distinguish a rounded 64-bit
+ * SQLite integer from a `REAL` of magnitude `>= 2**53`. Refusing any
+ * integer-valued result outside `±Number.MAX_SAFE_INTEGER` ensures an unsafe
+ * integer is never returned silently rounded; store or `CAST` large integers
+ * as `TEXT` instead.
  */
-const UNIQUE = /UNIQUE constraint failed:\s*(.+?)(?::\s*SQLITE_CONSTRAINT.*)?$/;
+const assertSafeRow = <T>(row: T): T => {
+	if (typeof row === "object" && row !== null) {
+		for (const value of Object.values(row)) {
+			if (typeof value === "number") assertSafeNumber(value);
+		}
+	}
+
+	return row;
+};
+
+/**
+ * Durable Object SQLite reports a unique constraint failure as a message with
+ * the extended code suffix, for example:
+ * `UNIQUE constraint failed: events.event_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_UNIQUE)`.
+ * Anchoring both ends ensures unrelated errors (like a missing quoted table
+ * name) stay storage errors, and a primary key violation
+ * (`SQLITE_CONSTRAINT_PRIMARYKEY`) is never misclassified while a genuine
+ * unique constraint on any valid column identifier still matches.
+ */
+const UNIQUE =
+	/^UNIQUE constraint failed:\s*(.+):\s*SQLITE_CONSTRAINT\s*\(extended:\s*SQLITE_CONSTRAINT_UNIQUE\)$/;
 
 const readable = (error: unknown): unknown => {
 	if (uniqueConstraintOf(error) !== undefined) return error;
@@ -83,12 +121,7 @@ const readable = (error: unknown): unknown => {
 	const message = error instanceof Error ? error.message : "";
 	const columns = message.match(UNIQUE)?.[1];
 
-	if (
-		columns === undefined ||
-		message.includes("SQLITE_CONSTRAINT_PRIMARYKEY")
-	) {
-		return error;
-	}
+	if (columns === undefined) return error;
 
 	return sqliteUniqueViolation(columns.trim(), error);
 };
@@ -101,6 +134,48 @@ const attempt = <A>(run: () => A): A => {
 	}
 };
 
+const firstRow = (cursor: SqlStorageCursorLike): unknown => {
+	const step = cursor.next();
+
+	return step.done ? undefined : assertSafeRow(step.value);
+};
+
+const allRows = (cursor: SqlStorageCursorLike): ReadonlyArray<unknown> =>
+	cursor.toArray().map(assertSafeRow);
+
+/**
+ * Open transaction depth per `DurableObjectStorage`, shared across all
+ * framework wrappers over the same storage. Cloudflare's `DurableObjectStorage`
+ * does not expose whether a raw `storage.transactionSync` call is currently
+ * active (and forbids raw `BEGIN`/`SAVEPOINT` SQL), so callers should open
+ * transactions through `SqliteDatabase.transaction` / `runSqliteTransaction`
+ * rather than nesting framework immediate transactions inside a raw
+ * `storage.transactionSync`.
+ */
+const transactionDepths = new WeakMap<DurableObjectStorageLike, number>();
+
+const runTrackedTransaction = <A>(
+	storage: DurableObjectStorageLike,
+	fn: () => A,
+): A =>
+	attempt(() =>
+		storage.transactionSync(() => {
+			const depth = transactionDepths.get(storage) ?? 0;
+
+			transactionDepths.set(storage, depth + 1);
+
+			try {
+				return fn();
+			} finally {
+				if (depth === 0) {
+					transactionDepths.delete(storage);
+				} else {
+					transactionDepths.set(storage, depth);
+				}
+			}
+		}),
+	);
+
 /**
  * A SQLite-backed Durable Object's storage as the synchronous SQLite the
  * stores are written against. Everything that runs on `SqliteDatabase` runs on
@@ -110,34 +185,26 @@ const attempt = <A>(run: () => A): A => {
 export function makeDurableObjectDatabase(
 	storage: DurableObjectStorageLike,
 ): SqliteDatabase {
-	let depth = 0;
-
 	const exec = (sql: string, params: ReadonlyArray<unknown> = []) =>
-		attempt(() => storage.sql.exec(sql, ...params.map(bindable)));
+		storage.sql.exec(sql, ...params.map(bindable));
 
 	return {
-		all: (sql, ...params) => exec(sql, params).toArray(),
-		get: (sql, ...params) => exec(sql, params).toArray()[0],
+		all: (sql, ...params) => attempt(() => allRows(exec(sql, params))),
+		get: (sql, ...params) => attempt(() => firstRow(exec(sql, params))),
 		run: (sql, ...params) => {
-			exec(sql, params);
+			attempt(() => {
+				exec(sql, params);
+			});
 		},
 		transaction:
 			<A>(fn: () => A) =>
 			(): A =>
-				attempt(() =>
-					storage.transactionSync(() => {
-						depth += 1;
-
-						try {
-							return fn();
-						} finally {
-							depth -= 1;
-						}
-					}),
-				),
-		isTransaction: () => depth > 0,
+				runTrackedTransaction(storage, fn),
+		isTransaction: () => (transactionDepths.get(storage) ?? 0) > 0,
 		exec: (sql) => {
-			exec(sql);
+			attempt(() => {
+				exec(sql);
+			});
 		},
 	};
 }
@@ -151,33 +218,46 @@ export function makeDurableObjectAsyncDatabase(
 	storage: DurableObjectStorageLike,
 ): SqliteAsyncDatabase {
 	const exec = (sql: string, params: ReadonlyArray<unknown> = []) =>
-		attempt(() => storage.sql.exec(sql, ...params.map(bindable)));
+		storage.sql.exec(sql, ...params.map(bindable));
 
 	return {
 		all: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) =>
-			exec(sql, params).toArray() as ReadonlyArray<T>,
+			attempt(() => allRows(exec(sql, params))) as ReadonlyArray<T>,
 		get: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) =>
-			exec(sql, params).toArray()[0] as T | undefined,
+			attempt(() => firstRow(exec(sql, params))) as T | undefined,
 		exec: async (sql) => {
-			exec(sql);
+			attempt(() => {
+				exec(sql);
+			});
 		},
 		batch: async (
 			statements: ReadonlyArray<BatchStatement>,
 		): Promise<ReadonlyArray<BatchStatementResult>> => {
 			if (statements.length === 0) return [];
 
-			return attempt(() =>
-				storage.transactionSync(() =>
-					statements.map((statement) => {
-						exec(statement.sql, statement.params ?? []);
+			return runTrackedTransaction(storage, () =>
+				statements.map((statement) => {
+					const beforeRow = firstRow(
+						storage.sql.exec("SELECT total_changes() AS total"),
+					) as { readonly total?: number } | undefined;
 
-						const row = storage.sql
-							.exec("SELECT changes() AS changes")
-							.toArray()[0] as { readonly changes?: number } | undefined;
+					exec(statement.sql, statement.params ?? []);
 
-						return { affectedRows: row?.changes ?? 0 };
-					}),
-				),
+					const afterRow = firstRow(
+						storage.sql.exec(
+							"SELECT total_changes() AS total, changes() AS changes",
+						),
+					) as
+						| { readonly total?: number; readonly changes?: number }
+						| undefined;
+
+					const affectedRows =
+						(afterRow?.total ?? 0) === (beforeRow?.total ?? 0)
+							? 0
+							: (afterRow?.changes ?? 0);
+
+					return { affectedRows };
+				}),
 			);
 		},
 	};
@@ -209,8 +289,10 @@ export interface DurableObjectEventStoreSchemaOptions {
 }
 
 /**
- * Every statement the event store needs, each one `CREATE TABLE IF NOT
- * EXISTS` — for a Durable Object constructor or `installDurableObjectEventStore`.
+ * Schema DDL entries the event store needs — each table (with the tags entry
+ * including its `CREATE INDEX IF NOT EXISTS`), any snapshot tables, and any
+ * caller-supplied `statements` — for a Durable Object constructor or
+ * `installDurableObjectEventStore`.
  */
 export function makeDurableObjectEventStoreSchemaSql(
 	options: DurableObjectEventStoreSchemaOptions = {},

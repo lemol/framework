@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { Glob } from "bun";
+import ts from "typescript";
 
 /** Any `@lemol/*` name but this package's own is an edge to another repository. */
 const otherLemolPackage = /@lemol\/(?!framework\b)/;
@@ -109,7 +110,39 @@ test("privacy for one store does not reach into the other's", () => {
 	}
 });
 
+const moduleSpecifiers = (text: string): ReadonlyArray<string> => {
+	const info = ts.preProcessFile(text, true, true);
+
+	return [
+		...info.importedFiles.map((file) => file.fileName),
+		...info.typeReferenceDirectives.map((directive) => directive.fileName),
+	];
+};
+
+const isCloudflareSpecifier = (specifier: string): boolean =>
+	specifier.startsWith("cloudflare:") || specifier.startsWith("@cloudflare/");
+
 test("only Cloudflare drivers touch Cloudflare imports", () => {
+	const forms = [
+		'import { DurableObject } from "cloudflare:workers";',
+		'import type { D1Database } from "@cloudflare/workers-types";',
+		'import "cloudflare:workers";',
+		'const m = await import("cloudflare:workers");',
+		'const r = require("@cloudflare/workers-types");',
+		'import { x } from /* comment */ "cloudflare:workers";',
+		'export { DurableObject } from "cloudflare:workers";',
+		'export type { D1Database } from "@cloudflare/workers-types";',
+		'type X = import("cloudflare:workers").DurableObject;',
+		'/// <reference types="@cloudflare/workers-types" />',
+	];
+
+	for (const form of forms) {
+		expect(
+			moduleSpecifiers(form).some(isCloudflareSpecifier),
+			`boundary scanner must catch: ${form}`,
+		).toBe(true);
+	}
+
 	for (const file of new Glob("src/**/*.ts").scanSync({ onlyFiles: true })) {
 		if (
 			file === "src/eventstore-d1/index.ts" ||
@@ -120,10 +153,12 @@ test("only Cloudflare drivers touch Cloudflare imports", () => {
 
 		const text = readFileSync(file, "utf8");
 
-		expect(
-			text,
-			`${file} must not import anything from Cloudflare`,
-		).not.toMatch(/from\s+["'](?:cloudflare:|@cloudflare\/)/);
+		for (const specifier of moduleSpecifiers(text)) {
+			expect(
+				isCloudflareSpecifier(specifier),
+				`${file} must not import anything from Cloudflare (found ${specifier})`,
+			).toBe(false);
+		}
 	}
 });
 

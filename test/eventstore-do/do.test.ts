@@ -13,7 +13,7 @@ runEventStoreContractSuite("Cloudflare Durable Object", async () => ({
 }));
 
 describe("the event store on Cloudflare Durable Object", () => {
-	it("lists the schema as statements a migration or constructor can run", () => {
+	it("lists the schema as DDL entries a migration or constructor can run", () => {
 		const statements = makeDurableObjectEventStoreSchemaSql({
 			snapshotTables: ["counter_snapshots"],
 			statements: ["CREATE TABLE IF NOT EXISTS extra (id TEXT)"],
@@ -21,17 +21,26 @@ describe("the event store on Cloudflare Durable Object", () => {
 
 		expect(statements).toHaveLength(6);
 		expect(statements.every((sql) => sql.includes("IF NOT EXISTS"))).toBe(true);
+		expect(statements[1]).toContain("CREATE INDEX IF NOT EXISTS");
 	});
 
 	it("handles integers, booleans, missing rows, and refuses integers DO SQLite would round", async () => {
 		const handle = await openDurableObject();
 		const result = await handle.call<{
 			readonly row: unknown;
+			readonly minRow: unknown;
 			readonly all: ReadonlyArray<unknown>;
 			readonly missing: unknown;
 			readonly refusedHighName: string;
 			readonly refusedLowName: string;
+			readonly refusedHighNumberName: string;
+			readonly refusedLowNumberName: string;
+			readonly refusedReadPosSyncGet: string;
+			readonly refusedReadNegSyncAll: string;
+			readonly refusedReadPosAsyncGet: string;
+			readonly refusedReadNegAsyncAll: string;
 			readonly exactText: unknown;
+			readonly exactTextAsync: unknown;
 		}>("/check/integers");
 
 		expect(result.row).toEqual({
@@ -39,29 +48,95 @@ describe("the event store on Cloudflare Durable Object", () => {
 			name: "fits",
 			n: Number.MAX_SAFE_INTEGER,
 			flag: 1,
+			ratio: 1.5,
 		});
-		expect(result.all).toEqual([{ n: Number.MAX_SAFE_INTEGER }]);
+		expect(result.minRow).toEqual({
+			id: 2,
+			name: "min",
+			n: Number.MIN_SAFE_INTEGER,
+			flag: 0,
+			ratio: -0.25,
+		});
+		expect(result.all).toEqual([
+			{ n: Number.MAX_SAFE_INTEGER },
+			{ n: Number.MIN_SAFE_INTEGER },
+		]);
 		expect(result.missing).toBeNull();
 		expect(result.refusedHighName).toBe("RangeError");
 		expect(result.refusedLowName).toBe("RangeError");
-		expect(result.exactText).toEqual({ n: "9007199254740993" });
+		expect(result.refusedHighNumberName).toBe("RangeError");
+		expect(result.refusedLowNumberName).toBe("RangeError");
+		expect(result.refusedReadPosSyncGet).toBe("RangeError");
+		expect(result.refusedReadNegSyncAll).toBe("RangeError");
+		expect(result.refusedReadPosAsyncGet).toBe("RangeError");
+		expect(result.refusedReadNegAsyncAll).toBe("RangeError");
+		expect(result.exactText).toEqual({
+			pos: "9007199254740993",
+			neg: "-9007199254740993",
+		});
+		expect(result.exactTextAsync).toEqual({
+			pos: "9007199254740993",
+			neg: "-9007199254740993",
+		});
 	});
 
-	it("runs immediate transactions and refuses nesting them", async () => {
+	it("runs immediate transactions and refuses nesting them across wrappers on the same storage", async () => {
 		const handle = await openDurableObject();
 		const result = await handle.call<{
+			readonly outsideFlags: ReadonlyArray<boolean>;
+			readonly insideFlags: ReadonlyArray<boolean>;
+			readonly afterFlags: ReadonlyArray<boolean>;
 			readonly committedOk: boolean;
 			readonly rolledBackFailed: boolean;
 			readonly outerOk: boolean;
 			readonly nestedMessage: string;
+			readonly crossWrapperMessage: string;
+			readonly crossWrapperRan: boolean;
+			readonly nestedImmediateMessage: string;
 			readonly rows: ReadonlyArray<unknown>;
 		}>("/check/immediate-transaction");
 
+		expect(result.outsideFlags).toEqual([false, false]);
+		expect(result.insideFlags).toEqual([true, true]);
+		expect(result.afterFlags).toEqual([false, false]);
 		expect(result.committedOk).toBe(true);
 		expect(result.rolledBackFailed).toBe(true);
 		expect(result.outerOk).toBe(true);
 		expect(result.nestedMessage).toContain("cannot begin inside another");
+		expect(result.crossWrapperMessage).toContain("cannot begin inside another");
+		expect(result.crossWrapperRan).toBe(false);
+		expect(result.nestedImmediateMessage).toContain(
+			"cannot begin inside another",
+		);
 		expect(result.rows).toEqual([{ name: "imm" }]);
+	});
+
+	it("reads only the first row in get without materializing the rest", async () => {
+		const handle = await openDurableObject();
+		const result = await handle.call<{
+			readonly syncRecursive: unknown;
+			readonly asyncRecursive: unknown;
+			readonly syncOverflowLater: unknown;
+			readonly asyncOverflowLater: unknown;
+			readonly syncOverflowFirstIsError: boolean;
+			readonly asyncOverflowFirstIsError: boolean;
+		}>("/check/get-cursor");
+
+		expect(result.syncRecursive).toEqual({ x: 1 });
+		expect(result.asyncRecursive).toEqual({ x: 1 });
+		expect(result.syncOverflowLater).toEqual({ n: 1, a: 1 });
+		expect(result.asyncOverflowLater).toEqual({ n: 1, a: 1 });
+		expect(result.syncOverflowFirstIsError).toBe(true);
+		expect(result.asyncOverflowFirstIsError).toBe(true);
+	});
+
+	it("reports per-statement affectedRows in a mixed batch without leaking prior counts", async () => {
+		const handle = await openDurableObject();
+		const result = await handle.call<{
+			readonly counts: ReadonlyArray<number>;
+		}>("/check/batch-counts");
+
+		expect(result.counts).toEqual([1, 0, 0, 0, 1, 1]);
 	});
 
 	it("runs the synchronous command bus, an inline projector that reads before writing, and tagged appends", async () => {

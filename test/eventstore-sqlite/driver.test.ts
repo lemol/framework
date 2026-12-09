@@ -218,6 +218,8 @@ describe("SQLite through Cloudflare Durable Object", () => {
 			readonly all: ReadonlyArray<unknown>;
 			readonly missing: unknown;
 			readonly refusedHighName: string;
+			readonly refusedHighNumberName: string;
+			readonly refusedReadPosSyncGet: string;
 		}>("/check/integers");
 
 		expect(result.row).toEqual({
@@ -225,10 +227,16 @@ describe("SQLite through Cloudflare Durable Object", () => {
 			name: "fits",
 			n: Number.MAX_SAFE_INTEGER,
 			flag: 1,
+			ratio: 1.5,
 		});
-		expect(result.all).toEqual([{ n: Number.MAX_SAFE_INTEGER }]);
+		expect(result.all).toEqual([
+			{ n: Number.MAX_SAFE_INTEGER },
+			{ n: Number.MIN_SAFE_INTEGER },
+		]);
 		expect(result.missing).toBeNull();
 		expect(result.refusedHighName).toBe("RangeError");
+		expect(result.refusedHighNumberName).toBe("RangeError");
+		expect(result.refusedReadPosSyncGet).toBe("RangeError");
 	});
 
 	it("says which unique constraint a statement broke", async () => {
@@ -237,12 +245,22 @@ describe("SQLite through Cloudflare Durable Object", () => {
 			readonly uniqueConstraint: string | null;
 			readonly primaryKeyIsError: boolean;
 			readonly primaryKeyConstraint: string | null;
+			readonly missingTableIsError: boolean;
+			readonly missingTableConstraint: string | null;
+			readonly trickyColumnConstraint: string | null;
+			readonly compoundConstraint: string | null;
 			readonly helperConstraint: string | null;
 		}>("/check/constraints");
 
 		expect(result.uniqueConstraint).toBe("things.name");
 		expect(result.primaryKeyIsError).toBe(true);
 		expect(result.primaryKeyConstraint).toBeNull();
+		expect(result.missingTableIsError).toBe(true);
+		expect(result.missingTableConstraint).toBeNull();
+		expect(result.trickyColumnConstraint).toBe(
+			"edge.SQLITE_CONSTRAINT_PRIMARYKEY",
+		);
+		expect(result.compoundConstraint).toBe("pair.a, pair.b");
 		expect(result.helperConstraint).toBe("t.a, t.b");
 	});
 

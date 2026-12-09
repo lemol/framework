@@ -116,22 +116,48 @@ try {
 		`    north rebuilt from ${rebuilt.body.replayed} events: ${formatSummary(finalNorth.body)}`,
 	);
 
+	// Exact bigint amounts beyond Number.MAX_SAFE_INTEGER and controlled errors
+	// for malformed amounts or malformed branch routes.
+	await call("vault", "POST", "/open", { id: "reserve", owner: "Reserve" });
+	await call("vault", "POST", "/deposit", {
+		id: "reserve",
+		amount: "9007199254740993",
+	});
+	await call("vault", "POST", "/deposit", { id: "reserve", amount: 1 });
+
+	const badAmount = await call("vault", "POST", "/deposit", {
+		id: "reserve",
+		amount: "1.5",
+	});
+
+	const vault = await call("vault", "GET", "/summary");
+
+	const malformedRoute = await miniflare.dispatchFetch(
+		"http://bank.example/branches/north//any/summary",
+	);
+
 	const expectedNorth =
 		"Alice: 70 (peak 100, 2 moves), Bob: 30 (peak 30, 1 moves)";
 
 	const expectedSouth = "Carol: 250 (peak 250, 1 moves)";
+	const expectedVault =
+		"Reserve: 9007199254740994 (peak 9007199254740994, 2 moves)";
 
 	if (
 		formatSummary(north.body) !== expectedNorth ||
 		formatSummary(afterRefusals.body) !== expectedNorth ||
 		formatSummary(finalNorth.body) !== expectedNorth ||
 		formatSummary(south.body) !== expectedSouth ||
+		formatSummary(vault.body) !== expectedVault ||
 		overdraft.status !== 422 ||
 		nowhere.status !== 422 ||
+		badAmount.status !== 400 ||
+		badAmount.body.error !== "InvalidAmount" ||
+		malformedRoute.status !== 404 ||
 		rebuilt.body.replayed !== 5
 	) {
 		throw new Error(
-			`Unexpected outcome: north=${formatSummary(finalNorth.body)}, south=${formatSummary(south.body)}`,
+			`Unexpected outcome: north=${formatSummary(finalNorth.body)}, south=${formatSummary(south.body)}, vault=${formatSummary(vault.body)}, badAmount=${badAmount.status}, malformedRoute=${malformedRoute.status}`,
 		);
 	}
 } finally {

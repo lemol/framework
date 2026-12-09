@@ -164,37 +164,85 @@ export class TestSqlDO extends DurableObject {
 
 			if (pathname === "/check/integers") {
 				db.exec(
-					"CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT UNIQUE, n INTEGER, flag INTEGER)",
+					"CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT UNIQUE, n INTEGER, flag INTEGER, ratio REAL)",
 				);
 				db.run(
-					"INSERT INTO things (id, name, n, flag) VALUES (?, ?, ?, ?)",
+					"INSERT INTO things (id, name, n, flag, ratio) VALUES (?, ?, ?, ?, ?)",
 					1n,
 					"fits",
 					BigInt(Number.MAX_SAFE_INTEGER),
 					true,
+					1.5,
+				);
+				db.run(
+					"INSERT INTO things (id, name, n, flag, ratio) VALUES (?, ?, ?, ?, ?)",
+					2,
+					"min",
+					Number.MIN_SAFE_INTEGER,
+					false,
+					-0.25,
 				);
 
-				const refusedHigh = caught(() =>
+				const refusedHighBigInt = caught(() =>
 					db.all("SELECT ? AS n", 9007199254740993n),
 				);
 
-				const refusedLow = caught(() =>
+				const refusedLowBigInt = caught(() =>
 					db.all("SELECT ? AS n", -9007199254740993n),
 				);
 
+				const refusedHighNumber = caught(() =>
+					db.all("SELECT ? AS n", 2 ** 53),
+				);
+
+				const refusedLowNumber = caught(() =>
+					db.all("SELECT ? AS n", -(2 ** 53)),
+				);
+
+				const refusedReadPosSyncGet = caught(() =>
+					db.get("SELECT 9007199254740993 AS n"),
+				);
+
+				const refusedReadNegSyncAll = caught(() =>
+					db.all("SELECT -9007199254740993 AS n"),
+				);
+
+				const refusedReadPosAsyncGet = await asyncDb
+					.get("SELECT 9007199254740993 AS n")
+					.catch((error: unknown) => error);
+
+				const refusedReadNegAsyncAll = await asyncDb
+					.all("SELECT -9007199254740993 AS n")
+					.catch((error: unknown) => error);
+
+				const errName = (error: unknown) =>
+					error instanceof RangeError ? "RangeError" : String(error);
+
 				return Response.json({
-					row: db.get("SELECT id, name, n, flag FROM things WHERE id = ?", 1),
-					all: db.all("SELECT n FROM things"),
-					missing: db.get("SELECT * FROM things WHERE id = 2") ?? null,
-					refusedHighName:
-						refusedHigh instanceof RangeError
-							? "RangeError"
-							: String(refusedHigh),
-					refusedLowName:
-						refusedLow instanceof RangeError
-							? "RangeError"
-							: String(refusedLow),
-					exactText: db.get("SELECT CAST(9007199254740993 AS TEXT) AS n"),
+					row: db.get(
+						"SELECT id, name, n, flag, ratio FROM things WHERE id = ?",
+						1,
+					),
+					minRow: db.get(
+						"SELECT id, name, n, flag, ratio FROM things WHERE id = ?",
+						2,
+					),
+					all: db.all("SELECT n FROM things ORDER BY id"),
+					missing: db.get("SELECT * FROM things WHERE id = 3") ?? null,
+					refusedHighName: errName(refusedHighBigInt),
+					refusedLowName: errName(refusedLowBigInt),
+					refusedHighNumberName: errName(refusedHighNumber),
+					refusedLowNumberName: errName(refusedLowNumber),
+					refusedReadPosSyncGet: errName(refusedReadPosSyncGet),
+					refusedReadNegSyncAll: errName(refusedReadNegSyncAll),
+					refusedReadPosAsyncGet: errName(refusedReadPosAsyncGet),
+					refusedReadNegAsyncAll: errName(refusedReadNegAsyncAll),
+					exactText: db.get(
+						"SELECT CAST(9007199254740993 AS TEXT) AS pos, CAST(-9007199254740993 AS TEXT) AS neg",
+					),
+					exactTextAsync: await asyncDb.get(
+						"SELECT CAST(9007199254740993 AS TEXT) AS pos, CAST(-9007199254740993 AS TEXT) AS neg",
+					),
 				});
 			}
 
@@ -202,7 +250,17 @@ export class TestSqlDO extends DurableObject {
 				db.exec(
 					"CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
 				);
+				db.exec(
+					'CREATE TABLE edge (id INTEGER PRIMARY KEY, "SQLITE_CONSTRAINT_PRIMARYKEY" TEXT UNIQUE)',
+				);
+				db.exec(
+					"CREATE TABLE pair (id INTEGER PRIMARY KEY, a TEXT, b TEXT, UNIQUE(a, b))",
+				);
 				db.run("INSERT INTO things (id, name) VALUES (1, 'one')");
+				db.run(
+					"INSERT INTO edge (id, \"SQLITE_CONSTRAINT_PRIMARYKEY\") VALUES (1, 'dup')",
+				);
+				db.run("INSERT INTO pair (id, a, b) VALUES (1, 'x', 'y')");
 
 				const unique = caught(() =>
 					db.run("INSERT INTO things (id, name) VALUES (2, 'one')"),
@@ -214,14 +272,89 @@ export class TestSqlDO extends DurableObject {
 
 				const syntax = caught(() => db.all("SELEKT 1"));
 
+				const missingUniqueNamedTable = caught(() =>
+					db.all('SELECT * FROM "UNIQUE constraint failed: unrelated"'),
+				);
+
+				const trickyColumnUnique = caught(() =>
+					db.run(
+						"INSERT INTO edge (id, \"SQLITE_CONSTRAINT_PRIMARYKEY\") VALUES (2, 'dup')",
+					),
+				);
+
+				const compoundUnique = caught(() =>
+					db.run("INSERT INTO pair (id, a, b) VALUES (2, 'x', 'y')"),
+				);
+
 				return Response.json({
 					uniqueConstraint: uniqueConstraintOf(unique) ?? null,
 					primaryKeyIsError: primaryKey instanceof Error,
 					primaryKeyConstraint: uniqueConstraintOf(primaryKey) ?? null,
 					syntaxIsError: syntax instanceof Error,
 					syntaxConstraint: uniqueConstraintOf(syntax) ?? null,
+					missingTableIsError: missingUniqueNamedTable instanceof Error,
+					missingTableConstraint:
+						uniqueConstraintOf(missingUniqueNamedTable) ?? null,
+					trickyColumnConstraint:
+						uniqueConstraintOf(trickyColumnUnique) ?? null,
+					compoundConstraint: uniqueConstraintOf(compoundUnique) ?? null,
 					helperConstraint:
 						uniqueConstraintOf(sqliteUniqueViolation("t.a, t.b", null)) ?? null,
+				});
+			}
+
+			if (pathname === "/check/get-cursor") {
+				const recursiveSql =
+					"WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t WHERE x < 10000) SELECT x FROM t";
+
+				const overflowLaterSql =
+					"WITH rows(n, v) AS (VALUES (1, 1), (2, 2), (3, -9223372036854775808)) SELECT n, abs(v) AS a FROM rows";
+
+				const overflowFirstSql = "SELECT abs(-9223372036854775808) AS a";
+
+				const syncOverflowFirst = caught(() => db.get(overflowFirstSql));
+
+				const asyncOverflowFirst = await asyncDb
+					.get(overflowFirstSql)
+					.catch((error: unknown) => error);
+
+				return Response.json({
+					syncRecursive: db.get(recursiveSql),
+					asyncRecursive: await asyncDb.get(recursiveSql),
+					syncOverflowLater: db.get(overflowLaterSql),
+					asyncOverflowLater: await asyncDb.get(overflowLaterSql),
+					syncOverflowFirstIsError: syncOverflowFirst instanceof Error,
+					asyncOverflowFirstIsError: asyncOverflowFirst instanceof Error,
+				});
+			}
+
+			if (pathname === "/check/batch-counts") {
+				await asyncDb.exec(
+					"CREATE TABLE indexed_items (id INTEGER PRIMARY KEY, a TEXT UNIQUE, b TEXT UNIQUE)",
+				);
+
+				const results = await asyncDb.batch([
+					{
+						sql: "INSERT INTO indexed_items (id, a, b) VALUES (?, ?, ?)",
+						params: [1, "a1", "b1"],
+					},
+					{ sql: "SELECT * FROM indexed_items" },
+					{
+						sql: "CREATE TABLE IF NOT EXISTS extra_batch_table (id INTEGER PRIMARY KEY)",
+					},
+					{
+						sql: "UPDATE indexed_items SET a = ? WHERE id = ?",
+						params: ["none", 999],
+					},
+					{
+						sql: "UPDATE indexed_items SET a = ? WHERE id = ?",
+						params: ["a1-updated", 1],
+					},
+					{ sql: "DELETE FROM indexed_items WHERE id = ?", params: [1] },
+				]);
+
+				return Response.json({
+					counts: results.map((result) => result.affectedRows),
 				});
 			}
 
@@ -266,9 +399,16 @@ export class TestSqlDO extends DurableObject {
 			}
 
 			if (pathname === "/check/immediate-transaction") {
+				const otherDb = makeDurableObjectDatabase(this.storage);
+
 				db.exec(
 					"CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
 				);
+
+				const outsideFlags = [
+					db.isTransaction?.() ?? false,
+					otherDb.isTransaction?.() ?? false,
+				];
 
 				const committed = runSqliteImmediateTransaction(db, () => {
 					db.run("INSERT INTO things (id, name) VALUES (1, 'imm')");
@@ -283,8 +423,17 @@ export class TestSqlDO extends DurableObject {
 				});
 
 				let nestedMessage = "";
+				let crossWrapperMessage = "";
+				let crossWrapperRan = false;
+				let insideFlags: ReadonlyArray<boolean> = [];
+				let nestedImmediateMessage = "";
 
 				const outer = runSqliteTransaction(db, () => {
+					insideFlags = [
+						db.isTransaction?.() ?? false,
+						otherDb.isTransaction?.() ?? false,
+					];
+
 					const nested = runSqliteImmediateTransaction(db, () =>
 						Result.succeed("never" as const),
 					);
@@ -293,14 +442,55 @@ export class TestSqlDO extends DurableObject {
 						nestedMessage = nested.failure.message;
 					}
 
-					return Result.succeed("outer-ok" as const);
+					const crossNested = runSqliteImmediateTransaction(otherDb, () => {
+						crossWrapperRan = true;
+
+						return Result.succeed("never" as const);
+					});
+
+					if (Result.isFailure(crossNested)) {
+						crossWrapperMessage = crossNested.failure.message;
+					}
+
+					const savepoint = runSqliteTransaction(otherDb, () => {
+						otherDb.run("INSERT INTO things (id, name) VALUES (3, 'sp')");
+
+						return Result.fail("undo" as const);
+					});
+
+					return Result.isFailure(savepoint)
+						? Result.succeed("outer-ok" as const)
+						: Result.fail("savepoint-did-not-fail" as const);
 				});
 
+				runSqliteImmediateTransaction(db, () => {
+					const innerImmediate = runSqliteImmediateTransaction(otherDb, () =>
+						Result.succeed("never" as const),
+					);
+
+					if (Result.isFailure(innerImmediate)) {
+						nestedImmediateMessage = innerImmediate.failure.message;
+					}
+
+					return Result.succeed("ok" as const);
+				});
+
+				const afterFlags = [
+					db.isTransaction?.() ?? false,
+					otherDb.isTransaction?.() ?? false,
+				];
+
 				return Response.json({
+					outsideFlags,
+					insideFlags,
+					afterFlags,
 					committedOk: Result.isSuccess(committed),
 					rolledBackFailed: Result.isFailure(rolledBack),
 					outerOk: Result.isSuccess(outer),
 					nestedMessage,
+					crossWrapperMessage,
+					crossWrapperRan,
+					nestedImmediateMessage,
 					rows: db.all("SELECT name FROM things ORDER BY id"),
 				});
 			}
