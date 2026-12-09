@@ -70,6 +70,8 @@ test("a module for one store does not reach into the other's", () => {
 });
 
 // Personal data declarations need their schemas and nothing that stores them.
+// The one exception is `node:crypto`: a synchronous store unwraps
+// synchronously, and it is present wherever a synchronous SQLite driver is.
 test("privacy imports nothing but core", () => {
 	const files = [
 		...new Glob("src/privacy/**/*.ts").scanSync({ onlyFiles: true }),
@@ -82,6 +84,7 @@ test("privacy imports nothing but core", () => {
 			expect(
 				specifier === "@lemol/framework/core" ||
 					specifier === "effect" ||
+					specifier === "node:crypto" ||
 					specifier.startsWith("./"),
 				`${file}: privacy imports nothing but core, not ${specifier}`,
 			).toBe(true);
