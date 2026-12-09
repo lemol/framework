@@ -7,6 +7,7 @@
 import {
 	CommandBus,
 	isConcurrencyConflict,
+	type DataError,
 	type EventListener,
 } from "@lemol/framework/core";
 import {
@@ -99,7 +100,7 @@ for (let n = 0; n < Number(count); n += 1) {
 				Cause.findErrorOption(exit.cause),
 				(error) =>
 					error._tag !== "WorkflowInternalError" &&
-					isConcurrencyConflict(error),
+					isConcurrencyConflict(error as DataError),
 			) ||
 			again > 10_000
 		) {

@@ -19,13 +19,19 @@ import {
 	concurrencyConflict,
 	count,
 	countAppended,
+	isAppendConditionFailed,
 	isConcurrencyConflict,
+	isDecisionWorkflowDef,
 	storageError,
 	tally,
+	type DecisionWorkflowDef,
+	type TaggedEventStore,
 } from "@lemol/framework/core";
 import {
 	type AsyncSQLiteRepository,
 	SqliteAsyncDatabase,
+	SqliteDatabase,
+	runSqliteImmediateTransaction,
 	uniqueConstraintOf,
 } from "@lemol/framework/eventstore-sqlite";
 import { Context, Effect, Layer, Result, Tracer } from "effect";
@@ -68,7 +74,8 @@ const countConflicts = <A, E, R>(
 ): Effect.Effect<A, E, R> =>
 	dispatch.pipe(
 		Effect.tapError((error) =>
-			isConcurrencyConflict(error as DataError) === true
+			isConcurrencyConflict(error as DataError) === true ||
+			isAppendConditionFailed(error) === true
 				? count(Metrics.dispatchConflicts, MetricAttributes.command, command)
 				: Effect.void,
 		),
@@ -130,7 +137,10 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 			}
 
 			const repositoryOf = (
-				workflow: AnyWorkflowDef<Command, Command, Error, R>,
+				workflow: Exclude<
+					AnyWorkflowDef<Command, Command, Error, R>,
+					DecisionWorkflowDef<any, any, any, any, any, any>
+				>,
 			): Effect.Effect<AsyncSQLiteRepository<string, unknown, Tagged>> =>
 				Effect.service(workflow.model.repositoryService).pipe(
 					Effect.provide(context),
@@ -160,6 +170,16 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 							return Effect.fail(
 								new WorkflowInternalError(
 									`No workflow registered for command tag: ${command._tag}`,
+								),
+							);
+						}
+
+						// A read cannot be part of a batch, so a decision's
+						// query and its append cannot commit together here.
+						if (isDecisionWorkflowDef(workflow)) {
+							return Effect.fail(
+								new WorkflowInternalError(
+									`Decision workflows read before they write, which a batch cannot hold atomically: dispatch ${command._tag} through makeCommandBusLayer or makePgCommandBusLayer instead`,
 								),
 							);
 						}
@@ -336,11 +356,28 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 			// The registry types repositories as `any`; recovering a concrete
 			// signature here keeps the rest of the bus honestly typed.
 			const repositoryOf = (
-				workflow: AnyWorkflowDef<Command, Command, Error, R>,
+				workflow: Exclude<
+					AnyWorkflowDef<Command, Command, Error, R>,
+					DecisionWorkflowDef<any, any, any, any, any, any>
+				>,
 			): Effect.Effect<Repository<unknown, unknown, unknown>> =>
 				Effect.service(workflow.model.repositoryService).pipe(
 					Effect.provide(context),
 				) as Effect.Effect<Repository<unknown, unknown, unknown>>;
+
+			// The registry types stores as `any`; recovering a concrete
+			// signature here keeps the rest of the bus honestly typed.
+			const storeOf = (
+				workflow: DecisionWorkflowDef<any, any, Error, Command, any, R>,
+			): Effect.Effect<TaggedEventStore<unknown, unknown>> =>
+				Effect.service(workflow.storeService as Context.Service<any, any>).pipe(
+					Effect.provide(context),
+				) as Effect.Effect<TaggedEventStore<unknown, unknown>>;
+
+			const databaseOf = (): Effect.Effect<SqliteDatabase> =>
+				Effect.service(SqliteDatabase as Context.Service<any, any>).pipe(
+					Effect.provide(context),
+				) as Effect.Effect<SqliteDatabase>;
 
 			const handlersByTag = new Map<string, Array<AnyEventHandlerDef<R>>>();
 
@@ -359,6 +396,99 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					`No workflow registered for command tag: ${tag}`,
 				);
 
+			/**
+			 * Runs a decision workflow: folds its state from the query, asks
+			 * `choose` what to append, and appends it on the condition of the
+			 * same query — as a savepoint of this transaction, atomic with its
+			 * listeners and handlers. Nothing is written when `choose` answers
+			 * with no events, and the dispatch then resolves to an empty
+			 * string; otherwise it resolves to the first stored event's id.
+			 *
+			 * The bus holds the write lock from the transaction's start, so no
+			 * concurrent dispatch commits between the query and the append.
+			 */
+			const dispatchDecision = (
+				workflow: DecisionWorkflowDef<any, any, Error, Command, any, R>,
+				command: Command,
+				state: DispatchState<R>,
+				causationId: string = command._tag,
+			): Effect.Effect<string, BusError<Error>> =>
+				Effect.gen(function* () {
+					const store = yield* storeOf(workflow);
+
+					const decision =
+						typeof workflow.decision === "function"
+							? workflow.decision(command)
+							: workflow.decision;
+
+					const { events, position } = yield* store.query(decision.query);
+
+					const folded = events.reduce(
+						(current, { event }) => decision.evolve(current, event),
+						decision.initial,
+					);
+
+					const tagged = yield* workflow
+						.choose(folded, command)
+						.pipe(Effect.provide(context));
+
+					const aggregateType = store.aggregateType ?? "unknown";
+
+					// Suspended, so the span times the write.
+					const appended = yield* Effect.suspend(() =>
+						store.appendIf(
+							tagged,
+							{ failIfEventsMatch: decision.query, after: position },
+							{
+								correlationId: state.correlationId,
+								causationId,
+								actor: state.actor,
+							},
+						),
+					).pipe(
+						Effect.withSpan(Spans.append, {
+							attributes: {
+								[SpanAttributes.aggregateType]: aggregateType,
+								[SpanAttributes.eventCount]: tagged.length,
+							},
+						}),
+					);
+
+					if (appended.length === 0) return "";
+
+					const domain = tagged.map((item) => item.event);
+
+					state.events.push(...domain);
+					tally(state.appended, aggregateType, domain.length);
+
+					for (const listener of config.transactionalListeners ?? []) {
+						yield* listener(domain).pipe(Effect.provide(context));
+					}
+
+					for (const event of domain) {
+						const tag = (event as Tagged)._tag;
+
+						for (const handlerDef of handlersByTag.get(tag) ?? []) {
+							const result = yield* handling(
+								event,
+								handlerDef.handler(event).pipe(Effect.provide(context)),
+							);
+
+							if (typeof result === "function") {
+								state.postCommit.push(
+									Effect.suspend(result).pipe(
+										Effect.catchCause((cause) =>
+											Effect.logError("Error in post-commit action", cause),
+										),
+									),
+								);
+							}
+						}
+					}
+
+					return appended[0]?.stored.eventId ?? "";
+				});
+
 			const dispatch = (
 				command: Command,
 				state: DispatchState<R>,
@@ -367,6 +497,10 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 				const workflow = workflows[command._tag];
 
 				if (!workflow) return Effect.fail(noWorkflow(command._tag));
+
+				if (isDecisionWorkflowDef(workflow)) {
+					return dispatchDecision(workflow, command, state, causationId);
+				}
 
 				return Effect.gen(function* () {
 					const output = yield* workflow
@@ -443,6 +577,27 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 				});
 			};
 
+			/** Runs post-commit work once the dispatch's transaction is durable. */
+			const afterCommit = (state: DispatchState<R>): Effect.Effect<void> =>
+				Effect.gen(function* () {
+					yield* countAppended(state.appended);
+
+					if (state.events.length > 0) {
+						for (const listener of config.postCommitListeners ?? []) {
+							yield* listener(state.events).pipe(
+								Effect.provide(context),
+								Effect.catchCause((cause) =>
+									Effect.logError("Error in post-commit listener", cause),
+								),
+							);
+						}
+					}
+
+					for (const effect of state.postCommit) {
+						yield* effect.pipe(Effect.provide(context));
+					}
+				});
+
 			const dispatchInTransaction = (
 				command: Command,
 				options?: DispatchOptions,
@@ -451,8 +606,6 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					const workflow = workflows[command._tag];
 
 					if (!workflow) return yield* Effect.fail(noWorkflow(command._tag));
-
-					const repo = yield* repositoryOf(workflow);
 
 					const state: DispatchState<R> = {
 						correlationId: options?.correlationId ?? crypto.randomUUID(),
@@ -470,6 +623,35 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					// duration of this thunk, hence `runSync`. `Effect.result` keeps the
 					// typed failure intact so a domain error rolls back without becoming
 					// a defect.
+					if (isDecisionWorkflowDef(workflow)) {
+						// The write lock from the start, so the query reads fresh
+						// state and no concurrent dispatch commits before the
+						// append. Inside a caller's transaction this is refused,
+						// as the lock is the outer one's to take.
+						const db = yield* databaseOf();
+
+						const rootId = yield* Effect.fromResult(
+							runSqliteImmediateTransaction(db, () =>
+								Effect.runSyncWith(fiber)(
+									Effect.result(
+										dispatchDecision(
+											workflow,
+											command,
+											state,
+											options?.causationId,
+										),
+									),
+								),
+							) as Result.Result<string, BusError<Error>>,
+						);
+
+						yield* afterCommit(state);
+
+						return rootId;
+					}
+
+					const repo = yield* repositoryOf(workflow);
+
 					const rootId = yield* Effect.fromResult(
 						repo.transaction(() =>
 							Effect.runSyncWith(fiber)(
@@ -478,22 +660,7 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 						) as Result.Result<string, BusError<Error>>,
 					);
 
-					yield* countAppended(state.appended);
-
-					if (state.events.length > 0) {
-						for (const listener of config.postCommitListeners ?? []) {
-							yield* listener(state.events).pipe(
-								Effect.provide(context),
-								Effect.catchCause((cause) =>
-									Effect.logError("Error in post-commit listener", cause),
-								),
-							);
-						}
-					}
-
-					for (const effect of state.postCommit) {
-						yield* effect.pipe(Effect.provide(context));
-					}
+					yield* afterCommit(state);
 
 					return rootId;
 				}).pipe((dispatched) => countConflicts(command._tag, dispatched));

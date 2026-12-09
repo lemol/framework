@@ -733,13 +733,42 @@ course seats, with their domain in
 - **The first append of a tag value creates its row,** and another append of
   the same new value waits for it to commit.
 
+A decision can also go through the command bus, like an aggregate's:
+
+```ts
+import { decideTaggedWorkflow } from "@lemol/framework/core";
+
+const workflows = {
+	Register: decideTaggedWorkflow(
+		CampusStore,
+		Register,
+		(command) => registration(command.id, command.username).decision,
+		(taken, command) => registration(command.id, command.username).choose(taken),
+	),
+};
+```
+
+The bus queries the store, folds the matching events, asks `choose` what to
+append, and appends it on the condition of the same query — in the
+dispatch's transaction, as an aggregate append is.
+
+- **The bus re-runs a lost race.** `conflictRetry` retries
+  `AppendConditionFailed` like `ConcurrencyConflict`: each attempt reads the
+  query afresh in a new transaction. Without it, a lost race fails the
+  dispatch.
+- **One Postgres transaction.** The tagged events, inline projections,
+  transactional listeners and the idempotency key commit together. The dispatch resolves
+  to the first stored event's id — an empty string when the decision
+  appends nothing — and a repeated key answers with it without writing
+  again.
+
 Reach for this when the rule's boundary is a question — "has anyone taken
 this name", "how many seats does this course have left, and how many
 courses does this student have" — rather than an entity. When the rule
 belongs to one entity, with a lifecycle and invariants of its own, an
-aggregate is still the simpler tool: it loads by id, snapshots, and goes
-through the command bus with retries, idempotency and inline projections,
-none of which a conditional append does yet. The two live in one log.
+aggregate is still the simpler tool: it loads by id and snapshots. Either
+can go through the Postgres bus, with retries, idempotency and inline
+projections. The two live in one log.
 
 ## SQLite
 
@@ -826,6 +855,14 @@ one; `matchingGlobalSeqsSql` and `taggedConditionSql` build the query.
   naming `makeEventTagsTableSql`. Tagged events are filed under the store's
   `aggregateType`, each as a stream of its own; events a repository writes
   carry no tags and can never match a condition.
+- **A decision goes through the bus the same way.** `decideTaggedWorkflow`
+  on `makeCommandBusLayer` queries, folds, appends, projects and notifies in
+  the dispatch's transaction, under the write lock the bus holds from its
+  start — so no concurrent dispatch commits between the query and the
+  append, and no retry schedule is needed. `choose` runs inside `runSync`,
+  as any other workflow there does, so it must not suspend. A decision dispatch
+  cannot start inside an existing SQLite transaction: the outer transaction
+  would need to acquire the write lock before the query.
 
 ## Cloudflare D1
 
@@ -851,6 +888,10 @@ statements that commit together. `layerD1` offers a binding as
   with the statements of its `statementHandlers`, together or not at all. Two
   writers of the same version cannot both commit: one gets
   `ConcurrencyConflict`.
+- **No decision dispatch.** A decision reads before it writes, which a
+  batch cannot hold atomically: `makeBatchCommandBusLayer` refuses a
+  decision workflow where it is dispatched. Dispatch decisions through
+  `makeCommandBusLayer` or `makePgCommandBusLayer` instead.
 - **A read model behind a checkpoint, applied exactly once.**
   `makeSqliteBatchProjector(projection)` runs the same projection the SQLite
   projector does: what its handlers `execute` is collected and committed in

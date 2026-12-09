@@ -35,6 +35,7 @@ export const makeMemoryTaggedStore = <Event>(
 		);
 
 	return {
+		aggregateType,
 		query: (query, after = 0) =>
 			Effect.sync(() => ({
 				events: matching(query, after),

@@ -1,9 +1,25 @@
 import { Context, type Effect } from "effect";
+import type { AppendConditionFailed, ConditionTooLarge } from "./boundary";
 import type { Tagged } from "./event";
 import type { DataError } from "./types";
-import type { WorkflowDef, WorkflowInternalError } from "./workflow";
+import type {
+	DecisionWorkflowDef,
+	WorkflowDef,
+	WorkflowInternalError,
+} from "./workflow";
 
-export type BusError<Error> = WorkflowInternalError | DataError | Error;
+/**
+ * What a dispatch can fail with. A decision workflow that loses its race
+ * fails with `AppendConditionFailed`, which a bus with a `conflictRetry`
+ * schedule retries; a condition wider than the store's limit fails with
+ * `ConditionTooLarge` instead of writing anything.
+ */
+export type BusError<Error> =
+	| WorkflowInternalError
+	| DataError
+	| AppendConditionFailed
+	| ConditionTooLarge
+	| Error;
 
 /**
  * What a caller may say about a dispatch. Every field lands in the metadata
@@ -46,16 +62,9 @@ export type EventListener<Event = unknown, R = never> = (
  * `unknown` would reject every real repository. `Command`, `Error` and `R` are
  * all pinned, which is what the registry actually needs to check.
  */
-export type AnyWorkflowDef<Command, NextCommand, Error, R> = WorkflowDef<
-	any,
-	any,
-	any,
-	Error,
-	Command,
-	any,
-	R,
-	NextCommand
->;
+export type AnyWorkflowDef<Command, NextCommand, Error, R> =
+	| WorkflowDef<any, any, any, Error, Command, any, R, NextCommand>
+	| DecisionWorkflowDef<any, any, Error, Command, any, R>;
 
 /**
  * Keyed by command tag, so a command with no workflow — or a workflow filed

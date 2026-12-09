@@ -1677,7 +1677,7 @@ export function makeSqliteTaggedEventStore<Event>(
 				return outcome.success;
 			});
 
-		return { query, appendIf };
+		return { aggregateType, query, appendIf };
 	});
 }
 
@@ -2119,6 +2119,6 @@ export function makeSqliteAsyncTaggedEventStore<Event>(
 				return sequenced;
 			});
 
-		return { query, appendIf };
+		return { aggregateType, query, appendIf };
 	});
 }

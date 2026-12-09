@@ -319,5 +319,5 @@ export const makePgTaggedEventStore = Effect.fnUntraced(function* <Event>(
 		});
 	});
 
-	return { query, appendIf };
+	return { aggregateType, query, appendIf };
 });

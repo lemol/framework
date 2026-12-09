@@ -19,10 +19,14 @@ import {
 	applyProjection,
 	count,
 	countAppended,
+	isAppendConditionFailed,
 	isConcurrencyConflict,
+	isDecisionWorkflowDef,
 	projectionVersionName,
 	storageError,
 	tally,
+	type DecisionWorkflowDef,
+	type TaggedEventStore,
 } from "@lemol/framework/core";
 import {
 	installSchema,
@@ -140,9 +144,11 @@ export interface PgCommandBusConfig<Command extends Tagged, Error, R> {
 		| ReadonlyArray<EventListener<unknown, R>>
 		| undefined;
 	/**
-	 * How to retry a dispatch that lost the race for an aggregate's next
-	 * version. Each attempt is a new transaction that loads afresh. Off unless
-	 * given: only the application knows whether its commands are safe to re-decide.
+	 * How to retry a dispatch that lost the race: for an aggregate's next
+	 * version, or for a decision, whose append fails with
+	 * `AppendConditionFailed` when an event it depended on lands first. Each
+	 * attempt is a new transaction that reads afresh. Off unless given: only
+	 * the application knows whether its commands are safe to re-decide.
 	 *
 	 * A dispatch made inside a transaction — from a subscription's handler, say
 	 * — joins it and is not retried: that transaction as a whole has to be.
@@ -278,11 +284,23 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 			}
 
 			const repositoryOf = (
-				workflow: AnyWorkflowDef<Command, Command, Error, R>,
+				workflow: Exclude<
+					AnyWorkflowDef<Command, Command, Error, R>,
+					DecisionWorkflowDef<any, any, any, any, any, any>
+				>,
 			): Effect.Effect<WritableRepository> =>
 				Effect.service(workflow.model.repositoryService).pipe(
 					Effect.provide(context),
 				) as Effect.Effect<WritableRepository>;
+
+			// The registry types stores as `any`; recovering a concrete
+			// signature here keeps the rest of the bus honestly typed.
+			const storeOf = (
+				workflow: DecisionWorkflowDef<any, any, Error, Command, any, R>,
+			): Effect.Effect<TaggedEventStore<unknown, unknown>> =>
+				Effect.service(workflow.storeService as Context.Service<any, any>).pipe(
+					Effect.provide(context),
+				) as Effect.Effect<TaggedEventStore<unknown, unknown>>;
 
 			const project = Effect.fnUntraced(function* (
 				stored: ReadonlyArray<StoredEvent>,
@@ -314,6 +332,97 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 				}
 			});
 
+			/**
+			 * Runs a decision workflow: folds its state from the query, asks
+			 * `choose` what to append, and appends it on the condition of the
+			 * same query — atomically with whatever else this transaction
+			 * does, as an aggregate append is. When `choose` answers with no
+			 * events, nothing is written and the dispatch resolves to an empty
+			 * string; otherwise it resolves to the first stored event's id.
+			 */
+			const runDecision = (
+				workflow: DecisionWorkflowDef<any, any, Error, Command, any, R>,
+				command: Command,
+				state: DispatchState<R>,
+				causationId: string,
+			): Effect.Effect<string, BusError<Error>> =>
+				Effect.gen(function* () {
+					const store = yield* storeOf(workflow);
+
+					const decision =
+						typeof workflow.decision === "function"
+							? workflow.decision(command)
+							: workflow.decision;
+
+					const { events, position } = yield* store.query(decision.query);
+
+					const folded = events.reduce(
+						(current, { event }) => decision.evolve(current, event),
+						decision.initial,
+					);
+
+					const tagged = yield* workflow
+						.choose(folded, command)
+						.pipe(Effect.provide(context));
+
+					if (tagged.length === 0) return "";
+
+					const metadata: EventMetadata = {
+						correlationId: state.correlationId,
+						causationId,
+						actor: state.actor,
+					};
+
+					const appended = yield* store.appendIf(
+						tagged,
+						{ failIfEventsMatch: decision.query, after: position },
+						metadata,
+					);
+
+					yield* project(
+						appended.map((item) => item.stored),
+						state.skipping,
+					);
+
+					const domain = tagged.map((item) => item.event);
+
+					state.events.push(...domain);
+					tally(
+						state.appended,
+						store.aggregateType ?? "unknown",
+						domain.length,
+					);
+
+					for (const listener of config.transactionalListeners ?? []) {
+						yield* listener(domain).pipe(Effect.provide(context));
+					}
+
+					for (const event of domain) {
+						const tag = (event as Tagged)._tag;
+
+						for (const handlerDef of handlersByTag.get(tag) ?? []) {
+							const result = yield* handlerDef.handler(event).pipe(
+								Effect.provide(context),
+								Effect.withSpan(Spans.handle, {
+									attributes: { [SpanAttributes.eventType]: tag },
+								}),
+							);
+
+							if (typeof result === "function") {
+								state.postCommit.push(
+									Effect.suspend(result).pipe(
+										Effect.catchCause((cause) =>
+											Effect.logError("Error in post-commit action", cause),
+										),
+									),
+								);
+							}
+						}
+					}
+
+					return appended[0]?.stored.eventId ?? "";
+				});
+
 			const run = (
 				command: Command,
 				state: DispatchState<R>,
@@ -327,6 +436,10 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 							`No workflow registered for command tag: ${command._tag}`,
 						),
 					);
+				}
+
+				if (isDecisionWorkflowDef(workflow)) {
+					return runDecision(workflow, command, state, causationId);
 				}
 
 				return Effect.gen(function* () {
@@ -548,7 +661,8 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 							);
 						}).pipe(
 							Effect.tapError((error) =>
-								isConcurrencyConflict(error as DataError) === true
+								isConcurrencyConflict(error as DataError) === true ||
+								isAppendConditionFailed(error) === true
 									? count(Metrics.dispatchConflicts, ...byCommand)
 									: Effect.void,
 							),
@@ -560,12 +674,16 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 						// it. A conflict cannot be retried there: the transaction keeps
 						// its id, and a writer that was newer stays newer. The caller's
 						// unit of work is what has to run again.
+						// A decision that lost its race is retried under the same
+						// schedule: re-reading its query decides again on the new
+						// state.
 						return schedule === undefined || joined
 							? once
 							: Effect.retry(once, {
 									schedule,
 									while: (error) =>
-										isConcurrencyConflict(error as DataError) === true,
+										isConcurrencyConflict(error as DataError) === true ||
+										isAppendConditionFailed(error) === true,
 								});
 					},
 				);

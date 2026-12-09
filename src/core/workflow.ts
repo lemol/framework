@@ -1,4 +1,5 @@
-import { Effect, Result, type Schema } from "effect";
+import { type Context, Effect, Result, type Schema } from "effect";
+import type { Decision, TaggedEvent, TaggedEventStore } from "./boundary";
 import { SpanAttributes, Spans } from "./observability";
 import type {
 	Aggregate,
@@ -104,6 +105,77 @@ export function createDefineWorkflow<
 		},
 		runner,
 	});
+}
+
+/**
+ * A workflow whose state is folded from a query instead of loaded by id. The
+ * bus runs it like any other workflow: it queries the store, folds the
+ * matching events, asks `choose` what to append, and appends it on the
+ * condition of the same query, in the dispatch's transaction. Losing the race
+ * fails with `AppendConditionFailed`, which the bus retries under
+ * `conflictRetry` like a version conflict.
+ *
+ * The query — and so the consistency boundary — may depend on the command:
+ * pass a function of it when each command asks a different question.
+ *
+ * A decision workflow appends nothing when `choose` answers with no events;
+ * the dispatch then resolves to an empty string. Otherwise it resolves to
+ * the first stored event's id, which is also what an idempotency key repeats.
+ * Decision workflows do not cascade: `choose` answers with tagged events
+ * only.
+ *
+ * On the synchronous SQLite bus the whole dispatch runs inside `runSync`, so
+ * `choose` must not suspend there — as with any other workflow it runs.
+ */
+export interface DecisionWorkflowDef<
+	State,
+	Event,
+	Error,
+	Command,
+	Position,
+	R = never,
+> {
+	readonly kind: "decision";
+	readonly commandSchema: Schema.Schema<Command>;
+	readonly storeService: Context.Service<
+		TaggedEventStore<Event, Position>,
+		TaggedEventStore<Event, Position>
+	>;
+	readonly decision:
+		| Decision<State, Event>
+		| ((command: Command) => Decision<State, Event>);
+	readonly choose: (
+		state: State,
+		command: Command,
+	) => Effect.Effect<ReadonlyArray<TaggedEvent<Event>>, Error, R>;
+}
+
+/** Whether a registry entry is folded from a query rather than loaded by id. */
+export const isDecisionWorkflowDef = <Workflow>(
+	workflow: Workflow,
+): workflow is Extract<Workflow, { readonly kind: "decision" }> =>
+	(workflow as { readonly kind?: unknown } | undefined)?.kind === "decision";
+
+/**
+ * The workflow a rule with no aggregate needs: fold the decision's state from
+ * its query and let `choose` answer with the tagged events to append. The bus
+ * persists them, projects and notifies in the same transaction.
+ */
+export function decideTaggedWorkflow<State, Event, Error, Command, Position, R>(
+	storeService: Context.Service<
+		TaggedEventStore<Event, Position>,
+		TaggedEventStore<Event, Position>
+	>,
+	commandSchema: Schema.Schema<Command>,
+	decision:
+		| Decision<State, Event>
+		| ((command: Command) => Decision<State, Event>),
+	choose: (
+		state: State,
+		command: Command,
+	) => Effect.Effect<ReadonlyArray<TaggedEvent<Event>>, Error, R>,
+): DecisionWorkflowDef<State, Event, Error, Command, Position, R> {
+	return { kind: "decision", commandSchema, storeService, decision, choose };
 }
 
 /**
