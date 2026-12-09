@@ -6,7 +6,6 @@
 
 ## Consistency boundaries
 
-- [ ] [07 - A conditional append on SQLite and D1, under the same conformance suite](./consistency-boundaries/07-a-conditional-append-on-sqlite-and-d1-under-the-same.md)
 - [ ] [15 - A SQLite dispatch or catch-up waits for another connection's write instead of failing](./consistency-boundaries/15-a-sqlite-dispatch-or-catch-up-waits-for-another-connection-s.md)
 - [ ] [27 - A decision over tagged events runs through the command bus, with retries and idempotency](./consistency-boundaries/27-a-decision-over-tagged-events-runs-through-the-command-bus.md)
 

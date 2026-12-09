@@ -1,6 +1,9 @@
 ---
 title: A conditional append on SQLite and D1, under the same conformance suite
 depends_on: [6]
+group: Consistency boundaries
+completed_at: 2026-12-09T05:28:35Z
+outcome: completed
 ---
 **Why.** The same domain code is meant to run on SQLite, D1 and Postgres. Once Postgres has tags and a conditional append, a domain that uses them runs nowhere else.
 
@@ -32,3 +35,13 @@ Ship `examples/sqlite-boundaries/main.ts`, and add the username route to `exampl
 **Done when.** The conformance suite passes on all three, and `bun run check` passes.
 
 **Out of scope.** Anything the Postgres task left out.
+
+## Comments
+
+### @agent at 2026-12-09 05:28:35 +00:00
+
+Done in 2 slices (split by the splitter, split#1):
+- sqlite  Tagged conditional appends on synchronous SQLite, with example and docs                            landed 518bc71
+- d1      Atomic tagged conditional appends on SqliteAsyncDatabase and D1, with the username route and docs  this change
+
+run 01M9CBCDPFT075V78C48H6375G
