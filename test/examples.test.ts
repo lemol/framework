@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { SQL } from "bun";
 import { pgAvailable, pgUrl } from "./support/pg";
 
 /**
@@ -19,6 +20,34 @@ const run = async (path: string, env: Record<string, string> = {}) => {
 	]);
 
 	return { stdout, output: `${stdout}\n${stderr}`, exitCode };
+};
+
+let runs = 0;
+
+/**
+ * A Postgres example, in a schema of its own name suffixed for this run and
+ * dropped after it: another checkout running the same example on the same
+ * database would otherwise drop the schema under it.
+ */
+const runOnPg = async (path: string, schema: string, driver: string) => {
+	runs += 1;
+
+	const suffix = `run${process.pid}_${runs}`;
+
+	try {
+		return await run(path, {
+			PG_DRIVER: driver,
+			EXAMPLE_SCHEMA_SUFFIX: suffix,
+		});
+	} finally {
+		const sql = new SQL(pgUrl);
+
+		try {
+			await sql.unsafe(`DROP SCHEMA IF EXISTS "${schema}_${suffix}" CASCADE`);
+		} finally {
+			await sql.close();
+		}
+	}
 };
 
 describe("examples", () => {
@@ -105,12 +134,14 @@ describe("examples", () => {
 	}, 60_000);
 
 	describe.skipIf(!pgAvailable)("on Postgres", () => {
-		// One at a time per example: each works in a schema of its own name.
+		// Each works in a schema of its own name, suffixed for the run.
 		for (const driver of ["effect", "bun"]) {
 			it(`pg-monolith runs on the ${driver} driver`, async () => {
-				const result = await run("examples/pg-monolith/main.ts", {
-					PG_DRIVER: driver,
-				});
+				const result = await runOnPg(
+					"examples/pg-monolith/main.ts",
+					"example_pg_monolith",
+					driver,
+				);
 
 				expect(result.output).toContain("17 events in the log");
 				expect(result.output).toContain("application forgotten-begin");
@@ -127,9 +158,11 @@ describe("examples", () => {
 			}, 60_000);
 
 			it(`pg-distributed runs on the ${driver} driver`, async () => {
-				const result = await run("examples/pg-distributed/main.ts", {
-					PG_DRIVER: driver,
-				});
+				const result = await runOnPg(
+					"examples/pg-distributed/main.ts",
+					"example_pg_distributed",
+					driver,
+				);
 
 				expect(result.output).toContain("mail delivered to: Alice, Bob");
 				expect(result.output).toContain(
@@ -141,9 +174,11 @@ describe("examples", () => {
 			}, 90_000);
 
 			it(`pg-boundaries runs on the ${driver} driver`, async () => {
-				const result = await run("examples/pg-boundaries/main.ts", {
-					PG_DRIVER: driver,
-				});
+				const result = await runOnPg(
+					"examples/pg-boundaries/main.ts",
+					"example_pg_boundaries",
+					driver,
+				);
 
 				expect(result.output).toContain(
 					"one commits, the other: AppendConditionFailed",
@@ -155,9 +190,11 @@ describe("examples", () => {
 			}, 60_000);
 
 			it(`pg-parking runs on the ${driver} driver`, async () => {
-				const result = await run("examples/pg-parking/main.ts", {
-					PG_DRIVER: driver,
-				});
+				const result = await runOnPg(
+					"examples/pg-parking/main.ts",
+					"example_pg_parking",
+					driver,
+				);
 
 				expect(result.output).toContain("carol waits with 2 events");
 				expect(result.output).toContain("alice 110, bob 220, carol 100080");
@@ -165,9 +202,11 @@ describe("examples", () => {
 			}, 60_000);
 
 			it(`pg-forget runs on the ${driver} driver`, async () => {
-				const result = await run("examples/pg-forget/main.ts", {
-					PG_DRIVER: driver,
-				});
+				const result = await runOnPg(
+					"examples/pg-forget/main.ts",
+					"example_pg_forget",
+					driver,
+				);
 
 				expect(result.output).toContain(
 					"rewrapped 2 keys from master-1 to master-2",

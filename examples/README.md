@@ -51,7 +51,9 @@ The Postgres examples use `postgres://localhost:5432/fw`, or `DATABASE_URL`.
 Each works in a schema of its own (`example_pg_monolith`,
 `example_pg_distributed`, `example_pg_parking`, `example_pg_forget`,
 `example_pg_boundaries`),
-which it drops and creates again when it starts.
+which it drops and creates again when it starts. With `EXAMPLE_SCHEMA_SUFFIX`
+set, the name takes `_` and the suffix: `test/examples.test.ts` sets one per
+run, so two checkouts on one database never drop each other's schema.
 
 ## D1
 
