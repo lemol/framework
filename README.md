@@ -29,6 +29,9 @@ one small bank running each way.
 | `@lemol/framework/privacy` | Wrapped per-subject keys (`SubjectKeys`), `KeyWrap`, master-key rotation, expiry and an in-memory store. Imports only `core`. |
 | `@lemol/framework/privacy-pg` | Postgres wrapped-key table, store and `LISTEN`/`NOTIFY` destroy invalidation. |
 | `@lemol/framework/privacy-sqlite` | SQLite and D1 wrapped-key table, stores and append-path key helpers. |
+| `@lemol/framework/integrity` | Tamper evidence with no store: canonical JSON (RFC 8785), event and seal hashes, HMAC and Ed25519 seal signing, and the verification every store shares. |
+| `@lemol/framework/integrity-pg` | The log sealer and `verifyLog` on Postgres, and the grant that takes `UPDATE` and `DELETE` on events away from a role. |
+| `@lemol/framework/integrity-sqlite` | The log sealer and `verifyLog` on SQLite and D1. |
 
 ## From basic to scale
 
@@ -505,6 +508,167 @@ marker keeps the id in the clear, which is one more reason an id is opaque.
 [`examples/pg-monolith`](examples/pg-monolith/main.ts) close an account and
 archive it, rebuild the balances model without it, and tombstone another,
 whose load and next write are both refused.
+
+## A tamper-evident log
+
+An event log is an audit trail only if a row changed behind the application's
+back can be found. Whoever may `UPDATE events` can rewrite history, and the
+application, which trusts what it loads, will not notice. The log sealer and
+`verifyLog` make such a change visible, and say which event it touched.
+
+```ts
+import { Config, Effect } from "effect";
+import { hmacSeal, serializeSeal } from "@lemol/framework/integrity";
+import {
+	installPgLogSealer,
+	layerPgLogSealer,
+	verifyPgLog,
+} from "@lemol/framework/integrity-pg";
+
+yield* installPgLogSealer();
+
+// Added like a projector: a consumer behind a checkpoint. `putObjectLocked`
+// is yours: somewhere the database cannot write.
+const Sealing = layerPgLogSealer({
+	every: 1000,
+	sign: hmacSeal(Config.redacted("LOG_SEAL_KEY")),
+	onSeal: (seal) =>
+		putObjectLocked(`seals/${seal.sealSeq}.json`, serializeSeal(seal)),
+});
+
+const report = yield* verifyPgLog({ verifier: hmacSeal(Config.redacted("LOG_SEAL_KEY")) });
+// { status: "sound", sealedTo, sealCount, verifiedEvents, unsealed: 12, … }
+// { status: "broken", kind: "altered", at, eventId, sealSeq, detail, … }
+```
+
+### How sealing works
+
+**Each event is hashed as the sealer reads it.** SHA-256 over a canonical
+form of what is stored: ids, stream, version, type, schema version, payload,
+metadata and when it happened, as RFC 8785 (JCS) JSON computed in the
+application, so Postgres's `jsonb`, SQLite's text and every driver give the
+same bytes. The payload is hashed as stored, after any protection: destroying a
+subject's key changes no hash. The hashes go in a table of the sealer's own
+(`events_hashes` beside the default `events`); the events table and the append
+are as they were, and an application that adds no sealer pays nothing.
+
+**Every `every` events, a seal.** The sealer is a consumer behind a
+checkpoint, like a projector. It walks the whole log in its final order,
+archived events included, and every so many events writes a seal: the position
+it reached, how many events it covers, and a hash chained from the previous
+seal's over every event hash since. A seal is the one place the order of the
+whole log is committed to, so an event altered, removed, or moved anywhere,
+and a whole aggregate deleted, all break it. Writers take no new lock; sealers
+on several nodes take turns through the checkpoint, and one chain results
+however many run.
+
+**`verifyLog({ from, to })`** recomputes every seal in the range from the
+events as they are stored now, and answers with the first break and its kind,
+or with the position it verified up to:
+
+| `kind` | What it found |
+| --- | --- |
+| `altered` | An event's payload, metadata, type, time or any other hashed field differs from what was sealed; or a seal's own hash does not match what it covers. |
+| `missing` | A sealed event is no longer in the log, and no tombstone says why. |
+| `out_of_order` | A sealed event now sits at another position. |
+| `broken_chain` | A seal is missing, does not chain from the one before, or differs from the copy passed in `externalSeals`. |
+| `invalid_signature` | With a `verifier`, a seal is unsigned or its signature does not verify. |
+
+Events after the last seal are counted as `unsealed`, not called sound.
+Changes that are meant are reported as what they are, not as tampering: a
+tombstoned aggregate's sealed events are listed in `tombstoned`, and a payload
+changed through a chain of recorded rewrites in `rewritten`, each with whether
+a seal has committed to the record of it yet. An archived event is sealed like
+any other and archiving it breaks nothing.
+
+On SQLite the same is `layerSqliteLogSealer` and `verifySqliteLog`; on D1 and
+any asynchronous SQLite, `layerSqliteBatchLogSealer` and `verifySqliteAsyncLog`, where a
+seal, its hashes and the checkpoint commit in one batch behind the
+checkpoint's compare-and-swap (`installSqliteLogSealer`,
+`installSqliteAsyncLogSealer` create the tables).
+
+### Signing seals
+
+A seal kept in the database can be recomputed by whoever changed the events:
+sign it with a key the database does not hold. Both signers are in
+`@lemol/framework/integrity`:
+
+- **`hmacSeal(Config.redacted("LOG_SEAL_KEY"))`** — HMAC-SHA256 under one
+  secret. Simple, but whoever verifies holds the secret that signs.
+- **`ed25519Seal(privateKey)`** with **`ed25519SealVerifier(publicKey)`** —
+  the sealer holds the private key, and an auditor verifies with the public
+  key alone, holding nothing that could sign. `generateEd25519SealKeyPair()`
+  makes a PEM pair.
+
+Pass the signer as `sign` to the sealer and a verifier as `verifier` to
+`verifyLog`. A `keyId` on either is recorded on each signature and checked on
+verification, for rotation. Without a `verifier`, signatures are not checked.
+
+### Keeping seals out of the database
+
+`onSeal` is given each seal, to keep where the database's administrators
+cannot write: object storage with a retention lock, a timestamping service,
+another account. `serializeSeal` turns a seal into plain JSON and
+`deserializeSeal` reads it back; pass the copies kept outside to
+`verifyLog({ externalSeals })`, and a seal deleted or rewritten in the
+database, or a newer one that never reached it, is reported as
+`broken_chain`.
+
+On Postgres `onSeal` runs inside the seal's transaction, before it commits: if
+it fails no seal is written and the next pass seals again, and a commit that
+fails after it succeeded offers the same `sealSeq` again with another
+`sealedAt`, so keep the last one offered per `sealSeq`. On SQLite and D1 it is
+given a seal once it has committed, and again on the next pass if it failed;
+the same seal may be offered twice, so keep one per `sealSeq`.
+
+### Refusing the write on Postgres
+
+A hash finds a change; a grant prevents one. `makePgRevokeEventsWriteSql(role)`
+returns the statement that takes `UPDATE`, `DELETE` and `TRUNCATE` on the
+events table away from the role the application connects as:
+
+```ts
+import { makePgRevokeEventsWriteSql } from "@lemol/framework/integrity-pg";
+import { installSchema } from "@lemol/framework/eventstore-pg";
+
+// As the table's owner, once the application's other grants are in place.
+yield* installSchema(makePgRevokeEventsWriteSql("app"));
+```
+
+It is an option, not a default. A role without `UPDATE` and `DELETE` cannot
+`archive` or `tombstone` either: run those, and the erasures that need them,
+as another role. The table's owner and a superuser keep every right. SQLite
+has no grants: whoever can open the file can change it.
+
+### What a seal proves, and what it does not
+
+A seal proves that the events it covers are the ones the sealer read, with
+the same content and in the same order, and that the seals before it were not
+changed since.
+
+- **Nothing about events newer than the last seal.** They are reported as
+  `unsealed`; one changed or deleted before the next seal is sealed as it is
+  then, and never found. The sealer has to be running, and the smaller
+  `every`, the shorter that window.
+- **Nothing at all unless seals are kept where the database's administrators
+  cannot reach.** Whoever can rewrite the events and the sealer's tables can
+  recompute every hash and every seal after the change. A signature under a key
+  the database does not hold stops them forging seals; a copy kept outside,
+  through `onSeal` and checked with `externalSeals`, stops them deleting or
+  replacing the newest ones. With neither, a clean report proves only that
+  nobody bothered.
+- **Not who made a change, or what the event said before.** It finds and
+  locates a change; the original content is not kept.
+- **Not a change prevented.** A superuser can still change anything; the grant
+  above stops only the roles it names. Write-once storage, and proofs for a
+  single event without the rest of the log, are out of its scope.
+
+[`examples/pg-tamper`](examples/pg-tamper/main.ts) opens a few accounts, seals
+the log with Ed25519 and keeps the seals outside the database, then changes
+a balance by SQL — the application loads it and believes it — and `verifyLog`
+names that deposit as `altered`; an event past the last seal, changed the same
+way, goes unseen. A second run deletes a deposit, and `verifyLog` reports it
+`missing`.
 
 ## Postgres
 

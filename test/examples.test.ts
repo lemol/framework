@@ -223,6 +223,28 @@ describe("examples", () => {
 				);
 				expect(result.exitCode).toBe(0);
 			}, 60_000);
+
+			it(`pg-tamper runs on the ${driver} driver`, async () => {
+				const result = await runOnPg(
+					"examples/pg-tamper/main.ts",
+					"example_pg_tamper",
+					driver,
+				);
+
+				expect(result.output).toContain(
+					"sound: 8 events in 2 seals, 1 not yet sealed",
+				);
+				expect(result.output).toContain(
+					"a change past the last seal goes unseen: sound, 1 not yet sealed",
+				);
+				expect(result.output).toContain(
+					"broken: altered, at bob's deposit of 50",
+				);
+				expect(result.output).toContain(
+					"broken: missing, at carol's deposit of 70",
+				);
+				expect(result.exitCode).toBe(0);
+			}, 60_000);
 		}
 	});
 });
