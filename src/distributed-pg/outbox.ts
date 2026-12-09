@@ -21,6 +21,13 @@ import {
 import * as PersistedQueue from "effect/persistence/PersistedQueue";
 import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
+import {
+	DEFAULT_QUEUE_TABLE,
+	PgScheduledQueue,
+	installPgScheduledQueue,
+	layerPgScheduledCleanup,
+	layerPgScheduledQueue,
+} from "./scheduled";
 
 export interface PgQueueStoreOptions {
 	/**
@@ -53,7 +60,7 @@ const layerPgQueueDepth = (
 		PgQueueDepth,
 		Effect.map(SqlClient, (client) => {
 			const sql = client.withoutTransforms();
-			const table = sql(options?.tableName ?? "effect_queue");
+			const table = sql(options?.tableName ?? DEFAULT_QUEUE_TABLE);
 
 			return {
 				depth: (queue) =>
@@ -67,10 +74,10 @@ const layerPgQueueDepth = (
 
 export interface PgQueueCleanupOptions {
 	/**
-	 * How long a completed message is kept. While it is, publishing its id
-	 * again is dropped; after, the message is delivered again, and only its
-	 * handler's own guard — a command's idempotency key — keeps that a no-op.
-	 * Defaults to 7 days.
+	 * How long a completed message — or a moved or cancelled scheduled
+	 * message — is kept. While it is, publishing its id again is dropped;
+	 * after, the message is delivered again, and only its handler's own guard
+	 * — a command's idempotency key — keeps that a no-op. Defaults to 7 days.
 	 */
 	readonly olderThan?: Duration.Input | undefined;
 	/** How often to prune. Defaults to an hour. */
@@ -100,11 +107,12 @@ export const layerPgQueues = (
 ): Layer.Layer<
 	| PersistedQueue.PersistedQueueFactory
 	| PersistedQueue.PersistedQueueStore
-	| PgQueueDepth,
+	| PgQueueDepth
+	| PgScheduledQueue,
 	SqlError,
 	SqlClient
 > => {
-	// The store stays visible, for `PersistedQueue.layerCleanup`.
+	// The store stays visible, for `PersistedQueue.layerCleanup` and the schedule relay.
 	const queues = PersistedQueue.layer.pipe(
 		Layer.provideMerge(
 			Layer.effect(
@@ -116,32 +124,43 @@ export const layerPgQueues = (
 			),
 		),
 		Layer.merge(layerPgQueueDepth(options)),
+		Layer.merge(layerPgScheduledQueue(options)),
 	);
 
 	const cleanup = options?.cleanup === true ? {} : options?.cleanup;
 
 	if (cleanup === undefined || cleanup === false) return queues;
 
+	const olderThan = cleanup.olderThan ?? "7 days";
+	const every = cleanup.every ?? "1 hour";
+
 	return Layer.provideMerge(
 		// No `failedTimeToLive`: dead letters stay.
-		PersistedQueue.layerCleanup({
-			timeToLive: cleanup.olderThan ?? "7 days",
-			interval: cleanup.every ?? "1 hour",
-		}),
+		Layer.merge(
+			PersistedQueue.layerCleanup({
+				timeToLive: olderThan,
+				interval: every,
+			}),
+			layerPgScheduledCleanup({ olderThan, every }),
+		),
 		queues,
 	);
 };
 
 /**
- * Creates the queue table if it is missing, behind the lock the rest of the
- * schema installs under. The store migrates itself, but not safely when two
- * sessions start at once; this runs that migration with the others kept out.
+ * Creates the queue and schedule tables if they are missing, behind the lock
+ * the rest of the schema installs under. The store migrates itself, but not
+ * safely when two sessions start at once; this runs that migration with the
+ * others kept out.
  */
 export const installPgQueues = (
 	options?: PgQueueStoreOptions,
 ): Effect.Effect<void, SqlError, SqlClient> =>
 	withSchemaSessionLock(
-		Effect.scoped(Effect.asVoid(PersistedQueue.makeStoreSql(options))),
+		Effect.andThen(
+			Effect.scoped(Effect.asVoid(PersistedQueue.makeStoreSql(options))),
+			installPgScheduledQueue(options),
+		),
 	);
 
 export interface OutboxOptions<A> {
@@ -164,6 +183,16 @@ export interface RelayOptions {
 	readonly sampleInterval?: Duration.Input | undefined;
 }
 
+export interface PublishOptions {
+	readonly id?: string | undefined;
+	/**
+	 * When the message becomes due. Until then it waits in the schedule table
+	 * and can be withdrawn with `cancel`; once due, a relay moves it into the
+	 * queue under the same id.
+	 */
+	readonly deliverAt?: Date | undefined;
+}
+
 export interface MessageInfo {
 	readonly id: string;
 	/** 1 on the first delivery. */
@@ -184,8 +213,13 @@ export interface Outbox<A> {
 	 */
 	readonly publish: (
 		message: A,
-		options?: { readonly id?: string | undefined },
+		options?: PublishOptions,
 	) => Effect.Effect<string, DataError>;
+	/**
+	 * Withdraws a scheduled message that is not yet due and reports whether it
+	 * did.
+	 */
+	readonly cancel: (id: string) => Effect.Effect<boolean, DataError>;
 	/**
 	 * Delivers messages until interrupted, across as many processes as run it.
 	 * Delivery is at least once: a message counts as delivered when `deliver`
@@ -206,14 +240,19 @@ export interface Outbox<A> {
 export const makeOutbox = Effect.fnUntraced(function* <A>(
 	options: OutboxOptions<A>,
 ): Effect.fn.Return<Outbox<A>, never, PersistedQueue.PersistedQueueFactory> {
+	const schema = options.schema as Schema.Codec<A, unknown>;
+
 	const queue = yield* PersistedQueue.make({
 		name: options.name,
-		schema: options.schema as Schema.Codec<A, unknown>,
+		schema,
 		maxAttempts: options.maxAttempts,
 		retrySchedule: options.retrySchedule,
 	});
 
+	const encodeUnknown = Schema.encodeUnknownEffect(Schema.toCodecJson(schema));
 	const counter = yield* Effect.serviceOption(PgQueueDepth);
+	const scheduled = yield* Effect.serviceOption(PgScheduledQueue);
+	const store = yield* Effect.serviceOption(PersistedQueue.PersistedQueueStore);
 
 	const gauge = Metric.withAttributes(Metrics.queueDepth, {
 		[MetricAttributes.queue]: options.name,
@@ -227,14 +266,76 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 					undefined,
 				),
 			),
-		onSome: (store) =>
-			store.depth(options.name).pipe(
+		onSome: (depthStore) =>
+			depthStore.depth(options.name).pipe(
 				Effect.tap((waiting) => Metric.update(gauge, waiting)),
 				Effect.mapError((error) =>
 					storageError(`Failed to count ${options.name}`, error),
 				),
 			),
 	});
+
+	const publish = (
+		message: A,
+		publishOptions?: PublishOptions,
+	): Effect.Effect<string, DataError> => {
+		const deliverAt = publishOptions?.deliverAt;
+
+		if (deliverAt === undefined) {
+			return queue
+				.offer(message, { id: publishOptions?.id })
+				.pipe(
+					Effect.mapError((error) =>
+						storageError(`Failed to enqueue on ${options.name}`, error),
+					),
+				);
+		}
+
+		if (Option.isNone(scheduled)) {
+			return Effect.fail(
+				storageError(
+					`Scheduling on ${options.name} needs the store layerPgQueues builds`,
+					undefined,
+				),
+			);
+		}
+
+		const id = publishOptions?.id ?? crypto.randomUUID();
+
+		return encodeUnknown(message).pipe(
+			Effect.flatMap((element) =>
+				scheduled.value.schedule({
+					queue: options.name,
+					id,
+					element,
+					deliverAt,
+				}),
+			),
+			Effect.as(id),
+			Effect.mapError((error) =>
+				storageError(`Failed to schedule on ${options.name}`, error),
+			),
+		);
+	};
+
+	const cancel = (id: string): Effect.Effect<boolean, DataError> => {
+		if (Option.isNone(scheduled)) {
+			return Effect.fail(
+				storageError(
+					`Cancelling on ${options.name} needs the store layerPgQueues builds`,
+					undefined,
+				),
+			);
+		}
+
+		return scheduled.value
+			.cancel({ queue: options.name, id })
+			.pipe(
+				Effect.mapError((error) =>
+					storageError(`Failed to cancel ${id} on ${options.name}`, error),
+				),
+			);
+	};
 
 	const relay = <E, R>(
 		deliver: (message: A, info: MessageInfo) => Effect.Effect<unknown, E, R>,
@@ -282,12 +383,39 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 					Effect.forever,
 				);
 
+		const scheduler =
+			Option.isNone(scheduled) || Option.isNone(store)
+				? Effect.never
+				: Effect.gen(function* () {
+						for (;;) {
+							const moved = yield* scheduled.value
+								.moveDue({ queue: options.name, offer: store.value.offer })
+								.pipe(
+									Effect.catchCause((cause) =>
+										Cause.hasInterruptsOnly(cause)
+											? Effect.failCause(cause as Cause.Cause<never>)
+											: Effect.andThen(
+													Effect.logWarning(
+														`Scheduling relay for ${options.name} failed`,
+														cause,
+													),
+													Effect.succeed(0),
+												),
+									),
+								);
+
+							if (moved < scheduled.value.batchSize) {
+								yield* Effect.sleep(scheduled.value.pollInterval);
+							}
+						}
+					});
+
 		const workers = Array.from(
 			{ length: Math.max(1, relayOptions?.concurrency ?? 1) },
 			() => worker,
 		);
 
-		return Effect.forEach([sampler, ...workers], (each) => each, {
+		return Effect.forEach([sampler, scheduler, ...workers], (each) => each, {
 			concurrency: "unbounded",
 			discard: true,
 		}).pipe(
@@ -300,14 +428,8 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 
 	return {
 		name: options.name,
-		publish: (message, publishOptions) =>
-			queue
-				.offer(message, { id: publishOptions?.id })
-				.pipe(
-					Effect.mapError((error) =>
-						storageError(`Failed to enqueue on ${options.name}`, error),
-					),
-				),
+		publish,
+		cancel,
 		relay,
 		depth,
 	};

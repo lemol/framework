@@ -131,4 +131,72 @@ describe.skipIf(!pgAvailable)("layerPgQueues cleanup", () => {
 
 		expect(left).toEqual({});
 	}, 15_000);
+
+	it("prunes moved and cancelled scheduled rows, and keeps pending ones", async () => {
+		const scheduledStates = Effect.gen(function* () {
+			const sql = yield* SqlClient;
+
+			const rows = yield* sql<{
+				readonly state: string;
+				readonly count: string;
+			}>`
+				SELECT state, count(*)::text AS count
+				FROM effect_queue_scheduled GROUP BY state
+			`;
+
+			return Object.fromEntries(
+				rows.map((row) => [row.state, Number(row.count)]),
+			);
+		});
+
+		const node = await pg.node(
+			Layer.orDie(
+				layerPgQueues({
+					pollInterval: "20 millis",
+					cleanup: { olderThan: "1 second", every: "100 millis" },
+				}),
+			),
+		);
+
+		const result = await node.run(
+			Effect.gen(function* () {
+				const notes = yield* makeOutbox({ name: "notes", schema: Note });
+				const now = Date.now();
+
+				yield* notes.publish(
+					{ text: "due" },
+					{ id: "moved-row", deliverAt: new Date(now - 1000) },
+				);
+				yield* notes.publish(
+					{ text: "cancel-me" },
+					{ id: "cancelled-row", deliverAt: new Date(now + 60_000) },
+				);
+				yield* notes.publish(
+					{ text: "still-waiting" },
+					{ id: "pending-row", deliverAt: new Date(now + 60_000) },
+				);
+
+				yield* notes.cancel("cancelled-row");
+				yield* Effect.forkScoped(notes.relay(() => Effect.void));
+
+				yield* eventually(
+					scheduledStates,
+					(counts) =>
+						counts.moved === 1 &&
+						counts.cancelled === 1 &&
+						counts.pending === 1,
+				);
+
+				return yield* eventually(
+					scheduledStates,
+					(counts) =>
+						counts.moved === undefined &&
+						counts.cancelled === undefined &&
+						counts.pending === 1,
+				);
+			}).pipe(Effect.scoped),
+		);
+
+		expect(result).toEqual({ pending: 1 });
+	}, 15_000);
 });

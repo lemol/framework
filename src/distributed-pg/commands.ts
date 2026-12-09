@@ -35,6 +35,12 @@ export interface EnqueueOptions extends DispatchOptions {
 	 * — a request id, an event id — and a retried producer cannot double up.
 	 */
 	readonly id?: string | undefined;
+	/**
+	 * When the command becomes due. Until then it waits in the schedule table
+	 * and can be withdrawn with `cancel`; once due, a worker moves it into the
+	 * queue under the same id.
+	 */
+	readonly deliverAt?: Date | undefined;
 }
 
 export interface CommandWorkerOptions<Command, Error> {
@@ -74,6 +80,11 @@ export interface CommandQueue<Command> {
 		command: Command,
 		options?: EnqueueOptions,
 	) => Effect.Effect<string, DataError>;
+	/**
+	 * Withdraws a scheduled command that is not yet due and reports whether it
+	 * did.
+	 */
+	readonly cancel: (id: string) => Effect.Effect<boolean, DataError>;
 	/** The idempotency key a worker dispatches the command of that id under. */
 	readonly idempotencyKey: (id: string) => string;
 	/** Dispatches queued commands through `bus` until interrupted. */
@@ -144,7 +155,7 @@ export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
 				correlationId: enqueueOptions?.correlationId,
 				causationId: enqueueOptions?.causationId,
 			},
-			{ id: enqueueOptions?.id },
+			{ id: enqueueOptions?.id, deliverAt: enqueueOptions?.deliverAt },
 		);
 
 	const work = <Error>(
@@ -190,6 +201,7 @@ export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
 	return {
 		name: outbox.name,
 		enqueue,
+		cancel: outbox.cancel,
 		work,
 		idempotencyKey,
 		bus: { dispatch: enqueue },

@@ -11,6 +11,8 @@ title: A process manager can schedule a command for later and cancel it
 
 **Decide first.** A table of our own, or Effect's workflow engine. A table is smaller and keeps `distributed-pg` free of the cluster modules; the engine brings durable sleeps and more. Record the choice in this task.
 
+**Decided: a Postgres schedule table of our own.** A single table (`effect_queue_scheduled`, derived from the queue table name and installed under `installPgQueues`'s schema lock) keeps `distributed-pg` free of `effect/workflow` and `effect/cluster`, commits scheduled enqueues atomically with the caller's transaction on `SqlClient`, and moves due rows into `PersistedQueue` via `FOR UPDATE SKIP LOCKED` using the Effect `Clock`. Moved and cancelled rows keep their `(queue_name, id)` identity until pruned by `layerPgQueues`'s `cleanup` options (default 7 days when enabled), matching `PersistedQueue`'s own completed-row retention.
+
 **Tests first.**
 - With `TestClock`: a due command is dispatched once across three nodes; one not yet due is not dispatched.
 - A cancelled command never runs.
