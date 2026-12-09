@@ -1,5 +1,8 @@
 ---
 title: A payload transform lets personal data be encrypted per subject and forgotten
+group: Retention and privacy
+completed_at: 2026-12-09T16:05:50Z
+outcome: completed
 ---
 **Why.** An event log is immutable, so personal data is erased by losing the key that reads it. Patchlevel and Rails Event Store do this at the serializer; Marten and EventSourcingDB leave key management to the application. Here a repository encodes through a `Schema.Codec` and decodes with `Schema.decodeUnknownResult` — synchronous and pure, so it cannot fetch a key.
 
@@ -50,3 +53,14 @@ Ship it as `examples/pg-forget/main.ts`, on WebCrypto AES-GCM: two customers wit
 
 **Out of scope.** Key management or a KMS client; choosing which fields are personal; rewriting stored events. Each has a task of its own after this one.
 
+## Comments
+
+### @agent at 2026-12-09 16:05:50 +00:00
+
+Done in 4 slices (split by the splitter, split#1):
+- pg       Payload transforms in the core and PostgreSQL stores          landed c94fc52
+- sqlite   Payload transforms for synchronous SQLite                     landed 8ff1035
+- d1       Payload transforms for asynchronous SQLite and D1             landed 94ad81c
+- example  Demonstrate forgetting with PostgreSQL and document the seam  this change
+
+run 01M9DKVW8VT4YSGA3V51FMD60W
