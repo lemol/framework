@@ -204,11 +204,12 @@ export class PersonalDeclarationError extends Error {
 
 interface WalkState {
 	readonly event: string;
-	readonly eventFields: ReadonlyArray<string>;
+	readonly hasEvent: boolean;
+	readonly eventFields: ReadonlySet<string>;
 	readonly sourceSubject: PersonalSubject | undefined;
 	readonly inDeclared: boolean;
 	readonly outerPath: string;
-	readonly seen: Set<SchemaAST.AST>;
+	readonly ancestors: Set<SchemaAST.AST>;
 }
 
 const checkAnnotationsOf = (
@@ -260,20 +261,28 @@ const literalTagOf = (ast: SchemaAST.AST): string | undefined => {
 	return undefined;
 };
 
-const topLevelFieldsOf = (ast: SchemaAST.AST): ReadonlyArray<string> => {
-	if (ast._tag !== "Objects") return [];
+const topLevelFieldSetOf = (ast: SchemaAST.AST): ReadonlySet<string> => {
+	if (ast._tag !== "Objects") return new Set();
 
-	return ast.propertySignatures.map((each) => String(each.name));
+	const names = ast.propertySignatures.map((each) => each.name);
+
+	return new Set(
+		names.filter((name): name is string => typeof name === "string"),
+	);
 };
 
 const identifierOf = (ast: SchemaAST.AST): string =>
 	SchemaAST.resolveIdentifier(ast) ?? "";
 
-const joinPath = (path: string, name: string): string =>
-	path === "" ? name : `${path}.${name}`;
+/** Escape a single segment so dotted keys never collide with nesting. */
+const escapeSegment = (name: string): string =>
+	name.replace(/\\/g, "\\\\").replace(/\./g, "\\.");
 
-const lastSegmentOf = (path: string): string =>
-	path.slice(path.lastIndexOf(".") + 1);
+const joinPath = (path: string, name: string): string =>
+	path === "" ? escapeSegment(name) : `${path}.${escapeSegment(name)}`;
+
+/** Array elements share their field's path with an explicit marker. */
+const arrayElementPath = (path: string): string => `${path}[]`;
 
 /** Resolve suspended schemas, stopping on a self-referential cycle. */
 const peekSuspend = (ast: SchemaAST.AST): SchemaAST.AST => {
@@ -290,7 +299,7 @@ const peekSuspend = (ast: SchemaAST.AST): SchemaAST.AST => {
 
 const declarationBeneath = (
 	ast: SchemaAST.AST,
-	seen: Set<SchemaAST.AST>,
+	ancestors: Set<SchemaAST.AST> = new Set(),
 ): boolean => {
 	if (readDeclaration(ast) !== undefined) return true;
 
@@ -298,33 +307,43 @@ const declarationBeneath = (
 		case "Objects": {
 			return (
 				ast.propertySignatures.some((each) =>
-					declarationBeneath(each.type, seen),
+					declarationBeneath(each.type, ancestors),
 				) ||
-				ast.indexSignatures.some((each) => declarationBeneath(each.type, seen))
+				ast.indexSignatures.some(
+					(each) =>
+						declarationBeneath(each.type, ancestors) ||
+						declarationBeneath(each.parameter, ancestors),
+				)
 			);
 		}
 
 		case "Arrays": {
 			return (
-				ast.elements.some((each) => declarationBeneath(each, seen)) ||
-				ast.rest.some((each) => declarationBeneath(each, seen))
+				ast.elements.some((each) => declarationBeneath(each, ancestors)) ||
+				ast.rest.some((each) => declarationBeneath(each, ancestors))
 			);
 		}
 
 		case "Union": {
-			return ast.types.some((each) => declarationBeneath(each, seen));
+			return ast.types.some((each) => declarationBeneath(each, ancestors));
 		}
 
 		case "Suspend": {
-			if (seen.has(ast)) return false;
+			if (ancestors.has(ast)) return false;
 
-			seen.add(ast);
+			ancestors.add(ast);
 
-			return declarationBeneath(ast.thunk(), seen);
+			try {
+				return declarationBeneath(ast.thunk(), ancestors);
+			} finally {
+				ancestors.delete(ast);
+			}
 		}
 
 		case "Declaration": {
-			return ast.typeParameters.some((each) => declarationBeneath(each, seen));
+			return ast.typeParameters.some((each) =>
+				declarationBeneath(each, ancestors),
+			);
 		}
 
 		default: {
@@ -336,6 +355,7 @@ const declarationBeneath = (
 const collectField = (
 	ast: SchemaAST.AST,
 	path: string,
+	leaf: string,
 	declaration: PersonalOptions<unknown>,
 	state: WalkState,
 	fields: Array<PersonalField>,
@@ -350,7 +370,7 @@ const collectField = (
 		);
 	}
 
-	if (!isAggregateSubject(subject) && !state.eventFields.includes(subject)) {
+	if (!isAggregateSubject(subject) && !state.eventFields.has(subject)) {
 		throw new PersonalDeclarationError(
 			state.event,
 			path,
@@ -363,7 +383,17 @@ const collectField = (
 		unknown
 	>;
 
-	const accepted = Schema.decodeUnknownResult(fieldSchema)(declaration.erased);
+	const accepted = (() => {
+		try {
+			return Schema.decodeUnknownResult(fieldSchema)(declaration.erased);
+		} catch {
+			throw new PersonalDeclarationError(
+				state.event,
+				path,
+				"declared erased value cannot be validated against the field schema",
+			);
+		}
+	})();
 
 	if (Result.isFailure(accepted)) {
 		throw new PersonalDeclarationError(
@@ -382,32 +412,49 @@ const collectField = (
 		special: classified.special,
 		subject,
 		erased: declaration.erased,
-		label: resolvePersonalLabel(
-			declaration,
-			path === "" ? state.event : lastSegmentOf(path),
-		),
+		label: resolvePersonalLabel(declaration, path === "" ? state.event : leaf),
 	});
 };
 
 const walkChildren = (
 	ast: SchemaAST.AST,
 	path: string,
+	leaf: string,
 	state: WalkState,
 	fields: Array<PersonalField>,
 ): void => {
 	switch (ast._tag) {
 		case "Objects": {
 			for (const signature of ast.propertySignatures) {
+				const name = String(signature.name);
+				const resolved = peekSuspend(signature.type);
+				const tag = literalTagOf(resolved);
+				const childState =
+					tag !== undefined && !state.hasEvent
+						? {
+								...state,
+								event: tag,
+								hasEvent: true,
+								eventFields: topLevelFieldSetOf(resolved),
+							}
+						: state;
+
 				walkNode(
 					signature.type,
-					joinPath(path, String(signature.name)),
-					state,
+					joinPath(path, name),
+					name,
+					childState,
 					fields,
 				);
 			}
 
 			for (const signature of ast.indexSignatures) {
-				if (!declarationBeneath(signature.type, state.seen)) continue;
+				if (
+					!declarationBeneath(signature.type) &&
+					!declarationBeneath(signature.parameter)
+				) {
+					continue;
+				}
 
 				if (state.inDeclared) {
 					throw new PersonalDeclarationError(
@@ -429,11 +476,17 @@ const walkChildren = (
 
 		case "Arrays": {
 			ast.elements.forEach((element, index) => {
-				walkNode(element, joinPath(path, String(index)), state, fields);
+				walkNode(
+					element,
+					joinPath(path, String(index)),
+					String(index),
+					state,
+					fields,
+				);
 			});
 
 			for (const rest of ast.rest) {
-				walkNode(rest, path, state, fields);
+				walkNode(rest, arrayElementPath(path), leaf, state, fields);
 			}
 
 			return;
@@ -441,42 +494,57 @@ const walkChildren = (
 
 		case "Union": {
 			for (const member of ast.types) {
-				if (member._tag === "Undefined") continue;
+				if (member._tag === "Undefined") {
+					if (!declarationBeneath(member)) continue;
+
+					walkNode(member, path, leaf, state, fields);
+
+					continue;
+				}
 
 				const resolved = peekSuspend(member);
 				const tag = literalTagOf(resolved);
+				const childState =
+					tag !== undefined && !state.hasEvent
+						? {
+								...state,
+								event: tag,
+								hasEvent: true,
+								eventFields: topLevelFieldSetOf(resolved),
+							}
+						: state;
 
-				const adopts = tag !== undefined && state.event === "";
-
-				walkNode(
-					member,
-					path,
-					{
-						...state,
-						event: adopts && tag !== undefined ? tag : state.event,
-						eventFields: adopts
-							? topLevelFieldsOf(resolved)
-							: state.eventFields,
-					},
-					fields,
-				);
+				walkNode(member, path, leaf, childState, fields);
 			}
 
 			return;
 		}
 
 		case "Suspend": {
-			if (state.seen.has(ast)) return;
+			if (state.ancestors.has(ast)) {
+				if (!declarationBeneath(ast.thunk())) return;
 
-			state.seen.add(ast);
-			walkNode(ast.thunk(), path, state, fields);
+				throw new PersonalDeclarationError(
+					state.event,
+					path,
+					"declared personal data inside a recursive schema cannot be addressed at a fixed path; declare a non-recursive field",
+				);
+			}
+
+			state.ancestors.add(ast);
+
+			try {
+				walkNode(ast.thunk(), path, leaf, state, fields);
+			} finally {
+				state.ancestors.delete(ast);
+			}
 
 			return;
 		}
 
 		case "Declaration": {
 			for (const parameter of ast.typeParameters) {
-				if (!declarationBeneath(parameter, state.seen)) continue;
+				if (!declarationBeneath(parameter)) continue;
 
 				if (state.inDeclared) {
 					throw new PersonalDeclarationError(
@@ -505,13 +573,14 @@ const walkChildren = (
 const walkNode = (
 	ast: SchemaAST.AST,
 	path: string,
+	leaf: string,
 	state: WalkState,
 	fields: Array<PersonalField>,
 ): void => {
 	const declaration = readDeclaration(ast);
 
 	if (declaration === undefined) {
-		walkChildren(ast, path, state, fields);
+		walkChildren(ast, path, leaf, state, fields);
 
 		return;
 	}
@@ -524,10 +593,11 @@ const walkNode = (
 		);
 	}
 
-	collectField(ast, path, declaration, state, fields);
+	collectField(ast, path, leaf, declaration, state, fields);
 	walkChildren(
 		ast,
 		path,
+		leaf,
 		{
 			...state,
 			inDeclared: true,
@@ -546,8 +616,11 @@ const walkNode = (
  * reading the declaration wherever effect puts it: on the node, on the last
  * check, on the key, and on the type side of a transformation. A declared
  * container — an array, a record, or a nested struct — is one value and is
- * reported whole at its own path. Declarations inside records or opaque
- * schemas cannot be addressed and are refused; declare the container.
+ * reported whole at its own path. Array element declarations report the
+ * field's path with a `[]` marker, and dots in property names are escaped
+ * so paths never collide. Declarations inside records, opaque schemas, or
+ * recursive cycles cannot be addressed at a fixed path and are refused;
+ * declare the container, or a non-recursive field.
  *
  * The source states its subject once through `options.subject`; a field
  * states its own only when it is about someone else. Every refusal names
@@ -558,18 +631,21 @@ export const personalFields = (
 	options?: PersonalFieldsOptions | undefined,
 ): ReadonlyArray<PersonalField> => {
 	const fields: Array<PersonalField> = [];
-	const root = peekSuspend(codec.ast);
+	const root = codec.ast;
+	const resolved = peekSuspend(root);
+	const tag = literalTagOf(resolved);
 
 	const state: WalkState = {
-		event: literalTagOf(root) ?? identifierOf(root),
-		eventFields: topLevelFieldsOf(root),
+		event: tag ?? identifierOf(resolved),
+		hasEvent: tag !== undefined,
+		eventFields: topLevelFieldSetOf(resolved),
 		sourceSubject: options?.subject,
 		inDeclared: false,
 		outerPath: "",
-		seen: new Set<SchemaAST.AST>(),
+		ancestors: new Set<SchemaAST.AST>(),
 	};
 
-	walkNode(root, "", state, fields);
+	walkNode(root, "", "", state, fields);
 
 	return fields;
 };
