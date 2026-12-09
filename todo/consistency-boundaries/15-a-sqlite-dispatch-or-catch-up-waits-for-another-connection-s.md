@@ -19,3 +19,5 @@ title: A SQLite dispatch or catch-up waits for another connection's write instea
 **Done when.** Concurrent writers on one SQLite file fail only on a real conflict, and `bun run check` passes.
 
 **Out of scope.** D1 and the async drivers, whose unit of work is one atomic `batch`. Throughput: holding the lock from the start serialises writers, which SQLite does anyway.
+
+**Decision.** `runSqliteTransaction` accepts a mode; each synchronous driver selects an immediate outer transaction or a nested savepoint. The default remains deferred for callers that do not request the write lock.

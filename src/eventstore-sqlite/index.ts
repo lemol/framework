@@ -382,6 +382,8 @@ export class SQLiteRepository<
 		events: ReadonlyArray<Event>,
 		metadata: EventMetadata,
 	): RepositoryResult<void> {
+		if (events.length === 0) return Result.succeed(undefined);
+
 		return this.transaction(() =>
 			this.saveEvents(id, expectedVersion, events, metadata),
 		);

@@ -4,7 +4,11 @@
  * connection. Run as `bun totals-writer.ts <driver> <file> <offset> <count>`;
  * prints how many dispatches it made and how many it ran again.
  */
-import { CommandBus, type EventListener } from "@lemol/framework/core";
+import {
+	CommandBus,
+	isConcurrencyConflict,
+	type EventListener,
+} from "@lemol/framework/core";
 import {
 	SQLiteRepository,
 	SqliteDatabase,
@@ -13,7 +17,15 @@ import { layerSqlite as layerBunSqlite } from "@lemol/framework/eventstore-sqlit
 import { layerSqlite as layerNodeSqlite } from "@lemol/framework/eventstore-sqlite/node-sqlite";
 import { makeCommandBusLayer } from "@lemol/framework/monolith-sqlite";
 import { makeSqliteProjector } from "@lemol/framework/utils-sqlite";
-import { Cause, Context, Effect, Exit, Layer, ManagedRuntime } from "effect";
+import {
+	Cause,
+	Context,
+	Effect,
+	Exit,
+	Layer,
+	ManagedRuntime,
+	Option,
+} from "effect";
 import {
 	type Counter,
 	type CounterCommand,
@@ -82,7 +94,15 @@ for (let n = 0; n < Number(count); n += 1) {
 
 		const failure = `${Cause.pretty(exit.cause)} ${JSON.stringify(exit.cause)}`;
 
-		if (!/ConcurrencyConflict/.test(failure) || again > 10_000) {
+		if (
+			!Option.exists(
+				Cause.findErrorOption(exit.cause),
+				(error) =>
+					error._tag !== "WorkflowInternalError" &&
+					isConcurrencyConflict(error),
+			) ||
+			again > 10_000
+		) {
 			console.error(failure);
 			process.exit(1);
 		}

@@ -11,6 +11,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	CommandBus,
+	eventHandler,
+	storageError,
 	type EventListener,
 	isSubscriptionRemoved,
 } from "@lemol/framework/core";
@@ -32,6 +34,7 @@ import {
 } from "@lemol/framework/utils-sqlite";
 import { Context, Effect, Fiber, Layer, ManagedRuntime, Result } from "effect";
 import {
+	Counted,
 	type Counter,
 	type CounterCommand,
 	type CounterEvent,
@@ -404,6 +407,7 @@ describe.each(sqliteDrivers)(
 			});
 
 			let late = 0;
+			let begins = 0;
 
 			// Another writer gets in before each transaction `goLive` begins: a
 			// dispatch that skipped the version, just before it is handed over.
@@ -428,7 +432,7 @@ describe.each(sqliteDrivers)(
 					return db.transaction(fn, mode)();
 				},
 				exec: (sql) => {
-					if (sql === "BEGIN IMMEDIATE") writeLate();
+					if (sql === "BEGIN IMMEDIATE" && ++begins > 1) writeLate();
 
 					db.exec(sql);
 				},
@@ -470,15 +474,21 @@ describe.each(sqliteDrivers)(
 
 					const refused = yield* Effect.flip(projector.goLive);
 
-					yield* Effect.sync(() => db.exec("ROLLBACK"));
+					yield* Effect.sync(() => db.exec("COMMIT"));
 
+					const position = yield* projector.position;
 					const inline = Effect.runSync(
 						Effect.fromResult(
 							new SQLiteProjectionVersions(db).isInline("totals@2"),
 						),
 					);
 
-					return { refused, inline, handled: yield* projector.goLive };
+					return {
+						refused,
+						inline,
+						position,
+						handled: yield* projector.goLive,
+					};
 				}),
 			);
 
@@ -486,6 +496,7 @@ describe.each(sqliteDrivers)(
 
 			expect(result.refused.message).toContain("inside another");
 			expect(result.inline).toBe(false);
+			expect(result.position).toBe(0);
 			expect(result.handled).toBe(ACCOUNTS);
 		});
 
@@ -518,6 +529,22 @@ describe.each(sqliteDrivers)(
 			expect(result.missing.message).toContain("projection_versions");
 		});
 
+		it("does not open a transaction for an empty save", () => {
+			const locked = {
+				...db,
+				transaction: () => {
+					throw new Error("locked");
+				},
+			};
+
+			const repo = new SQLiteRepository(locked, {
+				...counterConfig,
+				tableName: "events",
+			});
+
+			expect(Result.isSuccess(repo.save("empty", 0, [], metadata))).toBe(true);
+		});
+
 		it("nests a dispatch in a repository transaction and rolls it back with its parent", async () => {
 			const runtime = node([live]);
 			const repo = new SQLiteRepository(db, {
@@ -546,6 +573,83 @@ describe.each(sqliteDrivers)(
 				expect(Result.isFailure(rolledBack)).toBe(true);
 				expect(Result.getOrThrow(repo.load("kept")).version).toBe(1);
 				expect(Result.getOrThrow(repo.load("lost")).version).toBe(0);
+			} finally {
+				await runtime.dispose();
+			}
+		});
+
+		it("commits and rolls back a handler's nested dispatch with its parent", async () => {
+			let dispatchChild: (id: string) => Effect.Effect<void> = () =>
+				Effect.void;
+			const runtime = ManagedRuntime.make(
+				Layer.unwrap(
+					Effect.gen(function* () {
+						const projector = yield* makeSqliteProjector(live);
+
+						return makeCommandBusLayer<
+							CounterCommand,
+							never,
+							Repo | SqliteDatabase
+						>({
+							workflows: counterWorkflows(Repo),
+							transactionalListeners: [
+								projector.inline as EventListener<unknown, SqliteDatabase>,
+							],
+							eventHandlers: [
+								eventHandler(Counted, "Counted", (event) =>
+									event.id.startsWith("parent-")
+										? Effect.andThen(
+												dispatchChild(event.id.replace("parent-", "child-")),
+												event.id === "parent-fail"
+													? Effect.fail(
+															storageError("parent failed", undefined),
+														)
+													: Effect.void,
+											)
+										: Effect.void,
+								),
+							],
+						});
+					}),
+				).pipe(
+					Layer.provideMerge(
+						Layer.succeed(
+							Repo,
+							new SQLiteRepository(db, {
+								...counterConfig,
+								tableName: "events",
+							}),
+						),
+					),
+					Layer.provideMerge(database),
+				),
+			);
+
+			try {
+				const bus = await runtime.runPromise(Effect.service(Bus));
+
+				dispatchChild = (id) =>
+					bus
+						.dispatch({ _tag: "Increment", id, amount: 1n })
+						.pipe(Effect.orDie, Effect.asVoid);
+				await runtime.runPromise(
+					bus.dispatch({ _tag: "Increment", id: "parent-ok", amount: 1n }),
+				);
+				const failed = await runtime.runPromise(
+					Effect.result(
+						bus.dispatch({ _tag: "Increment", id: "parent-fail", amount: 1n }),
+					),
+				);
+
+				const rows = await runtime.runPromise(readTotals(LIVE));
+
+				expect(Result.isFailure(failed)).toBe(true);
+				expect(rows.map((row) => row.id)).toEqual(["child-ok", "parent-ok"]);
+				expect(
+					Number(
+						(db.get("SELECT COUNT(*) AS n FROM events") as { n: bigint }).n,
+					),
+				).toBe(2);
 			} finally {
 				await runtime.dispose();
 			}

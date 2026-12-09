@@ -432,6 +432,11 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 				);
 			}
 
+			// Refuse nesting before any preliminary batch can change the checkpoint.
+			yield* Effect.fromResult(
+				runSqliteImmediateTransaction(db, () => Result.succeed(undefined)),
+			);
+
 			// Most of the way in batches of their own, so dispatches wait only for
 			// the rest. Each holds the write lock from its start, and so cannot
 			// run inside another transaction: one that rolled back would leave the
