@@ -92,6 +92,30 @@ test("privacy imports nothing but core", () => {
 	}
 });
 
+// Integrity primitives (canonical JSON, SHA-256 hashing, HMAC/Ed25519 signing)
+// know no store; only `node:crypto` is used alongside `core` and `effect`.
+test("integrity imports nothing but core", () => {
+	const files = [
+		...new Glob("src/integrity/**/*.ts").scanSync({ onlyFiles: true }),
+	];
+
+	expect(files.length).toBeGreaterThan(0);
+
+	for (const file of files) {
+		const text = readFileSync(file, "utf8");
+
+		for (const [, specifier = ""] of text.matchAll(/from "([^"]+)"/g)) {
+			expect(
+				specifier === "@lemol/framework/core" ||
+					specifier === "effect" ||
+					specifier === "node:crypto" ||
+					specifier.startsWith("./"),
+				`${file}: integrity imports nothing but core, not ${specifier}`,
+			).toBe(true);
+		}
+	}
+});
+
 // Privacy for one store never reaches into the other's: D1 builds on SQLite.
 test("privacy for one store does not reach into the other's", () => {
 	for (const file of new Glob("src/privacy-pg/**/*.ts").scanSync({

@@ -1,0 +1,33 @@
+/**
+ * Tamper-evident log primitives: canonical JSON (RFC 8785 JCS), two-level
+ * SHA-256 event hashing, chained seal digests, and HMAC-SHA256 / Ed25519
+ * seal signing and verification.
+ *
+ * ## Decisions
+ *
+ * **Canonical form: RFC 8785 (JCS).** Postgres normalizes `jsonb` whitespace,
+ * key order and numeric formatting, while SQLite stores `TEXT`. Computing JCS
+ * in the application over the parsed `Schema.Json` produces identical UTF-8
+ * bytes across every database and driver.
+ *
+ * **Two-level event digest.** Each event is hashed into `envelopeHash` (ids,
+ * stream, version, event type, schema version, metadata, `occurredAt` in
+ * ISO-8601 UTC; excluding `archived` so archiving breaks no hash) and
+ * `payloadHash` (SHA-256 over canonical JCS of the stored `payload`, after any
+ * protection), then combined into `eventHash`. Destroying a subject's key
+ * leaves the stored ciphertext and every hash unchanged; a recorded payload
+ * rewrite (task 36) is verified through `payloadHashBefore -> payloadHashAfter`
+ * while `envelopeHash` still proves no envelope field was altered.
+ *
+ * **Signatures: both HMAC-SHA256 and Ed25519** behind one `SealSigner` /
+ * `SealVerifier` interface (`SealSigner extends SealVerifier`). `hmacSeal`
+ * takes a key from `Config.redacted` for simple single-secret setups;
+ * `ed25519Seal` + `ed25519SealVerifier` separate signing from verification so
+ * auditors need no secret.
+ *
+ * @module integrity
+ */
+export * from "./jcs";
+export * from "./types";
+export * from "./hash";
+export * from "./signing";
