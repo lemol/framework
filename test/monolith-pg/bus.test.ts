@@ -76,6 +76,21 @@ describe.skipIf(!pgAvailable)("makePgCommandBusLayer", () => {
 			reader.readStream("Account", aggregateId),
 		);
 
+	it("fails with a data error for an invalid projection version", async () => {
+		const layer = makePgCommandBusLayer<AccountCommand, AccountError, Services>(
+			{
+				workflows: accountWorkflows,
+				projections: [{ ...balancesProjection, version: 0 }],
+			},
+		).pipe(Layer.provideMerge(AccountRepositoryLive));
+
+		const error = await pg.run(Effect.scoped(Effect.flip(Layer.build(layer))));
+
+		expect(error._tag).toBe("StorageError");
+		expect(error.message).toContain("account_balances");
+		expect(error.message).toContain("0");
+	});
+
 	it("stores events and keeps an inline projection in the same transaction", async () => {
 		const node = await busNode();
 		const account = id("alice");

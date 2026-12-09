@@ -86,6 +86,16 @@ describe.skipIf(!pgAvailable)("makePgProjector", () => {
 	const ids = (accounts: number) =>
 		Array.from({ length: accounts }, (_, a) => `acc-${a}`);
 
+	it("fails with a data error for an invalid projection version", async () => {
+		const error = await pg.run(
+			Effect.flip(makePgProjector({ ...balancesProjection, version: 0 })),
+		);
+
+		expect(error._tag).toBe("StorageError");
+		expect(error.message).toContain("account_balances");
+		expect(error.message).toContain("0");
+	});
+
 	it("builds a read model from the log, exactly once however often it runs", async () => {
 		const node = await pg.node(WriteSide);
 

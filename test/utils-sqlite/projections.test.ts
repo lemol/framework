@@ -103,6 +103,16 @@ describe("makeSqliteProjector", () => {
 		"SELECT id, total, events FROM totals ORDER BY id",
 	);
 
+	it("fails with a data error for an invalid projection version", async () => {
+		const error = await run(
+			Effect.flip(makeSqliteProjector({ ...totals, version: 0 })),
+		);
+
+		expect(error._tag).toBe("StorageError");
+		expect(error.message).toContain("totals");
+		expect(error.message).toContain("0");
+	});
+
 	it("applies each event once, a batch per transaction", async () => {
 		save("a", 0, counted("a", 1n), counted("a", 2n), counted("a", 3n));
 		save("b", 0, counted("b", 10n), counted("b", 20n));

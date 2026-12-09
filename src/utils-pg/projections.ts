@@ -120,7 +120,15 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 	const interest = projectionInterest(projection);
 	const version = projection.version ?? 1;
 	const base = options.name ?? projection.name;
-	const name = projectionVersionName(base, version);
+	const name = yield* Effect.try({
+		try: () => projectionVersionName(base, version),
+		catch: (error) =>
+			storageError(
+				`Invalid version ${version} for projection ${projection.name}`,
+				error,
+			),
+	});
+
 	// The version's state is the projection's, whatever the checkpoint is
 	// called: the bus knows the projection, not this projector's options.
 	const state = projectionVersionName(projection.name, version);

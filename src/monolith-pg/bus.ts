@@ -21,6 +21,7 @@ import {
 	countAppended,
 	isConcurrencyConflict,
 	projectionVersionName,
+	storageError,
 	tally,
 } from "@lemol/framework/core";
 import {
@@ -158,7 +159,7 @@ interface WritableRepository {
 export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 	config: PgCommandBusConfig<Command, Error, R>,
 	busIdentifier = "CommandBus",
-): Layer.Layer<PgCommandBus<Command, Error>, never, R | SqlClient> {
+): Layer.Layer<PgCommandBus<Command, Error>, DataError, R | SqlClient> {
 	return Layer.effect(
 		PgCommandBus<Command, Error>(busIdentifier),
 		Effect.gen(function* () {
@@ -174,11 +175,25 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 				config.idempotencyTable ?? DEFAULT_IDEMPOTENCY_TABLE,
 			);
 
-			const projections = (config.projections ?? []).map((projection) => ({
-				projection,
-				version: projectionVersionName(projection.name, projection.version),
-				handedOver: (projection.version ?? 1) > 1,
-			}));
+			const projections = yield* Effect.forEach(
+				config.projections ?? [],
+				(projection) =>
+					Effect.try({
+						try: () => ({
+							projection,
+							version: projectionVersionName(
+								projection.name,
+								projection.version,
+							),
+							handedOver: (projection.version ?? 1) > 1,
+						}),
+						catch: (error) =>
+							storageError(
+								`Invalid version ${projection.version} for projection ${projection.name}`,
+								error,
+							),
+					}),
+			);
 
 			const versions = yield* makePgProjectionVersions(
 				config.projectionVersionsTable,

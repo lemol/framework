@@ -131,7 +131,15 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 	const base = options.name ?? projection.name;
 	// The state goes by the checkpoint's name, not the projection's: here the
 	// bus applies a version by catching its checkpoint up.
-	const name = projectionVersionName(base, version);
+	const name = yield* Effect.try({
+		try: () => projectionVersionName(base, version),
+		catch: (error) =>
+			storageError(
+				`Invalid version ${version} for projection ${projection.name}`,
+				error,
+			),
+	});
+
 	// The first version is not handed over: a bus that lists it applies it.
 	const handsOver = version > 1;
 	const batchSize = options.batchSize ?? 500;
