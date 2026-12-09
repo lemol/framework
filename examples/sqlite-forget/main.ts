@@ -118,6 +118,18 @@ const program = Effect.gen(function* () {
 		Result.getOrThrow(repository.load("a"));
 		Result.getOrThrow(repository.load("b"));
 		yield* projector.catchUp;
+		const before = yield* query<{ id: string; name: string }>(
+			"SELECT id, name FROM directory ORDER BY id",
+		);
+
+		if (
+			before.length !== 2 ||
+			before[0]?.name !== "Alice" ||
+			before[1]?.name !== "Bob"
+		) {
+			throw new Error("Expected both customers in directory before destroy");
+		}
+
 		const raw = JSON.stringify(
 			database.all(
 				"SELECT payload FROM events UNION ALL SELECT payload FROM snapshots",

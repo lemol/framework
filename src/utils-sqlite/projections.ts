@@ -11,6 +11,7 @@ import {
 	count,
 	formatFailure,
 	isSubscriptionRemoved,
+	projectionSourceMode,
 	projectionVersionName,
 	storageError,
 	subscriptionRemoved,
@@ -178,6 +179,20 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 
 	const version = projection.version ?? 1;
 	const base = options.name ?? projection.name;
+	const effectSource = projection.sources.find(
+		(source) =>
+			(source[projectionSourceMode] as string | undefined) === "effect",
+	);
+
+	if (effectSource !== undefined) {
+		return yield* Effect.fail(
+			storageError(
+				`Projection ${projection.name} reads ${effectSource.aggregateType} through an effectful source: build it with onSync or projectionSourceSync for SQLite`,
+				undefined,
+			),
+		);
+	}
+
 	// The state goes by the checkpoint's name, not the projection's: here the
 	// bus applies a version by catching its checkpoint up.
 	const name = yield* Effect.try({

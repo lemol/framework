@@ -13,7 +13,6 @@ import type { PersonalSubject } from "./personal";
 import type {
 	Protection,
 	ProtectionServices,
-	SyncProtection,
 	SyncProtectionServices,
 } from "./protection";
 import { refuseProtectWithPayload } from "./protection";
@@ -92,7 +91,7 @@ export type ApplyStored<E = never, R = never> = (
 ) => Effect.Effect<boolean, E | DataError, R>;
 
 /** One source with its handlers, with the event type erased. */
-declare const projectionSourceMode: unique symbol;
+export const projectionSourceMode = Symbol("projectionSourceMode");
 
 export interface ProjectionSource<
 	E = never,
@@ -138,19 +137,17 @@ type HandlerServices<Handler> = Handler extends (
  * requirements without anyone writing them down. A key that is no event of
  * the source is an error, which is what catches a misspelt tag.
  */
-type SourceMode<S> = S extends { readonly protect: SyncProtection<any, any> }
-	? "sync"
-	: S extends { readonly protect: Protection<any> }
-		? "effect"
-		: S extends { readonly payload: infer P }
+type SourceMode<S> = S extends { readonly protect: Protection<any> }
+	? "effect"
+	: S extends { readonly payload: infer P }
+		? P extends SyncPayloadDecoder | undefined
+			? "sync"
+			: "effect"
+		: S extends { readonly payload?: infer P }
 			? P extends SyncPayloadDecoder | undefined
 				? "sync"
-				: "effect"
-			: S extends { readonly payload?: infer P }
-				? P extends SyncPayloadDecoder | undefined
-					? "sync"
-					: PayloadMode
-				: "sync";
+				: PayloadMode
+			: "sync";
 
 export function on<
 	Event extends Tagged,
@@ -182,21 +179,8 @@ export function projectionSource<
 	E = never,
 	R = never,
 	P = never,
-	S = never,
 >(
-	source: EventSource<Event, "sync"> & {
-		readonly protect: SyncProtection<P, S>;
-	},
-	handlers: ProjectionHandlers<Event, E, R>,
-	options?: ProjectionSourceOptions,
-): ProjectionSource<E, R | P, "sync">;
-export function projectionSource<
-	Event extends Tagged,
-	E = never,
-	R = never,
-	P = never,
->(
-	source: EventSource<Event, "effect"> & { readonly protect: Protection<P> },
+	source: EventSource<Event> & { readonly protect: Protection<P> },
 	handlers: ProjectionHandlers<Event, E, R>,
 	options?: ProjectionSourceOptions,
 ): ProjectionSource<E, R | P, "effect">;
@@ -249,6 +233,12 @@ export function projectionSource<
 				);
 
 	const hasTransform = bound !== undefined || source.payload !== undefined;
+	const mode =
+		bound !== undefined
+			? "effect"
+			: source.payload === undefined
+				? "sync"
+				: undefined;
 
 	return projectionSourceFromTransform(
 		source,
@@ -256,6 +246,7 @@ export function projectionSource<
 		options,
 		transform,
 		hasTransform,
+		mode as Mode | undefined,
 	);
 }
 
@@ -325,6 +316,7 @@ export function projectionSourceSync<
 		options,
 		transform,
 		hasTransform,
+		"sync",
 	);
 }
 
@@ -368,6 +360,7 @@ function projectionSourceFromTransform<
 	options: ProjectionSourceOptions,
 	transform: Effect.Effect<PayloadDecoder | undefined, never, R>,
 	hasTransform: boolean,
+	mode: Mode | undefined,
 ): ProjectionSource<E, R, Mode> {
 	const byTag = handlers as Readonly<
 		Record<
@@ -464,6 +457,7 @@ function projectionSourceFromTransform<
 			};
 
 	return {
+		[projectionSourceMode]: mode,
 		aggregateType: source.aggregateType,
 		eventTypes: Object.keys(byTag).filter((tag) => byTag[tag] !== undefined),
 		apply,

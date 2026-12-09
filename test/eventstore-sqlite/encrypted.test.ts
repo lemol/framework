@@ -2,10 +2,13 @@ import { expect, it } from "bun:test";
 import {
 	CommandBus,
 	type DataError,
+	type Projection,
 	type SyncProtection,
 	decideWorkflow,
 	defineProjection,
+	on,
 	onSync,
+	projectionSource,
 	projectionSourceSync,
 } from "@lemol/framework/core";
 import {
@@ -134,6 +137,54 @@ for (const [name, open] of sqliteDrivers) {
 						initial: initialCustomer,
 					}),
 				).toThrow("without a synchronous face");
+
+				const protectedSource = {
+					...customerSource,
+					protect: encrypted(),
+				} as const;
+
+				const viaOn = defineProjection({
+					name: "via-on",
+					on: [on(protectedSource, { CustomerRegistered: () => Effect.void })],
+				});
+
+				const viaProjectionSource = defineProjection({
+					name: "via-projection-source",
+					on: [
+						projectionSource(protectedSource, {
+							CustomerRegistered: () => Effect.void,
+						}),
+					],
+				});
+
+				// Typecheck pins: `on` and `projectionSource` always use the effectful
+				// face for a protected source, so `makeSqliteProjector` refuses them.
+				const checkRefused = () => {
+					// @ts-expect-error `on` over a protected source is effectful
+					makeSqliteProjector(viaOn);
+					// @ts-expect-error `projectionSource` over a protected source is effectful
+					makeSqliteProjector(viaProjectionSource);
+				};
+
+				void checkRefused;
+
+				const onFailure = yield* Effect.flip(
+					makeSqliteProjector(
+						viaOn as unknown as Projection<never, never, "sync">,
+					),
+				);
+
+				expect(onFailure._tag).toBe("StorageError");
+				expect(onFailure.message).toContain("effectful source");
+
+				const sourceFailure = yield* Effect.flip(
+					makeSqliteProjector(
+						viaProjectionSource as unknown as Projection<never, never, "sync">,
+					),
+				);
+
+				expect(sourceFailure._tag).toBe("StorageError");
+				expect(sourceFailure.message).toContain("effectful source");
 
 				const keys = yield* SubjectKeys;
 				const busLayer = makeCommandBusLayer<
