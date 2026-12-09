@@ -225,12 +225,21 @@ const { actor, context } = eventMetadata(stored);
 A command a dispatch cascades into, and the command a process manager answers
 an event with, inherit the context unchanged: it names the grounds of the
 request that started the chain, and a hop that could rewrite it could launder
-a purpose. A new ground is a new dispatch, with options of its own.
+a purpose. A new ground is a new dispatch, with options of its own. The
+context is read once, as the dispatch starts: changing the object passed in
+afterwards changes nothing the dispatch stores, a retry included.
 
-**Metadata is stored in the clear, for good.** It is never encrypted, and
-forgetting a subject does not erase it: what goes in `actor` and `context`
-is ids and codes. An `actor` is an opaque id, not an email address, and an
-`onBehalfOf` is a subject's id, never their name.
+**Metadata is stored in the clear for the life of its event.** It is never
+encrypted, and forgetting a subject does not erase it; it goes only when the
+event itself goes, with an aggregate that is
+[tombstoned](#archiving-and-tombstoning-an-aggregate). What goes in `actor`
+and `context` is ids and codes. An `actor` is an opaque id, not an email
+address, and an `onBehalfOf` is a subject's id, never their name.
+
+A value that does not fit its key is left out rather than stored: a
+well-known key holds a string (`lawfulBasis` one of its six values), any
+other key a string, a finite number, a boolean or `null`. A field read back
+that does not fit reads as absent the same way.
 
 ## Personal data
 

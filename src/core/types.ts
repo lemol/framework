@@ -141,9 +141,10 @@ export type LawfulBasis =
 
 /**
  * Why a dispatch happens and for whom: a flat record the application chooses,
- * stored in the clear with every event the dispatch produces and never
- * erased. Put ids and codes here, never personal data itself. A key whose
- * value is `undefined` is left out.
+ * stored in the clear with every event the dispatch produces, for as long as
+ * the event lives. Put ids and codes here, never personal data itself. A key
+ * whose value is `undefined` is left out, as is one whose value does not fit:
+ * a well-known key of another type, or a number JSON cannot hold.
  */
 export interface DispatchContext {
 	/** What the change is for: `"support-request"`, `"billing"`. */
@@ -175,7 +176,8 @@ export interface EventContext {
  * root dispatch, `causationId` names the command that produced this event,
  * `actor` is the opaque id of who dispatched it, and `context` says why and
  * for whom. A context with no keys is not stored. Metadata is never encrypted
- * and never erased.
+ * and forgetting a subject does not erase it: it lives as long as its event,
+ * and goes only with a tombstoned aggregate's events.
  */
 export interface EventMetadata {
 	readonly correlationId: string;
@@ -195,27 +197,48 @@ export const emptyMetadata: EventMetadata = {
 	actor: null,
 };
 
+const lawfulBases: ReadonlySet<unknown> = new Set<LawfulBasis>([
+	"consent",
+	"contract",
+	"legal-obligation",
+	"vital-interests",
+	"public-task",
+	"legitimate-interests",
+]);
+
+/** What each well-known key must hold; any other key holds a scalar. */
+const wellKnown: { readonly [key: string]: (value: unknown) => boolean } = {
+	purpose: Predicate.isString,
+	lawfulBasis: (value) => lawfulBases.has(value),
+	consent: Predicate.isString,
+	onBehalfOf: Predicate.isString,
+	tenant: Predicate.isString,
+};
+
+/** A number JSON cannot hold — `NaN` or an infinity — is not a value. */
 const isContextValue = (value: unknown): value is ContextValue =>
 	value === null ||
 	Predicate.isString(value) ||
-	Predicate.isNumber(value) ||
+	Number.isFinite(value) ||
 	Predicate.isBoolean(value);
 
+const isKept = (key: string, value: unknown): value is ContextValue =>
+	Object.hasOwn(wellKnown, key)
+		? wellKnown[key]!(value)
+		: isContextValue(value);
+
 /**
- * The keys of `context` that hold a scalar; the rest are dropped. The
- * well-known keys are taken at their word: a store only holds what a typed
- * dispatch wrote.
+ * The keys of `context` whose value fits: a well-known key the type it is
+ * documented with, any other a scalar JSON can hold. The rest are dropped,
+ * on the way in and on the way out alike. Built with `Object.fromEntries`,
+ * so a key such as `__proto__` stays an own key.
  */
 const contextOf = (context: unknown): EventContext => {
-	const kept: Record<string, ContextValue> = {};
+	if (!Predicate.isObject(context) || Array.isArray(context)) return {};
 
-	if (!Predicate.isObject(context)) return kept;
-
-	for (const [key, value] of Object.entries(context)) {
-		if (isContextValue(value)) kept[key] = value;
-	}
-
-	return kept as EventContext;
+	return Object.fromEntries(
+		Object.entries(context).filter(([key, value]) => isKept(key, value)),
+	) as EventContext;
 };
 
 /**

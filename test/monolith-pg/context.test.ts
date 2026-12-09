@@ -131,6 +131,52 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 			).toEqual({});
 		});
 
+		it("keeps the context it was dispatched with when the caller's object changes", async () => {
+			const node = await accounts();
+			const from = id("from");
+			const to = id("to");
+
+			// Reads differently every time, as an alias the caller changes
+			// between two writes of the cascade would.
+			let reads = 0;
+
+			const held = {
+				get purpose() {
+					reads += 1;
+
+					return reads === 1 ? "support-request" : "changed-mid-cascade";
+				},
+			};
+
+			const streams = await node.run(
+				Effect.gen(function* () {
+					const bus = yield* Accounts;
+
+					yield* bus.dispatch({ _tag: "OpenAccount", id: from, owner: "F" });
+					yield* bus.dispatch({ _tag: "OpenAccount", id: to, owner: "T" });
+					yield* bus.dispatch({ _tag: "Deposit", id: from, amount: 100n });
+					yield* bus.dispatch(
+						{ _tag: "Transfer", from, to, amount: 60n },
+						{ context: held },
+					);
+
+					return {
+						from: yield* streamOf(from),
+						to: yield* streamOf(to),
+					};
+				}),
+			);
+
+			expect(
+				[streams.from.at(-1), streams.to.at(-1)].map(
+					(stored) => eventMetadata(stored ?? { metadata: null }).context,
+				),
+			).toEqual([
+				{ purpose: "support-request" },
+				{ purpose: "support-request" },
+			]);
+		});
+
 		it("stores it with what a decision appends", async () => {
 			const course = id("course");
 

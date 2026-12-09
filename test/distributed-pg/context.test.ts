@@ -185,5 +185,51 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 			});
 			expect(opened?.context).toEqual(context);
 		});
+
+		it("answers an empty correlation id with the same one, and a missing one with none", async () => {
+			const node = await pg.node(WriteSide);
+
+			const queued = await node.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+					const queue = yield* commands;
+					const manager = yield* makeProcessManager({ ...welcome, queue });
+					const bus = yield* Bus;
+
+					yield* bus.dispatch(
+						{ _tag: "OpenAccount", id: "acc-empty", owner: "E" },
+						{ correlationId: "" },
+					);
+					// A row whose metadata names no correlation id at all.
+					yield* sql`
+						INSERT INTO events
+							(event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
+						VALUES (
+							${crypto.randomUUID()}::uuid, 'Account', 'acc-none', 1, 'AccountOpened', 1,
+							${JSON.stringify({ _tag: "AccountOpened", id: "acc-none", owner: "N" })}::text::jsonb,
+							'{}'::text::jsonb,
+							now()
+						)
+					`;
+					yield* manager.catchUp;
+
+					return yield* sql<{
+						readonly element: string;
+					}>`SELECT element FROM effect_queue ORDER BY sequence`;
+				}),
+			);
+
+			const answers = new Map(
+				queued.map((row) => {
+					const element = JSON.parse(row.element);
+
+					return [element.command.id, element.correlationId] as const;
+				}),
+			);
+
+			expect(answers.size).toBe(2);
+			expect(answers.get("acc-empty")).toBe("");
+			expect(answers.get("acc-none") ?? undefined).toBeUndefined();
+		});
 	},
 );

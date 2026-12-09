@@ -3,8 +3,8 @@ import {
 	type BusError,
 	type CommandBus,
 	type DataError,
-	type DispatchContext,
 	type DispatchOptions,
+	type EventContext,
 	type EventHandlerDef,
 	type EventListener,
 	type EventMetadata,
@@ -25,6 +25,7 @@ import {
 	isDecisionWorkflowDef,
 	makeEventMetadata,
 	projectionVersionName,
+	storedContext,
 	storageError,
 	tally,
 	type DecisionWorkflowDef,
@@ -167,8 +168,11 @@ export interface PgCommandBusConfig<Command extends Tagged, Error, R> {
 interface DispatchState<R> {
 	readonly correlationId: string;
 	readonly actor: string | null;
-	/** What every event of the dispatch stores as its context. */
-	readonly context: DispatchContext | undefined;
+	/**
+	 * What every event of the dispatch stores as its context: read once, as
+	 * the dispatch starts, so a caller changing its object cannot reach it.
+	 */
+	readonly context: EventContext | undefined;
 	readonly events: Array<unknown>;
 	/** Events written, by aggregate type, to count once they commit. */
 	readonly appended: Map<string, number>;
@@ -596,17 +600,21 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 				}
 			});
 
-			/** `joined`: inside a caller's transaction, whose commit is not this one's. */
+			/**
+			 * `eventContext`: the options' context, read once per run of the dispatch.
+			 * `joined`: inside a caller's transaction, whose commit is not this one's.
+			 */
 			const attempt = (
 				command: Command,
 				options: PgDispatchOptions | undefined,
+				eventContext: EventContext | undefined,
 				joined: boolean,
 			): Effect.Effect<string, BusError<Error>> =>
 				Effect.gen(function* () {
 					const state: DispatchState<R> = {
 						correlationId: options?.correlationId ?? crypto.randomUUID(),
 						actor: options?.actor ?? null,
-						context: options?.context,
+						context: eventContext,
 						events: [],
 						appended: new Map(),
 						postCommit: [],
@@ -678,6 +686,10 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 						// Per run of the dispatch, not per call of `dispatch`.
 						let attempts = 0;
 
+						// Once per run, outside the retries: every attempt and every
+						// command it cascades into stores this one.
+						const eventContext = storedContext(options?.context);
+
 						const once = Effect.suspend(() => {
 							attempts += 1;
 
@@ -685,7 +697,7 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 								attempts > 1
 									? count(Metrics.dispatchRetries, ...byCommand)
 									: Effect.void,
-								attempt(command, options, joined),
+								attempt(command, options, eventContext, joined),
 							);
 						}).pipe(
 							Effect.tapError((error) =>

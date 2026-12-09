@@ -4,8 +4,8 @@ import {
 	type BusError,
 	CommandBus,
 	type DataError,
-	type DispatchContext,
 	type DispatchOptions,
+	type EventContext,
 	type EventHandlerDef,
 	type EventListener,
 	MetricAttributes,
@@ -27,6 +27,7 @@ import {
 	isDecisionWorkflowDef,
 	makeEventMetadata,
 	storageError,
+	storedContext,
 	tally,
 	type DecisionWorkflowDef,
 	type TaggedEventStore,
@@ -65,8 +66,11 @@ export interface CommandBusConfig<Command extends Tagged, Error, R> {
 interface DispatchState<R> {
 	readonly correlationId: string;
 	readonly actor: string | null;
-	/** What every event of the dispatch stores as its context. */
-	readonly context: DispatchContext | undefined;
+	/**
+	 * What every event of the dispatch stores as its context: read once, as
+	 * the dispatch starts, so a caller changing its object cannot reach it.
+	 */
+	readonly context: EventContext | undefined;
 	readonly events: Array<unknown>;
 	/** Events written, by aggregate type, to count once they commit. */
 	readonly appended: Map<string, number>;
@@ -159,6 +163,8 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 				Effect.gen(function* () {
 					const correlationId = options?.correlationId ?? crypto.randomUUID();
 					const actor = options?.actor ?? null;
+					// Read once: every event of the batch stores this one.
+					const eventContext = storedContext(options?.context);
 					const allEvents: unknown[] = [];
 					const statements: BatchStatement[] = [];
 					// Where each event's insert is: the statements between are a
@@ -218,7 +224,7 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 													(isRoot ? options?.causationId : undefined) ??
 													command._tag,
 												actor,
-												context: options?.context,
+												context: eventContext,
 											}),
 										),
 									).pipe(
@@ -629,7 +635,7 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					const state: DispatchState<R> = {
 						correlationId: options?.correlationId ?? crypto.randomUUID(),
 						actor: options?.actor ?? null,
-						context: options?.context,
+						context: storedContext(options?.context),
 						events: [],
 						appended: new Map(),
 						postCommit: [],

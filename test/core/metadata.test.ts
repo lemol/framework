@@ -126,3 +126,86 @@ describe("makeEventMetadata", () => {
 		expect([wrong, nested]).toHaveLength(2);
 	});
 });
+
+describe("a context's keys and values", () => {
+	it("keeps every key the application chose, __proto__ included", () => {
+		const context = JSON.parse(
+			'{"__proto__":"audit","constructor":"case","":"empty key","correlationId":"custom"}',
+		);
+
+		const written = JSON.parse(
+			JSON.stringify(
+				makeEventMetadata({
+					correlationId: "c",
+					causationId: "Open",
+					actor: null,
+					context,
+				}),
+			),
+		);
+
+		expect(Object.keys(written.context)).toEqual([
+			"__proto__",
+			"constructor",
+			"",
+			"correlationId",
+		]);
+		expect(
+			Object.getOwnPropertyDescriptor(written.context, "__proto__")?.value,
+		).toBe("audit");
+
+		const read = eventMetadata({ metadata: written }).context;
+
+		expect(Object.keys(read)).toEqual([
+			"__proto__",
+			"constructor",
+			"",
+			"correlationId",
+		]);
+		expect(Object.getOwnPropertyDescriptor(read, "__proto__")?.value).toBe(
+			"audit",
+		);
+		expect(Object.getPrototypeOf(read)).toBe(Object.prototype);
+	});
+
+	it("reads a well-known key that is not what its type says as absent", () => {
+		const read = eventMetadata({
+			metadata: {
+				correlationId: "c",
+				causationId: null,
+				actor: null,
+				context: {
+					purpose: true,
+					consent: 7,
+					onBehalfOf: false,
+					tenant: null,
+					lawfulBasis: "custom",
+					ticket: 42,
+					note: null,
+				},
+			},
+		});
+
+		expect(read.context).toEqual({ ticket: 42, note: null });
+	});
+
+	it("drops a number JSON cannot hold rather than store null for it", () => {
+		const written = makeEventMetadata({
+			correlationId: "c",
+			causationId: "Open",
+			actor: null,
+			context: {
+				nan: Number.NaN,
+				up: Number.POSITIVE_INFINITY,
+				down: Number.NEGATIVE_INFINITY,
+				half: 0.5,
+				zero: 0,
+			},
+		});
+
+		expect(JSON.parse(JSON.stringify(written)).context).toEqual({
+			half: 0.5,
+			zero: 0,
+		});
+	});
+});

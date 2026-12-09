@@ -18,7 +18,7 @@ import {
 	type RunOptions,
 	makePgSubscription,
 } from "@lemol/framework/utils-pg";
-import { Duration, Effect, Layer, Option } from "effect";
+import { Duration, Effect, Layer, Option, Predicate } from "effect";
 import type { SqlClient } from "effect/sql/SqlClient";
 import type { CommandQueue } from "./commands";
 
@@ -160,12 +160,20 @@ export const makeProcessManager = <Command, E = never, R = never>(
 			reaction((stored, commands) => {
 				const metadata = eventMetadata(stored);
 
+				// An empty correlation id is one the event was stored with, and
+				// is passed on; only a missing one starts a chain of its own.
+				const correlationId =
+					Predicate.isObject(stored.metadata) &&
+					Predicate.isString(stored.metadata.correlationId)
+						? metadata.correlationId
+						: undefined;
+
 				return Effect.forEach(
 					commands,
 					(answer, position) => {
 						const options = {
 							id: `${config.name}:${stored.eventId}:${index}.${position}`,
-							correlationId: metadata.correlationId || undefined,
+							correlationId,
 							causationId: stored.eventId,
 							actor: metadata.actor ?? undefined,
 							context: metadata.context,

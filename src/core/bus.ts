@@ -27,8 +27,10 @@ export type BusError<Error> =
  * it cascades into, of a queued command wherever a worker runs it, and of the
  * commands a process manager answers those events with.
  *
- * Metadata is stored in the clear and never erased: neither encryption nor
- * crypto-shredding reaches it. Put ids and codes here, never personal data.
+ * Metadata is stored in the clear for as long as its event lives: neither
+ * encryption nor forgetting a subject reaches it, and only tombstoning the
+ * aggregate removes it, with the events. Put ids and codes here, never
+ * personal data.
  */
 export interface DispatchOptions {
 	/** Who dispatches: an opaque id, such as `"agent-7"`, not an email address. */

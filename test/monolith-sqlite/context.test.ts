@@ -53,8 +53,10 @@ const repositoryConfig = {
 	initial: () => 0,
 };
 
+/** `onBump` runs as a `Bump` runs: between the writes of a cascade. */
 const workflowsOn = <Repo extends AnyRepository<string, number, Bumped>>(
 	service: Context.Key<any, Repo>,
+	onBump: () => void = () => {},
 ) => {
 	const model: AggregateModel<
 		string,
@@ -76,9 +78,13 @@ const workflowsOn = <Repo extends AnyRepository<string, number, Bumped>>(
 		Bump: {
 			model: { ...model, commands: Bump },
 			runner: (command: { readonly id: string }) =>
-				Effect.succeed({
-					aggregate: { id: command.id, version: 0, state: 0 },
-					events: [{ _tag: "Bumped", id: command.id } as Bumped],
+				Effect.sync(() => {
+					onBump();
+
+					return {
+						aggregate: { id: command.id, version: 0, state: 0 },
+						events: [{ _tag: "Bumped", id: command.id } as Bumped],
+					};
 				}),
 		},
 		Pair: {
@@ -179,6 +185,58 @@ describe.each(sqliteDrivers)(
 					actor: "agent-7",
 					context,
 				});
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("keeps the context it was dispatched with when the caller's object changes", async () => {
+			const handle = open();
+
+			try {
+				for (const statement of makeSqliteEventStoreSchemaSql()) {
+					handle.db.exec(statement);
+				}
+
+				const Repo =
+					Context.Service<SQLiteRepository<string, number, Bumped>>("Repo");
+
+				const held = { purpose: "support-request", tenant: "acme" };
+
+				const bus = makeCommandBusLayer<
+					Command,
+					never,
+					SQLiteRepository<string, number, Bumped>
+				>({
+					workflows: workflowsOn(Repo, () => {
+						held.purpose = "changed-mid-cascade";
+					}) as never,
+				}).pipe(
+					Layer.provide(
+						Layer.succeed(
+							Repo,
+							new SQLiteRepository(handle.db, repositoryConfig),
+						),
+					),
+				);
+
+				await Effect.runPromise(
+					Effect.flatMap(Effect.service(CommandBus<Command>()), (dispatcher) =>
+						dispatcher.dispatch(
+							{ _tag: "Pair", id: "a", other: "b" },
+							{ context: held },
+						),
+					).pipe(Effect.provide(bus)),
+				);
+
+				const events = Result.getOrThrow(
+					new SQLiteEventStoreReader(handle.db).readAll(0),
+				);
+
+				expect(events.map((stored) => eventMetadata(stored).context)).toEqual([
+					{ purpose: "support-request", tenant: "acme" },
+					{ purpose: "support-request", tenant: "acme" },
+				]);
 			} finally {
 				handle.close();
 			}
@@ -303,6 +361,59 @@ describe.each(asyncSqliteDrivers)(
 				expect(metadataOf(events)).toEqual([
 					["a", { ...expected, causationId: "Pair" }],
 					["b", { ...expected, causationId: "Bump" }],
+				]);
+			} finally {
+				close();
+			}
+		});
+
+		it("keeps the context it was dispatched with when the caller's object changes", async () => {
+			const { db, close } = await open();
+
+			try {
+				await install(db);
+
+				const Repo =
+					Context.Service<AsyncSQLiteRepository<string, number, Bumped>>(
+						"AsyncRepo",
+					);
+
+				const held = { purpose: "support-request", tenant: "acme" };
+
+				const bus = makeBatchCommandBusLayer<
+					Command,
+					never,
+					AsyncSQLiteRepository<string, number, Bumped>
+				>({
+					db,
+					workflows: workflowsOn(Repo, () => {
+						held.purpose = "changed-mid-cascade";
+					}) as never,
+				}).pipe(
+					Layer.provide(
+						Layer.succeed(
+							Repo,
+							new AsyncSQLiteRepository(db, repositoryConfig),
+						),
+					),
+				);
+
+				await Effect.runPromise(
+					Effect.flatMap(Effect.service(CommandBus<Command>()), (dispatcher) =>
+						dispatcher.dispatch(
+							{ _tag: "Pair", id: "a", other: "b" },
+							{ context: held },
+						),
+					).pipe(Effect.provide(bus)),
+				);
+
+				const events = await Effect.runPromise(
+					new AsyncSQLiteEventStoreReader(db).readAll(0),
+				);
+
+				expect(events.map((stored) => eventMetadata(stored).context)).toEqual([
+					{ purpose: "support-request", tenant: "acme" },
+					{ purpose: "support-request", tenant: "acme" },
 				]);
 			} finally {
 				close();
