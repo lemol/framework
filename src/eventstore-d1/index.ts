@@ -6,9 +6,13 @@ import {
 } from "@lemol/framework/core";
 import {
 	SqliteAsyncDatabase,
+	type SqliteAsyncTaggedEventStore,
+	type SqliteTaggedEventStoreConfig,
+	makeEventTagsTableSql,
 	makeEventsTableSql,
 	makeProjectionCheckpointsTableSql,
 	makeSnapshotsTableSql,
+	makeSqliteAsyncTaggedEventStore,
 	sqliteUniqueViolation,
 } from "@lemol/framework/eventstore-sqlite";
 import { Effect, Layer } from "effect";
@@ -155,10 +159,35 @@ export function makeD1EventStoreSchemaSql(
 ): ReadonlyArray<string> {
 	return [
 		makeEventsTableSql(options.eventsTable),
+		makeEventTagsTableSql(options.eventsTable),
 		makeProjectionCheckpointsTableSql(options.checkpointsTable),
 		...(options.snapshotTables ?? []).map(makeSnapshotsTableSql),
 		...(options.statements ?? []),
 	];
+}
+
+/** D1 binds at most 100 parameters to one statement; a condition that needs
+ * more in one of its items is refused as `ConditionTooLarge`, never
+ * truncated. */
+export const D1_MAX_STATEMENT_PARAMS = 100;
+
+/**
+ * Tagged events on D1, with the same contract as the SQLite stores: the
+ * condition travels as guard statements of the batch, so the events are
+ * inserted only if no matching event lies after the position, and the batch
+ * is refused whole otherwise.
+ */
+export function makeD1TaggedEventStore<Event>(
+	config: SqliteTaggedEventStoreConfig<Event>,
+): Effect.Effect<
+	SqliteAsyncTaggedEventStore<Event>,
+	DataError,
+	SqliteAsyncDatabase
+> {
+	return makeSqliteAsyncTaggedEventStore({
+		...config,
+		maxStatementParams: D1_MAX_STATEMENT_PARAMS,
+	});
 }
 
 /**

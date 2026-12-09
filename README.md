@@ -735,7 +735,9 @@ The contract is the one Postgres keeps: `query` reads by
 [query](https://dcb.events/specification/), `appendIf` appends only if nothing
 it matches appeared after the read's position, and `decide` does both in one
 call. [`examples/sqlite-boundaries`](examples/sqlite-boundaries/main.ts) wires
-the campus domain that way, on either SQLite driver.
+the campus domain that way, on either SQLite driver. The same contract runs
+on `SqliteAsyncDatabase` — and on D1 — through
+`makeSqliteAsyncTaggedEventStore` and `makeD1TaggedEventStore`; see below.
 `makeEventTagsTableSql` creates the tags table beside the events table,
 named `<events>_tags` by default so two logs in one database never share
 one; `matchingGlobalSeqsSql` and `taggedConditionSql` build the query.
@@ -798,8 +800,28 @@ statements that commit together. `layerD1` offers a binding as
   one batch with the checkpoint. A batch built from a checkpoint that has
   since moved is refused whole, so concurrent requests and a cron trigger can
   all catch up at once. Handlers there can write but not read.
-- **Schema.** `installD1EventStore` creates the tables; `makeD1EventStoreSchemaSql`
-  gives the statements for a `wrangler d1 migrations` file.
+- **Conditional appends on tags, atomic in one batch.**
+  `makeD1TaggedEventStore` keeps the contract the SQLite stores keep:
+  `query` reads by [query](https://dcb.events/specification/), `appendIf`
+  appends only if nothing it matches appeared after the read's position, and
+  `decide` does both in one call. A read cannot be part of a batch, so the
+  condition travels as guard statements first in the batch, the way a
+  checkpoint moves by compare-and-swap: each inserts nothing when no event
+  matches, and breaks a `NOT NULL` constraint when one does, so the batch
+  is refused whole. A refused batch fails as `AppendConditionFailed` and
+  writes neither events nor tags, and of concurrent batches with overlapping
+  conditions exactly one commits. `examples/d1-worker` registers a username
+  that way: two concurrent requests for one name commit exactly one batch.
+- **A condition fits in one statement.** D1 binds at most 100 parameters to
+  a statement. The guards run in bounded groups of the condition's items,
+  and an item that still needs more than 100 — one item cannot be split —
+  is refused as `ConditionTooLarge` before anything is written, never
+  truncated. Prefer one constant tag per rule, the way the campus example's
+  `username:ana` is one parameter, over a wide list of values.
+- **Schema.** `installD1EventStore` creates the tables, tags beside events
+  (`<events>_tags`, as `makeEventTagsTableSql` names it);
+  `makeD1EventStoreSchemaSql` gives the statements for a
+  `wrangler d1 migrations` file.
 
 D1 returns every integer as a float64 and binds no `bigint`. The stores read
 their own columns exactly, as text. For yours: an integer that fits is bound as

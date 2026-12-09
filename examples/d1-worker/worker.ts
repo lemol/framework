@@ -12,6 +12,7 @@ import {
 	type D1DatabaseLike,
 	installD1EventStore,
 	layerD1,
+	makeD1TaggedEventStore,
 } from "@lemol/framework/eventstore-d1";
 import {
 	type AsyncSQLiteRepository,
@@ -35,6 +36,7 @@ import {
 	accountRepositoryConfig,
 	accountWorkflows,
 } from "../bank/domain";
+import { campusSource, register } from "../campus/domain";
 
 export interface Env {
 	/** The D1 binding, as `wrangler.toml` names it. */
@@ -167,6 +169,35 @@ const handle = Effect.fnUntraced(function* (request: Request) {
 		const projector = yield* makeSqliteBatchProjector(balances);
 
 		return json({ replayed: yield* projector.rebuild });
+	}
+
+	// A username with no aggregate to own it: the same campus decision the
+	// SQLite example keeps, with the condition traveling as guard statements
+	// of the batch. Two concurrent requests for one name commit exactly one
+	// batch; the loser is told to retry.
+	if (request.method === "POST" && pathname === "/register") {
+		const body = (yield* Effect.promise(() => request.json())) as Record<
+			string,
+			unknown
+		>;
+
+		const store = yield* makeD1TaggedEventStore(campusSource);
+
+		return yield* register(store, String(body.id), String(body.username)).pipe(
+			Effect.map(() => json({ ok: true }, 201)),
+			Effect.catch((error) =>
+				Effect.succeed(
+					json(
+						{ error: error._tag },
+						error._tag === "AppendConditionFailed"
+							? 409
+							: error._tag === "StorageError"
+								? 500
+								: 422,
+					),
+				),
+			),
+		);
 	}
 
 	const command =

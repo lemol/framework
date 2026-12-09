@@ -4,6 +4,7 @@ import {
 	type AppendConditionFailed,
 	type BatchStatement,
 	type BatchStatementResult,
+	type ConditionTooLarge,
 	type DataError,
 	type EventMetadata,
 	type EventQuery,
@@ -19,6 +20,7 @@ import {
 	type UpcasterRegistry,
 	appendConditionFailed,
 	concurrencyConflict,
+	conditionTooLarge,
 	constraintViolation,
 	decodeStoredEvent,
 	emptyMetadata,
@@ -1262,6 +1264,7 @@ const chunkItems = <
 	},
 >(
 	items: ReadonlyArray<Item>,
+	bindingBudget = CONDITION_BINDING_BUDGET,
 ): Array<ReadonlyArray<Item>> => {
 	if (items.length === 0) return [items];
 
@@ -1274,10 +1277,7 @@ const chunkItems = <
 
 	const total = items.reduce((sum, item) => sum + costOf(item), 0);
 
-	if (
-		items.length <= CONDITION_CHUNK_SIZE &&
-		total <= CONDITION_BINDING_BUDGET
-	) {
+	if (items.length <= CONDITION_CHUNK_SIZE && total <= bindingBudget) {
 		return [items];
 	}
 
@@ -1291,7 +1291,7 @@ const chunkItems = <
 		if (
 			current.length > 0 &&
 			(current.length >= CONDITION_CHUNK_SIZE ||
-				bindings + cost > CONDITION_BINDING_BUDGET)
+				bindings + cost > bindingBudget)
 		) {
 			chunks.push(current);
 			current = [];
@@ -1645,6 +1645,430 @@ export function makeSqliteTaggedEventStore<Event>(
 				}
 
 				return outcome.success;
+			});
+
+		return { query, appendIf };
+	});
+}
+
+export interface SqliteAsyncTaggedEventStoreConfig<
+	Event,
+> extends SqliteTaggedEventStoreConfig<Event> {
+	/**
+	 * Bound parameters in one statement. The guards and the reads run in
+	 * bounded groups of the condition's items under it; one item cannot be
+	 * split, so an item past it is refused as `ConditionTooLarge`.
+	 * Defaults to the driver's own ceiling; D1 takes 100.
+	 */
+	readonly maxStatementParams?: number | undefined;
+}
+
+/**
+ * Tagged events in the SQLite log for a database that answers
+ * asynchronously, read by query and appended on condition with the same
+ * contract as `makeSqliteTaggedEventStore`.
+ *
+ * A read cannot be part of a batch, so the condition travels as guard
+ * statements first in the batch, the way `guardStatement` moves a
+ * checkpoint by compare-and-swap: each inserts nothing when no event
+ * matches, and breaks a `NOT NULL` constraint when one does, so the batch
+ * is refused whole. A refused batch fails as `AppendConditionFailed` and
+ * writes neither events nor tags.
+ */
+export type SqliteAsyncTaggedEventStore<Event> = TaggedEventStore<
+	Event,
+	number
+>;
+
+export function makeSqliteAsyncTaggedEventStore<Event>(
+	config: SqliteAsyncTaggedEventStoreConfig<Event>,
+): Effect.Effect<
+	SqliteAsyncTaggedEventStore<Event>,
+	DataError,
+	SqliteAsyncDatabase
+> {
+	return Effect.gen(function* () {
+		const db = yield* SqliteAsyncDatabase;
+		const tableName = config.tableName ?? "events";
+		const tagsTable = eventTagsTableName(tableName);
+		const tables: SqliteTaggedTables = { events: tableName, tags: tagsTable };
+		const upcasters = config.upcasters ?? {};
+		const aggregateType = config.aggregateType;
+		const maxParams = config.maxStatementParams ?? CONDITION_BINDING_BUDGET;
+
+		const present = yield* Effect.tryPromise({
+			try: () =>
+				db.get(
+					"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+					tagsTable,
+				) as Promise<{ name: string } | undefined | null>,
+			catch: (err): DataError =>
+				storageError(`Failed to find the tags table ${tagsTable}`, err),
+		});
+
+		if (!present) {
+			const maker =
+				tableName === "events"
+					? "makeEventTagsTableSql()"
+					: `makeEventTagsTableSql(${JSON.stringify(tableName)})`;
+
+			return yield* Effect.fail(
+				storageError(
+					`Tagged events need the tags table ${tagsTable}: create it with ${maker}`,
+					undefined,
+				),
+			);
+		}
+
+		const readTip = async (): Promise<number> => {
+			const row = (await db.get(
+				`SELECT CAST(COALESCE(MAX(global_seq), 0) AS TEXT) AS tip FROM ${tableName}`,
+			)) as { tip: number | bigint | string } | undefined | null;
+
+			return toSafeInteger(row?.tip ?? 0, "global_seq");
+		};
+
+		/** Whether any event after `after` matches the query, in bounded groups. */
+		const conditionMatches = (
+			eventQuery: EventQuery,
+			after: number,
+		): Effect.Effect<boolean, DataError> =>
+			Effect.gen(function* () {
+				for (const chunk of chunkItems(eventQuery.items, maxParams)) {
+					const statement = taggedConditionSql(
+						tables,
+						{ items: [...chunk] },
+						after,
+					);
+
+					const row = yield* Effect.tryPromise({
+						try: () =>
+							db.get(statement.sql, ...statement.params) as Promise<
+								{ found: number | bigint } | undefined | null
+							>,
+						catch: (err): DataError =>
+							storageError("Failed to check the condition", err),
+					});
+
+					const matched = row?.found ?? 0;
+
+					if (matched !== 0 && matched !== 0n) return true;
+				}
+
+				return false;
+			});
+
+		const query = (
+			eventQuery: EventQuery,
+			after = 0,
+		): Effect.Effect<QueryResult<Event, number>, DataError> =>
+			Effect.gen(function* () {
+				const tip = yield* Effect.tryPromise({
+					try: () => readTip(),
+					catch: (err): DataError =>
+						storageError("Failed to query the event log", err),
+				});
+
+				// As the synchronous store reads: through the match itself, in
+				// bounded groups under the same tip, with each event's tags
+				// read once.
+				const rowsBySeq = new Map<number, EventRow>();
+				const tagsBySeq = new Map<number, Array<string>>();
+				const tagsLoaded = new Set<number>();
+
+				for (const chunk of chunkItems(eventQuery.items, maxParams)) {
+					const matching = matchingGlobalSeqsSql(
+						tables,
+						{ items: [...chunk] },
+						after,
+						tip,
+					);
+
+					const rows = yield* Effect.tryPromise({
+						try: () =>
+							db.all(
+								`SELECT ${EVENT_COLUMNS} FROM ${tableName} WHERE global_seq IN (${matching.sql}) ORDER BY ${tableName}.global_seq ASC`,
+								...matching.params,
+							) as Promise<ReadonlyArray<EventRow>>,
+						catch: (err): DataError =>
+							storageError("Failed to query the event log", err),
+					});
+
+					for (const row of rows) {
+						rowsBySeq.set(toSafeInteger(row.global_seq, "global_seq"), row);
+					}
+
+					if (rows.length === 0) {
+						continue;
+					}
+
+					const tagRows = yield* Effect.tryPromise({
+						try: () =>
+							db.all(
+								`SELECT CAST(global_seq AS TEXT) AS global_seq, tag FROM ${tagsTable} WHERE global_seq IN (${matching.sql}) ORDER BY global_seq ASC, tag ASC`,
+								...matching.params,
+							) as Promise<
+								ReadonlyArray<{
+									global_seq: number | bigint | string;
+									tag: string;
+								}>
+							>,
+						catch: (err): DataError =>
+							storageError("Failed to query the event log", err),
+					});
+
+					for (const row of tagRows) {
+						const seq = toSafeInteger(row.global_seq, "global_seq");
+
+						if (!rowsBySeq.has(seq) || tagsLoaded.has(seq)) {
+							continue;
+						}
+
+						const tags = tagsBySeq.get(seq);
+
+						if (tags) {
+							tags.push(row.tag);
+						} else {
+							tagsBySeq.set(seq, [row.tag]);
+						}
+					}
+
+					for (const row of rows) {
+						tagsLoaded.add(toSafeInteger(row.global_seq, "global_seq"));
+					}
+				}
+
+				if (rowsBySeq.size === 0) {
+					return { events: [], position: Math.max(after, tip) };
+				}
+
+				const events: Array<SequencedEvent<Event, number>> = [];
+
+				for (const row of [...rowsBySeq.values()].toSorted(
+					(a, b) =>
+						toSafeInteger(a.global_seq, "global_seq") -
+						toSafeInteger(b.global_seq, "global_seq"),
+				)) {
+					const stored = toStoredEvent(row);
+					const decoded = decodeStoredEvent(
+						config.events,
+						config.schemaVersion,
+						upcasters,
+						stored,
+					);
+
+					if (Result.isFailure(decoded)) {
+						return yield* Effect.fail(decoded.failure);
+					}
+
+					events.push({
+						event: decoded.success,
+						tags: [...(tagsBySeq.get(stored.globalSeq) ?? [])].toSorted(),
+						position: stored.globalSeq,
+					});
+				}
+
+				return { events, position: Math.max(after, tip) };
+			});
+
+		const appendIf = (
+			events: ReadonlyArray<TaggedEvent<Event>>,
+			condition?: AppendCondition<number>,
+			metadata: EventMetadata = emptyMetadata,
+		): Effect.Effect<
+			ReadonlyArray<SequencedEvent<Event, number>>,
+			DataError | AppendConditionFailed | ConditionTooLarge
+		> =>
+			Effect.gen(function* () {
+				if (condition) {
+					const untagged = untaggedConditionItem(condition.failIfEventsMatch);
+
+					if (untagged !== undefined) {
+						return yield* Effect.die(new Error(untagged));
+					}
+				}
+
+				if (events.length === 0) return [];
+
+				const now = new Date(yield* Clock.currentTimeMillis);
+				const pending: Array<PendingTaggedEvent> = [];
+
+				for (const [ordinal, { event, tags }] of events.entries()) {
+					const encoded = Schema.encodeResult(config.events)(event);
+
+					if (Result.isFailure(encoded)) {
+						return yield* Effect.fail(
+							serializationError(
+								`Failed to encode ${eventTypeOf(event)}: ${encoded.failure.message}`,
+								encoded.failure,
+							),
+						);
+					}
+
+					pending.push({
+						ordinal,
+						event_id: crypto.randomUUID(),
+						event_type: eventTypeOf(event),
+						payload: encoded.success,
+						occurred_at: (config.occurredAt?.(event) ?? now).toISOString(),
+						tags: uniqueSortedTags(tags),
+					});
+				}
+
+				const after = condition?.after ?? 0;
+
+				// One guard per bounded group, first in the batch: each
+				// inserts nothing while no event matches, and breaks a
+				// `NOT NULL` constraint when one does, refusing the batch
+				// whole. One item cannot be split, so an item past the
+				// statement's parameter limit is refused here instead.
+				const guards =
+					condition === undefined
+						? []
+						: chunkItems(condition.failIfEventsMatch.items, maxParams).map(
+								(chunk) => {
+									const matching = matchingGlobalSeqsSql(
+										tables,
+										{ items: [...chunk] },
+										after,
+									);
+
+									return {
+										sql: `INSERT INTO ${tagsTable} (global_seq, tag) SELECT NULL, NULL WHERE EXISTS (${matching.sql})`,
+										params: matching.params,
+									};
+								},
+							);
+
+				for (const guard of guards) {
+					if (guard.params.length > maxParams) {
+						return yield* Effect.fail(
+							conditionTooLarge(
+								condition?.failIfEventsMatch as EventQuery,
+								guard.params.length,
+								maxParams,
+							),
+						);
+					}
+				}
+
+				const statements: Array<BatchStatement> = [...guards];
+
+				for (const each of pending) {
+					statements.push({
+						sql: `INSERT INTO ${tableName}
+              (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
+            VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+						params: [
+							each.event_id,
+							aggregateType,
+							each.event_id,
+							each.event_type,
+							config.schemaVersion,
+							JSON.stringify(each.payload),
+							JSON.stringify(metadata),
+							each.occurred_at,
+						],
+					});
+
+					// The batch cannot read the insert's `global_seq` back, so
+					// each tag finds it through the event's id instead.
+					for (const tag of each.tags) {
+						statements.push({
+							sql: `INSERT INTO ${tagsTable} (global_seq, tag) SELECT global_seq, ? FROM ${tableName} WHERE event_id = ?`,
+							params: [tag, each.event_id],
+						});
+					}
+				}
+
+				const committed = yield* Effect.tryPromise({
+					try: () =>
+						db.batch(statements).then(
+							() => ({ _tag: "committed" }) as const,
+							(cause: unknown) => ({ _tag: "refused", cause }) as const,
+						),
+					catch: (error): DataError =>
+						storageError("Failed to append tagged events", error),
+				});
+
+				if (committed._tag === "refused") {
+					const cause = committed.cause;
+
+					if (condition !== undefined) {
+						const matched = yield* conditionMatches(
+							condition.failIfEventsMatch,
+							after,
+						).pipe(Effect.catch(() => Effect.succeed(false)));
+
+						if (matched) {
+							return yield* Effect.fail(
+								appendConditionFailed(condition.failIfEventsMatch, cause),
+							);
+						}
+					}
+
+					const constraint = uniqueConstraintOf(cause);
+
+					return yield* Effect.fail(
+						constraint === undefined
+							? storageError("Failed to append tagged events", cause)
+							: constraintViolation(constraint, cause),
+					);
+				}
+
+				// The batch cannot hand back the inserts' sequences either.
+				const byEventId = new Map<string, number>();
+
+				for (
+					let index = 0;
+					index < pending.length;
+					index += Math.max(maxParams, 1)
+				) {
+					const group = pending.slice(index, index + Math.max(maxParams, 1));
+
+					const rows = yield* Effect.tryPromise({
+						try: () =>
+							db.all(
+								`SELECT CAST(global_seq AS TEXT) AS seq, event_id FROM ${tableName} WHERE event_id IN (${group.map(() => "?").join(", ")})`,
+								...group.map((each) => each.event_id),
+							) as Promise<
+								ReadonlyArray<{
+									seq: number | bigint | string;
+									event_id: string;
+								}>
+							>,
+						catch: (err): DataError =>
+							storageError("Failed to read back the appended events", err),
+					});
+
+					for (const row of rows) {
+						byEventId.set(row.event_id, toSafeInteger(row.seq, "global_seq"));
+					}
+				}
+
+				let sequenced: ReadonlyArray<SequencedEvent<Event, number>>;
+
+				try {
+					sequenced = pending.map((each): SequencedEvent<Event, number> => {
+						const position = byEventId.get(each.event_id);
+
+						if (position === undefined) {
+							throw new Error(`Event ${each.event_id} was not returned`);
+						}
+
+						return {
+							event: events[each.ordinal]?.event as Event,
+							tags: each.tags,
+							position,
+						};
+					});
+				} catch (error) {
+					return yield* Effect.fail(
+						storageError("Failed to read back the appended events", error),
+					);
+				}
+
+				return sequenced;
 			});
 
 		return { query, appendIf };

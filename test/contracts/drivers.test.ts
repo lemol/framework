@@ -41,6 +41,6 @@ describe("@lemol/framework/eventstore-d1", () => {
 		expect(typeof makeD1Database).toBe("function");
 		expect(typeof layerD1).toBe("function");
 		expect(typeof installD1EventStore).toBe("function");
-		expect(makeD1EventStoreSchemaSql()).toHaveLength(2);
+		expect(makeD1EventStoreSchemaSql()).toHaveLength(3);
 	});
 });

@@ -65,6 +65,7 @@ describe("examples", () => {
 		const result = await run("examples/d1-worker/main.ts");
 
 		expect(result.output).toContain("told to retry (409)");
+		expect(result.output).toContain("exactly one registers");
 		expect(result.exitCode).toBe(0);
 	}, 60_000);
 

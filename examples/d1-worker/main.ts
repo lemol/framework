@@ -91,7 +91,25 @@ try {
 
 	console.log(`    five requests at once: ${balancesOf(balances)}`);
 
-	console.log("5. A cron trigger keeps it fresh, and it can be rebuilt");
+	console.log("5. Two requests for one username: exactly one registers");
+
+	const ana = await Promise.all([
+		call("POST", "/register", { id: "u-1", username: "ana" }),
+		call("POST", "/register", { id: "u-2", username: "ana" }),
+	]);
+
+	const anaOk = ana.filter((response) => response.status === 201).length;
+	const anaOther = ana.find((response) => response.status !== 201);
+
+	console.log(
+		`    two concurrent registrations: ${anaOk} registered, the other answered ${anaOther?.status} ${anaOther?.body.error}`,
+	);
+
+	const again = await call("POST", "/register", { id: "u-3", username: "ana" });
+
+	console.log(`    u-3 as ana: ${again.status} ${again.body.error}`);
+
+	console.log("6. A cron trigger keeps it fresh, and it can be rebuilt");
 	await call("POST", "/deposit", { id: "alice", amount: 5 });
 
 	const worker = (await miniflare.getWorker()) as unknown as {
@@ -112,7 +130,16 @@ try {
 		refused.status !== 422 ||
 		won < 1 ||
 		won + lost !== race.length ||
-		reads.some((read) => balancesOf(read.body) !== balancesOf(balances))
+		reads.some((read) => balancesOf(read.body) !== balancesOf(balances)) ||
+		anaOk !== 1 ||
+		ana.some(
+			(response) =>
+				response.status !== 201 &&
+				response.status !== 409 &&
+				response.status !== 422,
+		) ||
+		again.status !== 422 ||
+		again.body.error !== "UsernameTaken"
 	) {
 		throw new Error(`Unexpected outcome: ${balancesOf(final.body)}`);
 	}

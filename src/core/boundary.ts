@@ -68,6 +68,38 @@ export const untaggedConditionItem = (
 export const conditionTags = (query: EventQuery): ReadonlyArray<string> =>
 	[...new Set(query.items.flatMap((item) => item.tags ?? []))].toSorted();
 
+/**
+ * A condition that needs more bound parameters in one statement than the
+ * store's database takes — D1 takes 100 — refused before anything is
+ * written, never truncated. One item cannot be split, so a single item past
+ * the limit is always refused; what a store chunks, it says beside its own
+ * maker.
+ */
+export interface ConditionTooLarge {
+	readonly _tag: "ConditionTooLarge";
+	readonly message: string;
+	readonly query: EventQuery;
+	readonly paramCount: number;
+	readonly maxParams: number;
+}
+
+export const conditionTooLarge = (
+	query: EventQuery,
+	paramCount: number,
+	maxParams: number,
+): ConditionTooLarge => ({
+	_tag: "ConditionTooLarge",
+	message: `The append condition needs ${paramCount} bound parameters in one statement, more than the store's limit of ${maxParams}: narrow the condition instead`,
+	query,
+	paramCount,
+	maxParams,
+});
+
+export const isConditionTooLarge = (
+	error: unknown,
+): error is ConditionTooLarge =>
+	(error as { readonly _tag?: unknown } | null)?._tag === "ConditionTooLarge";
+
 /** An event to append, with the tags a query will find it by. */
 export interface TaggedEvent<Event> {
 	readonly event: Event;
@@ -139,7 +171,7 @@ export interface TaggedEventStore<Event, Position> {
 		metadata?: EventMetadata,
 	) => Effect.Effect<
 		ReadonlyArray<SequencedEvent<Event, Position>>,
-		DataError | AppendConditionFailed
+		DataError | AppendConditionFailed | ConditionTooLarge
 	>;
 }
 
@@ -169,7 +201,7 @@ export const decide = <State, Event, Position, E = never, R = never>(
 	metadata: EventMetadata = emptyMetadata,
 ): Effect.Effect<
 	ReadonlyArray<SequencedEvent<Event, Position>>,
-	E | DataError | AppendConditionFailed,
+	E | DataError | AppendConditionFailed | ConditionTooLarge,
 	R
 > =>
 	Effect.gen(function* () {
