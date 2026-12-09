@@ -36,6 +36,24 @@ describe("examples", () => {
 		30_000,
 	);
 
+	it.each(["bun", "node"])(
+		"sqlite-boundaries runs on the %s driver",
+		async (driver) => {
+			const result = await run("examples/sqlite-boundaries/main.ts", {
+				SQLITE_DRIVER: driver,
+			});
+
+			expect(result.output).toContain(
+				"one commits, the other: AppendConditionFailed",
+			);
+			expect(result.output).toContain(
+				"exactly one ana; bob takes algebra, logic",
+			);
+			expect(result.exitCode).toBe(0);
+		},
+		30_000,
+	);
+
 	it("specs tests the bank with no event store", async () => {
 		const result = await run("examples/specs/main.ts");
 

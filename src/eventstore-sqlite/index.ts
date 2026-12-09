@@ -1,24 +1,39 @@
 import {
 	type Aggregate,
+	type AppendCondition,
+	type AppendConditionFailed,
 	type BatchStatement,
 	type BatchStatementResult,
 	type DataError,
 	type EventMetadata,
+	type EventQuery,
+	type QueryResult,
 	type Repository,
 	SpanAttributes,
 	Spans,
 	type RepositoryResult,
+	type SequencedEvent,
 	type StoredEvent,
+	type TaggedEvent,
+	type TaggedEventStore,
 	type UpcasterRegistry,
+	appendConditionFailed,
 	concurrencyConflict,
 	constraintViolation,
 	decodeStoredEvent,
+	emptyMetadata,
 	eventTypeOf,
 	serializationError,
 	storageError,
 	toSafeInteger,
+	untaggedConditionItem,
 } from "@lemol/framework/core";
-import { Context, Effect, Result, Schema } from "effect";
+import { Clock, Context, Effect, Result, Schema } from "effect";
+import {
+	type SqliteTaggedTables,
+	matchingGlobalSeqsSql,
+	taggedConditionSql,
+} from "./tagged-query";
 
 // These live in core so every store shares them; they stay exported from here
 // because this is where their first consumers found them.
@@ -1168,4 +1183,334 @@ export function makeEventTagsTableSql(tableName = "event_tags"): string {
     tag TEXT NOT NULL,
     PRIMARY KEY (global_seq, tag)
   );`;
+}
+
+export type { SqliteTaggedTables } from "./tagged-query";
+export { matchingGlobalSeqsSql, taggedConditionSql } from "./tagged-query";
+
+export interface SqliteTaggedEventStoreConfig<Event> {
+	readonly tableName?: string | undefined;
+	/** Where the events' tags live; `makeEventTagsTableSql` creates it. */
+	readonly tagsTable?: string | undefined;
+	/**
+	 * What the events are filed under in the log, each as a stream of its own:
+	 * a projection reads them by it, as it reads an aggregate type's.
+	 */
+	readonly aggregateType: string;
+	readonly events: Schema.Codec<Event, Schema.Json>;
+	/** Stamped onto every event written from now on. */
+	readonly schemaVersion: number;
+	readonly upcasters?: UpcasterRegistry | undefined;
+	/** Which instant the event happened at; the clock's now when omitted. */
+	readonly occurredAt?: ((event: Event) => Date) | undefined;
+}
+
+/**
+ * Tagged events in the SQLite log, read by query and appended on condition.
+ * Positions are the log's `global_seq`: what a query returns covers every
+ * event committed at the time, and a condition after it counts exactly the
+ * ones it did not see.
+ */
+export type SqliteTaggedEventStore<Event> = TaggedEventStore<Event, number>;
+
+interface PendingTaggedEvent {
+	readonly ordinal: number;
+	readonly event_id: string;
+	readonly event_type: string;
+	readonly payload: Schema.Json;
+	readonly occurred_at: string;
+	readonly tags: ReadonlyArray<string>;
+}
+
+const uniqueSortedTags = (values: Iterable<string>): ReadonlyArray<string> =>
+	[...new Set(values)].toSorted();
+
+export function makeSqliteTaggedEventStore<Event>(
+	config: SqliteTaggedEventStoreConfig<Event>,
+): Effect.Effect<SqliteTaggedEventStore<Event>, DataError, SqliteDatabase> {
+	return Effect.gen(function* () {
+		const db = yield* SqliteDatabase;
+		const tableName = config.tableName ?? "events";
+		const tagsTable = config.tagsTable ?? "event_tags";
+		const tables: SqliteTaggedTables = { events: tableName, tags: tagsTable };
+		const upcasters = config.upcasters ?? {};
+		const aggregateType = config.aggregateType;
+
+		const present = yield* Effect.try({
+			try: () =>
+				db.get(
+					"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+					tagsTable,
+				) as { name: string } | undefined | null,
+			catch: (err): DataError =>
+				storageError(`Failed to find the tags table ${tagsTable}`, err),
+		});
+
+		if (!present) {
+			return yield* Effect.fail(
+				storageError(
+					`Tagged events need the tags table ${tagsTable}: create it with makeEventTagsTableSql`,
+					undefined,
+				),
+			);
+		}
+
+		const readTip = (): number => {
+			const row = db.get(
+				`SELECT CAST(COALESCE(MAX(global_seq), 0) AS TEXT) AS tip FROM ${tableName}`,
+			) as { tip: number | bigint | string } | undefined | null;
+
+			return toSafeInteger(row?.tip ?? 0, "global_seq");
+		};
+
+		const query = (
+			eventQuery: EventQuery,
+			after = 0,
+		): Effect.Effect<QueryResult<Event, number>, DataError> =>
+			Effect.gen(function* () {
+				const matching = matchingGlobalSeqsSql(tables, eventQuery, after);
+
+				const seqRows = yield* Effect.try({
+					try: () =>
+						db.all(matching.sql, ...matching.params) as ReadonlyArray<{
+							global_seq: number | bigint | string;
+						}>,
+					catch: (err): DataError =>
+						storageError("Failed to query the event log", err),
+				});
+
+				const seqs = [
+					...new Set(
+						seqRows.map((row) => toSafeInteger(row.global_seq, "global_seq")),
+					),
+				].toSorted((a, b) => a - b);
+
+				const tip = yield* Effect.try({
+					try: () => readTip(),
+					catch: (err): DataError =>
+						storageError("Failed to query the event log", err),
+				});
+
+				if (seqs.length === 0) {
+					return { events: [], position: Math.max(after, tip) };
+				}
+
+				const inList = seqs.map(() => "?").join(", ");
+
+				const rows = yield* Effect.try({
+					try: () =>
+						db.all(
+							`SELECT ${EVENT_COLUMNS} FROM ${tableName} WHERE global_seq IN (${inList}) ORDER BY ${tableName}.global_seq ASC`,
+							...seqs,
+						) as ReadonlyArray<EventRow>,
+					catch: (err): DataError =>
+						storageError("Failed to query the event log", err),
+				});
+
+				const tagRows = yield* Effect.try({
+					try: () =>
+						db.all(
+							`SELECT CAST(global_seq AS TEXT) AS global_seq, tag FROM ${tagsTable} WHERE global_seq IN (${inList}) ORDER BY global_seq ASC, tag ASC`,
+							...seqs,
+						) as ReadonlyArray<{
+							global_seq: number | bigint | string;
+							tag: string;
+						}>,
+					catch: (err): DataError =>
+						storageError("Failed to query the event log", err),
+				});
+
+				const tagsBySeq = new Map<number, Array<string>>();
+
+				for (const row of tagRows) {
+					const seq = toSafeInteger(row.global_seq, "global_seq");
+					const tags = tagsBySeq.get(seq);
+
+					if (tags) {
+						tags.push(row.tag);
+					} else {
+						tagsBySeq.set(seq, [row.tag]);
+					}
+				}
+
+				const events: Array<SequencedEvent<Event, number>> = [];
+
+				for (const row of rows) {
+					const stored = toStoredEvent(row);
+					const decoded = decodeStoredEvent(
+						config.events,
+						config.schemaVersion,
+						upcasters,
+						stored,
+					);
+
+					if (Result.isFailure(decoded)) {
+						return yield* Effect.fail(decoded.failure);
+					}
+
+					events.push({
+						event: decoded.success,
+						tags: tagsBySeq.get(stored.globalSeq) ?? [],
+						position: stored.globalSeq,
+					});
+				}
+
+				return { events, position: Math.max(after, tip) };
+			});
+
+		const appendIf = (
+			events: ReadonlyArray<TaggedEvent<Event>>,
+			condition?: AppendCondition<number>,
+			metadata: EventMetadata = emptyMetadata,
+		): Effect.Effect<
+			ReadonlyArray<SequencedEvent<Event, number>>,
+			DataError | AppendConditionFailed
+		> =>
+			Effect.gen(function* () {
+				if (condition) {
+					const untagged = untaggedConditionItem(condition.failIfEventsMatch);
+
+					if (untagged !== undefined) {
+						return yield* Effect.die(new Error(untagged));
+					}
+				}
+
+				if (events.length === 0) return [];
+
+				const now = new Date(yield* Clock.currentTimeMillis);
+				const pending: Array<PendingTaggedEvent> = [];
+
+				for (const [ordinal, { event, tags }] of events.entries()) {
+					const encoded = Schema.encodeResult(config.events)(event);
+
+					if (Result.isFailure(encoded)) {
+						return yield* Effect.fail(
+							serializationError(
+								`Failed to encode ${eventTypeOf(event)}: ${encoded.failure.message}`,
+								encoded.failure,
+							),
+						);
+					}
+
+					pending.push({
+						ordinal,
+						event_id: crypto.randomUUID(),
+						event_type: eventTypeOf(event),
+						payload: encoded.success,
+						occurred_at: (config.occurredAt?.(event) ?? now).toISOString(),
+						tags: uniqueSortedTags(tags),
+					});
+				}
+
+				const check = condition
+					? {
+							statement: taggedConditionSql(
+								tables,
+								condition.failIfEventsMatch,
+								condition.after ?? 0,
+							),
+							query: condition.failIfEventsMatch,
+						}
+					: undefined;
+
+				const outcome = runSqliteImmediateTransaction(
+					db,
+					(): Result.Result<
+						ReadonlyArray<SequencedEvent<Event, number>>,
+						DataError | AppendConditionFailed
+					> => {
+						if (check) {
+							const found = Result.try({
+								try: () =>
+									db.get(check.statement.sql, ...check.statement.params) as
+										| { found: number | bigint }
+										| undefined
+										| null,
+								catch: (err): DataError =>
+									storageError("Failed to check the condition", err),
+							});
+
+							if (Result.isFailure(found)) {
+								return Result.fail(found.failure);
+							}
+
+							const matched = found.success?.found ?? 0;
+
+							if (matched !== 0 && matched !== 0n) {
+								return Result.fail(
+									appendConditionFailed(check.query, undefined),
+								);
+							}
+						}
+
+						const sequenced: Array<SequencedEvent<Event, number>> = [];
+
+						for (const each of pending) {
+							const seq = Result.try({
+								try: () => {
+									db.run(
+										`INSERT INTO ${tableName}
+                   (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
+                 VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+										each.event_id,
+										aggregateType,
+										each.event_id,
+										each.event_type,
+										config.schemaVersion,
+										JSON.stringify(each.payload),
+										JSON.stringify(metadata),
+										each.occurred_at,
+									);
+
+									const row = db.get(
+										"SELECT CAST(last_insert_rowid() AS TEXT) AS seq",
+									) as { seq: number | bigint | string } | undefined | null;
+
+									return toSafeInteger(row?.seq ?? 0, "global_seq");
+								},
+								catch: (err): DataError =>
+									storageError("Failed to append tagged events", err),
+							});
+
+							if (Result.isFailure(seq)) {
+								return Result.fail(seq.failure);
+							}
+
+							for (const tag of each.tags) {
+								const tagged = Result.try({
+									try: () =>
+										db.run(
+											`INSERT INTO ${tagsTable} (global_seq, tag) VALUES (?, ?)`,
+											seq.success,
+											tag,
+										),
+									catch: (err): DataError =>
+										storageError("Failed to append tagged events", err),
+								});
+
+								if (Result.isFailure(tagged)) {
+									return Result.fail(tagged.failure);
+								}
+							}
+
+							sequenced.push({
+								event: events[each.ordinal]?.event as Event,
+								tags: each.tags,
+								position: seq.success,
+							});
+						}
+
+						return Result.succeed(sequenced);
+					},
+				);
+
+				if (Result.isFailure(outcome)) {
+					return yield* Effect.fail(outcome.failure);
+				}
+
+				return outcome.success;
+			});
+
+		return { query, appendIf };
+	});
 }

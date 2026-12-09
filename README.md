@@ -707,6 +707,52 @@ and `inline` — a transactional listener for the command bus, so the read model
 commits with the events. SQLite holds a transaction open only for a synchronous
 call, so handlers there must not suspend: write through `execute` and `query`.
 
+### Rules across entities: tags and a conditional append
+
+```ts
+import { decide } from "@lemol/framework/core";
+import { makeSqliteTaggedEventStore } from "@lemol/framework/eventstore-sqlite";
+
+const store = yield* makeSqliteTaggedEventStore({
+	aggregateType: "Campus",
+	events: CampusEventCodec,
+	schemaVersion: 1,
+});
+
+yield* decide(store, registration(id, name).decision, (taken) =>
+	taken
+		? Effect.fail(usernameTaken(name))
+		: Effect.succeed([
+				{
+					event: { _tag: "UserRegistered", id, username: name },
+					tags: [`user:${id}`, `username:${name}`],
+				},
+			]),
+);
+```
+
+The contract is the one Postgres keeps: `query` reads by
+[query](https://dcb.events/specification/), `appendIf` appends only if nothing
+it matches appeared after the read's position, and `decide` does both in one
+call. [`examples/sqlite-boundaries`](examples/sqlite-boundaries/main.ts) wires
+the campus domain that way, on either SQLite driver.
+`makeEventTagsTableSql` creates the tags table beside the events table;
+`matchingGlobalSeqsSql` and `taggedConditionSql` build the query, for the
+asynchronous store to reuse.
+
+- **One transaction.** Synchronous SQLite has one writer: the condition's
+  check and the insert commit together, so two appends that race are decided
+  by the check — exactly one commits — with no lock to wait on.
+- **A position is the log's `global_seq`.** What a query returns covers every
+  event committed at the time, and a condition after it counts exactly the
+  ones it did not see.
+- **Every item of a condition names a tag**, refused as a defect before
+  anything is written, as on Postgres.
+- **A log without the tags table is refused where the store is made**,
+  naming `makeEventTagsTableSql`. Tagged events are filed under the store's
+  `aggregateType`, each as a stream of its own; events a repository writes
+  carry no tags and can never match a condition.
+
 ## Cloudflare D1
 
 ```ts

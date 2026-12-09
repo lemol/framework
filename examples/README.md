@@ -12,6 +12,7 @@ more domain, `campus/domain.ts`, keeps rules that no aggregate owns, and
 | [`pg-distributed`](pg-distributed/main.ts) | Postgres, three nodes | A durable command queue worked by any node, a process manager, another that cancels an unpaid order after two seconds unless a payment withdraws the timeout, an outbox, and a read model in partitions. |
 | [`pg-parking`](pg-parking/main.ts) | Postgres | A read model whose handler fails for one account: the account is parked, its events wait in order while the others stay up to date, and once the handler is fixed `retryParked` applies them. |
 | [`pg-boundaries`](pg-boundaries/main.ts) | Postgres | Rules across entities with tags and a conditional append: a unique username, and a seat on a course within the student's own limit. Two registrations of one name race and exactly one commits. |
+| [`sqlite-boundaries`](sqlite-boundaries/main.ts) | SQLite, in memory or a file | The same rules as `pg-boundaries`, on either SQLite driver: one transaction checks the condition and inserts, so the same race commits exactly one. |
 | [`d1-worker`](d1-worker/worker.ts) | Cloudflare D1 | A Worker over HTTP: events and an inline read model in one D1 batch, a read model caught up exactly once by concurrent requests, a cron trigger. |
 | [`specs`](specs/main.ts) | None; SQLite in memory for the read model | The bank's rules as given/when/then specs, the message a broken spec gives, and a read model fed stored events with no log. |
 
