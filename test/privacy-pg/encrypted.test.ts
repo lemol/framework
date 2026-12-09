@@ -102,6 +102,26 @@ const rawPayloads = (table: "events" | "snapshots") =>
 			}>`SELECT aggregate_id, payload::text AS payload FROM ${sql(table)} ORDER BY aggregate_id`,
 	);
 
+describe("makePgRepository with protect", () => {
+	it("refuses protect beside a hand-written payload, when it is made", () => {
+		const payload = {
+			encode: (json: unknown) => Effect.succeed(json),
+			decode: (json: unknown) => Effect.succeed(json),
+		} as never;
+
+		const exit = Effect.runSyncExit(
+			makePgRepository({
+				...protectedSource,
+				evolve: evolveCustomer,
+				initial: initialCustomer,
+				payload,
+			}) as Effect.Effect<unknown>,
+		);
+
+		expect(String(exit)).toContain("states both protect and payload");
+	});
+});
+
 describe.skipIf(!pgAvailable).each(pgDrivers)(
 	"encrypted declared fields on Postgres through %s",
 	(driver) => {
@@ -218,8 +238,9 @@ describe.skipIf(!pgAvailable).each(pgDrivers)(
 					// From the snapshot written before the destroy.
 					const fromSnapshot = yield* customers.load("cus-1");
 
-					// An event with no declared field still appends; the load
-					// then replays two events and writes a snapshot.
+					// An event with no declared field still appends; a load that
+					// snapshots every event then reads the version-2 snapshot,
+					// replays event 3 over it and writes a new snapshot.
 					yield* customers.save(
 						"cus-1",
 						2,
@@ -227,8 +248,19 @@ describe.skipIf(!pgAvailable).each(pgDrivers)(
 						metadata,
 					);
 
-					const fromEvents = yield* Effect.flatMap(repository(1), (each) =>
-						each.load("cus-1"),
+					const fromSnapshotAndEvent = yield* Effect.flatMap(
+						repository(1),
+						(each) => each.load("cus-1"),
+					);
+
+					// With no snapshots configured, every event is replayed.
+					const fromEvents = yield* Effect.flatMap(
+						makePgRepository({
+							...protectedSource,
+							evolve: evolveCustomer,
+							initial: initialCustomer,
+						}),
+						(each) => each.load("cus-1"),
 					);
 
 					const snapshotRow = (yield* rawPayloads("snapshots")).find(
@@ -255,6 +287,7 @@ describe.skipIf(!pgAvailable).each(pgDrivers)(
 
 					return {
 						fromSnapshot: fromSnapshot.state,
+						fromSnapshotAndEvent: fromSnapshotAndEvent.state,
 						fromEvents: fromEvents.state,
 						snapshot: JSON.parse(snapshotRow!.payload),
 						afterSnapshot: afterSnapshot.state,
@@ -273,6 +306,10 @@ describe.skipIf(!pgAvailable).each(pgDrivers)(
 			};
 
 			expect(out.fromSnapshot).toEqual({ ...erasedAlice, active: true });
+			expect(out.fromSnapshotAndEvent).toEqual({
+				...erasedAlice,
+				active: false,
+			});
 			expect(out.fromEvents).toEqual({ ...erasedAlice, active: false });
 			expect(out.snapshot).toEqual({ ...erasedAlice, active: false });
 			expect(out.afterSnapshot).toEqual({ ...erasedAlice, active: false });
