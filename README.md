@@ -1336,7 +1336,8 @@ const Store = layerPg({
 - **`"hashed"`** records a keyed HMAC-SHA256 hex digest instead of the raw id,
   so spans for one aggregate still correlate through a trace without exposing
   the id. Without `aggregateIdKey`, a random 32-byte key is generated once per
-  store layer.
+  store layer, when the layer function is called: building that same layer
+  again keeps it, and calling the function again makes a new one.
 - **`"omit"`** omits `aggregate.id` from spans and parking log lines.
 
 The policy belongs to the store, not to whatever is in context when a span

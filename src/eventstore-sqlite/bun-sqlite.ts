@@ -134,17 +134,18 @@ export function initSqliteDb(config: SqliteConnectOptions): Database {
 export const layerSqlite = (
 	options: SqliteConnectOptions,
 ): Layer.Layer<SqliteDatabase | SqliteAsyncDatabase> => {
+	// One policy and one key for the store, made once with the layer: every
+	// build of it hashes alike, and both ways of reaching it share them.
+	const formatId = makeAggregateIdFormatter(options);
+
 	return Layer.effectContext(
 		Effect.map(
 			Effect.acquireRelease(
 				Effect.sync(() => initSqliteDb(options)),
 				(db) => Effect.sync(() => db.close()),
 			),
-			(db) => {
-				// One policy for the store, bound to both ways of reaching it.
-				const formatId = makeAggregateIdFormatter(options);
-
-				return Context.make(
+			(db) =>
+				Context.make(
 					SqliteDatabase,
 					bindAggregateIdFormatter(makeBunSqliteDatabase(db), formatId),
 				).pipe(
@@ -152,8 +153,7 @@ export const layerSqlite = (
 						SqliteAsyncDatabase,
 						bindAggregateIdFormatter(makeBunSqliteAsyncDatabase(db), formatId),
 					),
-				);
-			},
+				),
 		),
 	);
 };

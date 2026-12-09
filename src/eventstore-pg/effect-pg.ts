@@ -40,10 +40,15 @@ export const layerEventNotifications = (
  */
 export const layerPg = (
 	options: PgConnectOptions,
-): Layer.Layer<SqlClient | Pg.PgClient, SqlError> =>
-	(options.notifications === false
-		? Layer.empty
-		: layerEventNotifications(options)
+): Layer.Layer<SqlClient | Pg.PgClient, SqlError> => {
+	// One policy and one key for the store, made once with the layer: every
+	// build of it hashes alike.
+	const formatId = makeAggregateIdFormatter(options);
+
+	return (
+		options.notifications === false
+			? Layer.empty
+			: layerEventNotifications(options)
 	).pipe(
 		Layer.provideMerge(
 			Pg.layer({
@@ -62,10 +67,8 @@ export const layerPg = (
 		// consumers read it from when they are built.
 		Layer.tap((context) =>
 			Effect.sync(() => {
-				bindAggregateIdFormatter(
-					Context.get(context, SqlClient),
-					makeAggregateIdFormatter(options),
-				);
+				bindAggregateIdFormatter(Context.get(context, SqlClient), formatId);
 			}),
 		),
 	);
+};

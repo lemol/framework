@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { createHmac } from "node:crypto";
 import { defineProjection, formatFailure, on } from "@lemol/framework/core";
 import {
 	installPgEventStore,
@@ -298,6 +299,15 @@ describe.skipIf(!pgAvailable)("failureText on Postgres consumers", () => {
 		);
 
 		const pkTelemetry = makeTelemetry();
+		const traceKey = "parking-trace-key";
+		const secondHash = createHmac("sha256", traceKey)
+			.update(secondId)
+			.digest("hex");
+
+		const parkingLogs = () =>
+			pkTelemetry.logs.filter((log) =>
+				log.message.includes(`Subscription ${subParked} parked aggregate`),
+			);
 
 		const pkResult = await pg.run(
 			Effect.scoped(
@@ -317,6 +327,11 @@ describe.skipIf(!pgAvailable)("failureText on Postgres consumers", () => {
 					);
 
 					yield* eventually(projector.parked, (rows) => rows.length === 1);
+					// The line is logged just after the row commits.
+					yield* eventually(
+						Effect.sync(parkingLogs),
+						(logs) => logs.length === 1,
+					);
 
 					const status = yield* projector.status;
 					const parked = yield* projector.parked;
@@ -324,7 +339,9 @@ describe.skipIf(!pgAvailable)("failureText on Postgres consumers", () => {
 					return { status, parked };
 				}),
 			).pipe(
-				Effect.provide(pg.store({ aggregateId: "hashed" })),
+				Effect.provide(
+					pg.store({ aggregateId: "hashed", aggregateIdKey: traceKey }),
+				),
 				Effect.provide(pkTelemetry.layer),
 			),
 		);
@@ -335,6 +352,14 @@ describe.skipIf(!pgAvailable)("failureText on Postgres consumers", () => {
 		expect(parked.error).toContain("23505");
 		expect(parked.error).toContain("customers_email_key");
 		expect(parked.error).not.toContain(email);
+
+		// The parking line names the aggregate by its keyed hash, not its id.
+		const [parkingLog] = parkingLogs();
+
+		expect(parkingLogs()).toHaveLength(1);
+		expect(parkingLog?.message).toContain(
+			`parked aggregate Customer ${secondHash} at version`,
+		);
 
 		for (const log of pkTelemetry.logs) {
 			expect(log.message).not.toContain(email);

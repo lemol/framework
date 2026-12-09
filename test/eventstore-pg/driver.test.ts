@@ -1,5 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { SpanAttributes, Spans } from "@lemol/framework/core";
+import {
+	SpanAttributes,
+	Spans,
+	aggregateIdFormatterOf,
+} from "@lemol/framework/core";
 import {
 	EventNotifications,
 	type PgConnectOptions,
@@ -320,6 +324,35 @@ describe.skipIf(!pgAvailable).each(drivers)(
 
 			expect(typeof appendHash).toBe("string");
 			expect(appendHash).toBe(loadHash);
+		});
+
+		it("makes the random hash key once per store layer, not once per build", async () => {
+			const id = "ada@example.org";
+
+			const store = () =>
+				connect({
+					url: pgUrl,
+					schema: pg.schema,
+					notifications: false,
+					aggregateId: "hashed",
+				});
+
+			// Each call builds `layer` afresh, in a runtime of its own.
+			const hashOnce = (layer: Layer.Layer<SqlClient, unknown, never>) =>
+				Effect.runPromise(
+					Effect.map(Effect.service(SqlClient), (client) =>
+						aggregateIdFormatterOf(client).format(id),
+					).pipe(Effect.provide(layer)),
+				);
+
+			const layer = store();
+			const first = await hashOnce(layer);
+			const second = await hashOnce(layer);
+			const other = await hashOnce(store());
+
+			expect(first).toMatch(/^[0-9a-f]{64}$/);
+			expect(second).toBe(first);
+			expect(other).not.toBe(first);
 		});
 	},
 );

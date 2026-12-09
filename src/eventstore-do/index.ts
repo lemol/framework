@@ -285,13 +285,14 @@ export function makeDurableObjectAsyncDatabase(
 export const layerDurableObject = (
 	storage: DurableObjectStorageLike,
 	options?: ObservabilityOptions,
-): Layer.Layer<SqliteDatabase | SqliteAsyncDatabase> =>
-	Layer.effectContext(
-		Effect.sync(() => {
-			// One policy for the store, bound to both ways of reaching it.
-			const formatId = makeAggregateIdFormatter(options);
+): Layer.Layer<SqliteDatabase | SqliteAsyncDatabase> => {
+	// One policy and one key for the store, made once with the layer: every
+	// build of it hashes alike, and both ways of reaching it share them.
+	const formatId = makeAggregateIdFormatter(options);
 
-			return Context.make(
+	return Layer.effectContext(
+		Effect.sync(() =>
+			Context.make(
 				SqliteDatabase,
 				bindAggregateIdFormatter(makeDurableObjectDatabase(storage), formatId),
 			).pipe(
@@ -302,9 +303,10 @@ export const layerDurableObject = (
 						formatId,
 					),
 				),
-			);
-		}),
+			),
+		),
 	);
+};
 
 export interface DurableObjectEventStoreSchemaOptions {
 	readonly eventsTable?: string | undefined;

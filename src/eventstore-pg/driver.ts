@@ -302,11 +302,15 @@ export const layerPgDriver = <E, R>(
 	acquire: Effect.Effect<PgDriver, E, R>,
 	options: PgDriverLayerOptions = {},
 ): Layer.Layer<SqlClient.SqlClient | PgDriver, E, Exclude<R, Scope.Scope>> => {
+	// One policy and one key for the store, made once with the layer: every
+	// build of it hashes alike.
+	const formatId = makeAggregateIdFormatter(options);
+
 	const client = Layer.effect(
 		SqlClient.SqlClient,
 		Effect.flatMap(Effect.service(PgDriver), (driver) =>
 			Effect.map(makePgDriverClient(driver), (client) =>
-				bindAggregateIdFormatter(client, makeAggregateIdFormatter(options)),
+				bindAggregateIdFormatter(client, formatId),
 			),
 		),
 	).pipe(Layer.provide(Reactivity.layer));

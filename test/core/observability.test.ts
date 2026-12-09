@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { createHmac } from "node:crypto";
+import { runInNewContext } from "node:vm";
 import {
 	SpanAttributes,
 	aggregateIdFormatterOf,
@@ -489,6 +490,24 @@ describe("aggregate id formatter", () => {
 		});
 
 		backing.fill(7);
+
+		expect(formatter.format("ada@example.org")).toBe(expected);
+	});
+
+	it("hashes with the bytes of a key array from another realm, and copies them", () => {
+		const key = runInNewContext("new Uint8Array(32).fill(1)") as Uint8Array;
+		const expected = createHmac("sha256", Buffer.alloc(32, 1))
+			.update("ada@example.org")
+			.digest("hex");
+
+		expect(key instanceof Uint8Array).toBe(false);
+
+		const formatter = makeAggregateIdFormatter({
+			aggregateId: "hashed",
+			aggregateIdKey: key,
+		});
+
+		key.fill(7);
 
 		expect(formatter.format("ada@example.org")).toBe(expected);
 	});

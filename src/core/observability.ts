@@ -439,8 +439,10 @@ export interface ObservabilityOptions {
 	readonly aggregateId?: AggregateIdMode | undefined;
 	/**
 	 * Key for `aggregateId: "hashed"`. When omitted, a random 32-byte key is
-	 * generated once for the store, so spans in one process correlate without
-	 * persisting the key. Supply a fixed key to correlate across processes.
+	 * generated once, when the store's layer is made: every build of that
+	 * layer in the process hashes alike, without persisting the key. Another
+	 * call to the layer function makes another key. Supply a fixed key to
+	 * correlate across layers or processes.
 	 */
 	readonly aggregateIdKey?:
 		| string
@@ -612,12 +614,16 @@ const keyBytesOf = (
 		return random;
 	}
 
-	// A copy: the caller's array may be refilled or zeroed after it is given,
-	// and the hashes must not move with it. Not `slice`: on a Node `Buffer`
-	// it returns a view over the same memory.
-	if (key instanceof Uint8Array) return new Uint8Array(key);
+	if (typeof key === "string") return utf8.encode(key);
 
-	return utf8.encode(Redacted.isRedacted(key) ? Redacted.value(key) : key);
+	if (Redacted.isRedacted(key)) return utf8.encode(Redacted.value(key));
+
+	// What is left is bytes, from this realm or another (`instanceof` is false
+	// for an array made by `node:vm` or in another frame). A copy: the
+	// caller's array may be refilled or zeroed after it is given, and the
+	// hashes must not move with it. Not `slice`: on a Node `Buffer` it returns
+	// a view over the same memory.
+	return new Uint8Array(key);
 };
 
 const plain: AggregateIdFormatter = { mode: "plain", format: (id) => id };

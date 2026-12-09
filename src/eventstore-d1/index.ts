@@ -145,13 +145,15 @@ export function makeD1Database(d1: D1DatabaseLike): SqliteAsyncDatabase {
 export const layerD1 = (
 	d1: D1DatabaseLike,
 	options?: ObservabilityOptions,
-): Layer.Layer<SqliteAsyncDatabase> =>
-	Layer.sync(SqliteAsyncDatabase, () =>
-		bindAggregateIdFormatter(
-			makeD1Database(d1),
-			makeAggregateIdFormatter(options),
-		),
+): Layer.Layer<SqliteAsyncDatabase> => {
+	// One policy and one key for the store, made once with the layer: every
+	// build of it hashes alike.
+	const formatId = makeAggregateIdFormatter(options);
+
+	return Layer.sync(SqliteAsyncDatabase, () =>
+		bindAggregateIdFormatter(makeD1Database(d1), formatId),
 	);
+};
 
 export interface D1EventStoreSchemaOptions {
 	readonly eventsTable?: string | undefined;
