@@ -12,6 +12,7 @@ import {
 	type Context,
 	Effect,
 	Layer,
+	Option,
 	Predicate,
 	type Schedule,
 	Schema,
@@ -75,13 +76,14 @@ export interface CommandWorkerOptions<Command, Error> {
 	 */
 	readonly failureText?: FailureText | undefined;
 	/**
-	 * Called with the full failure `cause`, the command and its delivery info
-	 * on each failed delivery attempt.
+	 * Called with the full failure `cause`, the decoded command (or `undefined`
+	 * when the stored row could not be decoded) and its delivery info on each
+	 * failed delivery attempt or terminal command rejection.
 	 */
 	readonly onFailure?:
 		| ((
 				cause: Cause.Cause<unknown>,
-				command: Command,
+				command: Command | undefined,
 				info: MessageInfo,
 		  ) => Effect.Effect<unknown, unknown>)
 		| undefined;
@@ -204,16 +206,33 @@ export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
 						causationId: envelope.causationId,
 					})
 					.pipe(
-						Effect.catch((error) => {
-							const rejected = onRejected(envelope.command, error, info);
+						Effect.catchCause((cause) => {
+							const error = Cause.findErrorOption(cause);
 
-							if (!retryWhen(error)) return rejected;
+							if (Option.isNone(error)) return Effect.failCause(cause);
+
+							const rejected = onRejected(envelope.command, error.value, info);
+
+							if (!retryWhen(error.value)) {
+								const notify =
+									onFailure === undefined
+										? Effect.void
+										: onFailure(cause, envelope.command, info).pipe(
+												Effect.catchCause((hookCause) =>
+													Cause.hasInterruptsOnly(hookCause)
+														? Effect.failCause(hookCause as Cause.Cause<never>)
+														: Effect.void,
+												),
+											);
+
+								return Effect.andThen(notify, rejected);
+							}
 
 							// Out of attempts: say so, then fail, so the queue sets the
 							// command aside as failed rather than done.
 							return info.attempts >= maxAttempts
-								? Effect.andThen(rejected, Effect.fail(error))
-								: Effect.fail(error);
+								? Effect.andThen(rejected, Effect.failCause(cause))
+								: Effect.failCause(cause);
 						}),
 						Effect.withSpan("CommandQueue.work", {
 							attributes: { queue: outbox.name, command: info.id },
@@ -226,7 +245,7 @@ export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
 					onFailure === undefined
 						? undefined
 						: (cause, envelope, info) =>
-								onFailure(cause, envelope.command, info),
+								onFailure(cause, envelope?.command, info),
 			},
 		);
 	};

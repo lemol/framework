@@ -6,7 +6,6 @@ import {
 	SpanAttributes,
 	Spans,
 	formatFailure,
-	formattedFailure,
 	storageError,
 } from "@lemol/framework/core";
 import { withSchemaSessionLock } from "@lemol/framework/eventstore-pg";
@@ -24,6 +23,7 @@ import {
 import * as PersistedQueue from "effect/persistence/PersistedQueue";
 import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
+import { PgQueueFailureBoundary, makePgQueueStore } from "./queue-store";
 import {
 	DEFAULT_QUEUE_TABLE,
 	PgScheduledQueue,
@@ -125,10 +125,7 @@ export const layerPgQueues = (
 		Layer.provideMerge(
 			Layer.effect(
 				PersistedQueue.PersistedQueueStore,
-				Effect.andThen(
-					installPgQueues(options),
-					PersistedQueue.makeStoreSql(options),
-				),
+				Effect.andThen(installPgQueues(options), makePgQueueStore(options)),
 			),
 		),
 		Layer.merge(layerPgQueueDepth(options)),
@@ -196,14 +193,15 @@ export interface RelayOptions<A = unknown> {
 	 */
 	readonly failureText?: FailureText | undefined;
 	/**
-	 * Called with the full failure `cause`, the message and its delivery info
-	 * on each failed attempt, so the application can report it to a sink its
-	 * own rules allow while keeping stored and logged text `"safe"`.
+	 * Called with the full failure `cause`, the decoded message (or `undefined`
+	 * when the stored row could not be decoded) and its delivery info on each
+	 * failed attempt, so the application can report it to a sink its own rules
+	 * allow while keeping stored and logged text `"safe"`.
 	 */
 	readonly onFailure?:
 		| ((
 				cause: Cause.Cause<unknown>,
-				message: A,
+				message: A | undefined,
 				info: MessageInfo,
 		  ) => Effect.Effect<unknown, unknown>)
 		| undefined;
@@ -389,7 +387,7 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 
 		const delivering = (message: A, info: MessageInfo) =>
 			deliver(message, info).pipe(
-				Effect.catchCause((cause): Effect.Effect<never, E | Error> => {
+				Effect.catchCause((cause): Effect.Effect<never, E> => {
 					if (Cause.hasInterruptsOnly(cause)) {
 						return Effect.failCause(cause as Cause.Cause<never>);
 					}
@@ -405,14 +403,7 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 									),
 								);
 
-					if (failureText === "full") {
-						return Effect.andThen(notify, Effect.failCause(cause));
-					}
-
-					return Effect.andThen(
-						notify,
-						Effect.fail(formattedFailure(formatFailure(cause, failureText))),
-					);
+					return Effect.andThen(notify, Effect.failCause(cause));
 				}),
 				Effect.withSpan(Spans.deliver, {
 					attributes: {
@@ -423,7 +414,17 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 				}),
 			);
 
+		const failureBoundary = {
+			failureText,
+			onDecodeFailure:
+				onFailure === undefined
+					? undefined
+					: (cause: Cause.Cause<unknown>, info: MessageInfo) =>
+							onFailure(cause, undefined, info),
+		};
+
 		const worker = queue.take(delivering).pipe(
+			Effect.provideService(PgQueueFailureBoundary, failureBoundary),
 			Effect.catchCause((cause) =>
 				Cause.hasInterruptsOnly(cause)
 					? Effect.failCause(cause as Cause.Cause<never>)
