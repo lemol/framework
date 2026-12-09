@@ -3,6 +3,8 @@ export * from "./schema";
 export * from "./position";
 export * from "./repository";
 export * from "./reader";
+export * from "./query";
+export * from "./tagged";
 export * from "./checkpoints";
 export * from "./projection-versions";
 export * from "./notifications";

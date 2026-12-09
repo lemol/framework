@@ -1,0 +1,289 @@
+import {
+	type AppendCondition,
+	type AppendConditionFailed,
+	type DataError,
+	type EventMetadata,
+	type EventQuery,
+	type SequencedEvent,
+	type TaggedEvent,
+	type TaggedEventStore,
+	type UpcasterRegistry,
+	appendConditionFailed,
+	conditionTags,
+	decodeStoredEvent,
+	emptyMetadata,
+	eventTypeOf,
+	serializationError,
+	storageError,
+	toSafeInteger,
+	untaggedConditionItem,
+} from "@lemol/framework/core";
+import { Clock, Effect, Result, Schema } from "effect";
+import { SqlClient } from "effect/sql/SqlClient";
+import type { SqlError } from "effect/sql/SqlError";
+import { isWriteConflict, toDataError } from "./errors";
+import { positionOf, startPosition } from "./position";
+import { type QueryPosition, matchingSequences } from "./query";
+import { makePgEventStoreReader } from "./reader";
+import {
+	DEFAULT_EVENTS_TABLE,
+	tagLocksTableName,
+	tagsTableName,
+} from "./schema";
+import { transactional } from "./transaction";
+
+export interface PgTaggedEventStoreConfig<Event> {
+	readonly tableName?: string | undefined;
+	/**
+	 * What the events are filed under in the log, each as a stream of its own:
+	 * a projection reads them by it, as it reads an aggregate type's.
+	 */
+	readonly aggregateType: string;
+	readonly events: Schema.Codec<Event, Schema.Json>;
+	/** Stamped onto every event written from now on. */
+	readonly schemaVersion: number;
+	readonly upcasters?: UpcasterRegistry | undefined;
+	/** Which instant the event happened at; the clock's now when omitted. */
+	readonly occurredAt?: ((event: Event) => Date) | undefined;
+}
+
+/**
+ * Tagged events in the Postgres log, read by query and appended on condition.
+ * A query reads every committed event, and its position is exact: see
+ * `QueryPosition`.
+ *
+ * `appendIf` is atomic with whatever else the caller's transaction does, and,
+ * when it fails, a savepoint of it. It relies on READ COMMITTED, Postgres's
+ * default: its check is a statement of its own after the locks, which sees
+ * what the writers it waited for committed only if each statement takes a
+ * new snapshot.
+ */
+export type PgTaggedEventStore<Event> = TaggedEventStore<Event, QueryPosition>;
+
+interface PendingEvent {
+	readonly ordinal: number;
+	readonly event_id: string;
+	readonly event_type: string;
+	readonly payload: Schema.Json;
+	readonly occurred_at: string;
+	readonly tags: ReadonlyArray<string>;
+}
+
+interface AppendedRow {
+	readonly global_seq: number | bigint | string;
+	readonly transaction_text: string;
+	readonly event_id: string;
+}
+
+const uniqueSorted = (values: Iterable<string>): ReadonlyArray<string> =>
+	[...new Set(values)].toSorted();
+
+export const makePgTaggedEventStore = Effect.fnUntraced(function* <Event>(
+	config: PgTaggedEventStoreConfig<Event>,
+): Effect.fn.Return<PgTaggedEventStore<Event>, never, SqlClient> {
+	const sql = (yield* SqlClient).withoutTransforms();
+	const tableName = config.tableName ?? DEFAULT_EVENTS_TABLE;
+	const reader = yield* makePgEventStoreReader(tableName);
+	const tables = { events: tableName, tags: tagsTableName(tableName) };
+	const table = sql(tableName);
+	const tags = sql(tables.tags);
+	const locks = sql(tagLocksTableName(tableName));
+	const upcasters = config.upcasters ?? {};
+	const aggregateType = config.aggregateType;
+
+	const query = Effect.fn("TaggedEventStore.query")(function* (
+		eventQuery: EventQuery,
+		after?: QueryPosition,
+	) {
+		const result = yield* reader.query(eventQuery, after);
+		const events: Array<SequencedEvent<Event, QueryPosition>> = [];
+
+		for (const stored of result.events) {
+			const decoded = decodeStoredEvent(
+				config.events,
+				config.schemaVersion,
+				upcasters,
+				stored,
+			);
+
+			if (Result.isFailure(decoded)) return yield* Effect.fail(decoded.failure);
+
+			events.push({
+				event: decoded.success,
+				tags: stored.tags,
+				position: positionOf(stored),
+			});
+		}
+
+		return { events, position: result.position };
+	});
+
+	/** The rows of these tags, created if missing and locked in tag order. */
+	const lockTags = (keys: ReadonlyArray<string>, mode: "UPDATE" | "SHARE") =>
+		sql`
+			SELECT tag FROM ${locks}
+			WHERE tag IN (SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::text::jsonb))
+			ORDER BY tag
+			FOR ${sql.literal(mode)}
+		`;
+
+	const appendIf = Effect.fn("TaggedEventStore.appendIf")(function* (
+		events: ReadonlyArray<TaggedEvent<Event>>,
+		condition?: AppendCondition<QueryPosition>,
+		metadata: EventMetadata = emptyMetadata,
+	): Effect.fn.Return<
+		ReadonlyArray<SequencedEvent<Event, QueryPosition>>,
+		DataError | AppendConditionFailed
+	> {
+		if (condition) {
+			const untagged = untaggedConditionItem(condition.failIfEventsMatch);
+
+			if (untagged !== undefined) return yield* Effect.die(new Error(untagged));
+		}
+
+		if (events.length === 0) return [];
+
+		const now = new Date(yield* Clock.currentTimeMillis);
+		const pending: PendingEvent[] = [];
+
+		for (const [ordinal, { event, tags }] of events.entries()) {
+			const encoded = Schema.encodeResult(config.events)(event);
+
+			if (Result.isFailure(encoded)) {
+				return yield* Effect.fail(
+					serializationError(
+						`Failed to encode ${eventTypeOf(event)}: ${encoded.failure.message}`,
+						encoded.failure,
+					),
+				);
+			}
+
+			pending.push({
+				ordinal,
+				event_id: crypto.randomUUID(),
+				event_type: eventTypeOf(event),
+				payload: encoded.success,
+				occurred_at: (config.occurredAt?.(event) ?? now).toISOString(),
+				tags: uniqueSorted(tags),
+			});
+		}
+
+		const exclusive = condition
+			? conditionTags(condition.failIfEventsMatch)
+			: [];
+
+		const shared = uniqueSorted(pending.flatMap((event) => event.tags)).filter(
+			(tag) => !exclusive.includes(tag),
+		);
+
+		const every = uniqueSorted([...exclusive, ...shared]);
+
+		// Two appends that both had to wait lose the race to each other as a
+		// deadlock; Postgres picks one to fail, and that one decides again.
+		const failed = (cause: unknown) =>
+			condition
+				? appendConditionFailed(condition.failIfEventsMatch, cause)
+				: storageError("Failed to append tagged events", cause);
+
+		const mapError =
+			(message: string) =>
+			(error: SqlError): DataError | AppendConditionFailed =>
+				isWriteConflict(error) ? failed(error) : toDataError(message)(error);
+
+		const body = Effect.gen(function* () {
+			if (every.length > 0) {
+				yield* sql`
+					INSERT INTO ${locks} (tag)
+					SELECT k.tag FROM jsonb_array_elements_text(${JSON.stringify(every)}::text::jsonb) AS k(tag)
+					ORDER BY k.tag
+					ON CONFLICT (tag) DO NOTHING
+				`.pipe(Effect.mapError(mapError("Failed to lock the tags")));
+
+				// Writers of a tag share its row; a condition on it waits for them
+				// all, and they for it.
+				if (exclusive.length > 0) {
+					yield* lockTags(exclusive, "UPDATE").pipe(
+						Effect.mapError(mapError("Failed to lock the tags")),
+					);
+				}
+
+				if (shared.length > 0) {
+					yield* lockTags(shared, "SHARE").pipe(
+						Effect.mapError(mapError("Failed to lock the tags")),
+					);
+				}
+			}
+
+			// A statement after the locks: under READ COMMITTED it sees what
+			// every writer it waited for committed.
+			if (condition) {
+				const found = yield* sql<{ readonly found: boolean }>`
+					SELECT EXISTS (${matchingSequences(
+						sql,
+						tables,
+						condition.failIfEventsMatch,
+						condition.after ?? startPosition,
+					)}) AS found
+				`.pipe(Effect.mapError(mapError("Failed to check the condition")));
+
+				if (found[0]?.found === true) {
+					return yield* Effect.fail(
+						appendConditionFailed(condition.failIfEventsMatch, undefined),
+					);
+				}
+			}
+
+			return yield* sql<AppendedRow>`
+				WITH pending AS (
+					SELECT * FROM jsonb_to_recordset(${JSON.stringify(pending)}::text::jsonb)
+						AS p(ordinal integer, event_id uuid, event_type text, payload jsonb, occurred_at timestamptz, tags jsonb)
+				), inserted AS (
+					INSERT INTO ${table}
+						(event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
+					SELECT p.event_id, ${aggregateType}::text, p.event_id::text, 1, p.event_type,
+						${config.schemaVersion}::integer, p.payload, ${JSON.stringify(metadata)}::text::jsonb, p.occurred_at
+					FROM pending AS p
+					ORDER BY p.ordinal
+					RETURNING global_seq, transaction_id, event_id
+				), tagged AS (
+					INSERT INTO ${tags} (global_seq, tag, transaction_id)
+					SELECT i.global_seq, t.tag, i.transaction_id
+					FROM inserted AS i
+					JOIN pending AS p ON p.event_id = i.event_id
+					CROSS JOIN LATERAL jsonb_array_elements_text(p.tags) AS t(tag)
+				)
+				SELECT i.global_seq, i.transaction_id::text AS transaction_text, i.event_id::text AS event_id
+				FROM inserted AS i
+			`.pipe(Effect.mapError(mapError("Failed to append tagged events")));
+		});
+
+		const inserted = yield* transactional(
+			sql,
+			"Failed to append tagged events",
+		)(body);
+
+		const byEventId = new Map(inserted.map((row) => [row.event_id, row]));
+
+		return yield* Effect.try({
+			try: () =>
+				pending.map((each): SequencedEvent<Event, QueryPosition> => {
+					const row = byEventId.get(each.event_id);
+
+					if (!row) throw new Error(`Event ${each.event_id} was not returned`);
+
+					return {
+						event: events[each.ordinal]?.event as Event,
+						tags: each.tags,
+						position: {
+							transactionId: BigInt(row.transaction_text),
+							globalSeq: toSafeInteger(row.global_seq, "global_seq"),
+						},
+					};
+				}),
+			catch: (error) =>
+				storageError("Failed to read back the appended events", error),
+		});
+	});
+
+	return { query, appendIf };
+});

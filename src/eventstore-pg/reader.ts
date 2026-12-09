@@ -1,5 +1,6 @@
 import {
 	type DataError,
+	type EventQuery,
 	Metrics,
 	SpanAttributes,
 	Spans,
@@ -15,14 +16,21 @@ import {
 	horizonPosition,
 	maxPosition,
 	positionOf,
+	startPosition,
 } from "./position";
+import {
+	type PgQueryResult,
+	type PgTaggedEvent,
+	type QueryPosition,
+	matchingSequences,
+} from "./query";
 import {
 	EVENT_COLUMNS,
 	type EventRow,
 	decodeRows,
 	toPgStoredEvent,
 } from "./rows";
-import { DEFAULT_EVENTS_TABLE } from "./schema";
+import { DEFAULT_EVENTS_TABLE, tagsTableName } from "./schema";
 
 /** One slice of the log's aggregates, so several consumers can share a load. */
 export interface EventPartition {
@@ -76,6 +84,18 @@ export interface PgEventStoreReader {
 		after: EventPosition,
 		options?: ReadOptions,
 	) => Effect.Effect<EventBatch, DataError>;
+	/**
+	 * The events after `after` that the query matches, in log order, with their
+	 * tags: all of them, unpaged, and every one committed, final or not. Unlike
+	 * `readAll` it does not wait for a transaction still open: its position
+	 * carries the snapshot it read under instead, so reading again from it, or
+	 * appending on a condition after it, counts exactly the events it did not
+	 * see. See `QueryPosition`.
+	 */
+	readonly query: (
+		query: EventQuery,
+		after?: QueryPosition,
+	) => Effect.Effect<PgQueryResult, DataError>;
 	/** One aggregate's raw events, in version order. */
 	readonly readStream: (
 		aggregateType: string,
@@ -171,6 +191,12 @@ export const describeBlocker = (blocker: HorizonBlocker): string => {
 interface BatchRow extends Partial<EventRow> {
 	readonly xmin: string;
 	readonly xmax: string;
+}
+
+interface QueryRow extends Partial<EventRow> {
+	readonly snapshot: string;
+	readonly xmin: string;
+	readonly tags: string | null;
 }
 
 interface LagRow {
@@ -298,6 +324,58 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 				: last
 					? positionOf(last)
 					: after,
+		};
+	});
+
+	const tagged = { events: tableName, tags: tagsTableName(tableName) };
+	const tags = sql(tagged.tags);
+
+	const query = Effect.fn("EventStoreReader.query")(function* (
+		eventQuery: EventQuery,
+		after: QueryPosition = startPosition,
+	): Effect.fn.Return<PgQueryResult, DataError> {
+		const matching = matchingSequences(sql, tagged, eventQuery, after);
+
+		// One statement, so the snapshot is the one the rows were read under.
+		const rows = yield* sql<QueryRow>`
+			WITH snap AS (SELECT pg_current_snapshot() AS s)
+			SELECT snap.s::text AS snapshot, pg_snapshot_xmin(snap.s)::text AS xmin, e.*
+			FROM snap
+			LEFT JOIN LATERAL (
+				SELECT ${columns},
+					coalesce((
+						SELECT json_agg(tg.tag ORDER BY tg.tag) FROM ${tags} AS tg
+						WHERE tg.global_seq = ev.global_seq
+					), '[]')::text AS tags
+				FROM ${table} AS ev
+				WHERE ev.global_seq IN (${matching})
+				ORDER BY ev.transaction_id ASC, ev.global_seq ASC
+			) e ON true
+		`.pipe(Effect.mapError(toDataError("Failed to query the event log")));
+
+		const events = yield* decodeRows(
+			rows.filter((row): row is QueryRow & EventRow => row.event_id != null),
+			(row): PgTaggedEvent => ({
+				...toPgStoredEvent(row),
+				tags: JSON.parse(row.tags ?? "[]") as ReadonlyArray<string>,
+			}),
+			"Failed to query the event log",
+		);
+
+		yield* Effect.annotateCurrentSpan(SpanAttributes.eventCount, events.length);
+
+		const row = rows[0];
+
+		if (row === undefined) return { events, position: after };
+
+		// What this read did not see lies past its xmin, so the place can move
+		// up to it; `after` still bounds it for a position that had no snapshot.
+		return {
+			events,
+			position: {
+				...maxPosition(after, horizonPosition(BigInt(row.xmin))),
+				snapshot: row.snapshot,
+			},
 		};
 	});
 
@@ -468,5 +546,14 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 		} satisfies HorizonBlocker;
 	}).pipe(Effect.withSpan("EventStoreReader.horizonBlocker"));
 
-	return { readAll, readStream, horizon, tip, lag, backlog, horizonBlocker };
+	return {
+		readAll,
+		query,
+		readStream,
+		horizon,
+		tip,
+		lag,
+		backlog,
+		horizonBlocker,
+	};
 });

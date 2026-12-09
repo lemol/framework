@@ -13,6 +13,31 @@ title: Events carry tags, and an append can be conditional on a query, on Postgr
 
 **Decide first.** A query item with types and no tags has no tag row to lock. Either require a tag in every item of a condition, or keep a version row per event type. Record the choice in this task.
 
+**Decision.** Every item of a condition must name at least one tag; a
+condition with an item that names none is refused before anything is
+written. A version row per event type would make every writer of that type
+pass through one row, the repository's untagged writes included, and the
+common query — a type within a tag — would pay for the rare one. An untagged
+event can then never match a condition, so the repository's appends take no
+lock and do not change. A rule over a type alone, such as numbering
+invoices, tags its events with a constant (`invoices`). Reads take any
+query, types alone included.
+
+How it serializes: a row per tag value. An append share-locks the row of
+every tag it writes and locks the row of every tag in its condition for
+update, in tag order, before it checks; the check is a statement of its own,
+so under READ COMMITTED it sees whatever the writers it waited for committed.
+A read returns every committed event that matches, and its position
+carries the snapshot it read under: an event lies after it if it also was
+not visible to that read. A transaction that took its id before the read and
+commits a matching event after it files that event before some the read saw,
+so a place in the log alone would step over it; the snapshot does not, and
+it does not count an event the read saw either. Reading only final events,
+as `readAll` does, would also hold, but while any transaction anywhere is
+open a decision would miss what was just committed, and a refusal made on
+that — "no such course" — is checked by no condition. A position without a
+snapshot, such as an event's own, is a place in the log as before.
+
 **Tests first.**
 - The specification's scenarios, written as a suite that knows no store, so SQLite and D1 can run it later.
 - Two concurrent appends whose conditions overlap: exactly one commits. Disjoint tags: both commit.

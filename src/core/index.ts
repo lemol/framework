@@ -5,3 +5,4 @@ export * from "./stored";
 export * from "./bus";
 export * from "./projection";
 export * from "./observability";
+export * from "./boundary";

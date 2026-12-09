@@ -77,6 +77,44 @@ export function makePgEventsTableSql(
 	];
 }
 
+/** Where an events table keeps its events' tags. */
+export const tagsTableName = (eventsTable: string): string =>
+	derivedName(eventsTable, "_tags");
+
+/** Where an events table keeps a row to lock per tag value. */
+export const tagLocksTableName = (eventsTable: string): string =>
+	derivedName(eventsTable, "_tag_locks");
+
+/**
+ * Tags in a table beside the events, one row per tag of an event, indexed by
+ * tag and position, so a query starts from a tag instead of scanning the log.
+ * An event a repository writes has none.
+ *
+ * And a row per tag value, which is what concurrent appends serialize on: an
+ * append share-locks the row of every tag it writes and locks the row of every
+ * tag in its condition for update, so a conditional append waits for every
+ * writer that could add an event it would have to see.
+ */
+export function makePgEventTagsTableSql(
+	eventsTable = DEFAULT_EVENTS_TABLE,
+): ReadonlyArray<string> {
+	const tags = tagsTableName(eventsTable);
+	const locks = tagLocksTableName(eventsTable);
+
+	return [
+		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(tags)} (
+    global_seq BIGINT NOT NULL,
+    tag TEXT NOT NULL,
+    transaction_id XID8 NOT NULL,
+    PRIMARY KEY (global_seq, tag)
+  )`,
+		`CREATE INDEX IF NOT EXISTS ${localName(tags, "_position_idx")} ON ${quoteIdentifier(tags)} (tag, transaction_id, global_seq)`,
+		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(locks)} (
+    tag TEXT PRIMARY KEY
+  )`,
+	];
+}
+
 /**
  * Wakes listeners when a statement appends events. The channel is derived from
  * the table's own schema and name inside the trigger, so two schemas in one
@@ -198,6 +236,7 @@ export function makePgEventStoreSchemaSql(
 
 	return [
 		...makePgEventsTableSql(events),
+		...makePgEventTagsTableSql(events),
 		...(options.notify === false ? [] : makePgEventsNotifySql(events)),
 		...makePgSnapshotsTableSql(options.snapshotsTable),
 		...makePgCheckpointsTableSql(options.checkpointsTable),
