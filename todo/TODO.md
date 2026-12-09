@@ -6,8 +6,6 @@
 
 ## Consistency boundaries
 
-- [ ] [27 - A decision over tagged events runs through the command bus, with retries and idempotency](./consistency-boundaries/27-a-decision-over-tagged-events-runs-through-the-command-bus.md)
-
 ## Retention and privacy
 
 - [ ] [09 - An aggregate's events can be archived, and an aggregate tombstoned](./retention-and-privacy/09-an-aggregate-s-events-can-be-archived-and-an-aggregate.md)
