@@ -14,6 +14,7 @@ more domain, `campus/domain.ts`, keeps rules that no aggregate owns, and
 | [`pg-boundaries`](pg-boundaries/main.ts) | Postgres | Rules across entities with tags and a conditional append: a unique username, and a seat on a course within the student's own limit. Two registrations of one name race and exactly one commits. |
 | [`sqlite-boundaries`](sqlite-boundaries/main.ts) | SQLite, in memory or a file | The same rules as `pg-boundaries`, on either SQLite driver: one transaction checks the condition and inserts, so the same race commits exactly one. |
 | [`d1-worker`](d1-worker/worker.ts) | Cloudflare D1 | A Worker over HTTP: events and an inline read model in one D1 batch, a read model caught up exactly once by concurrent requests, a cron trigger. |
+| [`do-worker`](do-worker/worker.ts) | Cloudflare Durable Objects | One Durable Object per branch of the bank: synchronous transactional dispatch, an inline read model whose handler reads before it writes, rollback on failed transfers, and rebuild. |
 | [`specs`](specs/main.ts) | None; SQLite in memory for the read model | The bank's rules as given/when/then specs, the message a broken spec gives, and a read model fed stored events with no log. |
 
 Each one prints what it does, checks its own outcome, and exits non-zero if it
@@ -26,6 +27,7 @@ bun examples/pg-distributed/main.ts
 bun examples/pg-parking/main.ts
 bun examples/pg-boundaries/main.ts
 bun examples/d1-worker/main.ts
+bun examples/do-worker/main.ts
 bun examples/specs/main.ts
 ```
 
@@ -52,6 +54,12 @@ which it drops and creates again when it starts.
 with a local D1, through Miniflare — what `wrangler dev` does. To deploy it,
 create a database with `wrangler d1 create bank`, put its id in
 `d1-worker/wrangler.toml`, and run `wrangler deploy` there.
+
+## Durable Objects
+
+`do-worker/main.ts` bundles `worker.ts` and runs it on the Workers runtime
+with SQLite-backed Durable Objects through Miniflare. `do-worker/wrangler.toml`
+declares the `Bank` SQLite Durable Object migration for `wrangler deploy`.
 
 ## Layout
 

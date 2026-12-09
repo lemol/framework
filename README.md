@@ -2,7 +2,7 @@
 
 Domain-free building blocks for DDD, event sourcing and CQRS in TypeScript on
 Bun, built on [Effect](https://effect.website). The same domain code runs on a
-single SQLite file, on Cloudflare D1, and on a fleet of processes sharing
+single SQLite file, on Cloudflare D1 or Durable Objects, and on a fleet of processes sharing
 Postgres: what changes is the wiring. [`examples/`](examples/README.md) has
 one small bank running each way.
 
@@ -16,6 +16,7 @@ one small bank running each way.
 | `@lemol/framework/eventstore-sqlite/node-sqlite` | Driver: `node:sqlite`, which Node and Bun both ship. |
 | `@lemol/framework/eventstore-sqlite/contract` | A test suite any SQLite driver has to pass. |
 | `@lemol/framework/eventstore-d1` | Driver and schema for Cloudflare D1. |
+| `@lemol/framework/eventstore-do` | Driver and schema for SQLite-backed Cloudflare Durable Objects. |
 | `@lemol/framework/monolith-sqlite` | Command bus: one dispatch, one SQLite transaction — or one batch, on D1. |
 | `@lemol/framework/utils-sqlite` | Projectors, statement helpers and schema for SQLite and D1. |
 | `@lemol/framework/eventstore-pg` | Event store, snapshots, gap-free reader and checkpoints on Postgres, tagged events with a conditional append, and the driver interface. |
@@ -931,6 +932,65 @@ their own columns exactly, as text. For yours: an integer that fits is bound as
 a number, and one that does not is refused instead of rounded — keep those in
 a `TEXT` column.
 
+## Cloudflare Durable Objects
+
+```ts
+import { DurableObject } from "cloudflare:workers";
+import {
+	installDurableObjectEventStore,
+	layerDurableObject,
+} from "@lemol/framework/eventstore-do";
+import { makeSQLiteRepository } from "@lemol/framework/eventstore-sqlite";
+import { makeCommandBusLayer } from "@lemol/framework/monolith-sqlite";
+import { makeSqliteProjector } from "@lemol/framework/utils-sqlite";
+
+export class Bank extends DurableObject {
+	readonly app = BusLive.pipe(
+		Layer.provideMerge(AccountRepositoryLive),
+		Layer.provideMerge(Layer.effectDiscard(installDurableObjectEventStore())),
+		Layer.provideMerge(layerDurableObject(this.ctx.storage)),
+	);
+
+	fetch(request: Request): Promise<Response> {
+		return Effect.runPromise(handle(request).pipe(Effect.provide(this.app)));
+	}
+}
+```
+
+A SQLite-backed Durable Object exposes synchronous `sql.exec` and
+`transactionSync`, which fits `SqliteDatabase` directly. `layerDurableObject`
+provides both `SqliteDatabase` and `SqliteAsyncDatabase`, so the synchronous
+repository, `makeCommandBusLayer`, `makeSqliteProjector`, and
+`makeSqliteTaggedEventStore` all run inside a Durable Object unchanged:
+
+- **One dispatch, one transaction.** `transactionSync` nests as savepoints and
+  rolls back on failure, so multi-aggregate cascades, decision dispatches, and
+  inline read models commit or roll back together.
+- **Projections that read before they write.** Because the transaction stays
+  open, inline projection handlers can `query` current state before `execute` —
+  what D1's batch-only projector cannot do. [`examples/do-worker`](examples/do-worker/worker.ts)
+  shows a bank with one object per branch and an inline read-before-write
+  summary projection.
+- **Schema.** `installDurableObjectEventStore` creates the tables (including
+  `projection_versions` for `goLive`) inside one `transactionSync`;
+  `makeDurableObjectEventStoreSchemaSql` returns the `CREATE TABLE IF NOT EXISTS`
+  statements directly.
+- **Integers.** Like D1, Durable Object SQLite returns integers as float64 and
+  binds no `bigint`. The stores read their own columns as text; a `bigint`
+  within `Number.MAX_SAFE_INTEGER` is bound as a number, and one outside is
+  refused with `RangeError` rather than rounded.
+
+### Choosing between D1 and Durable Objects
+
+- **Choose a Durable Object (`eventstore-do`)** when the log naturally splits
+  per tenant, room, branch, or boundary, or when you need synchronous
+  transactions: inline read models that read before they write, decision
+  workflows on the command bus, or versioned projections with `goLive`.
+- **Choose D1 (`eventstore-d1`)** when you want one shared SQL database across
+  the whole Worker with SQL queries that span everything, and batch-only
+  writes (write-only projection handlers, compare-and-swap checkpoints,
+  guarded tagged appends) fit the domain.
+
 ## Drivers
 
 No module but a driver's own knows which client talks to the database, and the
@@ -958,6 +1018,7 @@ layerSqlite({ dbPath: "app.db", schemaStatements });
 | `eventstore-sqlite/bun-sqlite` | nothing | Bun only. |
 | `eventstore-sqlite/node-sqlite` | nothing | The module Node ships too; tested here on Bun. |
 | `eventstore-d1` | a D1 binding | Asynchronous only: batches instead of transactions. |
+| `eventstore-do` | `ctx.storage` | Synchronous (`SqliteDatabase`) and asynchronous (`SqliteAsyncDatabase`) on a SQLite-backed Durable Object. |
 
 The Postgres modules are written against Effect's `SqlClient`, so any layer
 that provides one works. To bring another client — `pg`, `postgres` — without

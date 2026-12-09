@@ -20,6 +20,7 @@ const subpaths = [
 	"eventstore-sqlite/bun-sqlite",
 	"eventstore-sqlite/node-sqlite",
 	"eventstore-d1",
+	"eventstore-do",
 	"monolith-sqlite",
 	"utils-sqlite",
 	"eventstore-pg",

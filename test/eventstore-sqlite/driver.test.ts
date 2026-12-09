@@ -1,4 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import {
+	afterAll,
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+} from "bun:test";
 import {
 	SQLiteEventStoreReader,
 	SQLiteRepository,
@@ -17,6 +24,10 @@ import {
 	counterConfig,
 	metadata,
 } from "../support/counter";
+import {
+	closeDurableObject,
+	openDurableObject,
+} from "../support/durable-object";
 import { type SqliteHandle, sqliteDrivers } from "../support/sqlite";
 
 describe.each(sqliteDrivers)("SQLite through %s", (_name, open, layer) => {
@@ -194,5 +205,113 @@ describe.each(sqliteDrivers)("SQLite through %s", (_name, open, layer) => {
 		);
 
 		expect(seen).toEqual([{ body: "written synchronously" }]);
+	});
+});
+
+describe("SQLite through Cloudflare Durable Object", () => {
+	afterAll(() => closeDurableObject());
+
+	it("binds safe integers and refuses ones DO SQLite would round", async () => {
+		const handle = await openDurableObject();
+		const result = await handle.call<{
+			readonly row: unknown;
+			readonly all: ReadonlyArray<unknown>;
+			readonly missing: unknown;
+			readonly refusedHighName: string;
+		}>("/check/integers");
+
+		expect(result.row).toEqual({
+			id: 1,
+			name: "fits",
+			n: Number.MAX_SAFE_INTEGER,
+			flag: 1,
+		});
+		expect(result.all).toEqual([{ n: Number.MAX_SAFE_INTEGER }]);
+		expect(result.missing).toBeNull();
+		expect(result.refusedHighName).toBe("RangeError");
+	});
+
+	it("says which unique constraint a statement broke", async () => {
+		const handle = await openDurableObject();
+		const result = await handle.call<{
+			readonly uniqueConstraint: string | null;
+			readonly primaryKeyIsError: boolean;
+			readonly primaryKeyConstraint: string | null;
+			readonly helperConstraint: string | null;
+		}>("/check/constraints");
+
+		expect(result.uniqueConstraint).toBe("things.name");
+		expect(result.primaryKeyIsError).toBe(true);
+		expect(result.primaryKeyConstraint).toBeNull();
+		expect(result.helperConstraint).toBe("t.a, t.b");
+	});
+
+	it("undoes a transaction that fails, and only the savepoint of a nested one", async () => {
+		const handle = await openDurableObject();
+		const result = await handle.call<{
+			readonly outcomeOk: boolean;
+			readonly lostFailed: boolean;
+			readonly thrownTag: string | null;
+			readonly rows: ReadonlyArray<unknown>;
+		}>("/check/transactions");
+
+		expect(result.outcomeOk).toBe(true);
+		expect(result.lostFailed).toBe(true);
+		expect(result.thrownTag).toBe("ConstraintViolation");
+		expect(result.rows).toEqual([{ name: "kept" }]);
+	});
+
+	it("commits a batch whole or not at all", async () => {
+		const handle = await openDurableObject();
+
+		await handle.asyncDb.exec(
+			"CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT UNIQUE, n INTEGER, flag INTEGER)",
+		);
+
+		const results = await handle.asyncDb.batch([
+			{ sql: "INSERT INTO things (id, name) VALUES (?, ?)", params: [1, "a"] },
+			{ sql: "UPDATE things SET n = 1 WHERE name = ?", params: ["nobody"] },
+		]);
+
+		expect(results.map((result) => result.affectedRows)).toEqual([1, 0]);
+
+		const failure = await handle.asyncDb
+			.batch([
+				{ sql: "INSERT INTO things (id, name) VALUES (2, 'b')" },
+				{ sql: "INSERT INTO things (id, name) VALUES (3, 'a')" },
+			])
+			.catch((error: unknown) => error);
+
+		expect(uniqueConstraintOf(failure)).toBe("things.name");
+		expect(
+			await handle.asyncDb.all("SELECT name FROM things ORDER BY id"),
+		).toEqual([{ name: "a" }]);
+		expect(await handle.asyncDb.get("SELECT 1 AS n WHERE 1 = 0")).toBeFalsy();
+	});
+
+	it("runs the event store inside a Durable Object", async () => {
+		const handle = await openDurableObject();
+		const result = await handle.call<{
+			readonly savedOk: boolean;
+			readonly staleTag: string | null;
+			readonly total: string;
+			readonly version: number;
+			readonly seqs: ReadonlyArray<number>;
+		}>("/check/repository");
+
+		expect(result.savedOk).toBe(true);
+		expect(result.staleTag).toBe("ConcurrencyConflict");
+		expect(result.total).toBe((2n + 2n ** 60n).toString());
+		expect(result.version).toBe(2);
+		expect(result.seqs).toEqual([1, 2]);
+	});
+
+	it("offers one storage both ways through its layer", async () => {
+		const handle = await openDurableObject();
+		const result = await handle.call<{
+			readonly seen: ReadonlyArray<unknown>;
+		}>("/check/layer");
+
+		expect(result.seen).toEqual([{ body: "written synchronously" }]);
 	});
 });

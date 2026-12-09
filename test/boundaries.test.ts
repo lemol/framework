@@ -48,8 +48,13 @@ test("a module for one store does not reach into the other's", () => {
 			);
 		}
 
-		// D1 is SQLite, reached another way: it builds on the SQLite modules.
-		if (module.endsWith("-sqlite") || module.endsWith("-d1")) {
+		// D1 and Durable Objects are SQLite, reached another way: they build on
+		// the SQLite modules.
+		if (
+			module.endsWith("-sqlite") ||
+			module.endsWith("-d1") ||
+			module.endsWith("-do")
+		) {
 			expect(text, `${file} must not import a Postgres module`).not.toMatch(
 				/@lemol\/framework\/[a-z-]+-pg\b/,
 			);
@@ -57,7 +62,7 @@ test("a module for one store does not reach into the other's", () => {
 
 		if (module.endsWith("-pg")) {
 			expect(text, `${file} must not import a SQLite module`).not.toMatch(
-				/@lemol\/framework\/[a-z-]+-sqlite\b/,
+				/@lemol\/framework\/[a-z-]+-(sqlite|d1|do)\b/,
 			);
 		}
 	}
@@ -101,6 +106,24 @@ test("privacy for one store does not reach into the other's", () => {
 			readFileSync(file, "utf8"),
 			`${file} must not import a Postgres module`,
 		).not.toMatch(/@lemol\/framework\/[a-z-]+-pg\b/);
+	}
+});
+
+test("only Cloudflare drivers touch Cloudflare imports", () => {
+	for (const file of new Glob("src/**/*.ts").scanSync({ onlyFiles: true })) {
+		if (
+			file === "src/eventstore-d1/index.ts" ||
+			file === "src/eventstore-do/index.ts"
+		) {
+			continue;
+		}
+
+		const text = readFileSync(file, "utf8");
+
+		expect(
+			text,
+			`${file} must not import anything from Cloudflare`,
+		).not.toMatch(/from\s+["'](?:cloudflare:|@cloudflare\/)/);
 	}
 });
 

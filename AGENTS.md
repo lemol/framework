@@ -18,16 +18,16 @@ and Bun, with one subpath export per module.
   writing Effect code, read `node_modules/effect/AGENTS.md` completely.
 - **Modules by store.** `core` knows no store. A `*-sqlite` module never
   imports a `*-pg` one, nor the reverse; what both need goes in `core`.
-  `eventstore-d1` is SQLite reached another way and builds on the SQLite
-  modules. `test/boundaries.test.ts` enforces all of this.
+  `eventstore-d1` and `eventstore-do` are SQLite reached another way and build
+  on the SQLite modules. `test/boundaries.test.ts` enforces all of this.
 - **Drivers are one file each.** No module but a driver's own imports a
   driver. Postgres modules depend on Effect's `SqlClient`; a driver
   provides it: `src/eventstore-pg/effect-pg.ts` (the only file that
   imports `@effect/sql-pg`, an optional peer) and
   `src/eventstore-pg/bun-sql.ts`, the latter through the `PgDriver`
   interface in `driver.ts`. SQLite modules depend on `SqliteDatabase` and
-  `SqliteAsyncDatabase`; `bun-sqlite.ts`, `node-sqlite.ts` and
-  `eventstore-d1` provide them. Drivers for one store export the same
+  `SqliteAsyncDatabase`; `bun-sqlite.ts`, `node-sqlite.ts`, `eventstore-d1`
+  and `eventstore-do` provide them. Drivers for one store export the same
   entry point (`layerPg`, `layerSqlite`) with the same options.
 - **Every driver passes the same tests.** `FRAMEWORK_PG_DRIVER=bun` runs
   the Postgres suites on Bun's client (`bun run test:pg:bun`); the default

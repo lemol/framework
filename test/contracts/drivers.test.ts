@@ -6,6 +6,13 @@ import {
 	makeD1EventStoreSchemaSql,
 } from "@lemol/framework/eventstore-d1";
 import {
+	installDurableObjectEventStore,
+	layerDurableObject,
+	makeDurableObjectAsyncDatabase,
+	makeDurableObjectDatabase,
+	makeDurableObjectEventStoreSchemaSql,
+} from "@lemol/framework/eventstore-do";
+import {
 	AsyncSQLiteEventStoreReader,
 	AsyncSQLiteProjectionCheckpoints,
 	sqliteUniqueViolation,
@@ -42,5 +49,15 @@ describe("@lemol/framework/eventstore-d1", () => {
 		expect(typeof layerD1).toBe("function");
 		expect(typeof installD1EventStore).toBe("function");
 		expect(makeD1EventStoreSchemaSql()).toHaveLength(3);
+	});
+});
+
+describe("@lemol/framework/eventstore-do", () => {
+	it("exports the Durable Object driver and its schema", () => {
+		expect(typeof makeDurableObjectDatabase).toBe("function");
+		expect(typeof makeDurableObjectAsyncDatabase).toBe("function");
+		expect(typeof layerDurableObject).toBe("function");
+		expect(typeof installDurableObjectEventStore).toBe("function");
+		expect(makeDurableObjectEventStoreSchemaSql()).toHaveLength(4);
 	});
 });

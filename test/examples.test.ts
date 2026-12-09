@@ -69,6 +69,17 @@ describe("examples", () => {
 		expect(result.exitCode).toBe(0);
 	}, 60_000);
 
+	it("do-worker runs on the Workers runtime", async () => {
+		const result = await run("examples/do-worker/main.ts");
+
+		expect(result.output).toContain(
+			"Alice: 70 (peak 100, 2 moves), Bob: 30 (peak 30, 1 moves)",
+		);
+		expect(result.output).toContain("Carol: 250 (peak 250, 1 moves)");
+		expect(result.output).toContain("north rebuilt from 5 events");
+		expect(result.exitCode).toBe(0);
+	}, 60_000);
+
 	describe.skipIf(!pgAvailable)("on Postgres", () => {
 		// One at a time per example: each works in a schema of its own name.
 		for (const driver of ["effect", "bun"]) {

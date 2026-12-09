@@ -1,0 +1,13 @@
+# Deploys `worker.ts` to Cloudflare with a SQLite-backed Durable Object.
+# `main.ts` needs none of this: it runs the same worker locally on Miniflare.
+name = "framework-bank-do-example"
+main = "worker.ts"
+compatibility_date = "2026-01-01"
+
+[[durable_objects.bindings]]
+name = "BANK"
+class_name = "Bank"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Bank"]

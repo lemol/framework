@@ -60,6 +60,14 @@ export interface SqliteDatabase {
 		fn: () => A,
 		mode?: "deferred" | "immediate",
 	) => () => A;
+	/**
+	 * Reports whether a transaction is currently open on this connection.
+	 * Drivers that forbid raw `BEGIN`/`COMMIT` SQL (such as Cloudflare Durable
+	 * Objects, which manage transactions through `transactionSync`) provide this
+	 * so `runSqliteImmediateTransaction` can refuse nesting and delegate to
+	 * `transaction`.
+	 */
+	readonly isTransaction?: () => boolean;
 	readonly exec: (sql: string) => void;
 }
 
@@ -173,6 +181,19 @@ export function runSqliteImmediateTransaction<A, E>(
 	db: SqliteDatabase,
 	body: () => Result.Result<A, E>,
 ): Result.Result<A, E | DataError> {
+	if (db.isTransaction !== undefined) {
+		if (db.isTransaction()) {
+			return Result.fail(
+				storageError(
+					"A transaction that holds the write lock from the start cannot begin inside another",
+					undefined,
+				),
+			);
+		}
+
+		return runSqliteTransaction(db, body, "immediate");
+	}
+
 	try {
 		db.exec("BEGIN IMMEDIATE");
 	} catch (err) {
