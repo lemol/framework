@@ -17,6 +17,7 @@ import {
 	type StoredEvent,
 	type TaggedEvent,
 	type TaggedEventStore,
+	type TaggedSequencedEvent,
 	type UpcasterRegistry,
 	appendConditionFailed,
 	concurrencyConflict,
@@ -1493,8 +1494,8 @@ export function makeSqliteTaggedEventStore<Event>(
 			condition?: AppendCondition<number>,
 			metadata: EventMetadata = emptyMetadata,
 		): Effect.Effect<
-			ReadonlyArray<SequencedEvent<Event, number>>,
-			DataError | AppendConditionFailed
+			ReadonlyArray<TaggedSequencedEvent<Event, number>>,
+			DataError | AppendConditionFailed | ConditionTooLarge
 		> =>
 			Effect.gen(function* () {
 				if (condition) {
@@ -1554,8 +1555,8 @@ export function makeSqliteTaggedEventStore<Event>(
 							};
 
 				const write = (): Result.Result<
-					ReadonlyArray<SequencedEvent<Event, number>>,
-					DataError | AppendConditionFailed
+					ReadonlyArray<TaggedSequencedEvent<Event, number>>,
+					DataError | AppendConditionFailed | ConditionTooLarge
 				> => {
 					if (checks) {
 						for (const check of checks.statements) {
@@ -1583,7 +1584,7 @@ export function makeSqliteTaggedEventStore<Event>(
 						}
 					}
 
-					const sequenced: Array<SequencedEvent<Event, number>> = [];
+					const sequenced: Array<TaggedSequencedEvent<Event, number>> = [];
 
 					for (const each of pending) {
 						const seq = Result.try({
@@ -1635,6 +1636,18 @@ export function makeSqliteTaggedEventStore<Event>(
 
 						sequenced.push({
 							event: events[each.ordinal]?.event as Event,
+							stored: {
+								globalSeq: seq.success,
+								eventId: each.event_id,
+								aggregateType,
+								aggregateId: each.event_id,
+								version: 1,
+								eventType: each.event_type,
+								schemaVersion: config.schemaVersion,
+								payload: each.payload,
+								metadata: JSON.parse(JSON.stringify(metadata)) as Schema.Json,
+								occurredAt: new Date(each.occurred_at),
+							},
 							tags: each.tags,
 							position: seq.success,
 						});
@@ -1893,7 +1906,7 @@ export function makeSqliteAsyncTaggedEventStore<Event>(
 			condition?: AppendCondition<number>,
 			metadata: EventMetadata = emptyMetadata,
 		): Effect.Effect<
-			ReadonlyArray<SequencedEvent<Event, number>>,
+			ReadonlyArray<TaggedSequencedEvent<Event, number>>,
 			DataError | AppendConditionFailed | ConditionTooLarge
 		> =>
 			Effect.gen(function* () {
@@ -1931,6 +1944,10 @@ export function makeSqliteAsyncTaggedEventStore<Event>(
 						tags: uniqueSortedTags(tags),
 					});
 				}
+
+				const storedMetadata = JSON.parse(
+					JSON.stringify(metadata),
+				) as Schema.Json;
 
 				const after = condition?.after ?? 0;
 
@@ -2063,22 +2080,36 @@ export function makeSqliteAsyncTaggedEventStore<Event>(
 					}
 				}
 
-				let sequenced: ReadonlyArray<SequencedEvent<Event, number>>;
+				let sequenced: ReadonlyArray<TaggedSequencedEvent<Event, number>>;
 
 				try {
-					sequenced = pending.map((each): SequencedEvent<Event, number> => {
-						const position = byEventId.get(each.event_id);
+					sequenced = pending.map(
+						(each): TaggedSequencedEvent<Event, number> => {
+							const position = byEventId.get(each.event_id);
 
-						if (position === undefined) {
-							throw new Error(`Event ${each.event_id} was not returned`);
-						}
+							if (position === undefined) {
+								throw new Error(`Event ${each.event_id} was not returned`);
+							}
 
-						return {
-							event: events[each.ordinal]?.event as Event,
-							tags: each.tags,
-							position,
-						};
-					});
+							return {
+								event: events[each.ordinal]?.event as Event,
+								stored: {
+									globalSeq: position,
+									eventId: each.event_id,
+									aggregateType,
+									aggregateId: each.event_id,
+									version: 1,
+									eventType: each.event_type,
+									schemaVersion: config.schemaVersion,
+									payload: each.payload,
+									metadata: storedMetadata,
+									occurredAt: new Date(each.occurred_at),
+								},
+								tags: each.tags,
+								position,
+							};
+						},
+					);
 				} catch (error) {
 					return yield* Effect.fail(
 						storageError("Failed to read back the appended events", error),

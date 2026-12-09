@@ -1,4 +1,5 @@
 import { Effect } from "effect";
+import type { StoredEvent } from "./stored";
 import { type DataError, type EventMetadata, emptyMetadata } from "./types";
 
 /**
@@ -113,6 +114,14 @@ export interface SequencedEvent<Event, Position> {
 	readonly position: Position;
 }
 
+/** What an append hands back for each event: where it lies, and its stored row. */
+export type TaggedSequencedEvent<Event, Position> = SequencedEvent<
+	Event,
+	Position
+> & {
+	readonly stored: StoredEvent;
+};
+
 export interface QueryResult<Event, Position> {
 	readonly events: ReadonlyArray<SequencedEvent<Event, Position>>;
 	/**
@@ -170,7 +179,7 @@ export interface TaggedEventStore<Event, Position> {
 		condition?: AppendCondition<Position>,
 		metadata?: EventMetadata,
 	) => Effect.Effect<
-		ReadonlyArray<SequencedEvent<Event, Position>>,
+		ReadonlyArray<TaggedSequencedEvent<Event, Position>>,
 		DataError | AppendConditionFailed | ConditionTooLarge
 	>;
 }
@@ -200,7 +209,7 @@ export const decide = <State, Event, Position, E = never, R = never>(
 	) => Effect.Effect<ReadonlyArray<TaggedEvent<Event>>, E, R>,
 	metadata: EventMetadata = emptyMetadata,
 ): Effect.Effect<
-	ReadonlyArray<SequencedEvent<Event, Position>>,
+	ReadonlyArray<TaggedSequencedEvent<Event, Position>>,
 	E | DataError | AppendConditionFailed | ConditionTooLarge,
 	R
 > =>

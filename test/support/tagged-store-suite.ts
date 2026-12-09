@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
 	type AppendCondition,
+	type EventMetadata,
 	type EventQuery,
 	type TaggedEvent,
 	type TaggedEventStore,
 	decide,
+	emptyMetadata,
 	queryAll,
 } from "@lemol/framework/core";
 import { Effect, Schema } from "effect";
@@ -65,7 +67,14 @@ export function runTaggedStoreSuite<Position>(
 		const append = (
 			events: ReadonlyArray<TaggedEvent<SpecEvent>>,
 			condition?: AppendCondition<Position>,
-		) => run(fixture.store.appendIf(events, condition));
+			metadata?: EventMetadata,
+		) =>
+			run(fixture.store.appendIf(events, condition, metadata ?? emptyMetadata));
+
+		const seqOf = (position: Position): number =>
+			typeof position === "number"
+				? position
+				: (position as { readonly globalSeq: number }).globalSeq;
 
 		/** How an effect ended: `success`, its error's tag, or `defect: <message>`. */
 		const outcome = <A, E extends { readonly _tag: string }>(
@@ -195,6 +204,53 @@ export function runTaggedStoreSuite<Position>(
 				expect(
 					await append([], { failIfEventsMatch: { items: [{ tags: ["x"] }] } }),
 				).toEqual([]);
+			});
+
+			it("returns the stored row with each appended event, in append order", async () => {
+				const metadata: EventMetadata = {
+					correlationId: "c1",
+					causationId: "Inc",
+					actor: "tester",
+				};
+
+				const input = [A(3, "x"), A(1, "x"), A(2, "x")];
+				const appended = await append(input, undefined, metadata);
+
+				expect(appended.map(({ event }) => event)).toEqual(
+					input.map(({ event }) => event),
+				);
+				expect(appended.map(({ tags }) => tags)).toEqual([["x"], ["x"], ["x"]]);
+
+				const positions = appended.map(({ position }) => seqOf(position));
+
+				expect(positions).toEqual([...positions].toSorted((a, b) => a - b));
+				expect(new Set(positions).size).toBe(appended.length);
+
+				const seen = new Set<string>();
+
+				for (const [index, item] of appended.entries()) {
+					const expected = input[index]?.event as SpecEvent;
+
+					expect(item.stored.globalSeq).toBe(seqOf(item.position));
+					expect(item.stored.eventType).toBe(expected._tag);
+					expect(item.stored.payload).toEqual({
+						_tag: expected._tag,
+						n: expected.n,
+					});
+					expect(item.stored.metadata).toEqual(
+						JSON.parse(JSON.stringify(metadata)) as Schema.Json,
+					);
+					expect(item.stored.version).toBe(1);
+					expect(item.stored.aggregateId).toBe(item.stored.eventId);
+					expect(item.stored.occurredAt).toBeInstanceOf(Date);
+
+					expect(seen.has(item.stored.eventId)).toBe(false);
+					seen.add(item.stored.eventId);
+				}
+
+				expect(appended.map(({ stored }) => stored.globalSeq)).toEqual(
+					positions,
+				);
 			});
 
 			it("fails when an event matches the condition and no position is given", async () => {

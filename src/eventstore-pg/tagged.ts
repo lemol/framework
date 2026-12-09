@@ -1,13 +1,14 @@
 import {
 	type AppendCondition,
 	type AppendConditionFailed,
+	type ConditionTooLarge,
 	type DataError,
 	type EventMetadata,
 	type EventQuery,
 	type SequencedEvent,
-	type StoredEvent,
 	type TaggedEvent,
 	type TaggedEventStore,
+	type TaggedSequencedEvent,
 	type UpcasterRegistry,
 	appendConditionFailed,
 	conditionTags,
@@ -60,21 +61,7 @@ export interface PgTaggedEventStoreConfig<Event> {
  * what the writers it waited for committed only if each statement takes a
  * new snapshot.
  */
-export type PgTaggedEventStore<Event> = Omit<
-	TaggedEventStore<Event, QueryPosition>,
-	"appendIf"
-> & {
-	readonly appendIf: (
-		events: ReadonlyArray<TaggedEvent<Event>>,
-		condition?: AppendCondition<QueryPosition>,
-		metadata?: EventMetadata,
-	) => Effect.Effect<
-		ReadonlyArray<
-			SequencedEvent<Event, QueryPosition> & { readonly stored: StoredEvent }
-		>,
-		DataError | AppendConditionFailed
-	>;
-};
+export type PgTaggedEventStore<Event> = TaggedEventStore<Event, QueryPosition>;
 
 interface PendingEvent {
 	readonly ordinal: number;
@@ -165,10 +152,8 @@ export const makePgTaggedEventStore = Effect.fnUntraced(function* <Event>(
 		condition?: AppendCondition<QueryPosition>,
 		metadata: EventMetadata = emptyMetadata,
 	): Effect.fn.Return<
-		ReadonlyArray<
-			SequencedEvent<Event, QueryPosition> & { readonly stored: StoredEvent }
-		>,
-		DataError | AppendConditionFailed
+		ReadonlyArray<TaggedSequencedEvent<Event, QueryPosition>>,
+		DataError | AppendConditionFailed | ConditionTooLarge
 	> {
 		if (condition) {
 			const untagged = untaggedConditionItem(condition.failIfEventsMatch);
@@ -301,40 +286,34 @@ export const makePgTaggedEventStore = Effect.fnUntraced(function* <Event>(
 
 		return yield* Effect.try({
 			try: () =>
-				pending.map(
-					(
-						each,
-					): SequencedEvent<Event, QueryPosition> & {
-						readonly stored: StoredEvent;
-					} => {
-						const row = byEventId.get(each.event_id);
+				pending.map((each): TaggedSequencedEvent<Event, QueryPosition> => {
+					const row = byEventId.get(each.event_id);
 
-						if (!row) {
-							throw new Error(`Event ${each.event_id} was not returned`);
-						}
+					if (!row) {
+						throw new Error(`Event ${each.event_id} was not returned`);
+					}
 
-						return {
-							event: events[each.ordinal]?.event as Event,
-							stored: {
-								globalSeq: toSafeInteger(row.global_seq, "global_seq"),
-								eventId: each.event_id,
-								aggregateType,
-								aggregateId: each.event_id,
-								version: 1,
-								eventType: each.event_type,
-								schemaVersion: config.schemaVersion,
-								payload: each.payload,
-								metadata: JSON.parse(JSON.stringify(metadata)) as Schema.Json,
-								occurredAt: new Date(each.occurred_at),
-							},
-							tags: each.tags,
-							position: {
-								transactionId: BigInt(row.transaction_text),
-								globalSeq: toSafeInteger(row.global_seq, "global_seq"),
-							},
-						};
-					},
-				),
+					return {
+						event: events[each.ordinal]?.event as Event,
+						stored: {
+							globalSeq: toSafeInteger(row.global_seq, "global_seq"),
+							eventId: each.event_id,
+							aggregateType,
+							aggregateId: each.event_id,
+							version: 1,
+							eventType: each.event_type,
+							schemaVersion: config.schemaVersion,
+							payload: each.payload,
+							metadata: JSON.parse(JSON.stringify(metadata)) as Schema.Json,
+							occurredAt: new Date(each.occurred_at),
+						},
+						tags: each.tags,
+						position: {
+							transactionId: BigInt(row.transaction_text),
+							globalSeq: toSafeInteger(row.global_seq, "global_seq"),
+						},
+					};
+				}),
 			catch: (error) =>
 				storageError("Failed to read back the appended events", error),
 		});
