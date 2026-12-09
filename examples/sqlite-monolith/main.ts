@@ -7,8 +7,9 @@
  * Shows: a command bus where a dispatch is one transaction, a read model that
  * commits with the events, a cascade over two aggregates, refusals that leave
  * nothing behind, optimistic concurrency, snapshots, reading the log,
- * rebuilding a read model from it, and a read model that changes shape with
- * no window in which it is empty.
+ * rebuilding a read model from it, a read model that changes shape with
+ * no window in which it is empty, and an aggregate's end of life: a closed
+ * account archived out of the rebuild, and another tombstoned for good.
  */
 import { CommandBus, defineProjection, on } from "@lemol/framework/core";
 import {
@@ -328,13 +329,77 @@ const program = Effect.gen(function* () {
 		`    ${switched.map((row) => `${row.id} ${row.balance}, largest deposit ${row.largest_deposit}`).join("; ")}`,
 	);
 
+	yield* say(
+		"8. A closed account leaves the hot path; a deleted one cannot come back",
+	);
+
+	// Dave empties his account and closes it: the closing event is the
+	// domain's goodbye, which every consumer reads before the account goes.
+	yield* bus.dispatch({ _tag: "OpenAccount", id: "dave", owner: "Dave" });
+	yield* bus.dispatch({ _tag: "Deposit", id: "dave", amount: 25n });
+	yield* bus.dispatch({ _tag: "Withdraw", id: "dave", amount: 25n });
+	yield* bus.dispatch({ _tag: "CloseAccount", id: "dave" });
+	yield* bus.dispatch({ _tag: "OpenAccount", id: "erin", owner: "Erin" });
+	yield* say(`    ${formatBalances(yield* readBalances)}`);
+
+	// Archived: its events stay in the log, at their positions, but readers,
+	// subscriptions and rebuilds skip them unless asked to include them.
+	yield* Effect.fromResult(repository.archive("dave"));
+
+	const withoutArchived = yield* projector.rebuild;
+	const afterArchive = yield* readBalances;
+
+	yield* say(
+		`    rebuilt without the archived account: ${afterArchive.map((row) => row.id).join(", ")} (${withoutArchived} events)`,
+	);
+
+	const dave = yield* Effect.fromResult(repository.load("dave"));
+
+	yield* say(
+		`    dave still loads: ${dave.state.closed ? "closed" : "open"} at version ${dave.version}`,
+	);
+
+	// Erin's account says goodbye, and then it is gone, events, snapshot and
+	// all, and the id with it: loading is refused, and so is writing.
+	yield* bus.dispatch({ _tag: "CloseAccount", id: "erin" });
+	yield* Effect.fromResult(repository.tombstone("erin"));
+
+	const loadErin = repository.load("erin");
+
+	const reopenErin = yield* Effect.flip(
+		bus.dispatch({ _tag: "OpenAccount", id: "erin", owner: "Erin" }),
+	);
+
+	const loadRefused = Result.isFailure(loadErin)
+		? loadErin.failure._tag
+		: "loaded";
+
+	yield* say(`    erin: load ${loadRefused}, write ${reopenErin._tag}`);
+
+	// The read model is the application's: the tombstone erased nothing in it.
+	const remembered = yield* readBalances;
+
+	yield* say(`    the read model still holds ${formatBalances(remembered)}`);
+
 	// The next deploy reads `account_balances_v2` and lists only version 2.
 	// Then, and not before, what version 1 kept goes: a bus that still listed
 	// it would fail its next dispatch with no checkpoint. Its table is the
 	// application's to drop.
 	yield* nextBalances.retire(1);
 
-	return { rebuilt, live, switched, empty };
+	return {
+		rebuilt,
+		live,
+		switched,
+		empty,
+		lifecycle: {
+			afterArchive: afterArchive.map((row) => row.id).join(),
+			dave: `${dave.state.closed}@${dave.version}`,
+			loadRefused,
+			writeRefused: reopenErin._tag,
+			remembered: remembered.some((row) => row.owner === "Erin"),
+		},
+	};
 });
 
 const DEPOSITS = 12;
@@ -366,4 +431,16 @@ if (
 	throw new Error(
 		`Version 2 does not match version 1: ${formatBalances(result.live)} against ${formatBalances(result.switched)}`,
 	);
+}
+
+// Archived: out of the rebuild, still loadable. Tombstoned: refused both ways,
+// while the read model keeps what it was given.
+if (
+	result.lifecycle.afterArchive !== "alice,bob,erin" ||
+	result.lifecycle.dave !== "true@4" ||
+	result.lifecycle.loadRefused !== "StreamDeleted" ||
+	result.lifecycle.writeRefused !== "StreamDeleted" ||
+	!result.lifecycle.remembered
+) {
+	throw new Error(`Unexpected lifecycle: ${JSON.stringify(result.lifecycle)}`);
 }

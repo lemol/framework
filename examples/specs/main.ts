@@ -70,6 +70,25 @@ const program = Effect.gen(function* () {
 
 	yield* say("    and refuses what the rules forbid");
 
+	const closed = { _tag: "AccountClosed", id: "alice" } as const;
+
+	alice
+		.given([opened])
+		.when({ _tag: "CloseAccount", id: "alice" })
+		.thenEmits([closed]);
+
+	alice
+		.given([opened, { _tag: "Deposited", id: "alice", amount: 5n }])
+		.when({ _tag: "CloseAccount", id: "alice" })
+		.thenFails({ _tag: "AccountNotEmpty", balance: 5n });
+
+	alice
+		.given([opened, closed])
+		.when({ _tag: "OpenAccount", id: "alice", owner: "Alice" })
+		.thenFails({ _tag: "AccountAlreadyClosed", id: "alice" });
+
+	yield* say("    an empty account closes, and stays closed");
+
 	yield* say("2. A spec that does not hold says what differs");
 
 	const broken = yield* Effect.flip(

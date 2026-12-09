@@ -220,6 +220,66 @@ configured stores byte for byte what it stored before. Encrypting a field,
 keeping it out of the log, exporting a subject's data and forgetting it are
 separate tasks that read these declarations.
 
+## Archiving and tombstoning an aggregate
+
+The log only grows. A finished aggregate can leave the hot path, and one that
+must not exist any more can be deleted for good, on Postgres (both drivers),
+SQLite, D1 and Durable Objects alike:
+
+```ts
+const accounts = yield* Effect.service(AccountRepository);
+
+// Closed years ago: out of every subscription, still loadable.
+yield* accounts.archive("acc-1");
+
+// Gone, and the id with it.
+yield* accounts.tombstone("acc-2");
+
+yield* accounts.load("acc-2");
+// fails: { _tag: "StreamDeleted", aggregateId: "acc-2", message: … }
+```
+
+**`archive(id)`** sets a flag on each of the aggregate's events. It removes
+them from the hot path: `readAll`, subscriptions, and projectors' `catchUp`,
+`run` and `rebuild` skip them, as do Postgres's `lag` and
+`backlog` counts, and a partial index over the live events keeps that path as
+fast as before. `includeArchived` on a reader, subscription or projector reads
+them again. It keeps everything else: the events stay in the log at their
+positions, `load` (and Postgres's `readStream`) still reads them, the
+snapshot stays, no checkpoint moves, and events appended later are live. A rebuild
+therefore leaves an archived aggregate out of its read model. Archiving a
+tombstoned id fails with `StreamDeleted`; archiving an unknown id does
+nothing.
+
+**`tombstone(id)`** removes the aggregate's events and its snapshot row, in
+one transaction, and leaves a marker row (`events_tombstones` for the default
+table) holding the aggregate type, the id and when. From then on `load`,
+`save`/`append` and `archive` fail with `StreamDeleted`, so the id cannot be
+used again, even to start over. On D1 the marker and the deletions go in one
+batch instead. Every other aggregate, the log's order and
+every checkpoint are untouched; the deleted positions are simply gone.
+Tombstoning twice is a no-op.
+
+**Say goodbye first.** A consumer that has not yet read a tombstoned
+aggregate's events never will, and one behind an archived aggregate's events
+skips them by default. So the domain closes the aggregate with an event of its
+own — `AccountClosed` in the examples — and archives or tombstones it once
+every consumer has read that event. The store does not check for it: it cannot
+know what a domain's goodbye looks like.
+
+**Neither is erasure of personal data.** Read models, mail already sent, a
+queue's or a dead letter's copy, a backup: whatever a consumer derived from
+the events is the application's, and both operations leave it as it was. The
+balances model in the examples still holds a tombstoned account's owner's name
+until the application deletes the row or rebuilds the model. Forgetting a
+subject is a separate task, built on the declarations above; the tombstone's
+marker keeps the id in the clear, which is one more reason an id is opaque.
+
+[`examples/sqlite-monolith`](examples/sqlite-monolith/main.ts) and
+[`examples/pg-monolith`](examples/pg-monolith/main.ts) close an account and
+archive it, rebuild the balances model without it, and tombstone another,
+whose load and next write are both refused.
+
 ## Postgres
 
 ```ts

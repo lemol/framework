@@ -10,8 +10,9 @@
  * dispatch, retries on concurrent writes, a second read model that follows the
  * log behind a checkpoint (woken by LISTEN/NOTIFY), read-your-writes, reading
  * the log, a rebuild, a read model that changes shape with no window in which
- * it is empty, and what a transaction left open does to consumers — with the
- * metrics that show it.
+ * it is empty, what a transaction left open does to consumers — with the
+ * metrics that show it — and an aggregate's end of life: a closed account
+ * archived out of the rebuild, and another tombstoned for good.
  */
 import { defineProjection, on } from "@lemol/framework/core";
 import {
@@ -332,10 +333,6 @@ const program = Effect.gen(function* () {
 
 	const switched = yield* readBalancesV2;
 
-	// The next deploy reads `account_balances_v2` and lists only version 2;
-	// then what version 1 kept goes, and its table is the application's to drop.
-	yield* nextBalances.retire(1);
-
 	yield* say(
 		`    version 2 built from ${built + handedOver} events while version 1 answered ${reads} reads, ${empty} of them empty`,
 	);
@@ -417,6 +414,61 @@ const program = Effect.gen(function* () {
 	const live = yield* readBalances;
 	const next = yield* readBalancesV2;
 
+	yield* say(
+		"9. A closed account leaves the hot path; a deleted one cannot come back",
+	);
+
+	const repository = yield* Effect.service(AccountRepository);
+
+	// Dave empties his account and closes it: the closing event is the
+	// domain's goodbye, which every consumer reads before the account goes.
+	yield* bus.dispatch({ _tag: "OpenAccount", id: "dave", owner: "Dave" });
+	yield* bus.dispatch({ _tag: "Deposit", id: "dave", amount: 25n });
+	yield* bus.dispatch({ _tag: "Withdraw", id: "dave", amount: 25n });
+	yield* bus.dispatch({ _tag: "CloseAccount", id: "dave" });
+	yield* bus.dispatch({ _tag: "OpenAccount", id: "erin", owner: "Erin" });
+	yield* say(`    ${formatBalances(yield* readBalances)}`);
+
+	// Archived: its events stay in the log, at their positions, but readers,
+	// subscriptions and rebuilds skip them unless asked to include them.
+	yield* repository.archive("dave");
+
+	const balancesProjector = yield* makePgProjector(balances);
+	const withoutArchived = yield* balancesProjector.rebuild;
+	const afterArchive = yield* readBalances;
+
+	yield* say(
+		`    rebuilt without the archived account: ${afterArchive.map((row) => row.id).join(", ")} (${withoutArchived} events)`,
+	);
+
+	const dave = yield* repository.load("dave");
+
+	yield* say(
+		`    dave still loads: ${dave.state.closed ? "closed" : "open"} at version ${dave.version}`,
+	);
+
+	// Erin's account says goodbye, and then it is gone, events, snapshot and
+	// all, and the id with it: loading is refused, and so is writing.
+	yield* bus.dispatch({ _tag: "CloseAccount", id: "erin" });
+	yield* repository.tombstone("erin");
+
+	const loadErin = yield* Effect.flip(repository.load("erin"));
+
+	const reopenErin = yield* Effect.flip(
+		bus.dispatch({ _tag: "OpenAccount", id: "erin", owner: "Erin" }),
+	);
+
+	yield* say(`    erin: load ${loadErin._tag}, write ${reopenErin._tag}`);
+
+	// The read model is the application's: the tombstone erased nothing in it.
+	const remembered = yield* readBalances;
+
+	yield* say(`    the read model still holds ${formatBalances(remembered)}`);
+
+	// The next deploy reads `account_balances_v2` and lists only version 2;
+	// then what version 1 kept goes, and its table is the application's to drop.
+	yield* nextBalances.retire(1);
+
 	return {
 		balances: live,
 		events: batch.events.length,
@@ -433,6 +485,13 @@ const program = Effect.gen(function* () {
 		cleared:
 			cleared?.application !== "forgotten-begin" &&
 			Duration.toMillis(after.behind) === 0,
+		lifecycle: {
+			afterArchive: afterArchive.map((row) => row.id).join(),
+			dave: `${dave.state.closed}@${dave.version}`,
+			loadRefused: loadErin._tag,
+			writeRefused: reopenErin._tag,
+			remembered: remembered.some((row) => row.owner === "Erin"),
+		},
 	};
 });
 
@@ -452,4 +511,16 @@ if (
 	throw new Error(
 		`Unexpected outcome: ${formatBalances(result.balances)}, ${result.events} events, ${result.empty} of ${result.reads} reads empty, versions alike ${result.same}, blocked ${result.blocked}, cleared ${result.cleared}`,
 	);
+}
+
+// Archived: out of the rebuild, still loadable. Tombstoned: refused both ways,
+// while the read model keeps what it was given.
+if (
+	result.lifecycle.afterArchive !== "alice,bob,erin" ||
+	result.lifecycle.dave !== "true@4" ||
+	result.lifecycle.loadRefused !== "StreamDeleted" ||
+	result.lifecycle.writeRefused !== "StreamDeleted" ||
+	!result.lifecycle.remembered
+) {
+	throw new Error(`Unexpected lifecycle: ${JSON.stringify(result.lifecycle)}`);
 }

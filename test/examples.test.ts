@@ -31,6 +31,13 @@ describe("examples", () => {
 
 			expect(result.output).toContain("rebuilt from 5 events");
 			expect(result.output).toContain("reads, 0 of them empty");
+			expect(result.output).toContain(
+				"rebuilt without the archived account: alice, bob, erin",
+			);
+			expect(result.output).toContain("dave still loads: closed at version 4");
+			expect(result.output).toContain(
+				"erin: load StreamDeleted, write StreamDeleted",
+			);
 			expect(result.exitCode).toBe(0);
 		},
 		30_000,
@@ -90,6 +97,15 @@ describe("examples", () => {
 
 				expect(result.output).toContain("17 events in the log");
 				expect(result.output).toContain("application forgotten-begin");
+				expect(result.output).toContain(
+					"rebuilt without the archived account: alice, bob, erin",
+				);
+				expect(result.output).toContain(
+					"dave still loads: closed at version 4",
+				);
+				expect(result.output).toContain(
+					"erin: load StreamDeleted, write StreamDeleted",
+				);
 				expect(result.exitCode).toBe(0);
 			}, 60_000);
 

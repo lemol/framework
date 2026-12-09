@@ -30,11 +30,16 @@ export const Transfer = Schema.TaggedStruct("Transfer", {
 	amount: Schema.BigInt,
 });
 
+export const CloseAccount = Schema.TaggedStruct("CloseAccount", {
+	id: Schema.String,
+});
+
 export const AccountCommand = Schema.Union([
 	OpenAccount,
 	Deposit,
 	Withdraw,
 	Transfer,
+	CloseAccount,
 ]);
 export type AccountCommand = Schema.Schema.Type<typeof AccountCommand>;
 
@@ -52,7 +57,17 @@ export const Withdrawn = Schema.TaggedStruct("Withdrawn", {
 	amount: Schema.BigInt,
 });
 
-export const AccountEvent = Schema.Union([AccountOpened, Deposited, Withdrawn]);
+/** The account's goodbye: what a consumer hears before it is archived or gone. */
+export const AccountClosed = Schema.TaggedStruct("AccountClosed", {
+	id: Schema.String,
+});
+
+export const AccountEvent = Schema.Union([
+	AccountOpened,
+	Deposited,
+	Withdrawn,
+	AccountClosed,
+]);
 export type AccountEvent = Schema.Schema.Type<typeof AccountEvent>;
 
 export const AccountEventCodec: Schema.Codec<AccountEvent, Schema.Json> =
@@ -62,6 +77,7 @@ export const AccountEventCodec: Schema.Codec<AccountEvent, Schema.Json> =
 export interface Account {
 	readonly id: string;
 	readonly open: boolean;
+	readonly closed: boolean;
 	readonly balance: bigint;
 }
 
@@ -70,6 +86,7 @@ export const AccountSnapshot: Schema.Codec<Account, Schema.Json> =
 		Schema.Struct({
 			id: Schema.String,
 			open: Schema.Boolean,
+			closed: Schema.Boolean,
 			balance: Schema.BigInt,
 		}),
 	);
@@ -77,6 +94,7 @@ export const AccountSnapshot: Schema.Codec<Account, Schema.Json> =
 export const initialAccount = (id: string): Account => ({
 	id,
 	open: false,
+	closed: false,
 	balance: 0n,
 });
 
@@ -88,12 +106,16 @@ export const evolveAccount = (state: Account, event: AccountEvent): Account => {
 			return { ...state, balance: state.balance + event.amount };
 		case "Withdrawn":
 			return { ...state, balance: state.balance - event.amount };
+		case "AccountClosed":
+			return { ...state, open: false, closed: true };
 	}
 };
 
 // Rules: a decision is a pure function of the state and the command.
 export type AccountError =
 	| { readonly _tag: "AccountAlreadyOpen" }
+	| { readonly _tag: "AccountAlreadyClosed"; readonly id: string }
+	| { readonly _tag: "AccountNotEmpty"; readonly balance: bigint }
 	| { readonly _tag: "AccountNotOpen"; readonly id: string }
 	| { readonly _tag: "InsufficientFunds"; readonly balance: bigint };
 
@@ -102,6 +124,10 @@ export const decideAccount = (
 	command: AccountCommand,
 ): Result.Result<ReadonlyArray<AccountEvent>, AccountError> => {
 	if (command._tag === "OpenAccount") {
+		if (state.closed) {
+			return Result.fail({ _tag: "AccountAlreadyClosed", id: state.id });
+		}
+
 		return state.open
 			? Result.fail({ _tag: "AccountAlreadyOpen" })
 			: Result.succeed([
@@ -110,6 +136,12 @@ export const decideAccount = (
 	}
 
 	if (!state.open) return Result.fail({ _tag: "AccountNotOpen", id: state.id });
+
+	if (command._tag === "CloseAccount") {
+		return state.balance === 0n
+			? Result.succeed([{ _tag: "AccountClosed", id: state.id }])
+			: Result.fail({ _tag: "AccountNotEmpty", balance: state.balance });
+	}
 
 	if (command._tag === "Deposit") {
 		return Result.succeed([
@@ -168,6 +200,7 @@ export const accountWorkflows = <
 		OpenAccount: decideWorkflow(model, OpenAccount, (command) => command.id),
 		Deposit: decideWorkflow(model, Deposit, (command) => command.id),
 		Withdraw: decideWorkflow(model, Withdraw, (command) => command.id),
+		CloseAccount: decideWorkflow(model, CloseAccount, (command) => command.id),
 		// Two aggregates in one dispatch: the withdrawal cascades into the
 		// deposit, and both commit together or not at all.
 		Transfer: {
