@@ -30,10 +30,10 @@ export function matchingGlobalSeqsSql(
 	const params: Array<unknown> = [];
 
 	const branches = query.items.map((item) => {
-		const types = item.types ?? [];
-		const tags = item.tags ?? [];
+		const types = [...new Set(item.types ?? [])];
+		const distinct = [...new Set(item.tags ?? [])];
 
-		if (tags.length === 0) {
+		if (distinct.length === 0) {
 			const clauses: Array<string> = ["e.global_seq > ?"];
 
 			params.push(after);
@@ -53,7 +53,7 @@ export function matchingGlobalSeqsSql(
 			return `SELECT e.global_seq AS global_seq FROM ${tables.events} AS e WHERE ${clauses.join(" AND ")}`;
 		}
 
-		const [first, ...rest] = tags as [string, ...Array<string>];
+		const [first, ...rest] = distinct as [string, ...Array<string>];
 		const clauses: Array<string> = ["t.tag = ?", "t.global_seq > ?"];
 
 		params.push(first, after);
@@ -70,12 +70,16 @@ export function matchingGlobalSeqsSql(
 			params.push(...types);
 		}
 
-		for (const tag of rest) {
+		// One flat count over the remaining tags: a left-deep chain of one
+		// `AND EXISTS (...)` per tag nests the expression past SQLite's
+		// depth limit on a long conjunction. `(global_seq, tag)` is the
+		// primary key, so the count is exact.
+		if (rest.length > 0) {
 			clauses.push(
-				`EXISTS (SELECT 1 FROM ${tables.tags} AS t2 WHERE t2.global_seq = t.global_seq AND t2.tag = ?)`,
+				`(SELECT COUNT(*) FROM ${tables.tags} AS t2 WHERE t2.global_seq = t.global_seq AND t2.tag IN (${rest.map(() => "?").join(", ")})) = ${rest.length}`,
 			);
 
-			params.push(tag);
+			params.push(...rest);
 		}
 
 		return `SELECT t.global_seq AS global_seq FROM ${tables.tags} AS t JOIN ${tables.events} AS e ON e.global_seq = t.global_seq WHERE ${clauses.join(" AND ")}`;

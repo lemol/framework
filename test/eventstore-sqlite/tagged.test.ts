@@ -643,5 +643,168 @@ describe("a SQLite tagged store's wide queries", () => {
 				close();
 			}
 		});
+
+		it(`matches a long conjunction without nesting the expression on ${name}`, async () => {
+			const { close, store } = await openTaggedStore(open);
+
+			try {
+				const tags = Array.from({ length: 1000 }, (_, index) => `tag:${index}`);
+
+				await Effect.runPromise(
+					store.appendIf([{ event: { _tag: "A", n: 1 }, tags }]),
+				);
+
+				const wanted = { items: [{ tags: tags.slice(0, 990) }] };
+				const read = await Effect.runPromise(store.query(wanted));
+
+				expect(read.events.map(({ event }) => event.n)).toEqual([1]);
+
+				const outcome = await Effect.runPromise(
+					store
+						.appendIf([{ event: { _tag: "A", n: 2 }, tags: ["other"] }], {
+							failIfEventsMatch: wanted,
+						})
+						.pipe(
+							Effect.as("success"),
+							Effect.catch((error) => Effect.succeed(error._tag)),
+						),
+				);
+
+				expect(outcome).toBe("AppendConditionFailed");
+
+				const current = await Effect.runPromise(
+					store.query({ items: [{ tags: ["other"] }] }),
+				);
+
+				expect(current.events).toEqual([]);
+			} finally {
+				close();
+			}
+		});
+
+		it(`misses a long conjunction on one absent tag on ${name}`, async () => {
+			const { close, store } = await openTaggedStore(open);
+
+			try {
+				const tags = Array.from({ length: 1000 }, (_, index) => `tag:${index}`);
+
+				await Effect.runPromise(
+					store.appendIf([{ event: { _tag: "A", n: 1 }, tags }]),
+				);
+
+				const wanted = {
+					items: [{ tags: [...tags.slice(0, 990), "tag:absent"] }],
+				};
+
+				const read = await Effect.runPromise(store.query(wanted));
+
+				expect(read.events).toEqual([]);
+
+				const outcome = await Effect.runPromise(
+					store
+						.appendIf([{ event: { _tag: "A", n: 2 }, tags: ["other"] }], {
+							failIfEventsMatch: wanted,
+						})
+						.pipe(
+							Effect.as("success"),
+							Effect.catch((error) => Effect.succeed(error._tag)),
+						),
+				);
+
+				expect(outcome).toBe("success");
+
+				const current = await Effect.runPromise(
+					store.query({ items: [{ tags: ["other"] }] }),
+				);
+
+				expect(current.events.map(({ event }) => event.n)).toEqual([2]);
+			} finally {
+				close();
+			}
+		});
+
+		it(`treats a repeated tag like the single tag on ${name}`, async () => {
+			const { close, store } = await openTaggedStore(open);
+
+			try {
+				await Effect.runPromise(
+					store.appendIf([{ event: { _tag: "A", n: 1 }, tags: ["solo"] }]),
+				);
+
+				const wanted = { items: [{ tags: Array(1000).fill("solo") }] };
+				const read = await Effect.runPromise(store.query(wanted));
+
+				expect(read.events.map(({ event }) => event.n)).toEqual([1]);
+
+				const outcome = await Effect.runPromise(
+					store
+						.appendIf([{ event: { _tag: "A", n: 2 }, tags: ["other"] }], {
+							failIfEventsMatch: wanted,
+						})
+						.pipe(
+							Effect.as("success"),
+							Effect.catch((error) => Effect.succeed(error._tag)),
+						),
+				);
+
+				expect(outcome).toBe("AppendConditionFailed");
+
+				const current = await Effect.runPromise(
+					store.query({ items: [{ tags: ["other"] }] }),
+				);
+
+				expect(current.events).toEqual([]);
+			} finally {
+				close();
+			}
+		});
+
+		it(`splits a wide condition past the variable count on ${name}`, async () => {
+			const { close, store } = await openTaggedStore(open);
+
+			try {
+				const matched = Array.from(
+					{ length: 66 },
+					(_, index) => `match:d:${index}`,
+				);
+
+				await Effect.runPromise(
+					store.appendIf([{ event: { _tag: "A", n: 1 }, tags: matched }]),
+				);
+
+				const misses = Array.from({ length: 499 }, (_, index) => ({
+					tags: Array.from(
+						{ length: 66 },
+						(_, each) => `miss:${index}:${each}`,
+					),
+				}));
+
+				const wide = { items: [...misses, { tags: matched }] };
+				const read = await Effect.runPromise(store.query(wide));
+
+				expect(read.events.map(({ event }) => event.n)).toEqual([1]);
+
+				const outcome = await Effect.runPromise(
+					store
+						.appendIf([{ event: { _tag: "A", n: 2 }, tags: ["other"] }], {
+							failIfEventsMatch: wide,
+						})
+						.pipe(
+							Effect.as("success"),
+							Effect.catch((error) => Effect.succeed(error._tag)),
+						),
+				);
+
+				expect(outcome).toBe("AppendConditionFailed");
+
+				const current = await Effect.runPromise(
+					store.query({ items: [{ tags: ["other"] }] }),
+				);
+
+				expect(current.events).toEqual([]);
+			} finally {
+				close();
+			}
+		});
 	}
 });

@@ -741,11 +741,13 @@ named `<events>_tags` by default so two logs in one database never share
 one; `matchingGlobalSeqsSql` and `taggedConditionSql` build the query.
 
 - **One transaction.** Synchronous SQLite has one writer: the condition's
-  check and the insert commit together, so two appends with overlapping
-  conditions that race are decided by the check — exactly one of them
-  commits. A writer that acquires the lock within the busy timeout checks
-  fresh state and fails with `AppendConditionFailed` when a matching event
-  committed first. When the busy timeout expires first, it fails with
+  check and the insert commit together, so an append fails with
+  `AppendConditionFailed` when an event matching its condition committed
+  after its read. When each of two racing appends writes an event the
+  other's condition matches, as in the username example, exactly one of
+  them commits. A writer that acquires the lock within the busy timeout
+  checks fresh state and fails with `AppendConditionFailed` when a matching
+  event committed first. When the busy timeout expires first, it fails with
   `StorageError` (`SQLITE_BUSY`) and can retry. Inside a deferred caller
   transaction that already read an older WAL snapshot, a competing commit
   fails the write upgrade with `StorageError` (`SQLITE_BUSY_SNAPSHOT`):

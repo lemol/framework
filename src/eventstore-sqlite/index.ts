@@ -1244,22 +1244,69 @@ const uniqueSortedTags = (values: Iterable<string>): ReadonlyArray<string> =>
 
 /**
  * One `UNION ALL` branch per query item overflows SQLite's compound-SELECT
- * limit past 500 branches, so wider queries run in bounded groups.
+ * limit past 500 branches, and one `?` per tag overflows the driver's
+ * variable count on a wide one, so wider queries run in bounded groups:
+ * at most 500 branches, and at most `CONDITION_BINDING_BUDGET` bindings
+ * (below native Node's 32,766-variable ceiling) per chunk. The estimate
+ * counts the `upTo` tip bound, so it covers both the query and the
+ * condition check. A single item past the budget stays one chunk: callers
+ * cannot split one item, and D1's smaller limit is the d1 slice's own.
  */
 const CONDITION_CHUNK_SIZE = 500;
+const CONDITION_BINDING_BUDGET = 30_000;
 
-const chunkItems = <Item>(
+const chunkItems = <
+	Item extends {
+		readonly tags?: ReadonlyArray<string> | undefined;
+		readonly types?: ReadonlyArray<string> | undefined;
+	},
+>(
 	items: ReadonlyArray<Item>,
 ): Array<ReadonlyArray<Item>> => {
-	if (items.length <= CONDITION_CHUNK_SIZE) return [items];
+	if (items.length === 0) return [items];
 
-	const chunks: Array<ReadonlyArray<Item>> = [];
+	const costOf = (item: Item): number => {
+		const tags = new Set(item.tags ?? []).size;
+		const types = new Set(item.types ?? []).size;
 
-	for (let start = 0; start < items.length; start += CONDITION_CHUNK_SIZE) {
-		chunks.push(items.slice(start, start + CONDITION_CHUNK_SIZE));
+		return tags === 0 ? types + 2 : tags + types + 2;
+	};
+
+	const total = items.reduce((sum, item) => sum + costOf(item), 0);
+
+	if (
+		items.length <= CONDITION_CHUNK_SIZE &&
+		total <= CONDITION_BINDING_BUDGET
+	) {
+		return [items];
 	}
 
-	return chunks;
+	const chunks: Array<ReadonlyArray<Item>> = [];
+	let current: Array<Item> = [];
+	let bindings = 0;
+
+	for (const item of items) {
+		const cost = costOf(item);
+
+		if (
+			current.length > 0 &&
+			(current.length >= CONDITION_CHUNK_SIZE ||
+				bindings + cost > CONDITION_BINDING_BUDGET)
+		) {
+			chunks.push(current);
+			current = [];
+			bindings = 0;
+		}
+
+		current.push(item);
+		bindings += cost;
+	}
+
+	if (current.length > 0) {
+		chunks.push(current);
+	}
+
+	return chunks.length > 0 ? chunks : [items];
 };
 
 export function makeSqliteTaggedEventStore<Event>(
@@ -1320,7 +1367,8 @@ export function makeSqliteTaggedEventStore<Event>(
 				// however many events it takes: one `?` per match overflows
 				// the driver's variable count on a long-lived tag. Items run
 				// in bounded groups under the same tip, so a wide query never
-				// builds one compound SELECT past SQLite's branch limit.
+				// builds one compound SELECT past SQLite's branch limit or
+				// one chunk past the driver's variable count.
 				const rowsBySeq = new Map<number, EventRow>();
 				const tagsBySeq = new Map<number, Array<string>>();
 				// An event matched by items in two chunks has its tag rows
@@ -1469,7 +1517,8 @@ export function makeSqliteTaggedEventStore<Event>(
 
 				// Bounded groups under the one write transaction, so a wide
 				// condition never builds one compound SELECT past SQLite's
-				// branch limit; the first matching chunk refuses the append.
+				// branch limit or one chunk past the driver's variable
+				// count; the first matching chunk refuses the append.
 				const checks =
 					condition === undefined
 						? undefined
