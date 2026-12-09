@@ -141,8 +141,8 @@ export interface Lag {
 	/** Zero when the consumer has handled everything committed. */
 	readonly behind: Duration.Duration;
 	/**
-	 * Whether no committed event was held back by an open transaction: see
-	 * `EventBatch.settled`.
+	 * Whether the consumer's next unhandled event is final rather than held back
+	 * by an open transaction. Always true when nothing is unhandled.
 	 */
 	readonly settled: boolean;
 }
@@ -201,7 +201,7 @@ interface QueryRow extends Partial<EventRow> {
 
 interface LagRow {
 	readonly xmin: string;
-	readonly xmax: string;
+	readonly first_tx: string | null;
 	readonly behind: string | null;
 }
 
@@ -422,17 +422,22 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 		filter?: EventFilter,
 	): Effect.fn.Return<Lag, DataError> {
 		// The first event past `after`, final or not: a plain read sees every
-		// committed row, including those the horizon still holds back.
+		// committed row, including those the horizon still holds back. It is
+		// held back only when that event lies at or past the snapshot's horizon.
 		const rows = yield* sql<LagRow>`
 			${snapshot}
-			SELECT snap.xmin::text AS xmin, snap.xmax::text AS xmax, (
-				SELECT EXTRACT(EPOCH FROM clock_timestamp() - ev.recorded_at)::text
+			SELECT snap.xmin::text AS xmin,
+				e.transaction_id::text AS first_tx,
+				e.behind
+			FROM snap
+			LEFT JOIN LATERAL (
+				SELECT ev.transaction_id,
+					EXTRACT(EPOCH FROM clock_timestamp() - ev.recorded_at)::text AS behind
 				FROM ${table} AS ev
 				WHERE ${sql.and(clausesOf(after, filter))}
 				ORDER BY ev.transaction_id ASC, ev.global_seq ASC
 				LIMIT 1
-			) AS behind
-			FROM snap
+			) e ON true
 		`.pipe(Effect.mapError(toDataError("Failed to read a consumer's lag")));
 
 		const row = rows[0];
@@ -440,7 +445,7 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 
 		return {
 			behind: Duration.millis(Math.max(0, Math.round(seconds * 1000))),
-			settled: row === undefined || row.xmin === row.xmax,
+			settled: row?.first_tx == null || BigInt(row.first_tx) < BigInt(row.xmin),
 		};
 	});
 

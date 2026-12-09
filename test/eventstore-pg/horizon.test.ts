@@ -210,4 +210,88 @@ describe.skipIf(!pgAvailable)("what holds the log back", () => {
 		expect(warning?.message).toContain("application horizon-holder");
 		expect(warning?.message).toContain("idle in transaction");
 	});
+
+	it("stays settled and does not warn when behind on committed events while an unrelated transaction is open", async () => {
+		const telemetry = makeTelemetry();
+		const aggregateType = `Counter-${crypto.randomUUID()}`;
+		const otherType = `Other-${crypto.randomUUID()}`;
+		const name = `slow-${crypto.randomUUID()}`;
+
+		const seen = await pg.run(
+			Effect.scoped(
+				Effect.gen(function* () {
+					const repository = yield* makePgRepository({
+						...counterConfig,
+						aggregateType,
+					});
+
+					const otherRepository = yield* makePgRepository({
+						...counterConfig,
+						aggregateType: otherType,
+					});
+
+					let handled = 0;
+
+					const subscription = yield* makePgSubscription({
+						name,
+						filter: { aggregateTypes: [aggregateType] },
+						batchSize: 1,
+						handle: () =>
+							Effect.sleep("40 millis").pipe(
+								Effect.tap(() =>
+									Effect.sync(() => {
+										handled += 1;
+									}),
+								),
+							),
+					});
+
+					yield* repository.append("a", 0, [counted("a", 1n)], metadata);
+					yield* subscription.catchUp;
+					handled = 0;
+
+					for (let version = 1; version <= 6; version += 1) {
+						yield* repository.append(
+							"a",
+							version,
+							[counted("a", 1n)],
+							metadata,
+						);
+					}
+
+					const holder = yield* holdTransaction;
+
+					return yield* Effect.gen(function* () {
+						// Commit something unrelated after the open transaction so
+						// pg_current_snapshot()'s xmin and xmax diverge.
+						yield* otherRepository.append("b", 0, [counted("b", 1n)], metadata);
+
+						const behind = yield* eventually(
+							subscription.lag,
+							(lag) => Duration.toMillis(lag.behind) > 0,
+						);
+
+						yield* Effect.forkScoped(
+							subscription.run({
+								pollInterval: "20 millis",
+								sampleInterval: "20 millis",
+								unsettledWarningAfter: "60 millis",
+							}),
+						);
+
+						const caughtUp = yield* eventually(
+							subscription.lag,
+							(lag) => handled === 6 && Duration.toMillis(lag.behind) === 0,
+						);
+
+						return { behind, caughtUp, holder };
+					}).pipe(Effect.ensuring(holder.release));
+				}),
+			).pipe(Effect.provide(telemetry.layer)),
+		);
+
+		expect(seen.behind.settled).toBe(true);
+		expect(seen.caughtUp.settled).toBe(true);
+		expect(telemetry.logs.filter((log) => log.level === "Warn")).toEqual([]);
+	});
 });
