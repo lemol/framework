@@ -470,8 +470,11 @@ export interface PgSubscription<E = never, R = never> {
 	readonly deadLetters: Effect.Effect<ReadonlyArray<DeadLetter>, DataError>;
 	/**
 	 * Handles a parked event again; resolves to false when it is not parked.
-	 * Refused with `SubscriptionPaused` while the subscription is paused, and
-	 * with `SubscriptionRemoved` once its checkpoint is gone.
+	 * A retry takes the subscription's archive policy: with the default
+	 * filter an archived event is skipped and the retry reports false,
+	 * leaving the letter for an opted-in retry, which handles it. Refused
+	 * with `SubscriptionPaused` while the subscription is paused, and with
+	 * `SubscriptionRemoved` once its checkpoint is gone.
 	 */
 	readonly retryDeadLetter: (
 		eventId: string,
@@ -489,7 +492,11 @@ export interface PgSubscription<E = never, R = never> {
 	 * Handles a parked aggregate's waiting events, in version order, in one
 	 * transaction under the checkpoint's lock, and unparks it; resolves to
 	 * false when it is not parked in this subscription — with partitions, in
-	 * this lane. If one fails, nothing is applied and it stays parked.
+	 * this lane — and when everything waiting is archived under the default
+	 * filter, when it stays parked for an opted-in retry. A retry takes the
+	 * subscription's archive policy: with the default filter archived events
+	 * are stepped over, and an opted-in retry handles them. If one fails,
+	 * nothing is applied and it stays parked.
 	 * Refused with `SubscriptionPaused` while the subscription is paused, and
 	 * with `SubscriptionRemoved` once its checkpoint is gone.
 	 */
@@ -538,6 +545,7 @@ interface ParkedRow {
 	readonly aggregate_type: string;
 	readonly aggregate_id: string;
 	readonly version: number;
+	readonly archived: boolean;
 }
 
 interface ParkedAggregateRow {
@@ -1409,7 +1417,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 				}
 
 				const parked = yield* sql<ParkedRow>`
-					SELECT e.aggregate_type, e.aggregate_id, e.version
+					SELECT e.aggregate_type, e.aggregate_id, e.version, e.archived
 					FROM ${deadLetters} d JOIN ${events} e ON e.event_id = d.event_id
 					WHERE d.subscription = ${name} AND d.event_id = ${eventId}::text::uuid
 					FOR UPDATE OF d SKIP LOCKED
@@ -1418,6 +1426,13 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 				const row = parked[0];
 
 				if (!row) return false;
+
+				// A retry takes the subscription's archive policy: with the
+				// default filter an archived entry stays parked, for an
+				// opted-in retry to handle.
+				if (row.archived && config.filter?.includeArchived !== true) {
+					return false;
+				}
 
 				const stream = yield* reader.readStream(
 					row.aggregate_type,
@@ -1447,6 +1462,12 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 		? sql`AND ${sql.in("event_type", eventTypes)}`
 		: sql.literal("");
 
+	/** With the default filter the waiting count owes archived events nothing. */
+	const takesArchived =
+		config.filter?.includeArchived === true
+			? sql.literal("")
+			: sql`AND archived = false`;
+
 	const listParked: Effect.Effect<
 		ReadonlyArray<ParkedAggregate>,
 		DataError | SubscriptionRemoved
@@ -1463,6 +1484,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 						AND version >= p.version
 						AND (transaction_id, global_seq) <= (${position.transactionId.toString()}::text::xid8, ${position.globalSeq}::bigint)
 						${takesType}
+						${takesArchived}
 				) AS waiting
 			FROM ${parkedAggregates} p WHERE p.subscription = ${name}
 			ORDER BY p.parked_at, p.aggregate_type, p.aggregate_id
@@ -1519,18 +1541,50 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 
 				if (!row) return false;
 
+				// This aggregate's waiting versions that are archived: a retry
+				// takes the subscription's archive policy, so with the default
+				// filter they are stepped over, for an opted-in retry.
+				const archived = yield* sql<{ readonly version: number }>`
+					SELECT version FROM ${events}
+					WHERE aggregate_type = ${aggregateType} AND aggregate_id = ${aggregateId}
+						AND version >= ${row.version}
+						AND archived = true
+						AND (transaction_id, global_seq) <= (${position.transactionId.toString()}::text::xid8, ${position.globalSeq}::bigint)
+				`;
+
+				const skipped = new Set(archived.map((entry) => Number(entry.version)));
+
 				const stream = yield* reader.readStream(
 					aggregateType,
 					aggregateId,
 					row.version - 1,
 				);
 
+				let handledCount = 0;
+				let skippedArchived = false;
+
 				for (const event of stream) {
 					if (comparePositions(positionOf(event), position) > 0) break;
 
 					if (eventTypes && !eventTypes.includes(event.eventType)) continue;
 
+					if (
+						config.filter?.includeArchived !== true &&
+						skipped.has(event.version)
+					) {
+						skippedArchived = true;
+
+						continue;
+					}
+
 					yield* handle(event);
+					handledCount += 1;
+				}
+
+				// Nothing owed under this filter, but everything waiting is
+				// archived: stay parked, for an opted-in retry to handle.
+				if (handledCount === 0 && skippedArchived) {
+					return false;
 				}
 
 				yield* sql`

@@ -27,6 +27,7 @@ import {
 import {
 	DEFAULT_EVENTS_TABLE,
 	DEFAULT_SNAPSHOTS_TABLE,
+	quoteIdentifier,
 	tombstonesTableName,
 } from "./schema";
 import { transactional } from "./transaction";
@@ -141,21 +142,60 @@ export const makePgRepository = Effect.fnUntraced(function* <
 	 * save racing a tombstone either lands first and is deleted with the rest,
 	 * or waits and is refused. A lock in the statement itself would not do:
 	 * Postgres takes the statement's snapshot before waiting on it.
+	 *
+	 * The relation half of the key is the resolved table, not the configured
+	 * spelling: `events` and `myschema.events` are one relation through one
+	 * `search_path`, and the lock has to be one too. `to_regclass` resolves
+	 * the quoted name the way the statements do, and its text is the same
+	 * from either spelling; when the table is gone there is nothing to race
+	 * on, and the key falls back to the spelling.
 	 */
 	const acquireAggregateLock = Effect.fnUntraced(function* (
 		id: Id,
 		exclusive: boolean,
 	): Effect.fn.Return<void, DataError> {
 		const key = `${aggregateType}:${id}`;
+		const relation = sql.literal(
+			`'${quoteIdentifier(eventsTableName).replaceAll("'", "''")}'`,
+		);
 
 		yield* (
 			exclusive
-				? sql`SELECT pg_advisory_xact_lock(hashtext(${eventsTableName}), hashtext(${key}))`
-				: sql`SELECT pg_advisory_xact_lock_shared(hashtext(${eventsTableName}), hashtext(${key}))`
+				? sql`SELECT pg_advisory_xact_lock(hashtext(coalesce(to_regclass(${relation}::text)::text, ${eventsTableName})), hashtext(${key}))`
+				: sql`SELECT pg_advisory_xact_lock_shared(hashtext(coalesce(to_regclass(${relation}::text)::text, ${eventsTableName})), hashtext(${key}))`
 		).pipe(
 			Effect.mapError(toDataError(`Failed to lock aggregate ${id}`)),
 			Effect.asVoid,
 		);
+	});
+
+	/**
+	 * Lifecycle writes need the calling transaction to see what just
+	 * committed: under `REPEATABLE READ` or `SERIALIZABLE` its snapshot is
+	 * fixed when the transaction starts, so a tombstone that commits after
+	 * that stays invisible and a version-zero save lands on a reserved id.
+	 * Refused before any lifecycle write, while the check still runs in the
+	 * caller's own transaction.
+	 */
+	const refuseFixedSnapshot = Effect.fnUntraced(function* (
+		id: Id,
+	): Effect.fn.Return<void, DataError> {
+		const rows = yield* sql<{ readonly transaction_isolation: string }>`
+			SHOW transaction_isolation
+		`.pipe(
+			Effect.mapError(toDataError(`Failed to save events for aggregate ${id}`)),
+		);
+
+		if (
+			(rows[0]?.transaction_isolation ?? "read committed") !== "read committed"
+		) {
+			return yield* Effect.fail(
+				storageError(
+					`Cannot write aggregate ${id} from a ${rows[0]?.transaction_isolation} transaction: lifecycle writes need READ COMMITTED, so a tombstone that commits first stays visible`,
+					undefined,
+				),
+			);
+		}
 	});
 
 	/** Whether the id is reserved by a tombstone. */
@@ -251,6 +291,7 @@ export const makePgRepository = Effect.fnUntraced(function* <
 			`Failed to write snapshot for aggregate ${id}`,
 		)(
 			Effect.gen(function* () {
+				yield* refuseFixedSnapshot(id);
 				yield* acquireAggregateLock(id, false);
 
 				yield* sql`
@@ -334,6 +375,14 @@ export const makePgRepository = Effect.fnUntraced(function* <
 			yield* writeSnapshot(snapshots, id, version, state);
 		}
 
+		// The marker check above ran before the stream was read: a tombstone
+		// that committed between the two leaves no events behind, and without
+		// this look the load would return the initial state for an aggregate
+		// that had events. Read again, after every write, before reporting.
+		if (yield* isTombstoned(id)) {
+			return yield* Effect.fail(streamDeleted(id));
+		}
+
 		return { id, version, state };
 	});
 
@@ -349,8 +398,6 @@ export const makePgRepository = Effect.fnUntraced(function* <
 			[SpanAttributes.aggregateVersion]: expectedVersion,
 			[SpanAttributes.eventCount]: events.length,
 		});
-
-		if (events.length === 0) return [];
 
 		const now = new Date(yield* Clock.currentTimeMillis);
 		const pending: PendingEvent[] = [];
@@ -396,6 +443,19 @@ export const makePgRepository = Effect.fnUntraced(function* <
 			`Failed to save events for aggregate ${id}`,
 		)(
 			Effect.gen(function* () {
+				yield* refuseFixedSnapshot(id);
+
+				// An empty batch writes nothing, but it still writes to the
+				// id: the tombstone guard below has to refuse it, or a
+				// reserved id reports success.
+				if (events.length === 0) {
+					if (yield* isTombstoned(id)) {
+						return yield* Effect.fail(streamDeleted(id));
+					}
+
+					return [];
+				}
+
 				yield* acquireAggregateLock(id, false);
 
 				return yield* sql<AppendedRow>`
@@ -480,23 +540,34 @@ export const makePgRepository = Effect.fnUntraced(function* <
 	const archive = Effect.fnUntraced(function* (
 		id: Id,
 	): Effect.fn.Return<void, DataError> {
-		if (yield* isTombstoned(id)) {
-			return yield* Effect.fail(streamDeleted(id));
-		}
+		yield* transactional(
+			sql,
+			`Failed to archive aggregate ${id}`,
+		)(
+			Effect.gen(function* () {
+				yield* refuseFixedSnapshot(id);
 
-		yield* sql`
-			UPDATE ${table} SET archived = true
-			WHERE aggregate_type = ${aggregateType}
-				AND aggregate_id = ${id}
-				AND archived = false
-		`.pipe(Effect.mapError(toDataError(`Failed to archive aggregate ${id}`)));
+				if (yield* isTombstoned(id)) {
+					return yield* Effect.fail(streamDeleted(id));
+				}
 
-		// A tombstone that committed between the check and the update deletes
-		// the rows the update just flagged, so look again before reporting
-		// success on an id that is now reserved.
-		if (yield* isTombstoned(id)) {
-			return yield* Effect.fail(streamDeleted(id));
-		}
+				yield* sql`
+					UPDATE ${table} SET archived = true
+					WHERE aggregate_type = ${aggregateType}
+						AND aggregate_id = ${id}
+						AND archived = false
+				`.pipe(
+					Effect.mapError(toDataError(`Failed to archive aggregate ${id}`)),
+				);
+
+				// A tombstone that committed between the check and the update
+				// deletes the rows the update just flagged, so look again before
+				// reporting success on an id that is now reserved.
+				if (yield* isTombstoned(id)) {
+					return yield* Effect.fail(streamDeleted(id));
+				}
+			}),
+		);
 	});
 
 	const tombstone = Effect.fnUntraced(function* (
@@ -512,6 +583,7 @@ export const makePgRepository = Effect.fnUntraced(function* <
 			`Failed to tombstone aggregate ${id}`,
 		)(
 			Effect.gen(function* () {
+				yield* refuseFixedSnapshot(id);
 				yield* acquireAggregateLock(id, true);
 
 				yield* sql`

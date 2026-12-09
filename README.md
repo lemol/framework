@@ -1247,6 +1247,11 @@ not count an invalid index, and builds a valid one beside it.
   everything gets that message, except from a later version's projector,
   which needs `projection_versions` before it makes its subscription.
 - `makePgArchiveMigrationSql`: the events' `archived` flag, the partial
-  live index, and the tombstones table (`events_tombstones`). Without them
-  every read fails on the missing flag and every write on the missing
-  marker table, and `archive` and `tombstone` fail too.
+  live index, and the tombstones table (`events_tombstones`). Without the
+  flag, every default-filter log read fails — `readAll`, and `lag`,
+  `backlog`, subscriptions, projectors and listing counts through it — as
+  does `archive`; opted-in reads, `readStream`, `query`, `load` and the
+  writers do not touch the flag. Without the marker table, `load`,
+  `save`/`append`, `archive` and `tombstone` fail on the marker check or
+  guard, while `readAll`, `readStream`, `query` and tagged appends keep
+  working.

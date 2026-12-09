@@ -8,7 +8,7 @@ import {
 	makePgRepository,
 	startPosition,
 } from "@lemol/framework/eventstore-pg";
-import { Deferred, Effect, Fiber, Schema } from "effect";
+import { Deferred, Effect, Fiber, Schedule, Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import {
 	type Counter,
@@ -879,6 +879,37 @@ describe.skipIf(!pgAvailable)("PgRepository", () => {
 			}
 		});
 
+		it("refuses an empty save to a tombstoned id", async () => {
+			const aggregate = id();
+
+			const outcome = await pg.run(
+				Effect.gen(function* () {
+					const repo = yield* repository;
+
+					yield* repo.save(aggregate, 0, [counted(aggregate, 1n)], metadata);
+
+					const liveEmpty = yield* Effect.result(
+						repo.save(aggregate, 1, [], metadata),
+					);
+
+					yield* repo.tombstone(aggregate);
+
+					const deadEmpty = yield* Effect.result(
+						repo.save(aggregate, 1, [], metadata),
+					);
+
+					return { liveEmpty, deadEmpty };
+				}),
+			);
+
+			expect(outcome.liveEmpty._tag).toBe("Success");
+			expect(outcome.deadEmpty._tag).toBe("Failure");
+
+			if (outcome.deadEmpty._tag === "Failure") {
+				expect(outcome.deadEmpty.failure._tag).toBe("StreamDeleted");
+			}
+		});
+
 		it("leaves no event behind when a save races a tombstone", async () => {
 			for (let round = 0; round < 10; round++) {
 				const aggregate = id();
@@ -939,6 +970,176 @@ describe.skipIf(!pgAvailable)("PgRepository", () => {
 			}
 		});
 
+		it("shares one lock between qualified and unqualified names of one table", async () => {
+			for (let round = 0; round < 10; round++) {
+				const aggregate = id();
+
+				const outcome = await pg.run(
+					Effect.gen(function* () {
+						const plain = yield* repository;
+						const qualified = yield* makePgRepository<
+							string,
+							Counter,
+							CounterEvent
+						>({
+							...counterConfig,
+							tableName: `${pg.schema}.events`,
+						});
+
+						const reader = yield* makePgEventStoreReader();
+
+						yield* plain.save(aggregate, 0, [counted(aggregate, 1n)], metadata);
+
+						const go = yield* Deferred.make<void>();
+
+						const saver = Deferred.await(go).pipe(
+							Effect.andThen(
+								Effect.result(
+									plain.save(aggregate, 1, [counted(aggregate, 2n)], metadata),
+								),
+							),
+						);
+
+						const stoner = Deferred.await(go).pipe(
+							Effect.andThen(Effect.result(qualified.tombstone(aggregate))),
+						);
+
+						const saverFiber = yield* Effect.forkChild(saver);
+						const stonerFiber = yield* Effect.forkChild(stoner);
+
+						yield* Deferred.succeed(go, undefined);
+
+						const saved = yield* Fiber.join(saverFiber);
+						const tombstoned = yield* Fiber.join(stonerFiber);
+						const loaded = yield* Effect.result(plain.load(aggregate));
+						const live = yield* reader.readAll(startPosition);
+
+						return { saved, tombstoned, loaded, live };
+					}),
+				);
+
+				// One lock, whatever the spelling: the save either landed first
+				// and was deleted with the rest, or waited and was refused.
+				expect(outcome.tombstoned._tag).toBe("Success");
+				expect(outcome.loaded._tag).toBe("Failure");
+
+				if (outcome.saved._tag === "Failure") {
+					expect(outcome.saved.failure._tag).toBe("StreamDeleted");
+				}
+
+				if (outcome.loaded._tag === "Failure") {
+					expect(outcome.loaded.failure._tag).toBe("StreamDeleted");
+				}
+
+				expect(
+					outcome.live.events.filter(
+						(event) => event.aggregateId === aggregate,
+					),
+				).toHaveLength(0);
+			}
+		});
+
+		it("refuses writes from a fixed-snapshot transaction", async () => {
+			const aggregate = id();
+			const other = id();
+			const third = id();
+			const snapshotted = id();
+
+			await pg.run(
+				Effect.gen(function* () {
+					const repo = yield* repository;
+
+					yield* repo.save(
+						snapshotted,
+						0,
+						[counted(snapshotted, 1n)],
+						metadata,
+					);
+				}),
+			);
+
+			const outcome = await pg.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+					const repo = yield* repository;
+					const snapshotting = yield* makePgRepository<
+						string,
+						Counter,
+						CounterEvent
+					>({
+						...counterConfig,
+						snapshots: {
+							codec: CounterSnapshot,
+							schemaVersion: 1,
+							every: 1,
+						},
+					});
+
+					return yield* sql.withTransaction(
+						Effect.gen(function* () {
+							yield* sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`;
+							yield* sql`SELECT 1`;
+
+							const saved = yield* Effect.result(
+								repo.save(aggregate, 0, [counted(aggregate, 1n)], metadata),
+							);
+
+							const empty = yield* Effect.result(
+								repo.save(other, 0, [], metadata),
+							);
+
+							const tombstoned = yield* Effect.result(repo.tombstone(third));
+
+							// The load replays one event, so it owes a snapshot
+							// write, which is a lifecycle write too.
+							const stale = yield* Effect.result(
+								snapshotting.load(snapshotted),
+							);
+
+							return { saved, empty, tombstoned, stale };
+						}),
+					);
+				}),
+			);
+
+			expect(outcome.saved._tag).toBe("Failure");
+			expect(outcome.empty._tag).toBe("Failure");
+			expect(outcome.tombstoned._tag).toBe("Failure");
+			expect(outcome.stale._tag).toBe("Failure");
+
+			const rows = await pg.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+					const reader = yield* makePgEventStoreReader();
+					const live = yield* reader.readAll(startPosition);
+					const events = yield* sql<{ readonly aggregate_id: string }>`
+						SELECT aggregate_id FROM events
+						WHERE aggregate_id IN (${aggregate}, ${other}, ${third})
+					`;
+
+					const snapshots = yield* sql<{ readonly aggregate_id: string }>`
+						SELECT aggregate_id FROM snapshots
+						WHERE aggregate_id IN (${aggregate}, ${other}, ${third}, ${snapshotted})
+					`;
+
+					return {
+						live: live.events.filter(
+							(event) =>
+								event.aggregateId === aggregate ||
+								event.aggregateId === other ||
+								event.aggregateId === third,
+						),
+						events,
+						snapshots,
+					};
+				}),
+			);
+
+			expect(rows.live).toHaveLength(0);
+			expect(rows.events).toHaveLength(0);
+			expect(rows.snapshots).toHaveLength(0);
+		});
+
 		it("never resurrects a snapshot when a load races a tombstone", async () => {
 			for (let round = 0; round < 10; round++) {
 				const aggregate = id();
@@ -991,6 +1192,71 @@ describe.skipIf(!pgAvailable)("PgRepository", () => {
 				if (outcome.loaded._tag === "Failure") {
 					expect(outcome.loaded.failure._tag).toBe("StreamDeleted");
 				}
+			}
+		});
+
+		it("fails a load whose stream is tombstoned mid-read", async () => {
+			const aggregate = id();
+
+			const outcome = await pg.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+					const repo = yield* repository;
+
+					yield* repo.save(aggregate, 0, [counted(aggregate, 1n)], metadata);
+
+					const locked = yield* Deferred.make<void>();
+					const proceed = yield* Deferred.make<void>();
+
+					const attacker = yield* Effect.forkChild(
+						sql.withTransaction(
+							Effect.gen(function* () {
+								yield* sql.unsafe(
+									`LOCK TABLE "${pg.schema}"."events" IN ACCESS EXCLUSIVE MODE`,
+								);
+								yield* Deferred.succeed(locked, undefined);
+								yield* Deferred.await(proceed);
+								yield* sql`INSERT INTO ${sql("events_tombstones")} (aggregate_type, aggregate_id) VALUES (${counterConfig.aggregateType}, ${aggregate})`;
+								yield* sql`DELETE FROM ${sql("events")} WHERE aggregate_type = ${counterConfig.aggregateType} AND aggregate_id = ${aggregate}`;
+								yield* sql`DELETE FROM ${sql("snapshots")} WHERE aggregate_type = ${counterConfig.aggregateType} AND aggregate_id = ${aggregate}`;
+							}),
+						),
+					);
+
+					yield* Deferred.await(locked);
+
+					const loader = yield* Effect.forkChild(
+						Effect.result(repo.load(aggregate)),
+					);
+
+					// The loader is past its marker check and parked on the events
+					// table: only then does the tombstone commit.
+					yield* Effect.retry(
+						Effect.gen(function* () {
+							const rows = yield* sql<{ readonly waiting: string }>`
+								SELECT count(*)::text AS waiting FROM pg_locks
+								WHERE NOT granted
+									AND relation = to_regclass(${'"' + pg.schema + '"."events"'})::oid
+							`;
+
+							return yield* rows[0]?.waiting !== "0"
+								? Effect.void
+								: Effect.fail("not yet" as const);
+						}),
+						Schedule.spaced("10 millis"),
+					).pipe(Effect.timeout("8 seconds"));
+
+					yield* Deferred.succeed(proceed, undefined);
+					yield* Fiber.join(attacker);
+
+					return yield* Fiber.join(loader);
+				}),
+			);
+
+			expect(outcome._tag).toBe("Failure");
+
+			if (outcome._tag === "Failure") {
+				expect(outcome.failure._tag).toBe("StreamDeleted");
 			}
 		});
 	});
@@ -1163,5 +1429,78 @@ describe.skipIf(!pgAvailable)("PgRepository", () => {
 		expect(outcome.loaded.state.total).toBe(3n);
 		expect(outcome.live.events).toHaveLength(0);
 		expect(outcome.all.events.map((event) => event.version)).toEqual([1, 2]);
+	});
+
+	it("reads live events without the marker table, and refuses lifecycle writes", async () => {
+		const table = `unmarked_${crypto.randomUUID().replaceAll("-", "")}`;
+		const aggregateType = `Counter-${crypto.randomUUID()}`;
+
+		const outcome = await pg.run(
+			Effect.gen(function* () {
+				const sql = yield* SqlClient;
+
+				// The flag is there, the marker table is not: a store whose
+				// migration added the column but not the tombstones table.
+				yield* sql.unsafe(`CREATE TABLE "${table}" (
+						global_seq BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+						transaction_id XID8 NOT NULL DEFAULT pg_current_xact_id(),
+						event_id UUID NOT NULL,
+						aggregate_type TEXT NOT NULL,
+						aggregate_id TEXT NOT NULL,
+						version INTEGER NOT NULL CHECK (version > 0),
+						event_type TEXT NOT NULL,
+						schema_version INTEGER NOT NULL,
+						payload JSONB NOT NULL,
+						metadata JSONB NOT NULL,
+						occurred_at TIMESTAMPTZ NOT NULL,
+						recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+						archived BOOLEAN NOT NULL DEFAULT false,
+						CONSTRAINT "${table}_event_id_key" UNIQUE (event_id),
+						CONSTRAINT "${table}_stream_version_key" UNIQUE (aggregate_type, aggregate_id, version)
+					)`);
+
+				const repo = yield* makePgRepository<string, Counter, CounterEvent>({
+					...counterConfig,
+					tableName: table,
+					aggregateType,
+				});
+
+				// Seeded raw: the writer names the marker table, so no
+				// write of its own can run without it.
+				yield* sql`INSERT INTO ${sql(table)}
+						(event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
+						VALUES (gen_random_uuid(), ${aggregateType}, 'a', 1, 'Counted', 1,
+							${`{"_tag":"Counted","id":"a","amount":"1"}`}::text::jsonb,
+							'{"correlationId":"corr-1","causationId":"Increment","actor":"tester"}'::text::jsonb,
+							now())`;
+
+				const reader = yield* makePgEventStoreReader(table);
+				const live = yield* reader.readAll(startPosition, {
+					filter: { aggregateTypes: [aggregateType] },
+				});
+
+				const stream = yield* reader.readStream(aggregateType, "a", 0);
+
+				// Every path through the marker table fails without it.
+				const loaded = yield* Effect.result(repo.load("a"));
+				const saved = yield* Effect.result(
+					repo.save("a", 1, [counted("a", 2n)], metadata),
+				);
+
+				const archived = yield* Effect.result(repo.archive("a"));
+				const tombstoned = yield* Effect.result(repo.tombstone("a"));
+
+				return { live, stream, loaded, saved, archived, tombstoned };
+			}),
+		);
+
+		expect(outcome.live.events.map((event) => event.aggregateId)).toEqual([
+			"a",
+		]);
+		expect(outcome.stream.map((event) => event.version)).toEqual([1]);
+		expect(outcome.loaded._tag).toBe("Failure");
+		expect(outcome.saved._tag).toBe("Failure");
+		expect(outcome.archived._tag).toBe("Failure");
+		expect(outcome.tombstoned._tag).toBe("Failure");
 	});
 });

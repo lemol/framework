@@ -15,7 +15,6 @@ import {
 	makePgCheckpointsTableSql,
 	makePgEventStoreReader,
 	makePgEventsNotifySql,
-	makePgEventsTableSql,
 	makePgProjectionVersionsTableSql,
 	makePgRepository,
 	makePgSnapshotsTableSql,
@@ -502,6 +501,102 @@ describe.skipIf(!pgAvailable)("makePgSubscription", () => {
 				expect(yield* subscription.deadLetters).toEqual([]);
 				expect(yield* subscription.retryDeadLetter(eventId)).toBe(false);
 				expect((yield* handled).map((row) => row.amount)).toContain("3");
+			}),
+		);
+	});
+
+	it("skips archived entries on retry by default, and replays them when asked", async () => {
+		const { config, repository, handled, name } = scenario();
+
+		await pg.run(
+			Effect.gen(function* () {
+				const sql = yield* SqlClient;
+				const repo = yield* repository;
+
+				yield* repo.save("a0", 0, [counted("a0", 1n)], metadata);
+				yield* repo.save("a0", 1, [counted("a0", 2n)], metadata);
+				yield* repo.save("a1", 0, [counted("a1", 10n)], metadata);
+				yield* repo.save("a1", 1, [counted("a1", 20n)], metadata);
+
+				// The checkpoint advances without recording anything, so the
+				// retries below are the only handlers the read model sees.
+				const voided = yield* makePgSubscription({
+					...config,
+					handle: () => Effect.void,
+				});
+
+				expect(yield* voided.catchUp).toBe(4);
+
+				const subscription = yield* makePgSubscription(config);
+				const reader = yield* makePgEventStoreReader();
+				const all = yield* reader.readAll(startPosition, {
+					filter: config.filter,
+				});
+
+				const dead = all.events.find(
+					(event) => event.aggregateId === "a0" && event.version === 2,
+				);
+
+				const waiting = all.events.find(
+					(event) => event.aggregateId === "a1" && event.version === 1,
+				);
+
+				if (dead === undefined || waiting === undefined) {
+					return yield* Effect.die(new Error("The seeded events are missing"));
+				}
+
+				yield* sql`INSERT INTO subscription_dead_letters (subscription, event_id, transaction_id, global_seq, error, attempts) VALUES (${name}, ${dead.eventId}::text::uuid, ${dead.transactionId.toString()}::text::xid8, ${dead.globalSeq}, 'boom', 3)`;
+				yield* sql`INSERT INTO subscription_parked_aggregates (subscription, aggregate_type, aggregate_id, version, event_id, error, attempts) VALUES (${name}, ${waiting.aggregateType}, 'a1', 1, ${waiting.eventId}::text::uuid, 'boom', 1)`;
+
+				const parkedBefore = yield* subscription.parked;
+
+				expect(parkedBefore).toHaveLength(1);
+				expect(parkedBefore[0]).toMatchObject({
+					aggregateId: "a1",
+					waiting: 2,
+				});
+
+				yield* repo.archive("a0");
+				yield* repo.archive("a1");
+
+				// The waiting count owes archived events nothing.
+				const parkedAfter = yield* subscription.parked;
+
+				expect(parkedAfter).toHaveLength(1);
+				expect(parkedAfter[0]).toMatchObject({
+					aggregateId: "a1",
+					waiting: 0,
+				});
+
+				// With the default filter both retries skip the archived
+				// entries, leaving them parked.
+				expect(yield* subscription.retryDeadLetter(dead.eventId)).toBe(false);
+				expect(yield* subscription.deadLetters).toHaveLength(1);
+				expect(
+					yield* subscription.retryParked(waiting.aggregateType, "a1"),
+				).toBe(false);
+				expect(yield* subscription.parked).toHaveLength(1);
+
+				// The skipped retries handled nothing at all.
+				expect(yield* handled).toEqual([]);
+
+				// Asked for archived events, both retries handle them.
+				const opted = yield* makePgSubscription({
+					...config,
+					filter: { ...config.filter, includeArchived: true },
+				});
+
+				expect(yield* opted.retryDeadLetter(dead.eventId)).toBe(true);
+				expect(yield* opted.deadLetters).toEqual([]);
+				expect(yield* opted.retryParked(waiting.aggregateType, "a1")).toBe(
+					true,
+				);
+				expect(yield* opted.parked).toEqual([]);
+				expect((yield* handled).map((row) => row.amount)).toEqual([
+					"2",
+					"10",
+					"20",
+				]);
 			}),
 		);
 	});
@@ -1432,7 +1527,25 @@ describe.skipIf(!pgAvailable)("upgrading a 0.3.0 store", () => {
 
 		await pg.run(
 			installSchema([
-				...makePgEventsTableSql(),
+				// The events table as 0.3.0 made it: no `archived` flag and
+				// no live index, so the archive migration is what adds them.
+				`CREATE TABLE IF NOT EXISTS "events" (
+    global_seq BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    transaction_id XID8 NOT NULL DEFAULT pg_current_xact_id(),
+    event_id UUID NOT NULL,
+    aggregate_type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version > 0),
+    event_type TEXT NOT NULL,
+    schema_version INTEGER NOT NULL,
+    payload JSONB NOT NULL,
+    metadata JSONB NOT NULL,
+    occurred_at TIMESTAMPTZ NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT "events_event_id_key" UNIQUE (event_id),
+    CONSTRAINT "events_stream_version_key" UNIQUE (aggregate_type, aggregate_id, version)
+  )`,
+				`CREATE INDEX IF NOT EXISTS "events_position_idx" ON "events" (transaction_id, global_seq)`,
 				...makePgEventsNotifySql(),
 				...makePgSnapshotsTableSql(),
 				`CREATE TABLE IF NOT EXISTS "subscription_checkpoints" (

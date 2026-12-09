@@ -53,3 +53,11 @@ Extend `examples/sqlite-monolith/main.ts` and `examples/pg-monolith/main.ts`: cl
 - Nothing alters the schema implicitly at startup or on read. When the store meets a pre-lifecycle table, it fails with a clear typed error naming the migration to run.
 - README documents the upgrade step for plain SQLite and for D1 (`wrangler d1 migrations`).
 - Tests: the upgrade helper on a pre-lifecycle table keeps positions and checkpoints; the startup check refuses an un-migrated table.
+
+### @agent at 2026-12-09 13:56:09 +00:00
+
+**Decision (PostgreSQL lifecycle, slice 09.postgres):** same three choices as the SQLite slice, for Postgres.
+- Archive is a flag on the events table (`archived BOOLEAN NOT NULL DEFAULT false`), not a move to a second table: a consumer behind an archived event still sees it at the same position, and `load` is unaffected. A partial live index (`WHERE archived = false`) keeps the live path as fast as it is today.
+- Rebuilds and subscriptions skip archived events by default; `includeArchived` opts back in, on `readAll`, `lag`, `backlog`, `listPgSubscriptions` counts, `PgSubscription` (including parked and dead-letter retries) and `PgProjector`.
+- A tombstone deletes the aggregate's events and snapshot row and leaves a marker row that reserves the id: `load`, `save`/`append` and `archive` fail with typed `StreamDeleted` from then on. The store does not check for a farewell event, only documents that the domain should say goodbye first: a tombstoned consumer that is still behind never sees what it missed.
+- Concurrency: per-aggregate transaction-scoped advisory locks serialize `tombstone` against `append`/`writeSnapshot`, keyed to the resolved relation so qualified and unqualified names share one lock; lifecycle writes need READ COMMITTED and are refused from fixed-snapshot transactions.
