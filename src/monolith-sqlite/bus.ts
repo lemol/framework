@@ -4,6 +4,7 @@ import {
 	type BusError,
 	CommandBus,
 	type DataError,
+	type DispatchContext,
 	type DispatchOptions,
 	type EventHandlerDef,
 	type EventListener,
@@ -24,6 +25,7 @@ import {
 	isAppendConditionFailed,
 	isConcurrencyConflict,
 	isDecisionWorkflowDef,
+	makeEventMetadata,
 	storageError,
 	tally,
 	type DecisionWorkflowDef,
@@ -63,6 +65,8 @@ export interface CommandBusConfig<Command extends Tagged, Error, R> {
 interface DispatchState<R> {
 	readonly correlationId: string;
 	readonly actor: string | null;
+	/** What every event of the dispatch stores as its context. */
+	readonly context: DispatchContext | undefined;
 	readonly events: Array<unknown>;
 	/** Events written, by aggregate type, to count once they commit. */
 	readonly appended: Map<string, number>;
@@ -208,13 +212,14 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 											output.aggregate.id,
 											output.aggregate.version,
 											output.events,
-											{
+											makeEventMetadata({
 												correlationId,
 												causationId:
 													(isRoot ? options?.causationId : undefined) ??
 													command._tag,
 												actor,
-											},
+												context: options?.context,
+											}),
 										),
 									).pipe(
 										Effect.withSpan(Spans.append, {
@@ -442,11 +447,12 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 						store.appendIf(
 							tagged,
 							{ failIfEventsMatch: decision.query, after: position },
-							{
+							makeEventMetadata({
 								correlationId: state.correlationId,
 								causationId,
 								actor: state.actor,
-							},
+								context: state.context,
+							}),
 						),
 					).pipe(
 						Effect.withSpan(Spans.append, {
@@ -526,11 +532,12 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 								output.aggregate.id,
 								output.aggregate.version,
 								output.events,
-								{
+								makeEventMetadata({
 									correlationId: state.correlationId,
 									causationId,
 									actor: state.actor,
-								},
+									context: state.context,
+								}),
 							),
 						),
 					).pipe(
@@ -622,6 +629,7 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					const state: DispatchState<R> = {
 						correlationId: options?.correlationId ?? crypto.randomUUID(),
 						actor: options?.actor ?? null,
+						context: options?.context,
 						events: [],
 						appended: new Map(),
 						postCommit: [],

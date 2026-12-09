@@ -16,6 +16,10 @@ title: "A dispatch says why as well as who: its context is stored with every eve
 
 Record the choices in this task before building.
 
+**Decision.** The context is nested: `metadata.context` is an object beside `correlationId`, `causationId` and `actor`, so no key an application picks can collide with a field the framework adds later. Its values are flat JSON scalars — string, number, boolean or null — since what belongs there is ids and codes; a key whose value is `undefined` is dropped. It is written only when it holds a key, so a dispatch without one stores exactly the three fields it stored in 0.3.0 (and its integrity hash does not move); `eventMetadata(stored)` in core reads any row, old or new, and hands back `context: {}` when there is none. A cascaded command and a process manager's reaction only inherit the context: a `nextCommands` entry and a reaction's answer are bare commands with no options, and the context names the grounds of the request that started the chain, so a hop that could rewrite it could launder a purpose. A new ground is a new dispatch, with options of its own.
+
+Evidence that every store writes the metadata object whole, so a nested key reaches every store with no store-specific change: `grep -rn "JSON.stringify(metadata)" src` lists `src/eventstore-pg/repository.ts:627`, `src/eventstore-pg/tagged.ts:302`, and `src/eventstore-sqlite/index.ts:702,1194,2507,2887,2941` (D1, Durable Objects and libSQL reach these through `AsyncSQLiteRepository` and the SQLite tagged store). And that the hops copy fields by name: `grep -n "causationId" src/distributed-pg/commands.ts src/distributed-pg/process-manager.ts` shows the envelope schema (`commands.ts:135`), `enqueue` (`:177`), the worker's dispatch (`:206`) and the reaction's options (`process-manager.ts:174`).
+
 **Tests first.**
 - A dispatch's context is in the metadata of every event it stores, the cascaded ones included.
 - A command enqueued with a context is dispatched with it by a worker on another node; a process manager's command carries the context of the event it answers.

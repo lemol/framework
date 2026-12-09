@@ -179,6 +179,9 @@ describe("examples", () => {
 				);
 				expect(result.output).toContain("old key pruned");
 				expect(result.output).toContain("queue rows: none");
+				expect(result.output).toContain(
+					"Deposited by agent-7 for customer-grace: onboarding (contract)",
+				);
 				expect(result.exitCode).toBe(0);
 			}, 90_000);
 

@@ -14,8 +14,10 @@
  * that does not even run it, inspected, and resumed; a process manager that
  * times out an unpaid order, its timeout withdrawn when the order is paid; and
  * housekeeping on every node, pruning idempotency keys and completed queue
- * rows past a retention — seconds here, days in production.
+ * rows past a retention — seconds here, days in production; and a dispatch
+ * whose purpose reaches the event at the end of the chain it starts.
  */
+import { eventMetadata } from "@lemol/framework/core";
 import {
 	layerCommandWorkers,
 	layerPartitionedProjector,
@@ -32,6 +34,7 @@ import {
 	comparePositions,
 	installPgEventStore,
 	installSchema,
+	makePgEventStoreReader,
 	makePgRepository,
 } from "@lemol/framework/eventstore-pg";
 import {
@@ -600,7 +603,41 @@ const result = await api.runPromise(
 			`    queue rows: ${Object.keys(rows).length === 0 ? "none" : JSON.stringify(rows)}`,
 		);
 
-		return { resumed, first, repeat, rows, timedOut };
+		yield* say("8. Why, read off the event at the end of a chain");
+
+		// The bonus deposit is the process manager's answer, run by a worker:
+		// it inherits the context of the opening it answers, untouched.
+		yield* bus.dispatch(
+			{ _tag: "OpenAccount", id: "grace", owner: "Grace" },
+			{
+				actor: "agent-7",
+				context: {
+					purpose: "onboarding",
+					lawfulBasis: "contract",
+					onBehalfOf: "customer-grace",
+				},
+			},
+		);
+
+		const reader = yield* makePgEventStoreReader();
+
+		const chain = yield* eventually(
+			reader.readStream("Account", "grace"),
+			(events) => events.length === 2,
+		);
+
+		const bonus = eventMetadata(chain[1] ?? { metadata: null });
+
+		yield* say(
+			`    ${chain[1]?.eventType} by ${bonus.actor} for ${bonus.context.onBehalfOf}: ${bonus.context.purpose} (${bonus.context.lawfulBasis})`,
+		);
+
+		yield* eventually(
+			Effect.sync(() => delivered.length),
+			(count) => count > owners.length,
+		);
+
+		return { resumed, first, repeat, rows, timedOut, bonus };
 	}),
 );
 
@@ -609,20 +646,24 @@ await api.dispose();
 
 const dispatches = dispatchCount();
 
-// 6 opened + 6 bonuses + 12 deposits + 1 transfer, each exactly once, and
-// the two keyed deposits of housekeeping, the repeat not counted.
+// 6 opened + 6 bonuses + 12 deposits + 1 transfer, each exactly once, the
+// two keyed deposits of housekeeping, the repeat not counted, and the last
+// opening with its bonus.
 if (
-	dispatches !== 27 ||
+	dispatches !== 29 ||
 	result.resumed.map((row) => row.balance).join() !== "6,26,16,16,16,16" ||
-	delivered.toSorted().join() !== owners.join() ||
+	delivered.toSorted().join() !== [...owners, "Grace"].join() ||
 	result.first !== "bob" ||
 	result.repeat !== "bob" ||
 	Object.keys(result.rows).length > 0 ||
 	withdrawn.join() !== "true" ||
 	result.timedOut.length !== 1 ||
-	!result.timedOut[0]?.startsWith("order-2 by node-")
+	!result.timedOut[0]?.startsWith("order-2 by node-") ||
+	result.bonus.actor !== "agent-7" ||
+	result.bonus.context.purpose !== "onboarding" ||
+	result.bonus.context.onBehalfOf !== "customer-grace"
 ) {
 	throw new Error(
-		`Unexpected outcome: ${dispatches} dispatches, ${formatBalances(result.resumed)}, mail to ${delivered.join()}, queue rows ${JSON.stringify(result.rows)}, timeouts withdrawn ${withdrawn.join()}, orders cancelled ${result.timedOut.join()}`,
+		`Unexpected outcome: ${dispatches} dispatches, ${formatBalances(result.resumed)}, mail to ${delivered.join()}, queue rows ${JSON.stringify(result.rows)}, timeouts withdrawn ${withdrawn.join()}, orders cancelled ${result.timedOut.join()}, bonus metadata ${JSON.stringify(result.bonus)}`,
 	);
 }

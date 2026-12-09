@@ -3,6 +3,7 @@ import {
 	type BusError,
 	type CommandBus,
 	type DataError,
+	type DispatchContext,
 	type DispatchOptions,
 	type EventHandlerDef,
 	type EventListener,
@@ -22,6 +23,7 @@ import {
 	isAppendConditionFailed,
 	isConcurrencyConflict,
 	isDecisionWorkflowDef,
+	makeEventMetadata,
 	projectionVersionName,
 	storageError,
 	tally,
@@ -165,6 +167,8 @@ export interface PgCommandBusConfig<Command extends Tagged, Error, R> {
 interface DispatchState<R> {
 	readonly correlationId: string;
 	readonly actor: string | null;
+	/** What every event of the dispatch stores as its context. */
+	readonly context: DispatchContext | undefined;
 	readonly events: Array<unknown>;
 	/** Events written, by aggregate type, to count once they commit. */
 	readonly appended: Map<string, number>;
@@ -388,11 +392,12 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 
 					if (tagged.length === 0) return "";
 
-					const metadata: EventMetadata = {
+					const metadata = makeEventMetadata({
 						correlationId: state.correlationId,
 						causationId,
 						actor: state.actor,
-					};
+						context: state.context,
+					});
 
 					const appended = yield* store.appendIf(
 						tagged,
@@ -471,11 +476,12 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 					if (output.events.length > 0) {
 						const repository = yield* repositoryOf(workflow);
 
-						const metadata: EventMetadata = {
+						const metadata = makeEventMetadata({
 							correlationId: state.correlationId,
 							causationId,
 							actor: state.actor,
-						};
+							context: state.context,
+						});
 
 						const aggregateType = repository.aggregateType ?? "unknown";
 
@@ -600,6 +606,7 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 					const state: DispatchState<R> = {
 						correlationId: options?.correlationId ?? crypto.randomUUID(),
 						actor: options?.actor ?? null,
+						context: options?.context,
 						events: [],
 						appended: new Map(),
 						postCommit: [],

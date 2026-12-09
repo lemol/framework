@@ -6,6 +6,7 @@ import {
 	type StoredEvent,
 	type Tagged,
 	applyProjection,
+	eventMetadata,
 	prepareProjection,
 	projectionSource,
 	projectionInterest,
@@ -17,7 +18,7 @@ import {
 	type RunOptions,
 	makePgSubscription,
 } from "@lemol/framework/utils-pg";
-import { Duration, Effect, Layer, Option, Schema } from "effect";
+import { Duration, Effect, Layer, Option } from "effect";
 import type { SqlClient } from "effect/sql/SqlClient";
 import type { CommandQueue } from "./commands";
 
@@ -138,13 +139,6 @@ export interface ProcessManagerConfig<Command, E, R> {
 	readonly parkedAggregatesTable?: string | undefined;
 }
 
-const Metadata = Schema.Struct({
-	correlationId: Schema.optional(Schema.String),
-	actor: Schema.optional(Schema.NullOr(Schema.String)),
-});
-
-const decodeMetadata = Schema.decodeUnknownOption(Metadata);
-
 /**
  * A process manager — a saga's coordinator: it follows the log and answers
  * events with commands, across aggregates and over any length of time.
@@ -152,8 +146,9 @@ const decodeMetadata = Schema.decodeUnknownOption(Metadata);
  * The commands are enqueued in the transaction that advances the checkpoint,
  * so an event is answered exactly once however the process is interrupted, and
  * each command's id derives from the event that caused it, so even a rewound
- * process cannot issue one twice. Commands carry the event's correlation id
- * and name the event as their cause. A delayed command is scheduled in the
+ * process cannot issue one twice. Commands carry the event's correlation id,
+ * actor and context, and name the event as their cause: a reaction cannot
+ * change who or why. A delayed command is scheduled in the
  * same transaction, under the same rules.
  */
 export const makeProcessManager = <Command, E = never, R = never>(
@@ -163,16 +158,17 @@ export const makeProcessManager = <Command, E = never, R = never>(
 		name: config.name,
 		sources: config.on.map((reaction, index) =>
 			reaction((stored, commands) => {
-				const metadata = Option.getOrUndefined(decodeMetadata(stored.metadata));
+				const metadata = eventMetadata(stored);
 
 				return Effect.forEach(
 					commands,
 					(answer, position) => {
 						const options = {
 							id: `${config.name}:${stored.eventId}:${index}.${position}`,
-							correlationId: metadata?.correlationId,
+							correlationId: metadata.correlationId || undefined,
 							causationId: stored.eventId,
-							actor: metadata?.actor ?? undefined,
+							actor: metadata.actor ?? undefined,
+							context: metadata.context,
 						};
 
 						if (!isDelayed(answer)) {

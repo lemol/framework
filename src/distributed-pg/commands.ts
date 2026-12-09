@@ -2,8 +2,10 @@ import {
 	type BusError,
 	type CommandBus,
 	type DataError,
+	type DispatchContext,
 	type DispatchOptions,
 	type FailureText,
+	storedContext,
 } from "@lemol/framework/core";
 import type { PgCommandBus } from "@lemol/framework/monolith-pg";
 import {
@@ -133,6 +135,17 @@ const envelopeOf = <Command>(commands: Schema.Codec<Command, any>) =>
 		actor: Schema.optional(Schema.String),
 		correlationId: Schema.optional(Schema.String),
 		causationId: Schema.optional(Schema.String),
+		context: Schema.optional(
+			Schema.Record(
+				Schema.String,
+				Schema.Union([
+					Schema.String,
+					Schema.Number,
+					Schema.Boolean,
+					Schema.Null,
+				]),
+			),
+		),
 	});
 
 export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
@@ -147,6 +160,7 @@ export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
 		readonly actor?: string | undefined;
 		readonly correlationId?: string | undefined;
 		readonly causationId?: string | undefined;
+		readonly context?: DispatchContext | undefined;
 	};
 
 	const outbox: Outbox<Envelope> = yield* makeOutbox<Envelope>({
@@ -175,6 +189,7 @@ export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
 				actor: enqueueOptions?.actor,
 				correlationId: enqueueOptions?.correlationId,
 				causationId: enqueueOptions?.causationId,
+				context: storedContext(enqueueOptions?.context),
 			},
 			{ id: enqueueOptions?.id, deliverAt: enqueueOptions?.deliverAt },
 		);
@@ -204,6 +219,7 @@ export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
 						actor: envelope.actor,
 						correlationId: envelope.correlationId,
 						causationId: envelope.causationId,
+						context: envelope.context,
 					})
 					.pipe(
 						Effect.catchCause((cause) => {

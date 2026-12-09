@@ -170,6 +170,68 @@ handlers write to is the caller's to set up.
 [`examples/specs`](examples/specs/main.ts) specifies the bank this way and
 feeds its balances into SQLite in memory.
 
+## Dispatch options: who, for whom and why
+
+Every bus takes the same options beside a command, and every event the
+dispatch stores carries them in its metadata: the events of the commands it
+cascades into, of a queued command wherever a worker runs it, and of the
+commands a process manager answers those events with.
+
+```ts
+yield* bus.dispatch(
+	{ _tag: "UpdateAddress", id: customerId, address },
+	{
+		actor: agentId,
+		context: {
+			purpose: "support-request",
+			lawfulBasis: "contract",
+			onBehalfOf: customerId,
+		},
+	},
+);
+
+// Stored with each event:
+// { correlationId, causationId: "UpdateAddress", actor: "agent-7",
+//   context: { purpose: "support-request", lawfulBasis: "contract", onBehalfOf: "cus-1" } }
+```
+
+- `actor`: who dispatches, as an opaque id.
+- `correlationId`: joins the dispatch to a chain already started; a new one
+  is generated otherwise.
+- `causationId`: what caused the command; its own tag by default.
+- `context`: why, and for whom. A flat record of strings, numbers, booleans
+  and nulls, with these keys known and typed, none required:
+  - `purpose`: what the change is for, a code such as `"support-request"`.
+  - `lawfulBasis`: the ground it is made on, one of GDPR Article 6's six —
+    `consent`, `contract`, `legal-obligation`, `vital-interests`,
+    `public-task`, `legitimate-interests`.
+  - `consent`: the id of the consent record relied on — never its text.
+  - `onBehalfOf`: the opaque id of the person the actor acts for.
+  - `tenant`: the tenant the change belongs to.
+
+  Any other key is the application's own. A key set to `undefined` is left
+  out, and a context with no keys is not stored at all.
+
+`eventMetadata(stored)` reads the four back off any stored event, whichever
+version wrote it: one stored before contexts reads with an empty one.
+
+```ts
+import { eventMetadata } from "@lemol/framework/core";
+
+const { actor, context } = eventMetadata(stored);
+// context.purpose, context.onBehalfOf, …
+```
+
+A command a dispatch cascades into, and the command a process manager answers
+an event with, inherit the context unchanged: it names the grounds of the
+request that started the chain, and a hop that could rewrite it could launder
+a purpose. A new ground is a new dispatch, with options of its own.
+
+**Metadata is stored in the clear, for good.** It is never encrypted, and
+forgetting a subject does not erase it: what goes in `actor` and `context`
+is ids and codes. An `actor` is an opaque id, not an email address, and an
+`onBehalfOf` is a subject's id, never their name.
+
 ## Personal data
 
 A field of an event is declared personal data in the schema that defines it,
@@ -1058,8 +1120,8 @@ A reaction answers with a command, which is enqueued now, or with
 `{ command, after, id? }`, which is scheduled for later: due `after` the
 event's `occurredAt`, so a replay lands on the same moment, and an event
 that occurred long ago may be due at once. Either is written in the
-transaction that advances the checkpoint, with the event's correlation id
-and actor, and the event as its cause: a batch that fails schedules
+transaction that advances the checkpoint, with the event's correlation id,
+actor and context, and the event as its cause: a batch that fails schedules
 nothing, and a rewound process schedules nothing twice.
 
 ```ts

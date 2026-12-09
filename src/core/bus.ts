@@ -1,7 +1,7 @@
 import { Context, type Effect } from "effect";
 import type { AppendConditionFailed, ConditionTooLarge } from "./boundary";
 import type { Tagged } from "./event";
-import type { DataError } from "./types";
+import type { DataError, DispatchContext } from "./types";
 import type {
 	DecisionWorkflowDef,
 	WorkflowDef,
@@ -23,14 +23,26 @@ export type BusError<Error> =
 
 /**
  * What a caller may say about a dispatch. Every field lands in the metadata
- * stored with the events the dispatch produces.
+ * stored with the events the dispatch produces — the events of every command
+ * it cascades into, of a queued command wherever a worker runs it, and of the
+ * commands a process manager answers those events with.
+ *
+ * Metadata is stored in the clear and never erased: neither encryption nor
+ * crypto-shredding reaches it. Put ids and codes here, never personal data.
  */
 export interface DispatchOptions {
+	/** Who dispatches: an opaque id, such as `"agent-7"`, not an email address. */
 	readonly actor?: string | undefined;
 	/** Joins this dispatch to an existing chain instead of starting a new one. */
 	readonly correlationId?: string | undefined;
 	/** What caused the command; defaults to the command's own tag. */
 	readonly causationId?: string | undefined;
+	/**
+	 * Why, and for whom: `purpose`, `lawfulBasis`, `consent`, `onBehalfOf`,
+	 * `tenant`, or keys of the application's own. Commands the dispatch
+	 * cascades into inherit it unchanged.
+	 */
+	readonly context?: DispatchContext | undefined;
 }
 
 /**
