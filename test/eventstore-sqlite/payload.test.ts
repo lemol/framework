@@ -361,13 +361,14 @@ it("rebuilds a projection without forgotten subjects using one page decode", asy
 	for (const statement of makeSqliteEventStoreSchemaSql()) raw.exec(statement);
 
 	raw.exec("CREATE TABLE totals (id TEXT PRIMARY KEY)");
+	raw.exec("CREATE TABLE keys (id TEXT PRIMARY KEY)");
+	raw.exec("INSERT INTO keys VALUES ('a'), ('b')");
 	const db = makeBunSqliteDatabase(raw);
 	const codec = Schema.toCodecJson(
 		Schema.TaggedStruct("Added", { id: Schema.String }),
 	);
 
 	const sizes: number[] = [];
-	let gone = false;
 	const payload = {
 		encode: (value: Schema.Json) => value,
 		decode: (value: Schema.Json) => value,
@@ -377,7 +378,11 @@ it("rebuilds a projection without forgotten subjects using one page decode", asy
 			sizes.push(entries.length);
 
 			return entries.map((entry) =>
-				gone && entry.context.aggregateId === "a" ? forgotten : entry.payload,
+				raw
+					.query("SELECT id FROM keys WHERE id = ?")
+					.get(entry.context.aggregateId)
+					? entry.payload
+					: forgotten,
 			);
 		},
 	};
@@ -398,7 +403,6 @@ it("rebuilds a projection without forgotten subjects using one page decode", asy
 	Result.getOrThrow(
 		repo.save("b", 0, [{ _tag: "Added", id: "b" }], emptyMetadata),
 	);
-	gone = true;
 	const projection = defineProjection({
 		name: "totals",
 		on: [
@@ -418,7 +422,26 @@ it("rebuilds a projection without forgotten subjects using one page decode", asy
 
 	const projector = run(makeSqliteProjector(projection));
 
+	run(projector.catchUp);
+	expect(raw.query("SELECT id FROM totals ORDER BY id").all()).toEqual([
+		{ id: "a" },
+		{ id: "b" },
+	]);
+	expect(
+		raw
+			.query(
+				"SELECT global_seq FROM projection_checkpoints WHERE name = 'totals'",
+			)
+			.get(),
+	).toEqual({ global_seq: 2 });
+	const rows = raw.query("SELECT * FROM events ORDER BY global_seq").all();
+
+	raw.exec("DELETE FROM keys WHERE id = 'a'");
+	sizes.length = 0;
 	run(projector.rebuild);
+	expect(raw.query("SELECT * FROM events ORDER BY global_seq").all()).toEqual(
+		rows,
+	);
 	expect(raw.query("SELECT id FROM totals").all()).toEqual([{ id: "b" }]);
 	expect(sizes).toEqual([2]);
 	raw.close();
@@ -535,6 +558,75 @@ const syncTypeCheck = (): void => {
 
 void syncTypeCheck;
 
+const projectionTypeCheck = async () => {
+	const { on, defineProjection, projectionSource } =
+		await import("../../src/core/projection");
+
+	const { makeSqliteProjector, layerSqliteProjector } =
+		await import("../../src/utils-sqlite");
+
+	const { makePgProjector } = await import("../../src/utils-pg");
+	const events = Schema.toCodecJson(
+		Schema.TaggedStruct("Added", { value: Schema.Number }),
+	);
+
+	const transform: import("../../src/core/payload").PayloadTransform = {
+		encode: (v) => Effect.succeed(v),
+		decode: (v) => Effect.succeed(v),
+	};
+
+	const many: import("../../src/core/payload").PayloadTransform = {
+		...transform,
+		decodeMany: (entries) => Effect.succeed(entries.map((e) => e.payload)),
+	};
+
+	const projection = (payload: typeof transform) =>
+		defineProjection({
+			name: "bad",
+			on: [
+				on(
+					{ aggregateType: "A", events, schemaVersion: 1, payload },
+					{ Added: () => Effect.void },
+				),
+			],
+		});
+
+	const direct = defineProjection({
+		name: "direct",
+		on: [
+			projectionSource(
+				{ aggregateType: "A", events, schemaVersion: 1 },
+				{ Added: () => Effect.void },
+			),
+		],
+	});
+
+	makeSqliteProjector({ ...direct, version: 2 });
+	const bad = projection(transform);
+	const badMany = projection(many);
+	const mixed = defineProjection({
+		name: "mixed",
+		on: [direct.sources[0]!, bad.sources[0]!],
+	});
+
+	// @ts-expect-error one effectful source makes the projection effectful
+	layerSqliteProjector(mixed);
+
+	// @ts-expect-error effectful decode cannot run in SQLite
+	makeSqliteProjector({ ...bad, version: 2 });
+	// @ts-expect-error effectful decode cannot run in SQLite
+	layerSqliteProjector(bad);
+	// @ts-expect-error effectful decodeMany cannot run in SQLite
+	makeSqliteProjector(badMany);
+	// @ts-expect-error effectful decodeMany cannot run in SQLite
+	layerSqliteProjector(badMany);
+	const general: import("../../src/core/projection").Projection = bad;
+
+	makePgProjector(general);
+};
+
+void projectionTypeCheck;
+
 for (const [name, open] of sqliteDrivers) {
 	it(`commits and rolls back tagged side writes on ${name}`, async () => {
 		const { Effect } = await import("effect");
@@ -641,3 +733,83 @@ it("leaves forgotten tagged events out of a query", async () => {
 	).toEqual([2]);
 	raw.close();
 });
+
+for (const [name, open] of sqliteDrivers) {
+	it(`reports the first decode failure before parsing later rows on ${name}`, async () => {
+		const {
+			SqliteDatabase,
+			makeEventTagsTableSql,
+			makeSqliteTaggedEventStore,
+		} = await import("../../src/eventstore-sqlite");
+
+		const { db, close } = open();
+
+		db.exec(makeEventsTableSql());
+		db.exec(makeSqliteTombstonesTableSql());
+		db.exec(makeEventTagsTableSql());
+		const codec = Schema.toCodecJson(
+			Schema.TaggedStruct("Added", { value: Schema.Number }),
+		);
+
+		const repo = new SQLiteRepository(db, {
+			tableName: "events",
+			aggregateType: "Counter",
+			events: codec,
+			schemaVersion: 1,
+			initial: (_id: string) => 0,
+			evolve: (state, event) => state + event.value,
+		});
+
+		Result.getOrThrow(
+			repo.save(
+				"a",
+				0,
+				[
+					{ _tag: "Added", value: 1 },
+					{ _tag: "Added", value: 2 },
+				],
+				emptyMetadata,
+			),
+		);
+		db.exec("UPDATE events SET schema_version = 2 WHERE version = 1");
+		db.exec("UPDATE events SET payload = 'broken' WHERE version = 2");
+		const result = repo.load("a");
+
+		expect(Result.isFailure(result) && result.failure._tag).toBe(
+			"SerializationError",
+		);
+		db.exec("DELETE FROM events");
+		const store = Effect.runSync(
+			Effect.provideService(
+				makeSqliteTaggedEventStore({
+					aggregateType: "Tagged",
+					events: codec,
+					schemaVersion: 1,
+				}),
+				SqliteDatabase,
+				db,
+			),
+		);
+
+		Effect.runSync(
+			store.appendIf([
+				{ event: { _tag: "Added", value: 1 }, tags: ["x"] },
+				{ event: { _tag: "Added", value: 2 }, tags: ["x"] },
+			]),
+		);
+		db.exec(
+			"UPDATE events SET schema_version = 2 WHERE global_seq = (SELECT MIN(global_seq) FROM events)",
+		);
+		db.exec(
+			"UPDATE events SET payload = 'broken' WHERE global_seq = (SELECT MAX(global_seq) FROM events)",
+		);
+		const queried = Effect.runSync(
+			Effect.result(store.query({ items: [{ tags: ["x"] }] })),
+		);
+
+		expect(Result.isFailure(queried) && queried.failure._tag).toBe(
+			"SerializationError",
+		);
+		close();
+	});
+}

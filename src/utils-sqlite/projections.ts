@@ -142,7 +142,7 @@ export interface SqliteProjector<E = never, R = never> {
  * `query` helpers, or `Effect.sync` over the database directly.
  */
 export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
-	projection: Projection<E, R>,
+	projection: Projection<E, R, "sync">,
 	options: SqliteProjectorOptions = {},
 ): Effect.fn.Return<SqliteProjector<E, R>, DataError, SqliteDatabase> {
 	const db = yield* Effect.service(SqliteDatabase);
@@ -619,7 +619,7 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 
 /** Runs a projection for as long as the layer lives. */
 export const layerSqliteProjector = <E, R>(
-	projection: Projection<E, R>,
+	projection: Projection<E, R, "sync">,
 	options?: SqliteProjectorOptions & {
 		readonly pollInterval?: Duration.Input | undefined;
 	},

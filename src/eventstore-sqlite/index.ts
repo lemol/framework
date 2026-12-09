@@ -394,10 +394,14 @@ export class SQLiteRepository<
 		let state = baseState;
 		let version = baseVersion;
 
-		const storedEvents = rows.success.map(toStoredEvent);
 		const payloads = this.config.payload;
+		const storedEvents =
+			payloads?.decodeMany === undefined
+				? undefined
+				: rows.success.map(toStoredEvent);
+
 		const decodedPayloads =
-			storedEvents.length === 0
+			storedEvents === undefined || storedEvents.length === 0
 				? undefined
 				: payloads?.decodeMany?.(
 						storedEvents.map((stored) => ({
@@ -408,7 +412,7 @@ export class SQLiteRepository<
 
 		if (
 			decodedPayloads !== undefined &&
-			decodedPayloads.length !== storedEvents.length
+			decodedPayloads.length !== rows.success.length
 		) {
 			return Result.fail(
 				storageError(
@@ -418,7 +422,8 @@ export class SQLiteRepository<
 			);
 		}
 
-		for (const [index, stored] of storedEvents.entries()) {
+		for (const [index, row] of rows.success.entries()) {
+			const stored = storedEvents?.[index] ?? toStoredEvent(row);
 			const payload =
 				payloads === undefined
 					? stored.payload
@@ -2031,24 +2036,30 @@ export function makeSqliteTaggedEventStore<Event>(
 
 					const events: Array<SequencedEvent<Event, number>> = [];
 
-					const storedEvents = [...rowsBySeq.values()]
-						.toSorted(
-							(a, b) =>
-								toSafeInteger(a.global_seq, "global_seq") -
-								toSafeInteger(b.global_seq, "global_seq"),
-						)
-						.map(toStoredEvent);
-
-					const transformed = config.payload?.decodeMany?.(
-						storedEvents.map((stored) => ({
-							payload: stored.payload,
-							context: eventPayloadContext(stored),
-						})),
+					const orderedRows = [...rowsBySeq.values()].toSorted(
+						(a, b) =>
+							toSafeInteger(a.global_seq, "global_seq") -
+							toSafeInteger(b.global_seq, "global_seq"),
 					);
+
+					const storedEvents =
+						config.payload?.decodeMany === undefined
+							? undefined
+							: orderedRows.map(toStoredEvent);
+
+					const transformed =
+						storedEvents === undefined
+							? undefined
+							: config.payload?.decodeMany?.(
+									storedEvents.map((stored) => ({
+										payload: stored.payload,
+										context: eventPayloadContext(stored),
+									})),
+								);
 
 					if (
 						transformed !== undefined &&
-						transformed.length !== storedEvents.length
+						transformed.length !== orderedRows.length
 					) {
 						return yield* Effect.fail(
 							storageError(
@@ -2058,7 +2069,8 @@ export function makeSqliteTaggedEventStore<Event>(
 						);
 					}
 
-					for (const [index, stored] of storedEvents.entries()) {
+					for (const [index, row] of orderedRows.entries()) {
+						const stored = storedEvents?.[index] ?? toStoredEvent(row);
 						const payload =
 							config.payload === undefined
 								? stored.payload

@@ -15,7 +15,12 @@ import type { DataError, UpcasterRegistry } from "./types";
  * How to read one aggregate type's events back out of the log. A repository's
  * own config already has this shape, so the same object serves both.
  */
-export interface EventSource<Event extends Tagged> {
+export type PayloadMode = "sync" | "effect";
+
+export interface EventSource<
+	Event extends Tagged,
+	Mode extends PayloadMode = PayloadMode,
+> {
 	readonly aggregateType: string;
 	readonly events: Schema.Codec<Event, Schema.Json>;
 	readonly schemaVersion: number;
@@ -24,7 +29,9 @@ export interface EventSource<Event extends Tagged> {
 	 * Rewrites each payload on its way in and out, before the upcasters: see
 	 * `PayloadTransform`. A projection skips an event it answers is forgotten.
 	 */
-	readonly payload?: PayloadTransform | SyncPayloadTransform | undefined;
+	readonly payload?:
+		| (Mode extends "sync" ? SyncPayloadTransform : PayloadTransform)
+		| undefined;
 }
 
 /**
@@ -45,7 +52,14 @@ export type ApplyStored<E = never, R = never> = (
 ) => Effect.Effect<boolean, E | DataError, R>;
 
 /** One source with its handlers, with the event type erased. */
-export interface ProjectionSource<E = never, R = never> {
+declare const projectionSourceMode: unique symbol;
+
+export interface ProjectionSource<
+	E = never,
+	R = never,
+	Mode extends PayloadMode = PayloadMode,
+> {
+	readonly [projectionSourceMode]?: Mode | undefined;
 	readonly aggregateType: string;
 	readonly eventTypes: ReadonlyArray<string>;
 	/**
@@ -84,24 +98,61 @@ type HandlerServices<Handler> = Handler extends (
  * requirements without anyone writing them down. A key that is no event of
  * the source is an error, which is what catches a misspelt tag.
  */
+type SourceMode<S> = S extends { readonly payload: infer P }
+	? P extends SyncPayloadTransform
+		? "sync"
+		: "effect"
+	: S extends { readonly payload?: infer P }
+		? P extends SyncPayloadTransform | undefined
+			? "sync"
+			: PayloadMode
+		: "sync";
+
 export function on<
 	Event extends Tagged,
+	const Source extends EventSource<Event>,
 	Handlers extends ProjectionHandlers<Event, any, any>,
 >(
-	source: EventSource<Event>,
+	source: EventSource<Event> & Source,
 	handlers: Handlers & Record<Exclude<keyof Handlers, Event["_tag"]>, never>,
 ): ProjectionSource<
 	HandlerError<Handlers[keyof Handlers]>,
-	HandlerServices<Handlers[keyof Handlers]>
+	HandlerServices<Handlers[keyof Handlers]>,
+	SourceMode<Source>
 > {
-	return projectionSource(source, handlers);
+	return projectionSource<
+		Event,
+		HandlerError<Handlers[keyof Handlers]>,
+		HandlerServices<Handlers[keyof Handlers]>
+	>(source, handlers) as ProjectionSource<
+		HandlerError<Handlers[keyof Handlers]>,
+		HandlerServices<Handlers[keyof Handlers]>,
+		SourceMode<Source>
+	>;
 }
 
 /** `on`, with the error and the services stated instead of inferred. */
 export function projectionSource<Event extends Tagged, E = never, R = never>(
+	source: EventSource<Event, "sync">,
+	handlers: ProjectionHandlers<Event, E, R>,
+): ProjectionSource<E, R, "sync">;
+export function projectionSource<Event extends Tagged, E = never, R = never>(
+	source: EventSource<Event, "effect"> & { readonly payload: PayloadTransform },
+	handlers: ProjectionHandlers<Event, E, R>,
+): ProjectionSource<E, R, "effect">;
+export function projectionSource<Event extends Tagged, E = never, R = never>(
 	source: EventSource<Event>,
 	handlers: ProjectionHandlers<Event, E, R>,
-): ProjectionSource<E, R> {
+): ProjectionSource<E, R>;
+export function projectionSource<
+	Event extends Tagged,
+	E = never,
+	R = never,
+	Mode extends PayloadMode = PayloadMode,
+>(
+	source: EventSource<Event, Mode>,
+	handlers: ProjectionHandlers<Event, E, R>,
+): ProjectionSource<E, R, Mode> {
 	const byTag = handlers as Readonly<
 		Record<
 			string,
@@ -192,7 +243,11 @@ export function projectionSource<Event extends Tagged, E = never, R = never>(
  * A read model's definition, free of any store: the same value runs inline in
  * a command's transaction, behind a checkpoint, or through a rebuild.
  */
-export interface Projection<E = never, R = never> {
+export interface Projection<
+	E = never,
+	R = never,
+	Mode extends PayloadMode = PayloadMode,
+> {
 	readonly name: string;
 	/**
 	 * Which shape of the read model this is. A new version is built beside the
@@ -201,7 +256,7 @@ export interface Projection<E = never, R = never> {
 	 * projection was before it had versions.
 	 */
 	readonly version?: number | undefined;
-	readonly sources: ReadonlyArray<ProjectionSource<E, R>>;
+	readonly sources: ReadonlyArray<ProjectionSource<E, R, Mode>>;
 	/** Empties the read model so a rebuild can replay the log into it. */
 	readonly reset?: Effect.Effect<unknown, E, R> | undefined;
 }
@@ -225,6 +280,9 @@ type SourceError<S> = S extends ProjectionSource<infer E, any> ? E : never;
 
 type SourceServices<S> = S extends ProjectionSource<any, infer R> ? R : never;
 
+type ProjectionMode<S> =
+	S extends ProjectionSource<any, any, infer Mode> ? Mode : never;
+
 export function defineProjection<
 	const Sources extends ReadonlyArray<ProjectionSource<any, any>>,
 	E = never,
@@ -236,7 +294,8 @@ export function defineProjection<
 	readonly reset?: Effect.Effect<unknown, E, R>;
 }): Projection<
 	SourceError<Sources[number]> | E,
-	SourceServices<Sources[number]> | R
+	SourceServices<Sources[number]> | R,
+	ProjectionMode<Sources[number]>
 > {
 	// Checked here, where a wrong version is written, and not first in a
 	// projector or a bus.
@@ -245,7 +304,13 @@ export function defineProjection<
 	return {
 		name: definition.name,
 		version: definition.version,
-		sources: definition.on,
+		sources: definition.on as unknown as ReadonlyArray<
+			ProjectionSource<
+				SourceError<Sources[number]> | E,
+				SourceServices<Sources[number]> | R,
+				ProjectionMode<Sources[number]>
+			>
+		>,
 		reset: definition.reset,
 	};
 }
