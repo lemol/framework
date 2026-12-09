@@ -350,6 +350,10 @@ const program = Effect.gen(function* () {
 		"8. A transaction left open holds every consumer back, and says so",
 	);
 
+	// Catch turnover up on step 7's deposits first, so the deposit below is
+	// what sits behind the open transaction.
+	yield* projector.catchUp;
+
 	const sql = yield* SqlClient;
 	const opened = yield* Deferred.make<void>();
 	const end = yield* Deferred.make<void>();
