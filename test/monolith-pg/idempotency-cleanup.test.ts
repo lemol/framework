@@ -425,9 +425,35 @@ describe.skipIf(!pgAvailable)("pruning idempotency keys", () => {
 			expect(String(exit)).toContain("RangeError");
 		}
 
-		for (const every of [Duration.zero, Duration.infinity]) {
+		for (const every of [
+			Duration.zero,
+			Duration.infinity,
+			-1,
+			Duration.negativeInfinity,
+		]) {
 			expect(() => layerPgIdempotencyCleanup({ every })).toThrow(RangeError);
 		}
+	});
+
+	it("refuses a negative retention", async () => {
+		// A key just claimed: a retention in the future would delete it.
+		const live = [id("live")];
+
+		await pg.run(insertOld(live, "1 second"));
+
+		for (const olderThan of [-1, -1000, Duration.negativeInfinity]) {
+			expect(() => layerPgIdempotencyCleanup({ olderThan })).toThrow(
+				RangeError,
+			);
+
+			const exit = await pg.run(
+				Effect.exit(prunePgIdempotencyKeys({ olderThan })),
+			);
+
+			expect(String(exit)).toContain("RangeError");
+		}
+
+		expect(await pg.run(present(live))).toEqual(live);
 	});
 });
 

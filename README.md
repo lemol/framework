@@ -542,9 +542,9 @@ const Housekeeping = Layer.mergeAll(
   then a statement of its own, which skips keys another pruner holds, so a
   dispatch waits on one batch at most. Inside a caller's transaction every
   batch joins it and holds its keys until it commits. An infinite
-  `olderThan` keeps every key; a `batchSize` that is not a positive whole
-  number, or an `every` that is zero or infinite, is refused with a
-  `RangeError`.
+  `olderThan` keeps every key; a negative `olderThan`, a `batchSize` that
+  is not a positive whole number, or an `every` that is not a finite,
+  positive interval is refused with a `RangeError`.
 
 ### Rules across entities: tags and a conditional append
 

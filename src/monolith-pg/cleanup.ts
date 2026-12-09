@@ -10,7 +10,8 @@ export interface PruneIdempotencyOptions {
 	 * arrive again — the handler and its commit, a queue's `maxAttempts`
 	 * across its retry schedule, a crashed worker's lock, a client retrying a
 	 * request — because a pruned key lets its command run again. Defaults to
-	 * 30 days; an infinite retention keeps every key.
+	 * 30 days; an infinite retention keeps every key, and a negative one is
+	 * refused with a `RangeError`.
 	 */
 	readonly olderThan?: Duration.Input | undefined;
 	/** Keys deleted per statement. Defaults to 1000. */
@@ -19,7 +20,10 @@ export interface PruneIdempotencyOptions {
 }
 
 export interface IdempotencyCleanupOptions extends PruneIdempotencyOptions {
-	/** How often to prune. Defaults to an hour. */
+	/**
+	 * How often to prune. Defaults to an hour; zero, negative or infinite is
+	 * refused with a `RangeError`.
+	 */
 	readonly every?: Duration.Input | undefined;
 }
 
@@ -40,7 +44,10 @@ const toBatchSize = (batchSize: number | undefined): number => {
 const toInterval = (every: Duration.Input | undefined): Duration.Duration => {
 	const interval = Duration.fromInputUnsafe(every ?? "1 hour");
 
-	if (!Duration.isFinite(interval) || Duration.isZero(interval)) {
+	if (
+		!Duration.isFinite(interval) ||
+		Duration.isLessThanOrEqualTo(interval, Duration.zero)
+	) {
 		throw new RangeError(
 			`An idempotency cleanup must run every finite, positive interval, not ${Duration.format(interval)}`,
 		);
@@ -49,14 +56,29 @@ const toInterval = (every: Duration.Input | undefined): Duration.Duration => {
 	return interval;
 };
 
+/**
+ * A retention, or a `RangeError` for a negative one: it would reach past
+ * now and delete keys still in use.
+ */
 const toRetention = (
 	olderThan: Duration.Input | undefined,
-): Duration.Duration => Duration.fromInputUnsafe(olderThan ?? "30 days");
+): Duration.Duration => {
+	const retention = Duration.fromInputUnsafe(olderThan ?? "30 days");
+
+	if (Duration.isLessThan(retention, Duration.zero)) {
+		throw new RangeError(
+			`An idempotency key retention cannot be negative, not ${Duration.format(retention)}`,
+		);
+	}
+
+	return retention;
+};
 
 /**
  * Deletes the keys older than the retention, a batch per statement until
  * none is left, and resolves to how many went. An infinite retention keeps
- * every key. A batch size that is not a positive whole number is a defect.
+ * every key. A batch size that is not a positive whole number, or a
+ * negative retention, is a defect.
  *
  * Run it outside a transaction, as the layer does: each batch then commits
  * on its own, so a dispatch never waits on more than one, and keys another
@@ -111,7 +133,8 @@ export const prunePgIdempotencyKeys = Effect.fnUntraced(function* (
  * `every`. Safe on every instance at once; a failed round is logged and the
  * next one tries again. An infinite retention prunes nothing, and starts
  * nothing. Throws a `RangeError` for a batch size that is not a positive
- * whole number, or an `every` that is zero or infinite.
+ * whole number, a negative retention, or an `every` that is not a finite,
+ * positive interval.
  */
 export const layerPgIdempotencyCleanup = (
 	options: IdempotencyCleanupOptions = {},
