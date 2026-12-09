@@ -42,3 +42,14 @@ Extend `examples/sqlite-monolith/main.ts` and `examples/pg-monolith/main.ts`: cl
 **Done when.** A finished aggregate can leave the hot path and a deleted one cannot come back, and `bun run check` passes.
 
 **Out of scope.** Compacting a stream into a snapshot; partitioning the events table; moving archived events to other storage.
+
+## Comments
+
+### @agent at 2026-12-09 12:49:05 +00:00
+
+**Decision (upgrade contract for existing SQLite/D1 installs), from chat 01M9CRRFE21TC1HQQB7WZ5FKNB:** explicit one-time migration.
+- `makeSqliteEventStoreSchemaSql()` / `makeD1EventStoreSchemaSql()` create the schema for new databases.
+- A separate, exported one-time upgrade helper (e.g. `makeSqliteLifecycleMigrationSql()`, and a D1 equivalent) adds the `archived` column, its partial index and the tombstones table to a pre-lifecycle events table.
+- Nothing alters the schema implicitly at startup or on read. When the store meets a pre-lifecycle table, it fails with a clear typed error naming the migration to run.
+- README documents the upgrade step for plain SQLite and for D1 (`wrangler d1 migrations`).
+- Tests: the upgrade helper on a pre-lifecycle table keeps positions and checkpoints; the startup check refuses an un-migrated table.
