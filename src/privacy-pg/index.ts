@@ -60,3 +60,4 @@ export const layerPgSubjectKeys = (
 				: layerPgKeyDestroyNotifications(options),
 		),
 	);
+export * from "./erasure";

@@ -101,6 +101,7 @@ const pingSource = {
 
 const pings = defineProjection({
 	name: "pings",
+	forget: "nothing to do",
 	on: [
 		onSync(pingSource, {
 			Ping: () => Effect.void,
@@ -110,6 +111,7 @@ const pings = defineProjection({
 
 const syncCustomers = defineProjection({
 	name: "customers",
+	forget: "nothing to do",
 	on: [
 		onSync(protectedCustomer, {
 			CustomerRegistered: () => Effect.void,
@@ -124,6 +126,7 @@ const syncCustomers = defineProjection({
 
 const asyncCustomers = defineProjection({
 	name: "customers",
+	forget: "nothing to do",
 	on: [
 		onSync(protectedCustomer, {
 			CustomerRegistered: () => Effect.void,
@@ -144,6 +147,7 @@ const asyncCustomers = defineProjection({
 
 const mailingList = defineProjection({
 	name: "mailing_list",
+	forget: "nothing to do",
 	on: [
 		onSync(protectedCustomer, {
 			EmailChanged: () => Effect.void,

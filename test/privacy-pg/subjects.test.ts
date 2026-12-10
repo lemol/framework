@@ -90,6 +90,7 @@ const refuseIndexTrigger = [
 
 const customers = defineProjection({
 	name: "customers",
+	forget: "nothing to do",
 	on: [
 		on(protectedCustomer, {
 			CustomerRegistered: () => Effect.void,
@@ -110,6 +111,7 @@ const customers = defineProjection({
 
 const mailingList = defineProjection({
 	name: "mailing_list",
+	forget: "nothing to do",
 	on: [
 		on(protectedCustomer, {
 			EmailChanged: () => Effect.void,

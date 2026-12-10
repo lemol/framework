@@ -642,6 +642,7 @@ for (const [name, open] of asyncSqliteDrivers) {
 
 					const audit = defineProjection({
 						name: "audit",
+						forget: "nothing to do",
 						on: [
 							on(protectedSource, {
 								CustomerRegistered: (event, stored) =>
@@ -683,6 +684,7 @@ for (const [name, open] of asyncSqliteDrivers) {
 
 					const directory = defineProjection({
 						name: "directory",
+						forget: "nothing to do",
 						on: [
 							on(
 								protectedSource,

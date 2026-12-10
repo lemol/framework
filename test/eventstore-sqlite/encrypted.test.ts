@@ -152,11 +152,13 @@ for (const [name, open] of sqliteDrivers) {
 
 				const viaOn = defineProjection({
 					name: "via-on",
+					forget: "nothing to do",
 					on: [on(protectedSource, { CustomerRegistered: () => Effect.void })],
 				});
 
 				const viaProjectionSource = defineProjection({
 					name: "via-projection-source",
+					forget: "nothing to do",
 					on: [
 						projectionSource(protectedSource, {
 							CustomerRegistered: () => Effect.void,
@@ -186,11 +188,13 @@ for (const [name, open] of sqliteDrivers) {
 
 				const viaTypedOn = defineProjection({
 					name: "via-typed-on",
+					forget: "nothing to do",
 					on: [on(typed, { CustomerRegistered: () => Effect.void })],
 				});
 
 				const viaTypedSource = defineProjection({
 					name: "via-typed-source",
+					forget: "nothing to do",
 					on: [
 						projectionSource(typed, {
 							CustomerRegistered: () => Effect.void,
@@ -680,6 +684,7 @@ for (const [name, open] of sqliteDrivers) {
 
 				const directory = defineProjection({
 					name: "directory",
+					forget: "nothing to do",
 					on: [
 						onSync(
 							{ ...customerSource, protect: encrypted() },

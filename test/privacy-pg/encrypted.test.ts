@@ -73,6 +73,7 @@ const directory = (skip: boolean) => {
 
 	const projection = defineProjection({
 		name: skip ? "directory_skipping" : "directory",
+		forget: "nothing to do",
 		on: [
 			on(
 				protectedSource,
@@ -358,6 +359,7 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 
 			const projection = defineProjection({
 				name: "referrals",
+				forget: "nothing to do",
 				on: [
 					on(protectedSource, {
 						CustomerReferred: (event, stored) =>

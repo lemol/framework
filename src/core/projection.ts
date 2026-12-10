@@ -1,6 +1,7 @@
 import { Effect, Predicate, Result, type Schema } from "effect";
 import { readingAs } from "./access";
 import type { Tagged } from "./event";
+import { type SubjectForgottenEvent, forgottenSource } from "./forget";
 import {
 	type PayloadContext,
 	type PayloadDecoder,
@@ -11,7 +12,7 @@ import {
 	eventPayloadContext,
 	readablePayload,
 } from "./payload";
-import type { PersonalSubject } from "./personal";
+import { type PersonalSubject, personalFields } from "./personal";
 import type {
 	Protection,
 	ProtectionServices,
@@ -119,6 +120,11 @@ export interface ProjectionSource<
 				page: ReadonlyArray<StoredEvent>,
 		  ) => Effect.Effect<ApplyStored<E, R>, DataError, R>)
 		| undefined;
+	/**
+	 * Whether the source declares personal fields: a projection over one
+	 * states what forgetting a subject does to it.
+	 */
+	readonly personal?: boolean | undefined;
 }
 
 type HandlerError<Handler> = Handler extends (
@@ -375,6 +381,21 @@ const readingAsProjector = (decoder: PayloadDecoder): PayloadDecoder => ({
 });
 
 /**
+ * Whether a source declares personal fields. A declaration the walk refuses
+ * — a field with no subject, say — is still one: its store refuses it in
+ * turn, and the projection is asked what forgetting does to it either way.
+ */
+const declaresPersonal = (source: EventSource<any, any>): boolean => {
+	try {
+		return (
+			personalFields(source.events, { subject: source.subject }).length > 0
+		);
+	} catch {
+		return true;
+	}
+};
+
+/**
  * `projectionSource` and `projectionSourceSync`, below the face: handlers,
  * erased labels and the page-ahead `prepare` are the same either way.
  */
@@ -497,6 +518,7 @@ function projectionSourceFromTransform<
 		eventTypes: Object.keys(byTag).filter((tag) => byTag[tag] !== undefined),
 		apply,
 		prepare,
+		personal: declaresPersonal(source),
 	};
 }
 
@@ -528,7 +550,23 @@ export interface Projection<
 	readonly export?:
 		| ((subject: string) => Effect.Effect<unknown, E, R>)
 		| undefined;
+	/**
+	 * What the read model does when it reaches a subject's `SubjectForgotten`
+	 * marker: a source on the marker's stream runs it, so it runs in the
+	 * forgetting transaction when the projection is inline, at the marker
+	 * when it is behind a checkpoint, and at the same place in a rebuild.
+	 */
+	readonly forget?: ProjectionForget<E, R> | undefined;
 }
+
+/**
+ * What a read model does with a forgotten subject: delete the rows that are
+ * theirs, found by the subject's id — or nothing, said out loud, when it
+ * keeps nothing of theirs.
+ */
+export type ProjectionForget<E = never, R = never> =
+	| ((subject: string) => Effect.Effect<unknown, E, R>)
+	| "nothing to do";
 
 /**
  * The name a version of a projection keeps its place under. The first keeps
@@ -564,6 +602,12 @@ export function defineProjection<
 	readonly export?:
 		| ((subject: string) => Effect.Effect<unknown, E, R>)
 		| undefined;
+	/**
+	 * Run when the projection reaches a subject's `SubjectForgotten` marker,
+	 * with the subject's id. Required, or `"nothing to do"`, of a projection
+	 * over a source with declared personal fields.
+	 */
+	readonly forget?: ProjectionForget<E, R> | undefined;
 }): Projection<
 	SourceError<Sources[number]> | E,
 	SourceServices<Sources[number]> | R,
@@ -573,18 +617,43 @@ export function defineProjection<
 	// projector or a bus.
 	projectionVersionName(definition.name, definition.version);
 
+	type Source = ProjectionSource<
+		SourceError<Sources[number]> | E,
+		SourceServices<Sources[number]> | R,
+		ProjectionMode<Sources[number]>
+	>;
+
+	const sources = definition.on as unknown as ReadonlyArray<Source>;
+	const forget = definition.forget;
+
+	// Refused where it is defined: a read model over declared fields that
+	// says nothing of forgetting would keep a forgotten subject's rows.
+	if (forget === undefined) {
+		const personal = sources.find((source) => source.personal === true);
+
+		if (personal !== undefined) {
+			throw new Error(
+				`Projection ${definition.name} reads ${personal.aggregateType}, which declares personal fields: give it forget: (subject) => …, or forget: "nothing to do" when it keeps nothing of a subject`,
+			);
+		}
+	}
+
+	// The marker is an event like any other, so the hook rides on a source
+	// of its own: every projector, bus and rebuild reaches it in log order.
+	const forgetSource =
+		typeof forget === "function"
+			? (projectionSource<SubjectForgottenEvent, E, R>(forgottenSource, {
+					SubjectForgotten: (event) => forget(event.subject),
+				}) as unknown as Source)
+			: undefined;
+
 	return {
 		name: definition.name,
 		version: definition.version,
-		sources: definition.on as unknown as ReadonlyArray<
-			ProjectionSource<
-				SourceError<Sources[number]> | E,
-				SourceServices<Sources[number]> | R,
-				ProjectionMode<Sources[number]>
-			>
-		>,
+		sources: forgetSource === undefined ? sources : [...sources, forgetSource],
 		reset: definition.reset,
 		export: definition.export,
+		forget,
 	};
 }
 
