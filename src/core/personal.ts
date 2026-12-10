@@ -11,6 +11,8 @@ import {
 } from "./retention";
 
 export const personalAnnotationKey = "@lemol/framework/core/personal" as const;
+export const notPersonalAnnotationKey =
+	"@lemol/framework/core/not-personal" as const;
 
 export const knownPersonalCategories = [
 	"name",
@@ -124,12 +126,17 @@ export const resolvePersonalLabel = (
 declare module "effect/Schema" {
 	namespace Annotations {
 		interface Annotations {
+			readonly "@lemol/framework/core/not-personal"?: true | undefined;
 			readonly "@lemol/framework/core/personal"?:
 				| PersonalOptions<unknown>
 				| undefined;
 		}
 	}
 }
+
+/** Record an explicit decision that a field is not personal data. */
+export const notPersonal = <S extends Schema.Top>(schema: S): S["Rebuild"] =>
+	schema.annotate({ [notPersonalAnnotationKey]: true });
 
 type RejectBuiltInCustomCategory<C extends PersonalCategory> = C extends {
 	readonly name: KnownPersonalCategory;
