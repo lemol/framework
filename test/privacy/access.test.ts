@@ -3,8 +3,10 @@ import {
 	type EventPayloadContext,
 	isForgotten,
 	personal,
+	storageError,
 } from "@lemol/framework/core";
 import {
+	AccessSink,
 	SubjectKeys,
 	accesses,
 	encrypted,
@@ -91,6 +93,55 @@ describe("the access log", () => {
 			["cus-2", { aggregate: ["Customer", "cus-2"] }],
 			["cus-1", { aggregate: ["Customer", "cus-2"] }],
 		]);
+	});
+
+	it("fails a read whose record cannot be written, and hands nothing back", async () => {
+		const failing = layerAccessLog().pipe(
+			Layer.provideMerge(
+				Layer.succeed(
+					AccessSink,
+					AccessSink.of({
+						append: () =>
+							Effect.fail(storageError("the access table is gone", undefined)),
+					}),
+				),
+			),
+			Layer.provideMerge(
+				layerSubjectKeys().pipe(
+					Layer.provideMerge(
+						Layer.merge(wrapLayer, layerMemorySubjectKeyStore()),
+					),
+				),
+			),
+		);
+
+		const failure = await Effect.runPromise(
+			Effect.gen(function* () {
+				const transform = yield* encrypted().bind(customerSource).transform;
+				const emailChanged = { ...context, eventType: "EmailChanged" };
+
+				const payload = yield* transform.encode(
+					Schema.encodeSync(CustomerEventCodec)({
+						_tag: "EmailChanged",
+						id: "cus-2",
+						email: "bob@example.org",
+					}),
+					emailChanged,
+				);
+
+				if (isForgotten(payload)) throw new Error("forgotten");
+
+				return yield* Effect.flip(
+					withAccess(
+						{ actor: "dr-7", purpose: "treatment" },
+						transform.decode(payload, emailChanged),
+					),
+				);
+			}).pipe(Effect.provide(failing)),
+		);
+
+		expect(failure._tag).toBe("StorageError");
+		expect(failure.message).toBe("the access table is gone");
 	});
 
 	it("records nothing for a field whose key is gone: nothing was opened", async () => {
