@@ -22,3 +22,4 @@ export * from "./append";
 export * from "./subjects";
 export * from "./access";
 export * from "./erasure";
+export * from "./kept-apart";

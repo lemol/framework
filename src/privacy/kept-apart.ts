@@ -1,16 +1,25 @@
 import {
+	type BatchEncodedPayload,
+	type BatchPayloadTransform,
+	type BatchStatement,
 	type DataError,
 	type DecodedPayload,
 	type PayloadContext,
 	type PayloadTransform,
-	type Protection,
 	type ProtectionTarget,
+	type SyncBatchProtection,
+	type SyncPayloadTransform,
 	aggregateSubject,
 	erasedPayload,
 	serializationError,
 } from "@lemol/framework/core";
-import { Context, Effect, Schema } from "effect";
-import { type AccessLog, type OpenedData, currentAccessLog } from "./access";
+import { Context, Effect, Result, Schema } from "effect";
+import {
+	type AccessLog,
+	type OpenedData,
+	currentAccessLog,
+	provideCallerAccess,
+} from "./access";
 import {
 	type Location,
 	type Plan,
@@ -84,6 +93,37 @@ export interface KeptValues {
 
 export const KeptValues = Context.Service<KeptValues>(
 	"@lemol/framework/privacy/KeptValues",
+);
+
+/** Synchronous values table access for transforms inside a SQLite transaction. */
+export interface SyncKeptValues {
+	/** Adds an event's rows. */
+	readonly insert: (rows: ReadonlyArray<KeptRow>) => void;
+	/** Puts these rows in place of every row the owner has: a snapshot's. */
+	readonly replace: (owner: string, rows: ReadonlyArray<KeptRow>) => void;
+	/** Every row of these owners, with one query. */
+	readonly read: (owners: ReadonlyArray<string>) => ReadonlyArray<KeptRow>;
+}
+
+export const SyncKeptValues = Context.Service<SyncKeptValues>(
+	"@lemol/framework/privacy/SyncKeptValues",
+);
+
+/** Batch values table access for transforms on an asynchronous SQLite store (D1 among them). */
+export interface BatchKeptValues {
+	/** Statements that add an event's rows, to commit in the append's batch. */
+	readonly insert: (
+		rows: ReadonlyArray<KeptRow>,
+	) => Effect.Effect<ReadonlyArray<BatchStatement>, DataError>;
+	/** Statements that replace an owner's rows, to commit in the snapshot's batch. */
+	readonly replace: (
+		owner: string,
+		rows: ReadonlyArray<KeptRow>,
+	) => Effect.Effect<ReadonlyArray<BatchStatement>, DataError>;
+}
+
+export const BatchKeptValues = Context.Service<BatchKeptValues>(
+	"@lemol/framework/privacy/BatchKeptValues",
 );
 
 /** The owner a snapshot's rows are kept under: one snapshot per aggregate. */
@@ -173,7 +213,11 @@ export const hasKeptReference = (value: Schema.Json): boolean =>
  * metadata, its tags, every undeclared field, and each declared field's
  * label and erased value.
  */
-export const keptApart = (): Protection<KeptValues> =>
+export const keptApart = (): SyncBatchProtection<
+	KeptValues,
+	SyncKeptValues,
+	KeptValues | BatchKeptValues
+> =>
 	({
 		_tag: "Protection",
 		keptApart: true as const,
@@ -190,74 +234,220 @@ export const keptApart = (): Protection<KeptValues> =>
 				return makeTransform(values, events, snapshots, yield* builtAccessLog);
 			});
 
-			return { transform, projectionTransform: transform };
+			const syncTransform = Effect.gen(function* () {
+				const values = yield* Effect.service(SyncKeptValues);
+				const built = yield* builtAccessLog;
+				const effectValues: KeptValues = {
+					insert: (rows) =>
+						Effect.try({
+							try: () => values.insert(rows),
+							catch: (error) => error as DataError,
+						}),
+					replace: (owner, rows) =>
+						Effect.try({
+							try: () => values.replace(owner, rows),
+							catch: (error) => error as DataError,
+						}),
+					read: (owners) =>
+						Effect.try({
+							try: () => values.read(owners),
+							catch: (error) => error as DataError,
+						}),
+				};
+
+				const builtTransform = makeTransform(
+					effectValues,
+					events,
+					snapshots,
+					built,
+				);
+
+				// The reader and the kind of read are the calling fiber's:
+				// the effect runs on a fiber of its own.
+				const run = <A>(effect: Effect.Effect<A, DataError>): A => {
+					const result = Effect.runSync(
+						Effect.result(provideCallerAccess(effect)),
+					);
+
+					if (Result.isFailure(result)) throw result.failure;
+
+					return result.success;
+				};
+
+				return {
+					encode: (payload, context) =>
+						run(builtTransform.encode(payload, context)),
+					decode: (payload, context) =>
+						run(builtTransform.decode(payload, context)),
+					decodeMany: (entries) => run(builtTransform.decodeMany(entries)),
+					decodeLoad: (entries) => run(builtTransform.decodeMany(entries)),
+				} satisfies SyncPayloadTransform;
+			});
+
+			const batchTransform = Effect.gen(function* () {
+				const values = yield* Effect.service(KeptValues);
+				const batchValues = yield* Effect.service(BatchKeptValues);
+
+				return makeBatchTransform(
+					values,
+					batchValues,
+					events,
+					snapshots,
+					yield* builtAccessLog,
+				);
+			});
+
+			return {
+				transform,
+				syncTransform,
+				batchTransform,
+				projectionTransform: transform,
+			};
 		},
-	}) as Protection<KeptValues>;
+	}) as SyncBatchProtection<
+		KeptValues,
+		SyncKeptValues,
+		KeptValues | BatchKeptValues
+	>;
+
+const prepareEncode = (
+	payload: Schema.Json,
+	context: PayloadContext,
+	events: Plan,
+	snapshots: Plan | undefined,
+): Effect.Effect<
+	{
+		readonly out: Schema.Json;
+		readonly owner: string;
+		readonly rows: ReadonlyArray<KeptRow>;
+	},
+	DataError
+> =>
+	Effect.gen(function* () {
+		if (prefixedStrings(payload, keptValuePrefix).length > 0) {
+			return yield* Effect.fail(
+				serializationError(
+					`${describe(context)} holds a string that reads as a kept value's reference, and was not written here`,
+					undefined,
+				),
+			);
+		}
+
+		const plan = context.kind === "event" ? events : snapshots;
+		const owner = ownerOf(context);
+
+		const located =
+			plan === undefined
+				? []
+				: fieldsFor(plan, payload).flatMap((field) =>
+						locate(payload, field.steps).map((each) => ({
+							field,
+							...each,
+						})),
+					);
+
+		const bySubject = new Map<string, Record<string, KeptField>>();
+		let out = located.length === 0 ? payload : structuredClone(payload);
+
+		for (const { field, at, value } of located) {
+			const subject = subjectOf(field, payload, context);
+
+			if (subject === undefined) {
+				return yield* Effect.fail(
+					serializationError(
+						`Protected field ${field.label} of ${describe(context)} names a subject field that holds no id`,
+						undefined,
+					),
+				);
+			}
+
+			const fields = bySubject.get(subject) ?? {};
+
+			fields[slotOf(at)] = {
+				value,
+				category: field.category,
+				path: field.path,
+				label: field.label,
+			};
+			bySubject.set(subject, fields);
+			out = setAt(out, at, formatKeptReference(field.label, field.erased));
+		}
+
+		const rows = [...bySubject].map(([subject, fields]): KeptRow => ({
+			owner,
+			subject,
+			aggregateType: context.aggregateType,
+			aggregateId: context.aggregateId,
+			fields,
+		}));
+
+		return { out, owner, rows };
+	});
+
+const makeBatchTransform = (
+	values: KeptValues,
+	batchValues: BatchKeptValues,
+	events: Plan,
+	snapshots: Plan | undefined,
+	built: AccessLog | undefined,
+): BatchPayloadTransform => {
+	const base = makeTransform(values, events, snapshots, built);
+
+	const encode = (
+		payload: Schema.Json,
+		context: PayloadContext,
+	): Effect.Effect<BatchEncodedPayload, DataError> =>
+		Effect.gen(function* () {
+			const { out, owner, rows } = yield* prepareEncode(
+				payload,
+				context,
+				events,
+				snapshots,
+			);
+
+			const statements =
+				context.kind === "snapshot"
+					? yield* batchValues.replace(owner, rows)
+					: rows.length > 0
+						? yield* batchValues.insert(rows)
+						: [];
+
+			return statements.length === 0
+				? { payload: out }
+				: { payload: out, statements };
+		});
+
+	return {
+		encode,
+		encodeMany: (entries) =>
+			Effect.forEach(entries, (entry) => encode(entry.payload, entry.context)),
+		decode: base.decode,
+		decodeMany: base.decodeMany,
+		decodeLoad: base.decodeMany,
+	};
+};
 
 const makeTransform = (
 	values: KeptValues,
 	events: Plan,
 	snapshots: Plan | undefined,
 	built: AccessLog | undefined,
-): PayloadTransform => {
+): PayloadTransform & {
+	readonly decodeMany: (
+		entries: ReadonlyArray<{
+			readonly payload: Schema.Json;
+			readonly context: PayloadContext;
+		}>,
+	) => Effect.Effect<ReadonlyArray<DecodedPayload>, DataError>;
+} => {
 	const encode: PayloadTransform["encode"] = (payload, context) =>
 		Effect.gen(function* () {
-			if (prefixedStrings(payload, keptValuePrefix).length > 0) {
-				return yield* Effect.fail(
-					serializationError(
-						`${describe(context)} holds a string that reads as a kept value's reference, and was not written here`,
-						undefined,
-					),
-				);
-			}
-
-			const plan = context.kind === "event" ? events : snapshots;
-			const owner = ownerOf(context);
-
-			const located =
-				plan === undefined
-					? []
-					: fieldsFor(plan, payload).flatMap((field) =>
-							locate(payload, field.steps).map((each) => ({
-								field,
-								...each,
-							})),
-						);
-
-			const bySubject = new Map<string, Record<string, KeptField>>();
-			let out = located.length === 0 ? payload : structuredClone(payload);
-
-			for (const { field, at, value } of located) {
-				const subject = subjectOf(field, payload, context);
-
-				if (subject === undefined) {
-					return yield* Effect.fail(
-						serializationError(
-							`Protected field ${field.label} of ${describe(context)} names a subject field that holds no id`,
-							undefined,
-						),
-					);
-				}
-
-				const fields = bySubject.get(subject) ?? {};
-
-				fields[slotOf(at)] = {
-					value,
-					category: field.category,
-					path: field.path,
-					label: field.label,
-				};
-				bySubject.set(subject, fields);
-				out = setAt(out, at, formatKeptReference(field.label, field.erased));
-			}
-
-			const rows = [...bySubject].map(([subject, fields]): KeptRow => ({
-				owner,
-				subject,
-				aggregateType: context.aggregateType,
-				aggregateId: context.aggregateId,
-				fields,
-			}));
+			const { out, owner, rows } = yield* prepareEncode(
+				payload,
+				context,
+				events,
+				snapshots,
+			);
 
 			if (context.kind === "snapshot") {
 				yield* values.replace(owner, rows);
