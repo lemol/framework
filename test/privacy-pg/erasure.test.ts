@@ -725,6 +725,58 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 				).toHaveLength(0);
 			});
 
+			it("refuses a malformed retention rule at start as a typed DataError", async () => {
+				const node = await pg.node(keysLayer());
+
+				const badCategory = await node.run(
+					Effect.result(
+						makePgErasure({
+							sources: [customerConfig],
+							retention: {
+								name: {
+									after: "7 centuries" as "7 years",
+									from: "event",
+									then: "archive",
+								},
+							},
+						}),
+					),
+				);
+
+				expect(Result.isFailure(badCategory)).toBe(true);
+				expect(Result.isFailure(badCategory) && badCategory.failure._tag).toBe(
+					"StorageError",
+				);
+				expect(
+					Result.isFailure(badCategory) && badCategory.failure.message,
+				).toMatch(/invalid retention rule/);
+
+				const badSource = await node.run(
+					Effect.result(
+						makePgErasure({
+							sources: [
+								{
+									...customerConfig,
+									retention: {
+										after: "1 year",
+										from: "event",
+										then: "tombstone" as "archive",
+									},
+								},
+							],
+						}),
+					),
+				);
+
+				expect(Result.isFailure(badSource)).toBe(true);
+				expect(Result.isFailure(badSource) && badSource.failure._tag).toBe(
+					"StorageError",
+				);
+				expect(
+					Result.isFailure(badSource) && badSource.failure.message,
+				).toMatch(/invalid retention rule/);
+			});
+
 			it("names an event written in the clear before its source was protected, and a readable snapshot put back", async () => {
 				const node = await pg.node(keysLayer());
 

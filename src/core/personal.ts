@@ -4,6 +4,7 @@ import type { EventSource } from "./projection";
 import {
 	type CategoryRetentionRules,
 	type RetentionRule,
+	RetentionRuleError,
 	resolveRetentionRule,
 	validateCategoryRetentionRules,
 	validateSourceRetention,
@@ -816,16 +817,13 @@ export const describePersonalData = (
 	return entries;
 };
 
-/**
- * Logs one warning at start for each source that declares personal fields
- * without a retention rule covering them. Sources with no declared personal
- * fields are ignored.
- */
-export const warnUnretainedSources = Effect.fnUntraced(function* (
+const unretainedWarnings = (
 	sources: ReadonlyArray<PersonalDataSource<any>>,
 	options?: DescribePersonalDataOptions | undefined,
-): Effect.fn.Return<void> {
+): ReadonlyArray<string> => {
 	validateCategoryRetentionRules(options?.retention);
+
+	const warnings: Array<string> = [];
 
 	for (const source of sources) {
 		validateSourceRetention(source.retention);
@@ -857,8 +855,39 @@ export const warnUnretainedSources = Effect.fnUntraced(function* (
 				? "has no retention rule"
 				: `has no retention rule for categories: ${categories.join(", ")}`;
 
-		yield* Effect.logWarning(
+		warnings.push(
 			`${source.aggregateType} declares personal fields and ${detail}`,
 		);
+	}
+
+	return warnings;
+};
+
+/**
+ * Logs one warning at start for each source that declares personal fields
+ * without a retention rule covering them. Sources with no declared personal
+ * fields are ignored. Fails with `RetentionRuleError` or
+ * `PersonalDeclarationError` when a rule or declaration is refused.
+ */
+export const warnUnretainedSources = Effect.fnUntraced(function* (
+	sources: ReadonlyArray<PersonalDataSource<any>>,
+	options?: DescribePersonalDataOptions | undefined,
+): Effect.fn.Return<void, RetentionRuleError | PersonalDeclarationError> {
+	const warnings = yield* Effect.try({
+		try: () => unretainedWarnings(sources, options),
+		catch: (error): RetentionRuleError | PersonalDeclarationError => {
+			if (
+				error instanceof RetentionRuleError ||
+				error instanceof PersonalDeclarationError
+			) {
+				return error;
+			}
+
+			throw error;
+		},
+	});
+
+	for (const warning of warnings) {
+		yield* Effect.logWarning(warning);
 	}
 });

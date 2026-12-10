@@ -916,6 +916,62 @@ describe("forget on synchronous SQLite", () => {
 				handle.close();
 			}
 		});
+
+		it(`refuses a malformed retention rule at start as a typed DataError, on ${name}`, async () => {
+			const { handle, run } = await setup();
+
+			try {
+				const badCategory = await run(
+					Effect.result(
+						makeSqliteErasure({
+							sources: [customerConfig],
+							retention: {
+								name: {
+									after: "7 centuries" as "7 years",
+									from: "event",
+									then: "archive",
+								},
+							},
+						}),
+					),
+				);
+
+				expect(Result.isFailure(badCategory)).toBe(true);
+				expect(Result.isFailure(badCategory) && badCategory.failure._tag).toBe(
+					"StorageError",
+				);
+				expect(
+					Result.isFailure(badCategory) && badCategory.failure.message,
+				).toMatch(/invalid retention rule/);
+
+				const badSource = await run(
+					Effect.result(
+						makeSqliteErasure({
+							sources: [
+								{
+									...customerConfig,
+									retention: {
+										after: "1 year",
+										from: "event",
+										then: "tombstone" as "archive",
+									},
+								},
+							],
+						}),
+					),
+				);
+
+				expect(Result.isFailure(badSource)).toBe(true);
+				expect(Result.isFailure(badSource) && badSource.failure._tag).toBe(
+					"StorageError",
+				);
+				expect(
+					Result.isFailure(badSource) && badSource.failure.message,
+				).toMatch(/invalid retention rule/);
+			} finally {
+				handle.close();
+			}
+		});
 	}
 });
 
@@ -1623,6 +1679,62 @@ describe("forget on asynchronous SQLite", () => {
 				expect(
 					byCategory.logs.filter((log) => log.level === "Warn"),
 				).toHaveLength(0);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`refuses a malformed retention rule at start as a typed DataError, on ${name}`, async () => {
+			const { handle, run } = await setup();
+
+			try {
+				const badCategory = await run(
+					Effect.result(
+						makeSqliteAsyncErasure({
+							sources: [customerConfig],
+							retention: {
+								name: {
+									after: "7 centuries" as "7 years",
+									from: "event",
+									then: "archive",
+								},
+							},
+						}),
+					),
+				);
+
+				expect(Result.isFailure(badCategory)).toBe(true);
+				expect(Result.isFailure(badCategory) && badCategory.failure._tag).toBe(
+					"StorageError",
+				);
+				expect(
+					Result.isFailure(badCategory) && badCategory.failure.message,
+				).toMatch(/invalid retention rule/);
+
+				const badSource = await run(
+					Effect.result(
+						makeSqliteAsyncErasure({
+							sources: [
+								{
+									...customerConfig,
+									retention: {
+										after: "1 year",
+										from: "event",
+										then: "tombstone" as "archive",
+									},
+								},
+							],
+						}),
+					),
+				);
+
+				expect(Result.isFailure(badSource)).toBe(true);
+				expect(Result.isFailure(badSource) && badSource.failure._tag).toBe(
+					"StorageError",
+				);
+				expect(
+					Result.isFailure(badSource) && badSource.failure.message,
+				).toMatch(/invalid retention rule/);
 			} finally {
 				handle.close();
 			}

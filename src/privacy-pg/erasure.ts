@@ -409,7 +409,7 @@ export const makePgErasure = <
 
 		yield* warnUnretainedSources(options.sources, {
 			retention: options.retention,
-		});
+		}).pipe(Effect.mapError((error) => storageError(error.message, error)));
 
 		const needsKeys =
 			options.queues?.encrypted === true ||

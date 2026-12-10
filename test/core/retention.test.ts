@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { DateTime, Effect, Schema } from "effect";
+import { DateTime, Effect, Result, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import {
 	type CategoryRetentionRules,
@@ -484,14 +484,75 @@ describe("warnUnretainedSources", () => {
 			schemaVersion: 1,
 		};
 
-		await expect(
-			Effect.runPromise(
+		const outcome = await Effect.runPromise(
+			Effect.result(
 				warnUnretainedSources([brokenSource]).pipe(
 					Effect.provide(telemetry.layer),
 				),
 			),
-		).rejects.toThrow(PersonalDeclarationError);
+		);
 
+		expect(Result.isFailure(outcome)).toBe(true);
+		expect(
+			Result.isFailure(outcome) &&
+				outcome.failure instanceof PersonalDeclarationError,
+		).toBe(true);
+
+		expect(telemetry.logs.filter((log) => log.level === "Warn")).toHaveLength(
+			0,
+		);
+	});
+
+	test("fails with typed RetentionRuleError when a source or category rule is malformed", async () => {
+		const telemetry = makeTelemetry();
+
+		const source: PersonalDataSource<typeof CustomerEvent.Type> = {
+			aggregateType: "Customer",
+			events: Schema.toCodecJson(CustomerEvent),
+			schemaVersion: 1,
+			subject: "id",
+		};
+
+		const badCategory = await Effect.runPromise(
+			Effect.result(
+				warnUnretainedSources([source], {
+					retention: {
+						name: {
+							after: "7 centuries" as RetentionRule["after"],
+							from: "event",
+							then: "archive",
+						},
+					},
+				}).pipe(Effect.provide(telemetry.layer)),
+			),
+		);
+
+		expect(Result.isFailure(badCategory)).toBe(true);
+		expect(
+			Result.isFailure(badCategory) &&
+				badCategory.failure instanceof RetentionRuleError,
+		).toBe(true);
+
+		const badSource = await Effect.runPromise(
+			Effect.result(
+				warnUnretainedSources([
+					{
+						...source,
+						retention: {
+							after: "1 year",
+							from: "event",
+							then: "tombstone" as RetentionRule["then"],
+						},
+					},
+				]).pipe(Effect.provide(telemetry.layer)),
+			),
+		);
+
+		expect(Result.isFailure(badSource)).toBe(true);
+		expect(
+			Result.isFailure(badSource) &&
+				badSource.failure instanceof RetentionRuleError,
+		).toBe(true);
 		expect(telemetry.logs.filter((log) => log.level === "Warn")).toHaveLength(
 			0,
 		);

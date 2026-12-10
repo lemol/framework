@@ -1,5 +1,6 @@
 import {
 	type BatchStatement,
+	type CategoryRetentionRules,
 	type DataError,
 	type Projection,
 	type StoredEvent,
@@ -780,6 +781,14 @@ const refuseUnprotected = (sources: ReadonlyArray<ErasureSource>) =>
 			),
 	});
 
+const warnUnretained = (
+	sources: ReadonlyArray<ErasureSource>,
+	retention: CategoryRetentionRules | undefined,
+) =>
+	warnUnretainedSources(sources, { retention }).pipe(
+		Effect.mapError((error) => storageError(error.message, error)),
+	);
+
 /** The subject's keys, as the verification weighs them. */
 const keyEvidence = (
 	keys: SubjectKeys,
@@ -816,9 +825,7 @@ export const makeSqliteErasure = <
 > =>
 	Effect.gen(function* () {
 		yield* refuseUnprotected(options.sources);
-		yield* warnUnretainedSources(options.sources, {
-			retention: options.retention,
-		});
+		yield* warnUnretained(options.sources, options.retention);
 
 		const db = yield* SqliteDatabase;
 		const keys = yield* SubjectKeys;
@@ -1361,9 +1368,7 @@ export const makeSqliteAsyncErasure = <
 > =>
 	Effect.gen(function* () {
 		yield* refuseUnprotected(options.sources);
-		yield* warnUnretainedSources(options.sources, {
-			retention: options.retention,
-		});
+		yield* warnUnretained(options.sources, options.retention);
 
 		const db = yield* SqliteAsyncDatabase;
 		const keys = yield* SubjectKeys;
