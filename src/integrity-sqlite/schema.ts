@@ -9,6 +9,10 @@ import { Effect } from "effect";
 export const eventHashesTableName = (eventsTable: string): string =>
 	`${eventsTable}_hashes`;
 
+/** The sealer's hash of each access record it sealed, one row per record. */
+export const accessHashesTableName = (eventsTable: string): string =>
+	`${eventsTable}_access_hashes`;
+
 /** One row per seal, in the order of the chain. */
 export const sealsTableName = (eventsTable: string): string =>
 	`${eventsTable}_seals`;
@@ -31,6 +35,7 @@ export function makeSqliteIntegritySchemaSql(
 	eventsTable = "events",
 ): ReadonlyArray<string> {
 	const hashes = eventHashesTableName(eventsTable);
+	const accessHashes = accessHashesTableName(eventsTable);
 	const seals = sealsTableName(eventsTable);
 	const entries = sealEntriesTableName(eventsTable);
 
@@ -56,6 +61,13 @@ export function makeSqliteIntegritySchemaSql(
     seal_seq INTEGER NOT NULL
   )`,
 		`CREATE INDEX IF NOT EXISTS ${hashes}_seal_idx ON ${hashes} (seal_seq, global_seq)`,
+		`CREATE TABLE IF NOT EXISTS ${accessHashes} (
+    seq INTEGER PRIMARY KEY,
+    access_id TEXT NOT NULL UNIQUE,
+    access_hash TEXT NOT NULL,
+    seal_seq INTEGER NOT NULL
+  )`,
+		`CREATE INDEX IF NOT EXISTS ${accessHashes}_seal_idx ON ${accessHashes} (seal_seq, seq)`,
 		`CREATE TABLE IF NOT EXISTS ${entries} (
     seal_seq INTEGER NOT NULL,
     ordinal INTEGER NOT NULL,

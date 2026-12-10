@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { Schema } from "effect";
 import { canonicalizeJson } from "./jcs";
 import type {
+	AccessRecordHashInput,
 	EventDigest,
 	EventHashInput,
 	SealEntry,
@@ -14,6 +15,7 @@ export const GENESIS_SEAL_HASH = "0".repeat(64);
 
 const ENVELOPE_DOMAIN = "lemol:event-envelope:v1:";
 const EVENT_DOMAIN = "lemol:event:v1:";
+const ACCESS_DOMAIN = "lemol:access:v1:";
 const SEAL_DOMAIN = "lemol:seal:v1:";
 const SEAL_SIG_DOMAIN = "lemol:seal-sig:v1:";
 
@@ -66,6 +68,26 @@ export const hashStoredEvent = (event: EventHashInput): EventDigest => {
 	return { envelopeHash, payloadHash, eventHash };
 };
 
+/**
+ * SHA-256 over the RFC 8785 canonical JSON of a stored access record. Every
+ * column except `seq` (which is pinned by `SealedAccessEntry`) is covered.
+ */
+export const hashAccessRecord = (record: AccessRecordHashInput): string => {
+	const canonical = canonicalizeJson({
+		actor: record.actor,
+		at: record.at,
+		emergency: record.emergency,
+		id: record.id,
+		instance: record.instance,
+		kind: record.kind,
+		purpose: record.purpose,
+		subject: record.subject,
+		what: record.what,
+	});
+
+	return sha256Hex(`${ACCESS_DOMAIN}${canonical}`);
+};
+
 const normalizePosition = (position: SealPosition): Schema.Json =>
 	position.transactionId === undefined
 		? { globalSeq: position.globalSeq }
@@ -82,6 +104,13 @@ const normalizeEntry = (entry: SealEntry): Schema.Json => {
 				eventId: entry.eventId,
 				kind: "event",
 				position: normalizePosition(entry.position),
+			};
+		case "access":
+			return {
+				accessHash: entry.accessHash,
+				accessId: entry.accessId,
+				kind: "access",
+				seq: entry.seq,
 			};
 		case "tombstone":
 			return {

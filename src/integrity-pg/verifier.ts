@@ -5,6 +5,7 @@ import {
 } from "@lemol/framework/eventstore-pg";
 import {
 	DEFAULT_EVENT_REWRITES_TABLE,
+	DEFAULT_SUBJECT_ACCESS_TABLE,
 	type EventDigest,
 	type SealSigningError,
 	type VerifyLogOptions,
@@ -20,6 +21,8 @@ export interface PgLogVerifierOptions {
 	readonly eventsTable?: string | undefined;
 	/** Where recorded rewrites are read: see `DEFAULT_EVENT_REWRITES_TABLE`. */
 	readonly rewritesTable?: string | undefined;
+	/** Where access records are read: see `DEFAULT_SUBJECT_ACCESS_TABLE`. */
+	readonly accessTable?: string | undefined;
 }
 
 export interface PgLogVerifier {
@@ -54,6 +57,7 @@ export const makePgLogVerifier = Effect.fnUntraced(function* (
 		sql,
 		options.eventsTable ?? DEFAULT_EVENTS_TABLE,
 		options.rewritesTable ?? DEFAULT_EVENT_REWRITES_TABLE,
+		options.accessTable ?? DEFAULT_SUBJECT_ACCESS_TABLE,
 	);
 
 	const hashOf = (eventId: string) =>

@@ -25,6 +25,16 @@
  * `ed25519Seal` + `ed25519SealVerifier` separate signing from verification so
  * auditors need no secret.
  *
+ * **One chain for events and access records.** `subject_access` rows are
+ * hashed in `seq` order and committed as `access` entries in the same seal
+ * chain as events, under the same signing key and `onSeal`. One chain orders
+ * reads against writes (proving whether a read happened before or after an
+ * event), avoids colliding `sealSeq` across `onSeal` and `externalSeals`, and
+ * still keeps each seal bounded by taking at most `every` events and at most
+ * `every` access records per seal so a busy read path never starves the event
+ * sealer. When no access table exists, seals hold no access entries and their
+ * hashes are unchanged.
+ *
  * **One verification for every store.** `verifySealedLog` and `prepareSeal`
  * hold the algorithms; a store answers the reads of `LogIntegrityReads`, and
  * its sealer commits a prepared seal however it commits.

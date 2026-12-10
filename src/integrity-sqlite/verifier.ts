@@ -5,6 +5,7 @@ import {
 } from "@lemol/framework/eventstore-sqlite";
 import {
 	DEFAULT_EVENT_REWRITES_TABLE,
+	DEFAULT_SUBJECT_ACCESS_TABLE,
 	type EventDigest,
 	type SealSigningError,
 	type VerifyLogOptions,
@@ -24,6 +25,8 @@ export interface SqliteLogVerifierOptions {
 	readonly eventsTable?: string | undefined;
 	/** Where recorded rewrites are read: see `DEFAULT_EVENT_REWRITES_TABLE`. */
 	readonly rewritesTable?: string | undefined;
+	/** Where access records are read: see `DEFAULT_SUBJECT_ACCESS_TABLE`. */
+	readonly accessTable?: string | undefined;
 }
 
 export interface SqliteLogVerifier {
@@ -60,6 +63,7 @@ const makeVerifier = (
 		query,
 		options.eventsTable ?? "events",
 		options.rewritesTable ?? DEFAULT_EVENT_REWRITES_TABLE,
+		options.accessTable ?? DEFAULT_SUBJECT_ACCESS_TABLE,
 	);
 
 	return {

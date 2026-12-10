@@ -177,6 +177,9 @@ export interface VerifyLogSound {
 	readonly sealCount: number;
 	readonly verifiedEvents: number;
 	readonly unsealed: number;
+	readonly verifiedAccesses: number;
+	readonly unsealedAccesses: number;
+	readonly accessSealedTo: number | undefined;
 	readonly tombstoned: ReadonlyArray<TombstonedAggregate>;
 	readonly rewritten: ReadonlyArray<RewrittenEvent>;
 }
@@ -186,6 +189,8 @@ export interface VerifyLogBroken {
 	readonly kind: LogBreakKind;
 	readonly at: SealPosition;
 	readonly eventId?: string | undefined;
+	readonly accessId?: string | undefined;
+	readonly accessSeq?: number | undefined;
 	readonly sealSeq?: number | undefined;
 	readonly detail: string;
 	readonly verifiedTo: SealPosition | undefined;
@@ -215,6 +220,13 @@ export interface SealedEventEntry {
 	readonly eventHash: string;
 }
 
+export interface SealedAccessEntry {
+	readonly kind: "access";
+	readonly seq: number;
+	readonly accessId: string;
+	readonly accessHash: string;
+}
+
 export interface SealedTombstoneEntry {
 	readonly kind: "tombstone";
 	readonly aggregateType: string;
@@ -234,8 +246,23 @@ export interface SealedRewriteEntry {
 
 export type SealEntry =
 	| SealedEventEntry
+	| SealedAccessEntry
 	| SealedTombstoneEntry
 	| SealedRewriteEntry;
+
+/** Stored access record fields hashed by the sealer. */
+export interface AccessRecordHashInput {
+	readonly id: string;
+	readonly subject: string;
+	readonly actor: string | null;
+	readonly purpose: string | null;
+	readonly emergency: boolean;
+	readonly what: Schema.Json;
+	/** ISO-8601 UTC timestamp (`Date.toISOString()`). */
+	readonly at: string;
+	readonly instance: string;
+	readonly kind: string;
+}
 
 /** Stored event fields hashed by the sealer (`StoredEvent` fits directly). */
 export interface EventHashInput {

@@ -13,6 +13,7 @@ import {
 	ed25519Seal,
 	ed25519SealVerifier,
 	generateEd25519SealKeyPair,
+	hashAccessRecord,
 	hashEventEnvelope,
 	hashPayload,
 	hashStoredEvent,
@@ -272,6 +273,107 @@ describe("seal chain hashing", () => {
 		});
 
 		expect(withTombstone).not.toBe(withRewrite);
+
+		// Access entries are part of the hash, in order.
+		const accessA: SealEntry = {
+			kind: "access",
+			seq: 1,
+			accessId: "a-1",
+			accessHash: "3".repeat(64),
+		};
+
+		const accessB: SealEntry = {
+			kind: "access",
+			seq: 2,
+			accessId: "a-2",
+			accessHash: "4".repeat(64),
+		};
+
+		const withAccess = computeSealHash({
+			sealSeq: 2,
+			previousHash: h1,
+			entries: [accessA, accessB],
+		});
+
+		const withSwappedAccess = computeSealHash({
+			sealSeq: 2,
+			previousHash: h1,
+			entries: [accessB, accessA],
+		});
+
+		const withDifferentSeq = computeSealHash({
+			sealSeq: 2,
+			previousHash: h1,
+			entries: [{ ...accessA, seq: 9 }, accessB],
+		});
+
+		expect(withAccess).not.toBe(withSwappedAccess);
+		expect(withAccess).not.toBe(withDifferentSeq);
+	});
+});
+
+describe("access record hashing", () => {
+	const sampleAccess = () => ({
+		id: "00000000-0000-4000-8000-000000000010",
+		subject: "pat-1",
+		actor: "dr-1",
+		purpose: "treatment",
+		emergency: false,
+		what: {
+			kind: "aggregate",
+			aggregateType: "Patient",
+			aggregateId: "pat-1",
+		} as Schema.Json,
+		at: "2026-01-15T10:30:00.123Z",
+		instance: "web-1:42",
+		kind: "query",
+	});
+
+	test("hashes an access record deterministically independent of JSON key order", () => {
+		const a = sampleAccess();
+		const b = {
+			...sampleAccess(),
+			what: {
+				aggregateId: "pat-1",
+				kind: "aggregate",
+				aggregateType: "Patient",
+			} as Schema.Json,
+		};
+
+		const hashA = hashAccessRecord(a);
+		const hashB = hashAccessRecord(b);
+
+		expect(hashA).toMatch(/^[0-9a-f]{64}$/);
+		expect(hashA).toBe(hashB);
+	});
+
+	test("every access record field affects its hash", () => {
+		const base = hashAccessRecord(sampleAccess());
+
+		const mutations = [
+			{ ...sampleAccess(), id: "00000000-0000-4000-8000-000000000011" },
+			{ ...sampleAccess(), subject: "pat-2" },
+			{ ...sampleAccess(), actor: "dr-2" },
+			{ ...sampleAccess(), actor: null },
+			{ ...sampleAccess(), purpose: "billing" },
+			{ ...sampleAccess(), purpose: null },
+			{ ...sampleAccess(), emergency: true },
+			{
+				...sampleAccess(),
+				what: {
+					kind: "aggregate",
+					aggregateType: "Patient",
+					aggregateId: "pat-2",
+				} as Schema.Json,
+			},
+			{ ...sampleAccess(), at: "2026-01-15T10:30:00.124Z" },
+			{ ...sampleAccess(), instance: "web-2:42" },
+			{ ...sampleAccess(), kind: "dispatch" },
+		];
+
+		for (const mutated of mutations) {
+			expect(hashAccessRecord(mutated)).not.toBe(base);
+		}
 	});
 });
 

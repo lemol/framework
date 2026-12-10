@@ -5,6 +5,10 @@ import {
 	installSchema,
 	quoteIdentifier,
 } from "@lemol/framework/eventstore-pg";
+import {
+	DEFAULT_EVENT_REWRITES_TABLE,
+	DEFAULT_SUBJECT_ACCESS_TABLE,
+} from "@lemol/framework/integrity";
 import type { Effect } from "effect";
 import type { SqlClient } from "effect/sql/SqlClient";
 
@@ -13,11 +17,15 @@ import type { SqlClient } from "effect/sql/SqlClient";
  * are `event_id uuid`, `rewritten_at timestamptz`, `reason text`,
  * `actor text`, `payload_hash_before text` and `payload_hash_after text`.
  */
-export { DEFAULT_EVENT_REWRITES_TABLE } from "@lemol/framework/integrity";
+export { DEFAULT_EVENT_REWRITES_TABLE, DEFAULT_SUBJECT_ACCESS_TABLE };
 
 /** The sealer's hash of each event it sealed, one row per event. */
 export const eventHashesTableName = (eventsTable: string): string =>
 	derivedName(eventsTable, "_hashes");
+
+/** The sealer's hash of each access record it sealed, one row per record. */
+export const accessHashesTableName = (eventsTable: string): string =>
+	derivedName(eventsTable, "_access_hashes");
 
 /** One row per seal, in the order of the chain. */
 export const sealsTableName = (eventsTable: string): string =>
@@ -45,6 +53,7 @@ export function makePgLogSealerSchemaSql(
 	eventsTable = DEFAULT_EVENTS_TABLE,
 ): ReadonlyArray<string> {
 	const hashes = eventHashesTableName(eventsTable);
+	const accessHashes = accessHashesTableName(eventsTable);
 	const seals = sealsTableName(eventsTable);
 	const entries = sealEntriesTableName(eventsTable);
 
@@ -71,6 +80,13 @@ export function makePgLogSealerSchemaSql(
     seal_seq INTEGER NOT NULL
   )`,
 		`CREATE INDEX IF NOT EXISTS ${localName(hashes, "_seal_idx")} ON ${quoteIdentifier(hashes)} (seal_seq, transaction_id, global_seq)`,
+		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(accessHashes)} (
+    seq BIGINT PRIMARY KEY,
+    access_id TEXT NOT NULL UNIQUE,
+    access_hash TEXT NOT NULL,
+    seal_seq INTEGER NOT NULL
+  )`,
+		`CREATE INDEX IF NOT EXISTS ${localName(accessHashes, "_seal_idx")} ON ${quoteIdentifier(accessHashes)} (seal_seq, seq)`,
 		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(entries)} (
     seal_seq INTEGER NOT NULL,
     ordinal INTEGER NOT NULL,
@@ -101,11 +117,12 @@ export const installPgLogSealer = (
 	installSchema(makePgLogSealerSchemaSql(options.eventsTable));
 
 /**
- * Takes the right to change or remove events away from a role: a hash finds a
- * change, a grant prevents one. Run it as the table's owner, for the role the
- * application connects as, once its other grants are in place.
+ * Takes the right to change or remove events — and access records when the
+ * access table exists — away from a role: a hash finds a change, a grant
+ * prevents one. Run it as the table's owner, for the role the application
+ * connects as, once its other grants are in place.
  *
- * `TRUNCATE` goes with them, since it removes every event at once. A role
+ * `TRUNCATE` goes with them, since it removes every row at once. A role
  * without `UPDATE` and `DELETE` cannot `archive` or `tombstone` either: run
  * those, and the erasures that need them, as another role. The table's owner
  * and a superuser keep every right; this does not stop them.
@@ -113,8 +130,15 @@ export const installPgLogSealer = (
 export function makePgRevokeEventsWriteSql(
 	role: string,
 	eventsTable = DEFAULT_EVENTS_TABLE,
+	accessTable = DEFAULT_SUBJECT_ACCESS_TABLE,
 ): ReadonlyArray<string> {
+	const quotedRole = `"${role.replaceAll('"', '""')}"`;
+	const quotedAccess = quoteIdentifier(accessTable);
+	const accessLiteral = `'${quotedAccess.replaceAll("'", "''")}'`;
+	const revokeAccess = `REVOKE UPDATE, DELETE, TRUNCATE ON ${quotedAccess} FROM ${quotedRole}`;
+
 	return [
-		`REVOKE UPDATE, DELETE, TRUNCATE ON ${quoteIdentifier(eventsTable)} FROM "${role.replaceAll('"', '""')}"`,
+		`REVOKE UPDATE, DELETE, TRUNCATE ON ${quoteIdentifier(eventsTable)} FROM ${quotedRole}`,
+		`DO $$ BEGIN IF to_regclass(${accessLiteral}) IS NOT NULL THEN EXECUTE '${revokeAccess.replaceAll("'", "''")}'; END IF; END $$`,
 	];
 }

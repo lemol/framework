@@ -42,10 +42,18 @@ import {
 	makeSqliteLogSealer,
 	makeSqliteLogVerifier,
 } from "@lemol/framework/integrity-sqlite";
-import { SubjectKeys } from "@lemol/framework/privacy";
 import {
+	SubjectKeys,
+	recordAccess,
+	withAccess,
+} from "@lemol/framework/privacy";
+import {
+	installSqliteAsyncSubjectAccess,
 	installSqliteAsyncSubjectKeys,
+	installSqliteSubjectAccess,
 	installSqliteSubjectKeys,
+	layerSqliteAccessLog,
+	layerSqliteAsyncAccessLog,
 	layerSqliteAsyncSubjectKeys,
 	layerSqliteSubjectKeys,
 } from "@lemol/framework/privacy-sqlite";
@@ -119,6 +127,8 @@ interface Fixture {
 	readonly encryptedCustomers: (
 		seal: (every: number) => Promise<void>,
 	) => Promise<void>;
+	readonly installAccess: () => Promise<void>;
+	readonly writeAccesses: (count: number) => Promise<void>;
 	readonly close: () => void;
 }
 
@@ -262,6 +272,23 @@ const syncFixture = (open: (typeof sqliteDrivers)[number][1]) => async () => {
 				),
 			);
 		},
+		installAccess: () => run(installSqliteSubjectAccess()),
+		writeAccesses: (count) => {
+			const accessLayer = layerSqliteAccessLog().pipe(Layer.provide(layer));
+
+			return Effect.runPromise(
+				Effect.gen(function* () {
+					for (let n = 1; n <= count; n++) {
+						yield* withAccess(
+							{ actor: `dr-${n}`, purpose: "treatment" },
+							recordAccess(`pat-${n}`, {
+								what: { readModel: "chart" },
+							}),
+						);
+					}
+				}).pipe(Effect.provide(accessLayer)),
+			);
+		},
 		close: handle.close,
 	} satisfies Fixture;
 };
@@ -368,6 +395,25 @@ const asyncFixture =
 						Effect.flatMap(SubjectKeys, (each) => each.destroy("cus-1")),
 						keysLayer,
 					),
+				);
+			},
+			installAccess: () => run(installSqliteAsyncSubjectAccess()),
+			writeAccesses: (count) => {
+				const accessLayer = layerSqliteAsyncAccessLog().pipe(
+					Layer.provide(layer),
+				);
+
+				return Effect.runPromise(
+					Effect.gen(function* () {
+						for (let n = 1; n <= count; n++) {
+							yield* withAccess(
+								{ actor: `dr-${n}`, purpose: "treatment" },
+								recordAccess(`pat-${n}`, {
+									what: { readModel: "chart" },
+								}),
+							);
+						}
+					}).pipe(Effect.provide(accessLayer)),
 				);
 			},
 			close: handle.close,
@@ -1011,6 +1057,178 @@ describe.each(kinds)("integrity on %s", (_name, open) => {
 				status: "sound",
 				verifiedEvents: 2,
 				unsealed: 0,
+			});
+		});
+	});
+
+	describe("access record sealing", () => {
+		interface AccessRowSummary {
+			readonly seq: number;
+			readonly id: string;
+		}
+
+		const accessRows = async (): Promise<ReadonlyArray<AccessRowSummary>> =>
+			(
+				await fx.all<{ readonly seq: number | string; readonly id: string }>(
+					"SELECT CAST(seq AS TEXT) AS seq, id FROM subject_access ORDER BY seq",
+				)
+			).map((row) => ({ seq: Number(row.seq), id: row.id }));
+
+		const dropAccessTriggers = async () => {
+			await fx.exec("DROP TRIGGER subject_access_no_update");
+			await fx.exec("DROP TRIGGER subject_access_no_delete");
+		};
+
+		const sealedAccesses = async () => {
+			await fx.installAccess();
+			await writeCounters(1, 2);
+			await fx.writeAccesses(7);
+
+			const { sealer, offered } = await sealsOf({ every: 3 });
+			const seals = await Effect.runPromise(sealer.catchUp);
+
+			return { seals, offered, rows: await accessRows() };
+		};
+
+		it("seals subject_access rows in seq order with the same signing and onSeal", async () => {
+			const { seals, offered, rows } = await sealedAccesses();
+			const report = await fx.verify({ verifier: key, externalSeals: offered });
+
+			expect(seals.map((seal) => seal.sealSeq)).toEqual([1, 2]);
+			expect(offered).toEqual([...seals]);
+			expect(report).toMatchObject({
+				status: "sound",
+				sealCount: 2,
+				verifiedEvents: 2,
+				unsealed: 0,
+				verifiedAccesses: 6,
+				unsealedAccesses: 1,
+				accessSealedTo: rows[5]?.seq,
+			});
+		});
+
+		it("reports an access record altered by SQL", async () => {
+			const { offered, rows } = await sealedAccesses();
+			const target = rows[2] as AccessRowSummary;
+
+			await dropAccessTriggers();
+			await fx.exec(
+				"UPDATE subject_access SET actor = ? WHERE id = ?",
+				"mallory",
+				target.id,
+			);
+
+			const report = await fx.verify({ verifier: key, externalSeals: offered });
+
+			expect(report).toMatchObject({
+				status: "broken",
+				kind: "altered",
+				accessId: target.id,
+				accessSeq: target.seq,
+				sealSeq: 1,
+			});
+		});
+
+		it("reports an access record deleted by SQL as missing", async () => {
+			const { offered, rows } = await sealedAccesses();
+			const target = rows[4] as AccessRowSummary;
+
+			await dropAccessTriggers();
+			await fx.exec("DELETE FROM subject_access WHERE id = ?", target.id);
+
+			const report = await fx.verify({ verifier: key, externalSeals: offered });
+
+			expect(report).toMatchObject({
+				status: "broken",
+				kind: "missing",
+				accessId: target.id,
+				accessSeq: target.seq,
+				sealSeq: 2,
+			});
+		});
+
+		it("reports two access records with their seq swapped as out_of_order", async () => {
+			const { rows } = await sealedAccesses();
+			const a = rows[0] as AccessRowSummary;
+			const b = rows[2] as AccessRowSummary;
+
+			await dropAccessTriggers();
+			await fx.exec("UPDATE subject_access SET seq = 9999 WHERE id = ?", a.id);
+			await fx.exec(
+				"UPDATE subject_access SET seq = ? WHERE id = ?",
+				a.seq,
+				b.id,
+			);
+			await fx.exec(
+				"UPDATE subject_access SET seq = ? WHERE id = ?",
+				b.seq,
+				a.id,
+			);
+
+			expect(await fx.verify()).toMatchObject({
+				status: "broken",
+				kind: "out_of_order",
+				accessId: a.id,
+				accessSeq: a.seq,
+				sealSeq: 1,
+			});
+		});
+
+		it("reports an access record inserted into a sealed seq gap", async () => {
+			await fx.installAccess();
+			await fx.writeAccesses(3);
+			await dropAccessTriggers();
+
+			const initial = await accessRows();
+			const middle = initial[1] as AccessRowSummary;
+
+			await fx.exec("DELETE FROM subject_access WHERE id = ?", middle.id);
+
+			const sealer = await fx.sealer({ every: 5, sign: key });
+
+			await Effect.runPromise(sealer.sealNow);
+
+			await fx.exec(
+				`INSERT INTO subject_access (seq, id, subject, actor, purpose, emergency, what, at, instance, kind)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				middle.seq,
+				"forged-access",
+				"pat-x",
+				"mallory",
+				"treatment",
+				0,
+				JSON.stringify({ kind: "read-model", model: "chart", id: "pat-x" }),
+				Date.now(),
+				"host:1",
+				"query",
+			);
+
+			expect(await fx.verify({ verifier: key })).toMatchObject({
+				status: "broken",
+				kind: "altered",
+				accessId: "forged-access",
+				accessSeq: middle.seq,
+				sealSeq: 1,
+			});
+		});
+
+		it("seals remaining access records on sealNow even with no new events", async () => {
+			await fx.installAccess();
+			await fx.writeAccesses(2);
+
+			const sealer = await fx.sealer({ every: 5, sign: key });
+			const sealed = await Effect.runPromise(sealer.sealNow);
+			const empty = await Effect.runPromise(sealer.sealNow);
+			const report = await fx.verify({ verifier: key });
+
+			expect(sealed.map((seal) => seal.eventCount)).toEqual([0]);
+			expect(empty).toEqual([]);
+			expect(report).toMatchObject({
+				status: "sound",
+				sealCount: 1,
+				verifiedEvents: 0,
+				verifiedAccesses: 2,
+				unsealedAccesses: 0,
 			});
 		});
 	});

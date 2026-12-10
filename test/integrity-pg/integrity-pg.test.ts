@@ -10,6 +10,7 @@ import {
 	ed25519Seal,
 	ed25519SealVerifier,
 	generateEd25519SealKeyPair,
+	hashAccessRecord,
 	hashPayload,
 	hmacSeal,
 } from "@lemol/framework/integrity";
@@ -22,9 +23,16 @@ import {
 	makePgRevokeEventsWriteSql,
 	verifyPgLog,
 } from "@lemol/framework/integrity-pg";
-import { SubjectKeys, encrypted } from "@lemol/framework/privacy";
 import {
+	SubjectKeys,
+	encrypted,
+	recordAccess,
+	withAccess,
+} from "@lemol/framework/privacy";
+import {
+	installPgSubjectAccess,
 	installPgSubjectKeys,
+	layerPgAccessLog,
 	layerPgSubjectKeys,
 } from "@lemol/framework/privacy-pg";
 import { Effect, Layer, Redacted, type Schema } from "effect";
@@ -828,9 +836,13 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 		it("revokes UPDATE and DELETE on the events table from the application's role", async () => {
 			const role = `app_${crypto.randomUUID().replaceAll("-", "")}`;
 
-			expect(makePgRevokeEventsWriteSql(role)).toEqual([
+			const statements = makePgRevokeEventsWriteSql(role);
+
+			expect(statements[0]).toBe(
 				`REVOKE UPDATE, DELETE, TRUNCATE ON "events" FROM "${role}"`,
-			]);
+			);
+			expect(statements.length).toBe(2);
+			expect(statements[1]).toContain(`"subject_access"`);
 
 			try {
 				const out = await pg.run(
@@ -888,6 +900,366 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 					),
 				);
 			}
+		});
+
+		it("revokes UPDATE, DELETE and TRUNCATE on subject_access from the application's role", async () => {
+			const role = `app_${crypto.randomUUID().replaceAll("-", "")}`;
+
+			try {
+				const out = await pg.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+
+						yield* installPgSubjectAccess();
+						yield* withAccess(
+							{ actor: "dr-1", purpose: "treatment" },
+							recordAccess("pat-1", {
+								what: { readModel: "chart" },
+							}),
+						).pipe(Effect.provide(layerPgAccessLog()));
+
+						// Drop the append-only triggers so the grant itself is what refuses.
+						yield* sql.unsafe(
+							`DROP TRIGGER subject_access_append_only ON subject_access`,
+						);
+						yield* sql.unsafe(
+							`DROP TRIGGER subject_access_no_truncate ON subject_access`,
+						);
+
+						yield* sql.unsafe(`CREATE ROLE "${role}" NOLOGIN`);
+						yield* sql.unsafe(
+							`GRANT USAGE ON SCHEMA "${pg.schema}" TO "${role}"`,
+						);
+						yield* sql.unsafe(
+							`GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON subject_access TO "${role}"`,
+						);
+						yield* sql.unsafe(
+							`GRANT USAGE, SELECT ON SEQUENCE subject_access_seq_seq TO "${role}"`,
+						);
+						yield* installSchema(makePgRevokeEventsWriteSql(role));
+
+						const as = (statement: string) =>
+							sql
+								.withTransaction(
+									Effect.andThen(
+										sql.unsafe(`SET LOCAL ROLE "${role}"`),
+										sql.unsafe(statement),
+									),
+								)
+								.pipe(
+									Effect.as("allowed"),
+									Effect.catch((error) =>
+										Effect.succeed(
+											`${error.reason._tag}: ${String(error.reason.cause)}`,
+										),
+									),
+								);
+
+						return {
+							select: yield* as(`SELECT count(*) FROM subject_access`),
+							update: yield* as(`UPDATE subject_access SET actor = 'mallory'`),
+							remove: yield* as(`DELETE FROM subject_access`),
+							truncate: yield* as(`TRUNCATE subject_access`),
+						};
+					}),
+				);
+
+				expect(out.select).toBe("allowed");
+				expect(out.update).toContain("AuthorizationError");
+				expect(out.update).toContain("permission denied");
+				expect(out.remove).toContain("AuthorizationError");
+				expect(out.remove).toContain("permission denied");
+				expect(out.truncate).toContain("AuthorizationError");
+				expect(out.truncate).toContain("permission denied");
+			} finally {
+				await pg.run(
+					Effect.flatMap(Effect.service(SqlClient), (sql) =>
+						Effect.ignore(
+							sql.unsafe(
+								`DROP OWNED BY "${role}"; DROP ROLE IF EXISTS "${role}"`,
+							),
+						),
+					),
+				);
+			}
+		});
+	});
+
+	describe("access record sealing", () => {
+		interface AccessRowSummary {
+			readonly seq: number;
+			readonly id: string;
+		}
+
+		const accessRows = Effect.flatMap(Effect.service(SqlClient), (sql) =>
+			sql<{ readonly seq: string; readonly id: string }>`
+				SELECT seq::text AS seq, id FROM subject_access ORDER BY seq
+			`.pipe(
+				Effect.map((rows): ReadonlyArray<AccessRowSummary> =>
+					rows.map((row) => ({ seq: Number(row.seq), id: row.id })),
+				),
+			),
+		);
+
+		const writeAccesses = (count: number) =>
+			Effect.gen(function* () {
+				for (let n = 1; n <= count; n++) {
+					yield* withAccess(
+						{ actor: `dr-${n}`, purpose: "treatment" },
+						recordAccess(`pat-${n}`, {
+							what: { readModel: "chart" },
+						}),
+					);
+				}
+			}).pipe(Effect.provide(layerPgAccessLog()));
+
+		const dropAccessTriggers = Effect.gen(function* () {
+			yield* exec(`DROP TRIGGER subject_access_append_only ON subject_access`);
+			yield* exec(`DROP TRIGGER subject_access_no_truncate ON subject_access`);
+		});
+
+		const sealedAccesses = Effect.gen(function* () {
+			yield* installPgSubjectAccess();
+			yield* writeCounters(1, 2);
+			yield* writeAccesses(7);
+
+			const { sealer, offered } = sealsOf({ every: 3 });
+			const created = yield* sealer;
+			const seals = yield* created.catchUp;
+
+			return { seals, offered, rows: yield* accessRows };
+		});
+
+		it("seals subject_access rows in seq order with the same signing and onSeal", async () => {
+			const out = await pg.run(
+				Effect.gen(function* () {
+					const { seals, offered, rows } = yield* sealedAccesses;
+					const report = yield* verifyPgLog({
+						verifier: key,
+						externalSeals: offered,
+					});
+
+					return { seals, offered, rows, report };
+				}),
+			);
+
+			// 7 accesses with every=3 -> 2 full seals (3 + 3), 1 unsealed.
+			expect(out.seals.map((seal) => seal.sealSeq)).toEqual([1, 2]);
+			expect(out.offered).toEqual([...out.seals]);
+			expect(out.report).toMatchObject({
+				status: "sound",
+				sealCount: 2,
+				verifiedEvents: 2,
+				unsealed: 0,
+				verifiedAccesses: 6,
+				unsealedAccesses: 1,
+				accessSealedTo: out.rows[5]?.seq,
+			});
+		});
+
+		it("reports an access record altered by SQL", async () => {
+			const out = await pg.run(
+				Effect.gen(function* () {
+					const { offered, rows } = yield* sealedAccesses;
+					const target = rows[2] as AccessRowSummary;
+
+					yield* dropAccessTriggers;
+					yield* exec(
+						`UPDATE subject_access SET actor = 'mallory' WHERE id = '${target.id}'`,
+					);
+
+					return {
+						target,
+						report: yield* verifyPgLog({
+							verifier: key,
+							externalSeals: offered,
+						}),
+					};
+				}),
+			);
+
+			expect(out.report).toMatchObject({
+				status: "broken",
+				kind: "altered",
+				accessId: out.target.id,
+				accessSeq: out.target.seq,
+				sealSeq: 1,
+			});
+		});
+
+		it("reports an access record altered together with its stored hash, at its seal", async () => {
+			const out = await pg.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+					const { offered, rows } = yield* sealedAccesses;
+					const target = rows[2] as AccessRowSummary;
+
+					yield* dropAccessTriggers;
+					yield* exec(
+						`UPDATE subject_access SET actor = 'mallory' WHERE id = '${target.id}'`,
+					);
+
+					const altered = yield* sql<{
+						readonly id: string;
+						readonly subject: string;
+						readonly actor: string | null;
+						readonly purpose: string | null;
+						readonly emergency: boolean;
+						readonly what: string;
+						readonly at: string;
+						readonly instance: string;
+						readonly kind: string;
+					}>`
+						SELECT id, subject, actor, purpose, emergency, what::text AS what,
+							to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
+							instance, kind
+						FROM subject_access WHERE id = ${target.id}
+					`;
+
+					const row = altered[0]!;
+					const forgedHash = hashAccessRecord({
+						...row,
+						what: JSON.parse(row.what) as Schema.Json,
+					});
+
+					yield* exec(
+						`UPDATE events_access_hashes SET access_hash = '${forgedHash}' WHERE access_id = '${target.id}'`,
+					);
+
+					return yield* verifyPgLog({
+						verifier: key,
+						externalSeals: offered,
+					});
+				}),
+			);
+
+			expect(out).toMatchObject({
+				status: "broken",
+				kind: "altered",
+				sealSeq: 1,
+			});
+			expect(
+				out.status === "broken" ? out.accessId : "unexpected",
+			).toBeUndefined();
+		});
+
+		it("reports an access record deleted by SQL as missing", async () => {
+			const out = await pg.run(
+				Effect.gen(function* () {
+					const { offered, rows } = yield* sealedAccesses;
+					const target = rows[4] as AccessRowSummary;
+
+					yield* dropAccessTriggers;
+					yield* exec(`DELETE FROM subject_access WHERE id = '${target.id}'`);
+
+					return {
+						target,
+						report: yield* verifyPgLog({
+							verifier: key,
+							externalSeals: offered,
+						}),
+					};
+				}),
+			);
+
+			expect(out.report).toMatchObject({
+				status: "broken",
+				kind: "missing",
+				accessId: out.target.id,
+				accessSeq: out.target.seq,
+				sealSeq: 2,
+			});
+		});
+
+		it("reports two access records with their seq swapped as out_of_order", async () => {
+			const out = await pg.run(
+				Effect.gen(function* () {
+					const { rows } = yield* sealedAccesses;
+					const a = rows[0] as AccessRowSummary;
+					const b = rows[2] as AccessRowSummary;
+
+					yield* dropAccessTriggers;
+					yield* exec(
+						`UPDATE subject_access SET seq = 9999 WHERE id = '${a.id}'`,
+					);
+					yield* exec(
+						`UPDATE subject_access SET seq = ${a.seq} WHERE id = '${b.id}'`,
+					);
+					yield* exec(
+						`UPDATE subject_access SET seq = ${b.seq} WHERE id = '${a.id}'`,
+					);
+
+					return { a, report: yield* verifyPgLog() };
+				}),
+			);
+
+			expect(out.report).toMatchObject({
+				status: "broken",
+				kind: "out_of_order",
+				accessId: out.a.id,
+				accessSeq: out.a.seq,
+				sealSeq: 1,
+			});
+		});
+
+		it("reports an access record inserted into a sealed seq gap", async () => {
+			const out = await pg.run(
+				Effect.gen(function* () {
+					yield* installPgSubjectAccess();
+					yield* writeAccesses(1);
+					// Advance the sequence past a gap (simulating a rolled-back tx).
+					yield* exec(`SELECT nextval('subject_access_seq_seq')`);
+					yield* writeAccesses(1);
+
+					const sealer = yield* makePgLogSealer({ every: 5, sign: key });
+
+					yield* sealer.sealNow;
+
+					const rows = yield* accessRows;
+					const gapSeq = (rows[0]?.seq ?? 0) + 1;
+
+					yield* exec(
+						`INSERT INTO subject_access (seq, id, subject, actor, purpose, emergency, what, at, instance, kind)
+						VALUES (${gapSeq}, 'forged-access', 'pat-x', 'mallory', 'treatment', false, '{"kind":"read-model","model":"chart","id":"pat-x"}'::jsonb, now(), 'host:1', 'query')`,
+					);
+
+					return { gapSeq, report: yield* verifyPgLog({ verifier: key }) };
+				}),
+			);
+
+			expect(out.report).toMatchObject({
+				status: "broken",
+				kind: "altered",
+				accessId: "forged-access",
+				accessSeq: out.gapSeq,
+				sealSeq: 1,
+			});
+		});
+
+		it("seals remaining access records on sealNow even with no new events", async () => {
+			const out = await pg.run(
+				Effect.gen(function* () {
+					yield* installPgSubjectAccess();
+					yield* writeAccesses(2);
+
+					const sealer = yield* makePgLogSealer({ every: 5, sign: key });
+					const sealed = yield* sealer.sealNow;
+					const empty = yield* sealer.sealNow;
+					const report = yield* verifyPgLog({ verifier: key });
+
+					return { sealed, empty, report };
+				}),
+			);
+
+			expect(out.sealed.map((seal) => seal.eventCount)).toEqual([0]);
+			expect(out.empty).toEqual([]);
+			expect(out.report).toMatchObject({
+				status: "sound",
+				sealCount: 1,
+				verifiedEvents: 0,
+				verifiedAccesses: 2,
+				unsealedAccesses: 0,
+			});
 		});
 	});
 });

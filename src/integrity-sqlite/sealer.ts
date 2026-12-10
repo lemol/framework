@@ -13,6 +13,7 @@ import {
 } from "@lemol/framework/eventstore-sqlite";
 import {
 	DEFAULT_EVENT_REWRITES_TABLE,
+	DEFAULT_SUBJECT_ACCESS_TABLE,
 	type PreparedSeal,
 	type Seal,
 	type SealSigner,
@@ -65,6 +66,8 @@ export interface SqliteLogSealerOptions<E = never, R = never> {
 	readonly checkpointsTable?: string | undefined;
 	/** Where recorded rewrites are read: see `DEFAULT_EVENT_REWRITES_TABLE`. */
 	readonly rewritesTable?: string | undefined;
+	/** Where access records are read: see `DEFAULT_SUBJECT_ACCESS_TABLE`. */
+	readonly accessTable?: string | undefined;
 }
 
 export type SqliteLogSealerError<E = never> = DataError | SealSigningError | E;
@@ -134,8 +137,17 @@ interface Backend {
 
 type Advance =
 	| { readonly status: "busy" }
-	| { readonly status: "sealed"; readonly seal: Seal; readonly next: number }
-	| { readonly status: "waiting"; readonly next: number };
+	| {
+			readonly status: "sealed";
+			readonly seal: Seal;
+			readonly next: number;
+			readonly nextAccess: number;
+	  }
+	| {
+			readonly status: "waiting";
+			readonly next: number;
+			readonly nextAccess: number;
+	  };
 
 const makeSealer = <E, R>(
 	backend: Backend,
@@ -181,21 +193,29 @@ const makeSealer = <E, R>(
 
 			const events = yield* store.eventsAfter({ globalSeq: from }, every);
 			const next = events.at(-1)?.position.globalSeq ?? from;
+			const fromAccess = yield* store.latestAccessSeq;
+			const accesses = yield* store.accessesAfter(fromAccess, every);
+			const nextAccess = accesses.at(-1)?.seq ?? fromAccess;
 
-			if (events.length < every && !force) {
-				return { status: "waiting", next } as const;
+			if (events.length < every && accesses.length < every && !force) {
+				return { status: "waiting", next, nextAccess } as const;
 			}
 
 			const records = yield* pendingSealEntries(store);
 
-			if (events.length === 0 && records.length === 0) {
-				return { status: "waiting", next } as const;
+			if (
+				events.length === 0 &&
+				accesses.length === 0 &&
+				records.length === 0
+			) {
+				return { status: "waiting", next, nextAccess } as const;
 			}
 
 			const last = yield* store.latestSeal;
 
 			const prepared = yield* prepareSeal({
 				events,
+				accesses,
 				records,
 				last,
 				start: startSealPosition,
@@ -209,7 +229,12 @@ const makeSealer = <E, R>(
 
 			yield* offer(prepared.seal);
 
-			return { status: "sealed", seal: prepared.seal, next } as const;
+			return {
+				status: "sealed",
+				seal: prepared.seal,
+				next,
+				nextAccess,
+			} as const;
 		});
 
 	// Whatever was written before the call is final: SQLite commits one
@@ -217,6 +242,7 @@ const makeSealer = <E, R>(
 	const sealUpTo = (force: boolean) =>
 		Effect.gen(function* () {
 			const target = yield* backend.tip;
+			const accessTarget = yield* store.accessTip;
 			const sealed: Array<Seal> = [];
 
 			while (true) {
@@ -231,7 +257,10 @@ const makeSealer = <E, R>(
 
 				if (outcome.status === "sealed") sealed.push(outcome.seal);
 
-				if (outcome.status === "waiting" || outcome.next >= target) {
+				if (
+					outcome.status === "waiting" ||
+					(outcome.next >= target && outcome.nextAccess >= accessTarget)
+				) {
 					return sealed as ReadonlyArray<Seal>;
 				}
 			}
@@ -311,6 +340,7 @@ export const makeSqliteLogSealer = Effect.fnUntraced(function* <
 		syncQuery(db),
 		eventsTable,
 		options.rewritesTable ?? DEFAULT_EVENT_REWRITES_TABLE,
+		options.accessTable ?? DEFAULT_SUBJECT_ACCESS_TABLE,
 	);
 
 	yield* Effect.fromResult(checkpoints.ensure(name));
@@ -414,6 +444,7 @@ export const makeSqliteBatchLogSealer = Effect.fnUntraced(function* <
 		asyncQuery(db),
 		eventsTable,
 		options.rewritesTable ?? DEFAULT_EVENT_REWRITES_TABLE,
+		options.accessTable ?? DEFAULT_SUBJECT_ACCESS_TABLE,
 	);
 
 	yield* checkpoints.ensure(name);

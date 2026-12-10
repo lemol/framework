@@ -10,6 +10,7 @@ import {
 } from "@lemol/framework/eventstore-pg";
 import {
 	DEFAULT_EVENT_REWRITES_TABLE,
+	DEFAULT_SUBJECT_ACCESS_TABLE,
 	type PreparedSeal,
 	type Seal,
 	type SealSigner,
@@ -50,6 +51,8 @@ export interface PgLogSealerOptions<E = never, R = never> {
 	readonly checkpointsTable?: string | undefined;
 	/** Where recorded rewrites are read: see `DEFAULT_EVENT_REWRITES_TABLE`. */
 	readonly rewritesTable?: string | undefined;
+	/** Where access records are read: see `DEFAULT_SUBJECT_ACCESS_TABLE`. */
+	readonly accessTable?: string | undefined;
 }
 
 export type PgLogSealerError<E = never> = DataError | SealSigningError | E;
@@ -91,8 +94,14 @@ type Advance =
 			readonly status: "sealed";
 			readonly seal: Seal;
 			readonly next: EventPosition;
+			readonly nextAccessSeq: number;
 	  }
-	| { readonly status: "waiting"; readonly next: EventPosition };
+	| {
+			readonly status: "waiting";
+			readonly next: EventPosition;
+			readonly nextAccessSeq: number;
+			readonly accessSettled: boolean;
+	  };
 
 /**
  * The log's sealer: a consumer behind a checkpoint, like a projector, that
@@ -134,6 +143,7 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 		sql,
 		eventsTable,
 		options.rewritesTable ?? DEFAULT_EVENT_REWRITES_TABLE,
+		options.accessTable ?? DEFAULT_SUBJECT_ACCESS_TABLE,
 	);
 
 	yield* checkpoints.ensure(name);
@@ -141,6 +151,7 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 	const write = Effect.fnUntraced(function* ({
 		seal,
 		hashes,
+		accessHashes,
 		records,
 	}: PreparedSeal) {
 		yield* sql`
@@ -175,6 +186,20 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 			`;
 		}
 
+		if (accessHashes.length > 0) {
+			const rows = accessHashes.map((each) => ({
+				s: each.seq,
+				id: each.accessId,
+				h: each.accessHash,
+			}));
+
+			yield* sql`
+				INSERT INTO ${store.accessHashes} (seq, access_id, access_hash, seal_seq)
+				SELECT (r->>'s')::bigint, r->>'id', r->>'h', ${seal.sealSeq}
+				FROM jsonb_array_elements(${JSON.stringify(rows)}::text::jsonb) AS r
+			`;
+		}
+
 		for (const [ordinal, record] of records.entries()) {
 			yield* sql`
 				INSERT INTO ${store.entries} (seal_seq, ordinal, kind, aggregate_type,
@@ -205,16 +230,40 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 					filter: { includeArchived: true },
 				});
 
-				const full = batch.events.length >= every;
+				const lastAccessSeq = yield* store.latestAccessSeq;
+
+				const accessBatch = yield* store.readFinalAccesses(
+					lastAccessSeq,
+					every,
+				);
+
+				const nextAccessSeq = accessBatch.records.at(-1)?.seq ?? lastAccessSeq;
+
+				const full =
+					batch.events.length >= every || accessBatch.records.length >= every;
 
 				if (!full && !force) {
-					return { status: "waiting", next: batch.next } as const;
+					return {
+						status: "waiting",
+						next: batch.next,
+						nextAccessSeq,
+						accessSettled: accessBatch.settled,
+					} as const;
 				}
 
 				const records = yield* pendingSealEntries(store);
 
-				if (batch.events.length === 0 && records.length === 0) {
-					return { status: "waiting", next: batch.next } as const;
+				if (
+					batch.events.length === 0 &&
+					accessBatch.records.length === 0 &&
+					records.length === 0
+				) {
+					return {
+						status: "waiting",
+						next: batch.next,
+						nextAccessSeq,
+						accessSettled: accessBatch.settled,
+					} as const;
 				}
 
 				const prepared = yield* prepareSeal({
@@ -222,6 +271,7 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 						...event,
 						position: toSealPosition(event),
 					})),
+					accesses: accessBatch.records,
 					records,
 					last: yield* store.latestSeal,
 					start: startSealPosition,
@@ -236,13 +286,19 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 
 				if (options.onSeal !== undefined) yield* options.onSeal(seal);
 
-				return { status: "sealed", seal, next: batch.next } as const;
+				return {
+					status: "sealed",
+					seal,
+					next: batch.next,
+					nextAccessSeq,
+				} as const;
 			}),
 		);
 
 	const sealUpTo = (force: boolean) =>
 		Effect.gen(function* () {
 			const target = yield* reader.tip;
+			const accessTarget = yield* store.accessTip;
 			const sealed: Array<Seal> = [];
 
 			while (true) {
@@ -256,7 +312,8 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 
 				if (
 					outcome.status === "waiting" &&
-					comparePositions(outcome.next, target) >= 0
+					comparePositions(outcome.next, target) >= 0 &&
+					(outcome.nextAccessSeq >= accessTarget || outcome.accessSettled)
 				) {
 					return sealed as ReadonlyArray<Seal>;
 				}

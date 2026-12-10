@@ -3,10 +3,12 @@ import {
 	GENESIS_SEAL_HASH,
 	combineEventHash,
 	computeSealHash,
+	hashAccessRecord,
 	hashStoredEvent,
 } from "./hash";
 import type { SealSigner, SealSigningError } from "./signing";
 import {
+	type AccessRecordHashInput,
 	type EventHashInput,
 	type LogBreakKind,
 	type RecordedRewrite,
@@ -14,6 +16,7 @@ import {
 	type Seal,
 	type SealEntry,
 	type SealPosition,
+	type SealedAccessEntry,
 	type SealedEventEntry,
 	type SealedRewriteEntry,
 	type SealedTombstoneEntry,
@@ -35,9 +38,21 @@ import {
  */
 export const DEFAULT_EVENT_REWRITES_TABLE = "event_rewrites";
 
+/**
+ * Where reads of protected data are recorded, on every store: one row per
+ * read, ordered by `seq`. A sealer and a verifier read it when it exists and
+ * pass over it when it does not.
+ */
+export const DEFAULT_SUBJECT_ACCESS_TABLE = "subject_access";
+
 /** An event as stored, with its place in the log. */
 export interface PositionedEvent extends EventHashInput {
 	readonly position: SealPosition;
+}
+
+/** An access record as stored, with its sequence number. */
+export interface PositionedAccessRecord extends AccessRecordHashInput {
+	readonly seq: number;
 }
 
 /** A row of the sealer's hashes table: the hash of one event it sealed. */
@@ -49,6 +64,14 @@ export interface StoredEventHash {
 	readonly envelopeHash: string;
 	readonly payloadHash: string;
 	readonly eventHash: string;
+	readonly sealSeq: number;
+}
+
+/** A row of the sealer's access hashes table: the hash of one access record it sealed. */
+export interface StoredAccessHash {
+	readonly seq: number;
+	readonly accessId: string;
+	readonly accessHash: string;
 	readonly sealSeq: number;
 }
 
@@ -70,6 +93,14 @@ export interface SealedRecord {
 export interface UncoveredEvent {
 	readonly eventId: string;
 	readonly position: SealPosition;
+	/** Whether any seal has a hash of it. */
+	readonly hashed: boolean;
+}
+
+/** An access record in a seal's range that the seal does not cover. */
+export interface UncoveredAccessRecord {
+	readonly accessId: string;
+	readonly seq: number;
 	/** Whether any seal has a hash of it. */
 	readonly hashed: boolean;
 }
@@ -109,6 +140,24 @@ export interface LogIntegrityReads<E> {
 		after: SealPosition,
 		upTo: SealPosition | undefined,
 	) => Effect.Effect<number, E>;
+	/** The access record hashes seal `sealSeq` committed to, in `seq` order. */
+	readonly accessHashesOf: (
+		sealSeq: number,
+	) => Effect.Effect<ReadonlyArray<StoredAccessHash>, E>;
+	/** The highest access `seq` covered by seals up to `sealSeq`, or `0` if none. */
+	readonly accessSeqUpTo: (sealSeq: number) => Effect.Effect<number, E>;
+	/** The access records with these ids that are still stored, by id. */
+	readonly accessesById: (
+		ids: ReadonlyArray<string>,
+	) => Effect.Effect<ReadonlyMap<string, PositionedAccessRecord>, E>;
+	/** The first access record in `(afterSeq, upToSeq]` that seal `sealSeq` does not cover. */
+	readonly firstUncoveredAccess: (
+		afterSeq: number,
+		upToSeq: number,
+		sealSeq: number,
+	) => Effect.Effect<UncoveredAccessRecord | undefined, E>;
+	/** How many access records lie past `afterSeq`; `0` when there is no table. */
+	readonly countAccessesAfter: (afterSeq: number) => Effect.Effect<number, E>;
 }
 
 export const aggregateKey = (aggregateType: string, aggregateId: string) =>
@@ -184,10 +233,11 @@ export const pendingSealEntries = <E>(
 		return pending;
 	});
 
-/** A seal ready to commit, with the hashes of the events it covers. */
+/** A seal ready to commit, with the hashes of the events and access records it covers. */
 export interface PreparedSeal {
 	readonly seal: Seal;
 	readonly hashes: ReadonlyArray<StoredEventHash>;
+	readonly accessHashes: ReadonlyArray<StoredAccessHash>;
 	/** The tombstones and rewrites it commits to, in its order. */
 	readonly records: ReadonlyArray<SealEntry>;
 }
@@ -195,6 +245,8 @@ export interface PreparedSeal {
 export interface PrepareSealInput {
 	/** The events it covers, in log order. */
 	readonly events: ReadonlyArray<PositionedEvent>;
+	/** The access records it covers, in `seq` order. */
+	readonly accesses?: ReadonlyArray<PositionedAccessRecord> | undefined;
 	readonly records: ReadonlyArray<SealEntry>;
 	/** The seal it chains from; `undefined` for the first. */
 	readonly last: Seal | undefined;
@@ -205,8 +257,9 @@ export interface PrepareSealInput {
 }
 
 /**
- * Hashes each event, chains the next seal from `last` over the hashes and the
- * records, and signs it when a signer is given. Writes nothing.
+ * Hashes each event and access record, chains the next seal from `last` over
+ * the hashes and the records, and signs it when a signer is given. Writes
+ * nothing.
  */
 export const prepareSeal = Effect.fnUntraced(function* (
 	input: PrepareSealInput,
@@ -229,12 +282,27 @@ export const prepareSeal = Effect.fnUntraced(function* (
 		};
 	});
 
+	const accessHashes = (input.accesses ?? []).map(
+		(record): StoredAccessHash => ({
+			seq: record.seq,
+			accessId: record.id,
+			accessHash: hashAccessRecord(record),
+			sealSeq,
+		}),
+	);
+
 	const entries: Array<SealEntry> = [
 		...hashes.map((each): SealedEventEntry => ({
 			kind: "event",
 			position: each.position,
 			eventId: each.eventId,
 			eventHash: each.eventHash,
+		})),
+		...accessHashes.map((each): SealedAccessEntry => ({
+			kind: "access",
+			seq: each.seq,
+			accessId: each.accessId,
+			accessHash: each.accessHash,
 		})),
 		...input.records,
 	];
@@ -256,13 +324,15 @@ export const prepareSeal = Effect.fnUntraced(function* (
 					signature: yield* input.sign.sign(sealSignatureInputOf(unsigned)),
 				};
 
-	return { seal, hashes, records: input.records };
+	return { seal, hashes, accessHashes, records: input.records };
 });
 
 interface Break {
 	readonly kind: LogBreakKind;
 	readonly at: SealPosition;
 	readonly eventId?: string | undefined;
+	readonly accessId?: string | undefined;
+	readonly accessSeq?: number | undefined;
 	readonly sealSeq: number;
 	readonly detail: string;
 }
@@ -430,6 +500,8 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 			kind: found.kind,
 			at: found.at,
 			eventId: found.eventId,
+			...(found.accessId === undefined ? {} : { accessId: found.accessId }),
+			...(found.accessSeq === undefined ? {} : { accessSeq: found.accessSeq }),
 			sealSeq: found.sealSeq,
 			detail: found.detail,
 			verifiedTo,
@@ -437,9 +509,13 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 		}));
 
 	let anchor: Seal | undefined;
+	let anchorAccessResolved = false;
+	let lastAccessSeq = 0;
+	let accessSealedTo: number | undefined;
 	let verifiedTo: SealPosition | undefined;
 	let sealCount = 0;
 	let verifiedEvents = 0;
+	let verifiedAccesses = 0;
 
 	for (const seal of seals) {
 		// The seals up to `from` are not verified; the last of them is what the
@@ -452,13 +528,34 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 
 		if (to !== undefined && compareSealPositions(seal.position, to) > 0) break;
 
+		if (!anchorAccessResolved) {
+			anchorAccessResolved = true;
+
+			if (anchor !== undefined) {
+				lastAccessSeq = yield* reads.accessSeqUpTo(anchor.sealSeq);
+			}
+		}
+
 		const fail = (
 			kind: LogBreakKind,
 			detail: string,
 			at: SealPosition = seal.position,
 			eventId?: string,
+			accessId?: string,
+			accessSeq?: number,
 		) =>
-			broken({ kind, at, eventId, sealSeq: seal.sealSeq, detail }, verifiedTo);
+			broken(
+				{
+					kind,
+					at,
+					eventId,
+					accessId,
+					accessSeq,
+					sealSeq: seal.sealSeq,
+					detail,
+				},
+				verifiedTo,
+			);
 
 		// The chain first: a seal missing between two others would otherwise
 		// show as events its successor does not cover.
@@ -598,6 +695,105 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 			);
 		}
 
+		const accessHashes = yield* reads.accessHashesOf(seal.sealSeq);
+
+		if (accessHashes.length > 0) {
+			const firstAccess = accessHashes[0] as StoredAccessHash;
+
+			if (firstAccess.seq <= lastAccessSeq) {
+				return yield* fail(
+					"out_of_order",
+					`Access record ${firstAccess.accessId} (seq ${firstAccess.seq}) in seal ${seal.sealSeq} is not after seq ${lastAccessSeq}`,
+					seal.position,
+					undefined,
+					firstAccess.accessId,
+					firstAccess.seq,
+				);
+			}
+
+			const presentAccesses = yield* reads.accessesById(
+				accessHashes.map((each) => each.accessId),
+			);
+
+			for (const stored of accessHashes) {
+				const record = presentAccesses.get(stored.accessId);
+
+				if (record === undefined) {
+					return yield* fail(
+						"missing",
+						`Access record ${stored.accessId} (seq ${stored.seq}) is sealed but no longer in the access log`,
+						seal.position,
+						undefined,
+						stored.accessId,
+						stored.seq,
+					);
+				}
+
+				if (record.seq !== stored.seq) {
+					return yield* fail(
+						"out_of_order",
+						`Access record ${stored.accessId} was sealed at seq ${stored.seq} and is now at seq ${record.seq}`,
+						seal.position,
+						undefined,
+						stored.accessId,
+						stored.seq,
+					);
+				}
+
+				const accessHash = hashAccessRecord(record);
+
+				if (accessHash !== stored.accessHash) {
+					return yield* fail(
+						"altered",
+						`Access record ${stored.accessId} (seq ${stored.seq}) differs from what was sealed`,
+						seal.position,
+						undefined,
+						stored.accessId,
+						stored.seq,
+					);
+				}
+
+				verifiedAccesses++;
+				entries.push({
+					kind: "access",
+					seq: stored.seq,
+					accessId: stored.accessId,
+					accessHash,
+				});
+			}
+
+			const upToAccessSeq = accessHashes.at(-1)!.seq;
+
+			const uncoveredAccess = yield* reads.firstUncoveredAccess(
+				lastAccessSeq,
+				upToAccessSeq,
+				seal.sealSeq,
+			);
+
+			if (uncoveredAccess !== undefined) {
+				return yield* uncoveredAccess.hashed
+					? fail(
+							"out_of_order",
+							`Access record ${uncoveredAccess.accessId} (seq ${uncoveredAccess.seq}) lies in the range of seal ${seal.sealSeq}, which did not seal it`,
+							seal.position,
+							undefined,
+							uncoveredAccess.accessId,
+							uncoveredAccess.seq,
+						)
+					: fail(
+							"altered",
+							`Access record ${uncoveredAccess.accessId} (seq ${uncoveredAccess.seq}) lies in the range of seal ${seal.sealSeq}, and no seal covers it`,
+							seal.position,
+							undefined,
+							uncoveredAccess.accessId,
+							uncoveredAccess.seq,
+						);
+			}
+
+			lastAccessSeq = upToAccessSeq;
+			accessSealedTo = upToAccessSeq;
+		}
+
 		for (const record of records) {
 			if (record.sealSeq === seal.sealSeq) entries.push(record.entry);
 		}
@@ -666,12 +862,20 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 
 	const unsealed = yield* reads.countAfter(last?.position ?? reads.start, to);
 
+	const sealedAccessSeq =
+		last === undefined ? 0 : yield* reads.accessSeqUpTo(last.sealSeq);
+
+	const unsealedAccesses = yield* reads.countAccessesAfter(sealedAccessSeq);
+
 	return {
 		status: "sound",
 		sealedTo: verifiedTo,
 		sealCount,
 		verifiedEvents,
 		unsealed,
+		verifiedAccesses,
+		unsealedAccesses,
+		accessSealedTo,
 		...(yield* report()),
 	} satisfies VerifyLogReport;
 });
