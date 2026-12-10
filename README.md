@@ -970,44 +970,58 @@ const Sealing = layerPgLogSealer({
 });
 
 const report = yield* verifyPgLog({ verifier: hmacSeal(Config.redacted("LOG_SEAL_KEY")) });
-// { status: "sound", sealedTo, sealCount, verifiedEvents, unsealed: 12, … }
-// { status: "broken", kind: "altered", at, eventId, sealSeq, detail, … }
+// { status: "sound", sealedTo, lastSealSeq, sealCount, verifiedEvents, unsealed: 12, verifiedAccesses, unsealedAccesses, accessSealedTo, … }
+// { status: "broken", kind: "altered", at, eventId, accessId, accessSeq, sealSeq, detail, … }
 ```
 
 ### How sealing works
 
-**Each event is hashed as the sealer reads it.** SHA-256 over a canonical
-form of what is stored: ids, stream, version, type, schema version, payload,
-metadata and when it happened, as RFC 8785 (JCS) JSON computed in the
-application, so Postgres's `jsonb`, SQLite's text and every driver give the
-same bytes. The payload is hashed as stored, after any protection: destroying a
-subject's key changes no hash. The hashes go in a table of the sealer's own
-(`events_hashes` beside the default `events`); the events table and the append
-are as they were, and an application that adds no sealer pays nothing.
+**Each event — and each access record — is hashed as the sealer reads it.**
+SHA-256 over a canonical form of what is stored: for events, ids, stream,
+version, type, schema version, payload, metadata and when it happened; for
+`subject_access` rows (when the access table exists), every column except
+`seq` (which the seal pins separately). Both use RFC 8785 (JCS) JSON computed
+in the application, so Postgres's `jsonb`, SQLite's text and every driver give
+the same bytes. The payload is hashed as stored, after any protection:
+destroying a subject's key changes no hash. The hashes go in tables of the
+sealer's own (`events_hashes` and `events_access_hashes` beside the default
+`events`); the events and access tables and their appends are as they were,
+and an application that adds no sealer pays nothing. Existing deployments
+upgrading to access-record sealing re-run `installPgLogSealer` (or
+`installSqliteLogSealer` / `installSqliteAsyncLogSealer`), which is idempotent,
+before starting the sealer or verifier so `events_access_hashes` is in place.
 
-**Every `every` events, a seal.** The sealer is a consumer behind a
-checkpoint, like a projector. It walks the whole log in its final order,
-archived events included, and every so many events writes a seal: the position
-it reached, how many events it covers, and a hash chained from the previous
-seal's over every event hash since. A seal is the one place the order of the
-whole log is committed to, so an event altered, removed, or moved anywhere,
-and a whole aggregate deleted, all break it. Writers take no new lock; sealers
-on several nodes take turns through the checkpoint, and one chain results
-however many run.
+**A seal whenever `every` events or `every` access records are ready.** The
+sealer is a consumer behind a checkpoint, like a projector. It walks the whole
+event log in its final order, archived events included, and the access table in
+`seq` order, taking at most `every` events and at most `every` access records
+per seal so a busy read path never starves event sealing. Each seal holds the
+event position it reached, how many events it covers, and a hash chained from
+the previous seal's over every event hash and access hash since, plus any new
+tombstones and recorded rewrites. A seal commits to both streams in one chain
+under the same signing key and `onSeal`, so an event or access record altered,
+removed, inserted into a sealed range, or moved anywhere breaks it. Writers
+take no new lock; sealers on several nodes take turns through the checkpoint,
+and one chain results however many run.
 
-**`verifyLog({ from, to })`** recomputes every seal in the range from the
-events as they are stored now, and answers with the first break and its kind,
-or with the position it verified up to:
+**`verifyLog({ from, to, afterSealSeq })`** recomputes every seal in the range
+from the events and access records as they are stored now, and answers with the
+first break and its kind, or with what it verified up to (`sealedTo`,
+`lastSealSeq`, `accessSealedTo`). Pass `afterSealSeq: report.lastSealSeq` to
+resume verification across consecutive access-only seals that share an event
+position:
 
 | `kind` | What it found |
 | --- | --- |
-| `altered` | An event's payload, metadata, type, time or any other hashed field differs from what was sealed; or a seal's own hash does not match what it covers. |
-| `missing` | A sealed event is no longer in the log, and no tombstone says why. |
-| `out_of_order` | A sealed event now sits at another position. |
+| `altered` | An event's or access record's hashed fields differ from what was sealed, a stored SQLite access row is malformed, an unsealed row sits inside a sealed range, or a seal's own hash does not match what it covers. |
+| `missing` | A sealed event (with no tombstone) or a sealed access record is no longer in its table. |
+| `out_of_order` | A sealed event or access record now sits at another position or `seq`. |
 | `broken_chain` | A seal is missing, does not chain from the one before, or differs from the copy passed in `externalSeals`. |
 | `invalid_signature` | With a `verifier`, a seal is unsigned or its signature does not verify. |
 
-Events after the last seal are counted as `unsealed`, not called sound.
+Events and access records after the last seal are counted as `unsealed` and
+`unsealedAccesses`, not called sound. Broken reports identify an event with
+`eventId` or an access record with `accessId` and `accessSeq`.
 Changes that are meant are reported as what they are, not as tampering: a
 tombstoned aggregate's sealed events are listed in `tombstoned`, and a payload
 changed through a chain of recorded rewrites in `rewritten`, each with whether
@@ -1056,9 +1070,11 @@ the same seal may be offered twice, so keep one per `sealSeq`.
 
 ### Refusing the write on Postgres
 
-A hash finds a change; a grant prevents one. `makePgRevokeEventsWriteSql(role)`
-returns the statement that takes `UPDATE`, `DELETE` and `TRUNCATE` on the
-events table away from the role the application connects as:
+A hash finds a change; a grant prevents one.
+`makePgRevokeEventsWriteSql(role, eventsTable?, accessTable?)` returns the
+statements that take `UPDATE`, `DELETE` and `TRUNCATE` away from the role the
+application connects as — on the events table and, when it exists, on
+`subject_access`:
 
 ```ts
 import { makePgRevokeEventsWriteSql } from "@lemol/framework/integrity-pg";
@@ -1075,14 +1091,17 @@ has no grants: whoever can open the file can change it.
 
 ### What a seal proves, and what it does not
 
-A seal proves that the events it covers are the ones the sealer read, with
-the same content and in the same order, and that the seals before it were not
-changed since.
+A seal proves that the events and access records it covers are the ones the
+sealer read, with the same content and each in its own sequence order, and that
+the seals before it were not changed since. Within a single seal, events and
+access records are ordered independently by their own sequences rather than
+interleaved by wall clock; the shared chain bounds reads and writes relative to
+seal boundaries.
 
-- **Nothing about events newer than the last seal.** They are reported as
-  `unsealed`; one changed or deleted before the next seal is sealed as it is
-  then, and never found. The sealer has to be running, and the smaller
-  `every`, the shorter that window.
+- **Nothing about events or access records newer than the last seal.** They are
+  reported as `unsealed` and `unsealedAccesses`; one changed or deleted before
+  the next seal is sealed as it is then, and never found. The sealer has to be
+  running, and the smaller `every`, the shorter that window.
 - **Nothing at all unless seals are kept where the database's administrators
   cannot reach.** Whoever can rewrite the events and the sealer's tables can
   recompute every hash and every seal after the change. A signature under a key

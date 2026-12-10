@@ -27,10 +27,11 @@ export interface PgLogVerifierOptions {
 
 export interface PgLogVerifier {
 	/**
-	 * Recomputes every seal from `from` to `to` — every one when omitted —
-	 * from the events as they are stored now, and answers with the first break
-	 * and its kind, or with the position verified up to. Events past the last
-	 * seal are counted as `unsealed`, not as sound.
+	 * Recomputes every seal from `from` (or `afterSealSeq`) to `to` — every one
+	 * when omitted — from the events and access records as they are stored now,
+	 * and answers with the first break and its kind, or with what was verified
+	 * up to. Events and access records past the last seal are counted as
+	 * `unsealed` and `unsealedAccesses`, not as sound.
 	 *
 	 * A tombstoned aggregate's sealed events are gone on purpose, and an event
 	 * whose payload changed through a chain of recorded rewrites was changed on

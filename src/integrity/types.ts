@@ -174,6 +174,7 @@ export type LogBreakKind =
 export interface VerifyLogSound {
 	readonly status: "sound";
 	readonly sealedTo: SealPosition | undefined;
+	readonly lastSealSeq: number | undefined;
 	readonly sealCount: number;
 	readonly verifiedEvents: number;
 	readonly unsealed: number;
@@ -203,6 +204,12 @@ export type VerifyLogReport = VerifyLogSound | VerifyLogBroken;
 export interface VerifyLogOptions {
 	readonly from?: SealPosition | undefined;
 	readonly to?: SealPosition | undefined;
+	/**
+	 * Resume verification strictly after this `sealSeq` (typically `lastSealSeq`
+	 * from a prior sound report). Unlike `from`, this distinguishes consecutive
+	 * seals that share the same event position (such as access-only seals).
+	 */
+	readonly afterSealSeq?: number | undefined;
 	readonly verifier?: SealVerifier | undefined;
 	/**
 	 * Externally stored seals (for example from write-once object storage) to

@@ -107,14 +107,27 @@ export interface PgLogSealerSchemaOptions {
 }
 
 /**
- * Creates the sealer's tables if they are missing. Safe to run on every start.
- * The event store's own tables, its checkpoints among them, are
- * `installPgEventStore`'s.
+ * Creates the sealer's tables if they are missing. Safe to run on every start,
+ * and required when upgrading an existing deployment so `<eventsTable>_access_hashes`
+ * is in place before starting the sealer or verifier. The event store's own
+ * tables, its checkpoints among them, are `installPgEventStore`'s.
  */
 export const installPgLogSealer = (
 	options: PgLogSealerSchemaOptions = {},
 ): Effect.Effect<void, DataError, SqlClient> =>
 	installSchema(makePgLogSealerSchemaSql(options.eventsTable));
+
+const dollarTag = (body: string): string => {
+	let tag = "$revoke$";
+	let n = 0;
+
+	while (body.includes(tag)) {
+		n++;
+		tag = `$revoke_${n}$`;
+	}
+
+	return tag;
+};
 
 /**
  * Takes the right to change or remove events — and access records when the
@@ -136,9 +149,11 @@ export function makePgRevokeEventsWriteSql(
 	const quotedAccess = quoteIdentifier(accessTable);
 	const accessLiteral = `'${quotedAccess.replaceAll("'", "''")}'`;
 	const revokeAccess = `REVOKE UPDATE, DELETE, TRUNCATE ON ${quotedAccess} FROM ${quotedRole}`;
+	const body = ` BEGIN IF to_regclass(${accessLiteral}) IS NOT NULL THEN EXECUTE '${revokeAccess.replaceAll("'", "''")}'; END IF; END `;
+	const tag = dollarTag(body);
 
 	return [
 		`REVOKE UPDATE, DELETE, TRUNCATE ON ${quoteIdentifier(eventsTable)} FROM ${quotedRole}`,
-		`DO $$ BEGIN IF to_regclass(${accessLiteral}) IS NOT NULL THEN EXECUTE '${revokeAccess.replaceAll("'", "''")}'; END IF; END $$`,
+		`DO ${tag}${body}${tag}`,
 	];
 }

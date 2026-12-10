@@ -31,6 +31,7 @@ import {
 import {
 	type SqliteLogSealer,
 	type SqliteLogSealerOptions,
+	type SqliteLogVerifierOptions,
 	installSqliteAsyncLogSealer,
 	installSqliteLogSealer,
 	layerSqliteBatchLogSealer,
@@ -115,7 +116,10 @@ interface Fixture {
 	readonly sealer: (
 		options?: SqliteLogSealerOptions<never, never>,
 	) => Promise<SqliteLogSealer>;
-	readonly verify: (options?: VerifyLogOptions) => Promise<VerifyLogReport>;
+	readonly verify: (
+		options?: VerifyLogOptions,
+		verifierOptions?: SqliteLogVerifierOptions,
+	) => Promise<VerifyLogReport>;
 	readonly hashOf: (eventId: string) => Promise<EventDigest | undefined>;
 	/** Runs a sealer as a layer until the returned function is called. */
 	readonly background: (
@@ -127,8 +131,9 @@ interface Fixture {
 	readonly encryptedCustomers: (
 		seal: (every: number) => Promise<void>,
 	) => Promise<void>;
-	readonly installAccess: () => Promise<void>;
-	readonly writeAccesses: (count: number) => Promise<void>;
+	readonly installSealer: () => Promise<void>;
+	readonly installAccess: (table?: string) => Promise<void>;
+	readonly writeAccesses: (count: number, table?: string) => Promise<void>;
 	readonly close: () => void;
 }
 
@@ -201,9 +206,9 @@ const syncFixture = (open: (typeof sqliteDrivers)[number][1]) => async () => {
 			ok(counters.archive(id));
 		},
 		sealer: (options = {}) => run(makeSqliteLogSealer(options)),
-		verify: (options = {}) =>
+		verify: (options = {}, verifierOptions = {}) =>
 			run(
-				Effect.flatMap(makeSqliteLogVerifier(), (each) =>
+				Effect.flatMap(makeSqliteLogVerifier(verifierOptions), (each) =>
 					each.verifyLog(options),
 				),
 			),
@@ -272,9 +277,12 @@ const syncFixture = (open: (typeof sqliteDrivers)[number][1]) => async () => {
 				),
 			);
 		},
-		installAccess: () => run(installSqliteSubjectAccess()),
-		writeAccesses: (count) => {
-			const accessLayer = layerSqliteAccessLog().pipe(Layer.provide(layer));
+		installSealer: () => run(installSqliteLogSealer()),
+		installAccess: (table) => run(installSqliteSubjectAccess({ table })),
+		writeAccesses: (count, table) => {
+			const accessLayer = layerSqliteAccessLog({ table }).pipe(
+				Layer.provide(layer),
+			);
 
 			return Effect.runPromise(
 				Effect.gen(function* () {
@@ -319,9 +327,9 @@ const asyncFixture =
 			tombstone: (id) => Effect.runPromise(counters.tombstone(id)),
 			archive: (id) => Effect.runPromise(counters.archive(id)),
 			sealer: (options = {}) => run(makeSqliteBatchLogSealer(options)),
-			verify: (options = {}) =>
+			verify: (options = {}, verifierOptions = {}) =>
 				run(
-					Effect.flatMap(makeSqliteAsyncLogVerifier(), (each) =>
+					Effect.flatMap(makeSqliteAsyncLogVerifier(verifierOptions), (each) =>
 						each.verifyLog(options),
 					),
 				),
@@ -397,9 +405,10 @@ const asyncFixture =
 					),
 				);
 			},
-			installAccess: () => run(installSqliteAsyncSubjectAccess()),
-			writeAccesses: (count) => {
-				const accessLayer = layerSqliteAsyncAccessLog().pipe(
+			installSealer: () => run(installSqliteAsyncLogSealer()),
+			installAccess: (table) => run(installSqliteAsyncSubjectAccess({ table })),
+			writeAccesses: (count, table) => {
+				const accessLayer = layerSqliteAsyncAccessLog({ table }).pipe(
 					Layer.provide(layer),
 				);
 
@@ -1231,5 +1240,275 @@ describe.each(kinds)("integrity on %s", (_name, open) => {
 				unsealedAccesses: 0,
 			});
 		});
+
+		it("reports non-boolean emergency values and invalid JSON in what as altered", async () => {
+			await fx.installAccess();
+			await fx.writeAccesses(2);
+
+			const sealer = await fx.sealer({ every: 5, sign: key });
+
+			await Effect.runPromise(sealer.sealNow);
+
+			const rows = await accessRows();
+			const first = rows[0] as AccessRowSummary;
+			const second = rows[1] as AccessRowSummary;
+
+			await dropAccessTriggers();
+			await fx.exec(
+				"UPDATE subject_access SET emergency = 2 WHERE id = ?",
+				first.id,
+			);
+
+			expect(await fx.verify({ verifier: key })).toMatchObject({
+				status: "broken",
+				kind: "altered",
+				accessId: first.id,
+				accessSeq: first.seq,
+				sealSeq: 1,
+			});
+
+			await fx.exec(
+				"UPDATE subject_access SET emergency = 0 WHERE id = ?",
+				first.id,
+			);
+			await fx.exec(
+				"UPDATE subject_access SET what = '{' WHERE id = ?",
+				second.id,
+			);
+
+			expect(await fx.verify({ verifier: key })).toMatchObject({
+				status: "broken",
+				kind: "altered",
+				accessId: second.id,
+				accessSeq: second.seq,
+				sealSeq: 1,
+			});
+		});
+
+		it("reports an access record inserted at seq 0 before the first sealed record", async () => {
+			await fx.installAccess();
+			await fx.writeAccesses(1);
+
+			const sealer = await fx.sealer({ every: 1, sign: key });
+
+			await Effect.runPromise(sealer.sealNow);
+			await fx.exec(
+				`INSERT INTO subject_access (seq, id, subject, actor, purpose, emergency, what, at, instance, kind)
+				VALUES (0, 'forged-zero', 'pat-x', 'mallory', 'treatment', 0, ?, ?, 'host:1', 'query')`,
+				JSON.stringify({ kind: "read-model", model: "chart", id: "pat-x" }),
+				Date.now(),
+			);
+
+			expect(await fx.verify({ verifier: key })).toMatchObject({
+				status: "broken",
+				kind: "altered",
+				accessId: "forged-zero",
+				accessSeq: 0,
+				sealSeq: 1,
+			});
+		});
+
+		it("resumes verification across consecutive access-only seals with afterSealSeq", async () => {
+			await fx.installAccess();
+			await fx.writeAccesses(1);
+
+			const sealer = await fx.sealer({ every: 5, sign: key });
+
+			await Effect.runPromise(sealer.sealNow);
+
+			const first = await fx.verify({ verifier: key });
+
+			expect(first).toMatchObject({
+				status: "sound",
+				sealCount: 1,
+				lastSealSeq: 1,
+			});
+
+			await fx.writeAccesses(1);
+			await Effect.runPromise(sealer.sealNow);
+
+			const rows = await accessRows();
+			const secondRow = rows[1] as AccessRowSummary;
+
+			await dropAccessTriggers();
+			await fx.exec(
+				"UPDATE subject_access SET actor = 'mallory' WHERE id = ?",
+				secondRow.id,
+			);
+
+			const resumed = await fx.verify({
+				verifier: key,
+				afterSealSeq: first.status === "sound" ? first.lastSealSeq : undefined,
+			});
+
+			expect(resumed).toMatchObject({
+				status: "broken",
+				kind: "altered",
+				accessId: secondRow.id,
+				accessSeq: secondRow.seq,
+				sealSeq: 2,
+			});
+		});
+
+		it("handles spaced, keyword, and mixed-case accessTable identifiers", async () => {
+			const cases: ReadonlyArray<readonly [string, string]> = [
+				["Access log", "Access log"],
+				["select", "select"],
+				["Subject_Access", "subject_access"],
+			];
+
+			for (const [createdAs] of cases) {
+				await fx.installAccess(createdAs);
+				await fx.writeAccesses(1, createdAs);
+			}
+
+			for (const [, configuredAs] of cases) {
+				const sealer = await fx.sealer({
+					every: 5,
+					sign: key,
+					accessTable: configuredAs,
+				});
+
+				// Reset access hashes between independent table checks.
+				await fx.exec("DELETE FROM events_access_hashes");
+				await fx.exec("DELETE FROM events_seals");
+
+				const sealed = await Effect.runPromise(sealer.sealNow);
+
+				expect(sealed).toHaveLength(1);
+				expect(
+					await fx.verify({ verifier: key }, { accessTable: configuredAs }),
+				).toMatchObject({
+					status: "sound",
+					verifiedAccesses: 1,
+					unsealedAccesses: 0,
+				});
+			}
+		});
+
+		it("upgrades an existing integrity schema with signed event seals and pre-existing access rows", async () => {
+			await writeCounters(1, 2);
+
+			const sealer = await fx.sealer({ every: 2, sign: key });
+
+			await Effect.runPromise(sealer.catchUp);
+
+			// Simulate an existing deployment created before events_access_hashes existed.
+			await fx.exec("DROP TABLE events_access_hashes");
+			await fx.installAccess();
+			await fx.writeAccesses(2);
+
+			// Re-running the installer adds the access hashes table without touching existing seals.
+			await fx.installSealer();
+			await Effect.runPromise(sealer.sealNow);
+
+			expect(await fx.verify({ verifier: key })).toMatchObject({
+				status: "sound",
+				sealCount: 2,
+				verifiedEvents: 2,
+				verifiedAccesses: 2,
+				unsealed: 0,
+				unsealedAccesses: 0,
+			});
+		});
+	});
+});
+
+describe("concurrent access-only batch sealing", () => {
+	it("returns undefined instead of failing when another batch sealer commits an access-only seal mid-step", async () => {
+		const [, open] = asyncSqliteDrivers[0]!;
+		const handle = await open();
+
+		try {
+			const baseDb = handle.db;
+			const baseLayer = Layer.succeed(SqliteAsyncDatabase, baseDb);
+
+			await baseDb.batch(
+				makeSqliteEventStoreSchemaSql().map((sql) => ({ sql })),
+			);
+			await Effect.runPromise(
+				installSqliteAsyncLogSealer().pipe(Effect.provide(baseLayer)),
+			);
+			await Effect.runPromise(
+				installSqliteAsyncSubjectAccess().pipe(Effect.provide(baseLayer)),
+			);
+			await Effect.runPromise(
+				withAccess(
+					{ actor: "dr-1", purpose: "treatment" },
+					recordAccess("pat-1", { what: { readModel: "chart" } }),
+				).pipe(
+					Effect.provide(
+						layerSqliteAsyncAccessLog().pipe(Layer.provide(baseLayer)),
+					),
+				),
+			);
+
+			const paused = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			let intercepted = false;
+
+			const delayedDb: typeof baseDb = {
+				...baseDb,
+				all: async <T>(sql: string, ...params: ReadonlyArray<unknown>) => {
+					const rows = await baseDb.all<T>(sql, ...params);
+
+					if (
+						(!intercepted && sql.includes('FROM "subject_access" AS sa')) ||
+						(!intercepted && sql.includes("FROM subject_access AS sa"))
+					) {
+						intercepted = true;
+						paused.resolve();
+						await resume.promise;
+					}
+
+					return rows;
+				},
+			};
+
+			const sealerA = await Effect.runPromise(
+				makeSqliteBatchLogSealer({ every: 1, sign: key }).pipe(
+					Effect.provide(Layer.succeed(SqliteAsyncDatabase, delayedDb)),
+				),
+			);
+
+			const sealerB = await Effect.runPromise(
+				makeSqliteBatchLogSealer({ every: 1, sign: key }).pipe(
+					Effect.provide(baseLayer),
+				),
+			);
+
+			const stepA = Effect.runPromise(sealerA.step);
+
+			await paused.promise;
+
+			const sealB = await Effect.runPromise(sealerB.step);
+
+			expect(sealB?.sealSeq).toBe(1);
+
+			resume.resolve();
+
+			const sealA = await stepA;
+
+			expect(sealA).toBeUndefined();
+
+			const retryA = await Effect.runPromise(sealerA.step);
+
+			expect(retryA).toBeUndefined();
+
+			const report = await Effect.runPromise(
+				Effect.flatMap(makeSqliteAsyncLogVerifier(), (each) =>
+					each.verifyLog({ verifier: key }),
+				).pipe(Effect.provide(baseLayer)),
+			);
+
+			expect(report).toMatchObject({
+				status: "sound",
+				sealCount: 1,
+				verifiedAccesses: 1,
+				unsealedAccesses: 0,
+			});
+		} finally {
+			handle.close();
+		}
 	});
 });

@@ -115,9 +115,11 @@ interface AccessRow {
 	readonly subject: string;
 	readonly actor: string | null;
 	readonly purpose: string | null;
-	readonly emergency: Integer;
+	readonly emergency_type: string;
+	readonly emergency: string;
 	readonly what: string;
-	readonly at: Integer;
+	readonly at_type: string;
+	readonly at: string;
 	readonly instance: string;
 	readonly kind: string;
 }
@@ -130,7 +132,10 @@ interface AccessHashRow {
 }
 
 const ACCESS_COLUMNS =
-	"CAST(sa.seq AS TEXT) AS seq, sa.id, sa.subject, sa.actor, sa.purpose, CAST(sa.emergency AS TEXT) AS emergency, sa.what, CAST(sa.at AS TEXT) AS at, sa.instance, sa.kind";
+	"CAST(sa.seq AS TEXT) AS seq, sa.id, sa.subject, sa.actor, sa.purpose, typeof(sa.emergency) AS emergency_type, CAST(sa.emergency AS TEXT) AS emergency, sa.what, typeof(sa.at) AS at_type, CAST(sa.at AS TEXT) AS at, sa.instance, sa.kind";
+
+const quoteSqliteIdentifier = (name: string): string =>
+	`"${name.replaceAll('"', '""')}"`;
 
 /** The columns an event is hashed over, integers read as text so none is rounded. */
 const EVENT_COLUMNS =
@@ -185,18 +190,72 @@ const toRewrite = (row: RewriteRow): RecordedRewrite => ({
 	payloadHashAfter: row.payload_hash_after,
 });
 
+const decodeEmergency = (row: AccessRow): boolean => {
+	if (
+		row.emergency_type !== "integer" ||
+		(row.emergency !== "0" && row.emergency !== "1")
+	) {
+		throw new RangeError(
+			`Invalid stored emergency value: ${row.emergency_type}(${row.emergency})`,
+		);
+	}
+
+	return row.emergency === "1";
+};
+
+const decodeAccessAt = (row: AccessRow): string => {
+	if (row.at_type !== "integer") {
+		throw new RangeError(`Invalid stored at type: ${row.at_type}`);
+	}
+
+	return new Date(toSafeInteger(row.at, "at")).toISOString();
+};
+
 const toAccess = (row: AccessRow): PositionedAccessRecord => ({
 	seq: toSafeInteger(row.seq, "seq"),
 	id: row.id,
 	subject: row.subject,
 	actor: row.actor,
 	purpose: row.purpose,
-	emergency: Number(row.emergency) === 1,
+	emergency: decodeEmergency(row),
 	what: JSON.parse(row.what) as Schema.Json,
-	at: new Date(toSafeInteger(row.at, "at")).toISOString(),
+	at: decodeAccessAt(row),
 	instance: row.instance,
 	kind: row.kind,
 });
+
+const toAccessForVerify = (row: AccessRow): PositionedAccessRecord => {
+	const seq = toSafeInteger(row.seq, "seq");
+
+	try {
+		return {
+			seq,
+			id: row.id,
+			subject: row.subject,
+			actor: row.actor,
+			purpose: row.purpose,
+			emergency: decodeEmergency(row),
+			what: JSON.parse(row.what) as Schema.Json,
+			at: decodeAccessAt(row),
+			instance: row.instance,
+			kind: row.kind,
+		};
+	} catch (error) {
+		return {
+			seq,
+			id: row.id,
+			subject: row.subject,
+			actor: row.actor,
+			purpose: row.purpose,
+			emergency: false,
+			what: null,
+			at: "",
+			instance: row.instance,
+			kind: row.kind,
+			malformed: error instanceof Error ? error.message : String(error),
+		};
+	}
+};
 
 const toAccessHash = (row: AccessHashRow): StoredAccessHash => ({
 	seq: toSafeInteger(row.seq, "seq"),
@@ -220,6 +279,8 @@ export const makeIntegrityStore = (
 	const seals = sealsTableName(eventsTable);
 	const entries = sealEntriesTableName(eventsTable);
 	const tombstoneTable = tombstonesTableName(eventsTable);
+	const quotedRewrites = quoteSqliteIdentifier(rewritesTable);
+	const quotedAccess = quoteSqliteIdentifier(accessTable);
 
 	const read = <Row, A>(
 		message: string,
@@ -288,7 +349,7 @@ export const makeIntegrityStore = (
 	const hasRewrites = Effect.map(
 		query<unknown>(
 			"Failed to look for the recorded rewrites",
-			"SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?",
+			"SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
 			rewritesTable,
 		),
 		(rows) => rows.length > 0,
@@ -302,7 +363,7 @@ export const makeIntegrityStore = (
 			? read(
 					"Failed to read the recorded rewrites",
 					toRewrite,
-					`SELECT event_id, rewritten_at, reason, actor, payload_hash_before, payload_hash_after FROM ${rewritesTable} ORDER BY rewritten_at, event_id`,
+					`SELECT event_id, rewritten_at, reason, actor, payload_hash_before, payload_hash_after FROM ${quotedRewrites} ORDER BY rewritten_at, event_id`,
 				)
 			: Effect.succeed([]),
 	);
@@ -385,7 +446,7 @@ export const makeIntegrityStore = (
 	const hasAccess = Effect.map(
 		query<unknown>(
 			"Failed to look for the access log",
-			"SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?",
+			"SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
 			accessTable,
 		),
 		(rows) => rows.length > 0,
@@ -394,9 +455,10 @@ export const makeIntegrityStore = (
 	const latestAccessSeq = Effect.map(
 		query<{ readonly seq: Integer }>(
 			"Failed to read the last sealed access seq",
-			`SELECT CAST(COALESCE(MAX(seq), 0) AS TEXT) AS seq FROM ${accessHashes}`,
+			`SELECT CAST(seq AS TEXT) AS seq FROM ${accessHashes} ORDER BY seq DESC LIMIT 1`,
 		),
-		(rows) => toSafeInteger(rows[0]?.seq ?? "0", "seq"),
+		(rows) =>
+			rows[0] === undefined ? undefined : toSafeInteger(rows[0].seq, "seq"),
 	);
 
 	const accessTip = Effect.flatMap(hasAccess, (present) =>
@@ -404,23 +466,33 @@ export const makeIntegrityStore = (
 			? Effect.map(
 					query<{ readonly seq: Integer }>(
 						"Failed to read the access log tip",
-						`SELECT CAST(COALESCE(MAX(seq), 0) AS TEXT) AS seq FROM ${accessTable}`,
+						`SELECT CAST(seq AS TEXT) AS seq FROM ${quotedAccess} ORDER BY seq DESC LIMIT 1`,
 					),
-					(rows) => toSafeInteger(rows[0]?.seq ?? "0", "seq"),
+					(rows) =>
+						rows[0] === undefined
+							? undefined
+							: toSafeInteger(rows[0].seq, "seq"),
 				)
-			: Effect.succeed(0),
+			: Effect.succeed(undefined),
 	);
 
-	const accessesAfter = (afterSeq: number, limit: number) =>
+	const accessesAfter = (afterSeq: number | undefined, limit: number) =>
 		Effect.flatMap(hasAccess, (present) =>
 			present
-				? read(
-						`Failed to read access records after seq ${afterSeq}`,
-						toAccess,
-						`SELECT ${ACCESS_COLUMNS} FROM ${accessTable} AS sa WHERE sa.seq > ? ORDER BY sa.seq LIMIT ?`,
-						afterSeq,
-						limit,
-					)
+				? afterSeq === undefined
+					? read(
+							"Failed to read access records",
+							toAccess,
+							`SELECT ${ACCESS_COLUMNS} FROM ${quotedAccess} AS sa ORDER BY sa.seq LIMIT ?`,
+							limit,
+						)
+					: read(
+							`Failed to read access records after seq ${afterSeq}`,
+							toAccess,
+							`SELECT ${ACCESS_COLUMNS} FROM ${quotedAccess} AS sa WHERE sa.seq > ? ORDER BY sa.seq LIMIT ?`,
+							afterSeq,
+							limit,
+						)
 				: Effect.succeed([] as ReadonlyArray<PositionedAccessRecord>),
 		);
 
@@ -436,10 +508,11 @@ export const makeIntegrityStore = (
 		Effect.map(
 			query<{ readonly seq: Integer }>(
 				`Failed to read the sealed access seq up to ${sealSeq}`,
-				`SELECT CAST(COALESCE(MAX(seq), 0) AS TEXT) AS seq FROM ${accessHashes} WHERE seal_seq <= ?`,
+				`SELECT CAST(seq AS TEXT) AS seq FROM ${accessHashes} WHERE seal_seq <= ? ORDER BY seal_seq DESC, seq DESC LIMIT 1`,
 				sealSeq,
 			),
-			(rows) => toSafeInteger(rows[0]?.seq ?? "0", "seq"),
+			(rows) =>
+				rows[0] === undefined ? undefined : toSafeInteger(rows[0].seq, "seq"),
 		);
 
 	const accessesById = (ids: ReadonlyArray<string>) =>
@@ -450,8 +523,8 @@ export const makeIntegrityStore = (
 						? Effect.map(
 								read(
 									"Failed to read the access records to verify",
-									toAccess,
-									`SELECT ${ACCESS_COLUMNS} FROM ${accessTable} AS sa WHERE sa.id IN (SELECT value FROM json_each(?))`,
+									toAccessForVerify,
+									`SELECT ${ACCESS_COLUMNS} FROM ${quotedAccess} AS sa WHERE sa.id IN (SELECT value FROM json_each(?))`,
 									JSON.stringify(ids),
 								),
 								(found) => new Map(found.map((record) => [record.id, record])),
@@ -460,7 +533,7 @@ export const makeIntegrityStore = (
 				);
 
 	const firstUncoveredAccess = (
-		afterSeq: number,
+		afterSeq: number | undefined,
 		upToSeq: number,
 		sealSeq: number,
 	): Effect.Effect<UncoveredAccessRecord | undefined, DataError> =>
@@ -478,31 +551,44 @@ export const makeIntegrityStore = (
 								seq: toSafeInteger(row.seq, "seq"),
 								hashed: Number(row.hashed) === 1,
 							}),
-							`SELECT sa.id, CAST(sa.seq AS TEXT) AS seq,
-								EXISTS (SELECT 1 FROM ${accessHashes} AS ah WHERE ah.access_id = sa.id) AS hashed
-							FROM ${accessTable} AS sa
-							WHERE sa.seq > ? AND sa.seq <= ?
-								AND NOT EXISTS (SELECT 1 FROM ${accessHashes} AS ah WHERE ah.access_id = sa.id AND ah.seal_seq = ?)
-							ORDER BY sa.seq
-							LIMIT 1`,
-							afterSeq,
-							upToSeq,
-							sealSeq,
+							afterSeq === undefined
+								? `SELECT sa.id, CAST(sa.seq AS TEXT) AS seq,
+									EXISTS (SELECT 1 FROM ${accessHashes} AS ah WHERE ah.access_id = sa.id) AS hashed
+								FROM ${quotedAccess} AS sa
+								WHERE sa.seq <= ?
+									AND NOT EXISTS (SELECT 1 FROM ${accessHashes} AS ah WHERE ah.access_id = sa.id AND ah.seal_seq = ?)
+								ORDER BY sa.seq
+								LIMIT 1`
+								: `SELECT sa.id, CAST(sa.seq AS TEXT) AS seq,
+									EXISTS (SELECT 1 FROM ${accessHashes} AS ah WHERE ah.access_id = sa.id) AS hashed
+								FROM ${quotedAccess} AS sa
+								WHERE sa.seq > ? AND sa.seq <= ?
+									AND NOT EXISTS (SELECT 1 FROM ${accessHashes} AS ah WHERE ah.access_id = sa.id AND ah.seal_seq = ?)
+								ORDER BY sa.seq
+								LIMIT 1`,
+							...(afterSeq === undefined
+								? [upToSeq, sealSeq]
+								: [afterSeq, upToSeq, sealSeq]),
 						),
 						(rows) => rows[0],
 					)
 				: Effect.succeed(undefined),
 		);
 
-	const countAccessesAfter = (afterSeq: number) =>
+	const countAccessesAfter = (afterSeq: number | undefined) =>
 		Effect.flatMap(hasAccess, (present) =>
 			present
 				? Effect.map(
-						query<{ readonly n: Integer }>(
-							"Failed to count the unsealed access records",
-							`SELECT CAST(count(*) AS TEXT) AS n FROM ${accessTable} WHERE seq > ?`,
-							afterSeq,
-						),
+						afterSeq === undefined
+							? query<{ readonly n: Integer }>(
+									"Failed to count the unsealed access records",
+									`SELECT CAST(count(*) AS TEXT) AS n FROM ${quotedAccess}`,
+								)
+							: query<{ readonly n: Integer }>(
+									"Failed to count the unsealed access records",
+									`SELECT CAST(count(*) AS TEXT) AS n FROM ${quotedAccess} WHERE seq > ?`,
+									afterSeq,
+								),
 						(rows) => Number(rows[0]?.n ?? 0),
 					)
 				: Effect.succeed(0),

@@ -53,6 +53,12 @@ export interface PositionedEvent extends EventHashInput {
 /** An access record as stored, with its sequence number. */
 export interface PositionedAccessRecord extends AccessRecordHashInput {
 	readonly seq: number;
+	/**
+	 * Present when a stored row's columns could not be decoded cleanly (for
+	 * example invalid JSON in `what` or a non-boolean `emergency` value in
+	 * SQLite); verification reports such a row as `altered`.
+	 */
+	readonly malformed?: string | undefined;
 }
 
 /** A row of the sealer's hashes table: the hash of one event it sealed. */
@@ -144,20 +150,30 @@ export interface LogIntegrityReads<E> {
 	readonly accessHashesOf: (
 		sealSeq: number,
 	) => Effect.Effect<ReadonlyArray<StoredAccessHash>, E>;
-	/** The highest access `seq` covered by seals up to `sealSeq`, or `0` if none. */
-	readonly accessSeqUpTo: (sealSeq: number) => Effect.Effect<number, E>;
+	/** The highest access `seq` covered by seals up to `sealSeq`, or `undefined` if none. */
+	readonly accessSeqUpTo: (
+		sealSeq: number,
+	) => Effect.Effect<number | undefined, E>;
 	/** The access records with these ids that are still stored, by id. */
 	readonly accessesById: (
 		ids: ReadonlyArray<string>,
 	) => Effect.Effect<ReadonlyMap<string, PositionedAccessRecord>, E>;
-	/** The first access record in `(afterSeq, upToSeq]` that seal `sealSeq` does not cover. */
+	/**
+	 * The first access record in `(afterSeq, upToSeq]` — or `<= upToSeq` when
+	 * `afterSeq` is `undefined` — that seal `sealSeq` does not cover.
+	 */
 	readonly firstUncoveredAccess: (
-		afterSeq: number,
+		afterSeq: number | undefined,
 		upToSeq: number,
 		sealSeq: number,
 	) => Effect.Effect<UncoveredAccessRecord | undefined, E>;
-	/** How many access records lie past `afterSeq`; `0` when there is no table. */
-	readonly countAccessesAfter: (afterSeq: number) => Effect.Effect<number, E>;
+	/**
+	 * How many access records lie past `afterSeq` — or all of them when
+	 * `afterSeq` is `undefined`; `0` when there is no table.
+	 */
+	readonly countAccessesAfter: (
+		afterSeq: number | undefined,
+	) => Effect.Effect<number, E>;
 }
 
 export const aggregateKey = (aggregateType: string, aggregateId: string) =>
@@ -463,7 +479,7 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 	reads: LogIntegrityReads<E>,
 	options: VerifyLogOptions = {},
 ): Effect.fn.Return<VerifyLogReport, E | SealSigningError> {
-	const { from, to, verifier, externalSeals } = options;
+	const { from, to, afterSealSeq, verifier, externalSeals } = options;
 	const seals = yield* reads.allSeals;
 	const records = yield* reads.sealedEntries;
 	let tombstones = tombstonesOf(records, yield* reads.tombstones);
@@ -473,9 +489,10 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 		(externalSeals ?? []).map((seal) => [seal.sealSeq, seal]),
 	);
 
-	const inRange = (position: SealPosition): boolean =>
-		(from === undefined || compareSealPositions(position, from) > 0) &&
-		(to === undefined || compareSealPositions(position, to) <= 0);
+	const inRange = (seal: Seal): boolean =>
+		(afterSealSeq === undefined || seal.sealSeq > afterSealSeq) &&
+		(from === undefined || compareSealPositions(seal.position, from) > 0) &&
+		(to === undefined || compareSealPositions(seal.position, to) <= 0);
 
 	const report = Effect.fnUntraced(function* () {
 		const rewritten = yield* Effect.forEach(
@@ -510,17 +527,21 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 
 	let anchor: Seal | undefined;
 	let anchorAccessResolved = false;
-	let lastAccessSeq = 0;
+	let lastAccessSeq: number | undefined;
 	let accessSealedTo: number | undefined;
 	let verifiedTo: SealPosition | undefined;
+	let lastSealSeq: number | undefined;
 	let sealCount = 0;
 	let verifiedEvents = 0;
 	let verifiedAccesses = 0;
 
 	for (const seal of seals) {
-		// The seals up to `from` are not verified; the last of them is what the
-		// first verified one has to chain from.
-		if (from !== undefined && compareSealPositions(seal.position, from) <= 0) {
+		// The seals up to `from` or `afterSealSeq` are not verified; the last of
+		// them is what the first verified one has to chain from.
+		if (
+			(afterSealSeq !== undefined && seal.sealSeq <= afterSealSeq) ||
+			(from !== undefined && compareSealPositions(seal.position, from) <= 0)
+		) {
 			anchor = seal;
 
 			continue;
@@ -700,7 +721,7 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 		if (accessHashes.length > 0) {
 			const firstAccess = accessHashes[0] as StoredAccessHash;
 
-			if (firstAccess.seq <= lastAccessSeq) {
+			if (lastAccessSeq !== undefined && firstAccess.seq <= lastAccessSeq) {
 				return yield* fail(
 					"out_of_order",
 					`Access record ${firstAccess.accessId} (seq ${firstAccess.seq}) in seal ${seal.sealSeq} is not after seq ${lastAccessSeq}`,
@@ -733,6 +754,17 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 					return yield* fail(
 						"out_of_order",
 						`Access record ${stored.accessId} was sealed at seq ${stored.seq} and is now at seq ${record.seq}`,
+						seal.position,
+						undefined,
+						stored.accessId,
+						stored.seq,
+					);
+				}
+
+				if (record.malformed !== undefined) {
+					return yield* fail(
+						"altered",
+						`Access record ${stored.accessId} (seq ${stored.seq}) has an invalid stored representation: ${record.malformed}`,
 						seal.position,
 						undefined,
 						stored.accessId,
@@ -837,6 +869,7 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 
 		anchor = seal;
 		verifiedTo = seal.position;
+		lastSealSeq = seal.sealSeq;
 		sealCount++;
 	}
 
@@ -845,7 +878,7 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 	for (const kept of [...external.values()].toSorted(
 		(a, b) => a.sealSeq - b.sealSeq,
 	)) {
-		if (!inRange(kept.position)) continue;
+		if (!inRange(kept)) continue;
 
 		if (last === undefined || kept.sealSeq > last.sealSeq) {
 			return yield* broken(
@@ -863,13 +896,14 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 	const unsealed = yield* reads.countAfter(last?.position ?? reads.start, to);
 
 	const sealedAccessSeq =
-		last === undefined ? 0 : yield* reads.accessSeqUpTo(last.sealSeq);
+		last === undefined ? undefined : yield* reads.accessSeqUpTo(last.sealSeq);
 
 	const unsealedAccesses = yield* reads.countAccessesAfter(sealedAccessSeq);
 
 	return {
 		status: "sound",
 		sealedTo: verifiedTo,
+		lastSealSeq,
 		sealCount,
 		verifiedEvents,
 		unsealed,

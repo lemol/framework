@@ -120,11 +120,6 @@ interface AccessRow {
 	readonly kind: string;
 }
 
-interface AccessBatchRow extends Partial<AccessRow> {
-	readonly xmin: string;
-	readonly xmax: string;
-}
-
 interface AccessHashRow {
 	readonly seq: number | bigint | string;
 	readonly access_id: string;
@@ -142,6 +137,15 @@ const EVENT_COLUMNS =
 /** An instant as ISO-8601 UTC to the millisecond, the way `Date` holds one. */
 const isoText = (column: string): string =>
 	`to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+
+/**
+ * An instant as ISO-8601 UTC preserving Postgres's full microsecond precision:
+ * millisecond timestamps format identically to `Date.toISOString()`, while
+ * sub-millisecond values keep all six fractional digits so a 1 µs edit changes
+ * the hash.
+ */
+const exactIsoText = (column: string): string =>
+	`regexp_replace(to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), '000Z$', 'Z')`;
 
 const toEvent = (row: EventRow): PositionedEvent => ({
 	position: {
@@ -240,7 +244,7 @@ export const makeIntegrityStore = (
 	const sealedAt = sql.literal(isoText("sealed_at"));
 	const tombstonedAt = sql.literal(isoText("tombstoned_at"));
 	const rewrittenAt = sql.literal(isoText("rewritten_at"));
-	const accessAt = sql.literal(isoText("sa.at"));
+	const accessAt = sql.literal(exactIsoText("sa.at"));
 
 	const decode = <Row, A>(
 		rows: ReadonlyArray<Row>,
@@ -450,68 +454,99 @@ export const makeIntegrityStore = (
 	);
 
 	const latestAccessSeq = sql<{ readonly seq: string }>`
-		SELECT COALESCE(MAX(seq), 0)::text AS seq FROM ${accessHashes}
+		SELECT seq::text AS seq FROM ${accessHashes} ORDER BY seq DESC LIMIT 1
 	`.pipe(
 		Effect.mapError(toDataError("Failed to read the last sealed access seq")),
-		Effect.map((rows) => toSafeInteger(rows[0]?.seq ?? "0", "seq")),
+		Effect.map((rows) =>
+			rows[0] === undefined ? undefined : toSafeInteger(rows[0].seq, "seq"),
+		),
 	);
 
 	const accessTip = Effect.flatMap(hasAccess, (present) =>
 		present
 			? sql<{ readonly seq: string }>`
-					SELECT COALESCE(MAX(seq), 0)::text AS seq FROM ${accesses}
+					SELECT seq::text AS seq FROM ${accesses} ORDER BY seq DESC LIMIT 1
 				`.pipe(
 					Effect.mapError(toDataError("Failed to read the access log tip")),
-					Effect.map((rows) => toSafeInteger(rows[0]?.seq ?? "0", "seq")),
+					Effect.map((rows) =>
+						rows[0] === undefined
+							? undefined
+							: toSafeInteger(rows[0].seq, "seq"),
+					),
 				)
-			: Effect.succeed(0),
+			: Effect.succeed(undefined),
 	);
 
-	const readFinalAccesses = (afterSeq: number, limit: number) =>
-		Effect.flatMap(hasAccess, (present) =>
-			present
-				? sql<AccessBatchRow>`
-						WITH snap AS (
-							SELECT pg_snapshot_xmin(s) AS xmin, pg_snapshot_xmax(s) AS xmax
-							FROM pg_current_snapshot() AS s
+	// Because `subject_access.seq` is a non-transactional sequence, an older
+	// transaction can commit a higher `seq` while a newer transaction still
+	// holds a lower `seq` open. To guarantee a finalized `seq` prefix:
+	//   1. Capture `cap = MAX(seq)` currently visible.
+	//   2. Check `pg_locks` for any other backend holding a write lock on the
+	//      access table. Any transaction that allocated `seq <= cap` acquired
+	//      `RowExclusiveLock` before `cap` was visible and holds it until commit
+	//      or rollback.
+	//   3. If no write lock is held, read `seq <= cap` in a fresh statement
+	//      snapshot: every committed row with `seq <= cap` is now visible.
+	const readFinalAccesses = (afterSeq: number | undefined, limit: number) =>
+		Effect.gen(function* () {
+			if (!(yield* hasAccess)) {
+				return {
+					records: [] as ReadonlyArray<PositionedAccessRecord>,
+					settled: true,
+				};
+			}
+
+			const cap = yield* accessTip;
+
+			const lockRows = yield* sql<{ readonly busy: boolean }>`
+				SELECT EXISTS (
+					SELECT 1 FROM pg_locks
+					WHERE relation = to_regclass(${quoteIdentifier(accessTable)})
+						AND pid <> pg_backend_pid()
+						AND mode IN (
+							'RowExclusiveLock',
+							'ShareUpdateExclusiveLock',
+							'ShareRowExclusiveLock',
+							'ExclusiveLock',
+							'AccessExclusiveLock'
 						)
-						SELECT snap.xmin::text AS xmin, snap.xmax::text AS xmax, a.*
-						FROM snap
-						LEFT JOIN LATERAL (
-							SELECT sa.seq, sa.id, sa.subject, sa.actor, sa.purpose, sa.emergency,
-								sa.what::text AS what, ${accessAt} AS at, sa.instance, sa.kind
-							FROM ${accesses} AS sa
-							WHERE sa.seq > ${afterSeq}
-								AND (
-									sa.xmin = '2'::xid
-									OR age(sa.xmin) > age((snap.xmin::text::bigint & 4294967295)::text::xid)
-								)
-							ORDER BY sa.seq ASC
-							LIMIT ${limit}
-						) a ON true
-					`.pipe(
-						Effect.mapError(toDataError("Failed to read the access log")),
-						Effect.flatMap((rows) =>
-							Effect.map(
-								decode(
-									rows.filter(
-										(row): row is AccessBatchRow & AccessRow => row.id != null,
-									),
-									toAccess,
-									"Failed to read the access log",
-								),
-								(records) => ({
-									records,
-									settled: (rows[0]?.xmax ?? "0") === (rows[0]?.xmin ?? "0"),
-								}),
-							),
-						),
-					)
-				: Effect.succeed({
-						records: [] as ReadonlyArray<PositionedAccessRecord>,
-						settled: true,
-					}),
-		);
+				) AS busy
+			`.pipe(
+				Effect.mapError(toDataError("Failed to check active access writers")),
+			);
+
+			if (lockRows[0]?.busy === true) {
+				return {
+					records: [] as ReadonlyArray<PositionedAccessRecord>,
+					settled: false,
+				};
+			}
+
+			if (cap === undefined || (afterSeq !== undefined && cap <= afterSeq)) {
+				return {
+					records: [] as ReadonlyArray<PositionedAccessRecord>,
+					settled: true,
+				};
+			}
+
+			const rows = yield* sql<AccessRow>`
+				SELECT sa.seq, sa.id, sa.subject, sa.actor, sa.purpose, sa.emergency,
+					sa.what::text AS what, ${accessAt} AS at, sa.instance, sa.kind
+				FROM ${accesses} AS sa
+				WHERE ${afterSeq === undefined ? sql.literal("TRUE") : sql`sa.seq > ${afterSeq}`}
+					AND sa.seq <= ${cap}
+				ORDER BY sa.seq ASC
+				LIMIT ${limit}
+			`.pipe(Effect.mapError(toDataError("Failed to read the access log")));
+
+			const records = yield* decode(
+				rows,
+				toAccess,
+				"Failed to read the access log",
+			);
+
+			return { records, settled: true };
+		});
 
 	const accessHashesOf = (sealSeq: number) =>
 		sql<AccessHashRow>`
@@ -534,14 +569,18 @@ export const makeIntegrityStore = (
 
 	const accessSeqUpTo = (sealSeq: number) =>
 		sql<{ readonly seq: string }>`
-			SELECT COALESCE(MAX(seq), 0)::text AS seq
+			SELECT seq::text AS seq
 			FROM ${accessHashes}
 			WHERE seal_seq <= ${sealSeq}
+			ORDER BY seal_seq DESC, seq DESC
+			LIMIT 1
 		`.pipe(
 			Effect.mapError(
 				toDataError(`Failed to read the sealed access seq up to ${sealSeq}`),
 			),
-			Effect.map((rows) => toSafeInteger(rows[0]?.seq ?? "0", "seq")),
+			Effect.map((rows) =>
+				rows[0] === undefined ? undefined : toSafeInteger(rows[0].seq, "seq"),
+			),
 		);
 
 	const accessesById = (ids: ReadonlyArray<string>) =>
@@ -575,7 +614,7 @@ export const makeIntegrityStore = (
 				);
 
 	const firstUncoveredAccess = (
-		afterSeq: number,
+		afterSeq: number | undefined,
 		upToSeq: number,
 		sealSeq: number,
 	) =>
@@ -589,7 +628,7 @@ export const makeIntegrityStore = (
 						SELECT sa.id, sa.seq,
 							EXISTS (SELECT 1 FROM ${accessHashes} AS ah WHERE ah.access_id = sa.id) AS hashed
 						FROM ${accesses} AS sa
-						WHERE sa.seq > ${afterSeq}
+						WHERE ${afterSeq === undefined ? sql.literal("TRUE") : sql`sa.seq > ${afterSeq}`}
 							AND sa.seq <= ${upToSeq}
 							AND NOT EXISTS (
 								SELECT 1 FROM ${accessHashes} AS ah
@@ -618,11 +657,12 @@ export const makeIntegrityStore = (
 				: Effect.succeed(undefined),
 		);
 
-	const countAccessesAfter = (afterSeq: number) =>
+	const countAccessesAfter = (afterSeq: number | undefined) =>
 		Effect.flatMap(hasAccess, (present) =>
 			present
 				? sql<{ readonly n: number | string | bigint }>`
-						SELECT count(*) AS n FROM ${accesses} WHERE seq > ${afterSeq}
+						SELECT count(*) AS n FROM ${accesses}
+						${afterSeq === undefined ? sql.literal("") : sql`WHERE seq > ${afterSeq}`}
 					`.pipe(
 						Effect.mapError(
 							toDataError("Failed to count the unsealed access records"),

@@ -22,7 +22,7 @@ import {
 	prepareSeal,
 } from "@lemol/framework/integrity";
 import { Clock, Duration, Effect, Layer, Result } from "effect";
-import { sealsTableName } from "./schema";
+import { accessHashesTableName, sealsTableName } from "./schema";
 import {
 	type IntegrityStore,
 	asyncQuery,
@@ -34,7 +34,10 @@ import {
 export const DEFAULT_LOG_SEALER_NAME = "log-sealer";
 
 export interface SqliteLogSealerOptions<E = never, R = never> {
-	/** How many events a seal covers; 1000 unless given. */
+	/**
+	 * Maximum events and maximum access records a seal covers (each stream is
+	 * batched independently up to `every`); 1000 unless given.
+	 */
 	readonly every?: number | undefined;
 	/**
 	 * Signs each seal, with a key the database does not hold: `hmacSeal` or
@@ -80,15 +83,15 @@ export interface SqliteLogSealerRunOptions {
 export interface SqliteLogSealer<E = never, R = never> {
 	readonly name: string;
 	/**
-	 * Writes one seal when `every` events past the last one are there, and
-	 * resolves to it; to `undefined` when fewer are, or when another sealer
-	 * committed first.
+	 * Writes one seal when `every` events or `every` access records past the
+	 * last seal are there, and resolves to it; to `undefined` when fewer are,
+	 * or when another sealer committed first.
 	 */
 	readonly step: Effect.Effect<Seal | undefined, SqliteLogSealerError<E>, R>;
 	/**
-	 * Seals every whole run of `every` events written before it was called,
-	 * and resolves to the seals this sealer wrote. What is left, fewer than
-	 * `every`, waits for the next seal.
+	 * Seals every whole run of `every` events or `every` access records written
+	 * before it was called, and resolves to the seals this sealer wrote. What
+	 * is left, fewer than `every` of both, waits for the next seal.
 	 */
 	readonly catchUp: Effect.Effect<
 		ReadonlyArray<Seal>,
@@ -96,9 +99,9 @@ export interface SqliteLogSealer<E = never, R = never> {
 		R
 	>;
 	/**
-	 * Like `catchUp`, and seals what is left too, and every tombstone and
-	 * recorded rewrite not sealed yet: nothing written before it was called is
-	 * left out of a seal.
+	 * Like `catchUp`, and seals what is left too — remaining events, access
+	 * records, tombstones and recorded rewrites not sealed yet: nothing written
+	 * before it was called is left out of a seal.
 	 */
 	readonly sealNow: Effect.Effect<
 		ReadonlyArray<Seal>,
@@ -129,6 +132,7 @@ interface Backend {
 		from: number,
 		last: Seal | undefined,
 		next: number,
+		fromAccess: number | undefined,
 	) => Effect.Effect<Commit, DataError>;
 	readonly run: (
 		statements: ReadonlyArray<BatchStatement>,
@@ -141,13 +145,19 @@ type Advance =
 			readonly status: "sealed";
 			readonly seal: Seal;
 			readonly next: number;
-			readonly nextAccess: number;
+			readonly nextAccess: number | undefined;
 	  }
 	| {
 			readonly status: "waiting";
 			readonly next: number;
-			readonly nextAccess: number;
+			readonly nextAccess: number | undefined;
 	  };
+
+const accessReached = (
+	current: number | undefined,
+	target: number | undefined,
+): boolean =>
+	target === undefined || (current !== undefined && current >= target);
 
 const makeSealer = <E, R>(
 	backend: Backend,
@@ -180,6 +190,10 @@ const makeSealer = <E, R>(
 		Effect.gen(function* () {
 			yield* offerPending;
 
+			// Read the predecessor seal first so any concurrent seal committed
+			// after this point (including an access-only seal that leaves the
+			// event checkpoint unchanged) is detected at commit time.
+			const last = yield* store.latestSeal;
 			const from = yield* backend.checkpoint;
 
 			if (from === undefined) {
@@ -211,8 +225,6 @@ const makeSealer = <E, R>(
 				return { status: "waiting", next, nextAccess } as const;
 			}
 
-			const last = yield* store.latestSeal;
-
 			const prepared = yield* prepareSeal({
 				events,
 				accesses,
@@ -223,7 +235,10 @@ const makeSealer = <E, R>(
 				sign: options.sign,
 			});
 
-			if ((yield* backend.commit(prepared, from, last, next)) === "busy") {
+			if (
+				(yield* backend.commit(prepared, from, last, next, fromAccess)) ===
+				"busy"
+			) {
 				return { status: "busy" } as const;
 			}
 
@@ -259,7 +274,8 @@ const makeSealer = <E, R>(
 
 				if (
 					outcome.status === "waiting" ||
-					(outcome.next >= target && outcome.nextAccess >= accessTarget)
+					(outcome.next >= target &&
+						accessReached(outcome.nextAccess, accessTarget))
 				) {
 					return sealed as ReadonlyArray<Seal>;
 				}
@@ -300,11 +316,19 @@ const everyOf = (every: number | undefined) =>
 const latestSealSql = (eventsTable: string) =>
 	`SELECT CAST(COALESCE(MAX(seal_seq), 0) AS TEXT) AS seq FROM ${sealsTableName(eventsTable)}`;
 
+const latestAccessSql = (eventsTable: string) =>
+	`SELECT CAST(seq AS TEXT) AS seq FROM ${accessHashesTableName(eventsTable)} ORDER BY seq DESC LIMIT 1`;
+
 const tipSql = (eventsTable: string) =>
 	`SELECT CAST(COALESCE(MAX(global_seq), 0) AS TEXT) AS seq FROM ${eventsTable}`;
 
 const seqOf = (row: unknown): number =>
 	row == null ? 0 : toSafeInteger((row as { readonly seq: string }).seq, "seq");
+
+const optionalSeqOf = (row: unknown): number | undefined =>
+	row == null
+		? undefined
+		: toSafeInteger((row as { readonly seq: string }).seq, "seq");
 
 /**
  * The log's sealer on a synchronous SQLite: a consumer behind a checkpoint,
@@ -366,6 +390,7 @@ export const makeSqliteLogSealer = Effect.fnUntraced(function* <
 		from: number,
 		last: Seal | undefined,
 		next: number,
+		fromAccess: number | undefined,
 	) =>
 		Effect.fromResult(
 			runSqliteImmediateTransaction(
@@ -376,8 +401,15 @@ export const makeSqliteLogSealer = Effect.fnUntraced(function* <
 					if (Result.isFailure(now)) return Result.fail(now.failure);
 
 					const latest = seqOf(db.get(latestSealSql(eventsTable)));
+					const latestAccess = optionalSeqOf(
+						db.get(latestAccessSql(eventsTable)),
+					);
 
-					if (now.success !== from || latest !== (last?.sealSeq ?? 0)) {
+					if (
+						now.success !== from ||
+						latest !== (last?.sealSeq ?? 0) ||
+						latestAccess !== fromAccess
+					) {
 						return Result.succeed("busy");
 					}
 
@@ -473,6 +505,7 @@ export const makeSqliteBatchLogSealer = Effect.fnUntraced(function* <
 		from: number,
 		last: Seal | undefined,
 		next: number,
+		fromAccess: number | undefined,
 	): Effect.Effect<Commit, DataError> =>
 		Effect.tryPromise({
 			try: () =>
@@ -485,13 +518,18 @@ export const makeSqliteBatchLogSealer = Effect.fnUntraced(function* <
 		}).pipe(
 			Effect.as<Commit>("committed"),
 			// Whatever the driver calls the refusal, it shows in what moved: the
-			// checkpoint, or the last seal.
+			// checkpoint, the last seal, or the last sealed access record.
 			Effect.catch((error) =>
 				Effect.gen(function* () {
 					const now = yield* checkpoints.read(name);
 					const latest = yield* latestSeal;
+					const latestAccess = yield* store.latestAccessSeq;
 
-					if (now !== from || latest !== (last?.sealSeq ?? 0)) {
+					if (
+						now !== from ||
+						latest !== (last?.sealSeq ?? 0) ||
+						latestAccess !== fromAccess
+					) {
 						return "busy" as const;
 					}
 

@@ -25,7 +25,10 @@ import { makeIntegrityStore, startSealPosition, toSealPosition } from "./store";
 export const DEFAULT_LOG_SEALER_NAME = "log-sealer";
 
 export interface PgLogSealerOptions<E = never, R = never> {
-	/** How many events a seal covers; 1000 unless given. */
+	/**
+	 * Maximum events and maximum access records a seal covers (each stream is
+	 * batched independently up to `every`); 1000 unless given.
+	 */
 	readonly every?: number | undefined;
 	/**
 	 * Signs each seal, with a key the database does not hold: `hmacSeal` or
@@ -65,21 +68,22 @@ export interface PgLogSealerRunOptions {
 export interface PgLogSealer<E = never, R = never> {
 	readonly name: string;
 	/**
-	 * Writes one seal when `every` events past the last one are final, and
-	 * resolves to it; to `undefined` when fewer are, or when another node
-	 * holds the checkpoint.
+	 * Writes one seal when `every` events or `every` access records past the
+	 * last seal are final, and resolves to it; to `undefined` when fewer are,
+	 * or when another node holds the checkpoint.
 	 */
 	readonly step: Effect.Effect<Seal | undefined, PgLogSealerError<E>, R>;
 	/**
-	 * Seals every whole run of `every` events committed before it was called,
-	 * waiting for transactions still open, and resolves to the seals this node
-	 * wrote. What is left, fewer than `every`, waits for the next seal.
+	 * Seals every whole run of `every` events or `every` access records
+	 * committed before it was called, waiting for transactions still open, and
+	 * resolves to the seals this node wrote. What is left, fewer than `every`
+	 * of both, waits for the next seal.
 	 */
 	readonly catchUp: Effect.Effect<ReadonlyArray<Seal>, PgLogSealerError<E>, R>;
 	/**
-	 * Like `catchUp`, and seals what is left too, and every tombstone and
-	 * recorded rewrite not sealed yet: nothing committed before it was called
-	 * is left out of a seal.
+	 * Like `catchUp`, and seals what is left too — remaining events, access
+	 * records, tombstones and recorded rewrites not sealed yet: nothing
+	 * committed before it was called is left out of a seal.
 	 */
 	readonly sealNow: Effect.Effect<ReadonlyArray<Seal>, PgLogSealerError<E>, R>;
 	/** `catchUp` over and over, a pass every `interval`; a failure waits for the next. */
@@ -94,14 +98,20 @@ type Advance =
 			readonly status: "sealed";
 			readonly seal: Seal;
 			readonly next: EventPosition;
-			readonly nextAccessSeq: number;
+			readonly nextAccessSeq: number | undefined;
 	  }
 	| {
 			readonly status: "waiting";
 			readonly next: EventPosition;
-			readonly nextAccessSeq: number;
+			readonly nextAccessSeq: number | undefined;
 			readonly accessSettled: boolean;
 	  };
+
+const accessReached = (
+	current: number | undefined,
+	target: number | undefined,
+): boolean =>
+	target === undefined || (current !== undefined && current >= target);
 
 /**
  * The log's sealer: a consumer behind a checkpoint, like a projector, that
@@ -307,13 +317,21 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 				if (outcome.status === "sealed") {
 					sealed.push(outcome.seal);
 
+					if (
+						comparePositions(outcome.next, target) >= 0 &&
+						accessReached(outcome.nextAccessSeq, accessTarget)
+					) {
+						return sealed as ReadonlyArray<Seal>;
+					}
+
 					continue;
 				}
 
 				if (
 					outcome.status === "waiting" &&
 					comparePositions(outcome.next, target) >= 0 &&
-					(outcome.nextAccessSeq >= accessTarget || outcome.accessSettled)
+					(accessReached(outcome.nextAccessSeq, accessTarget) ||
+						outcome.accessSettled)
 				) {
 					return sealed as ReadonlyArray<Seal>;
 				}

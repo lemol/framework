@@ -98,9 +98,11 @@ export interface SqliteLogSealerSchemaOptions {
 }
 
 /**
- * Creates the sealer's tables if they are missing. Safe to run on every start.
- * The event store's own tables, its checkpoints among them, are the event
- * store's to create.
+ * Creates the sealer's tables if they are missing. Safe to run on every start,
+ * and required when upgrading an existing deployment so
+ * `<eventsTable>_access_hashes` is in place before starting the sealer or
+ * verifier. The event store's own tables, its checkpoints among them, are the
+ * event store's to create.
  */
 export const installSqliteLogSealer = (
 	options: SqliteLogSealerSchemaOptions = {},
