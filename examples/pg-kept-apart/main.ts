@@ -40,6 +40,7 @@ import {
 	installSchema,
 	makePgRepository,
 } from "@lemol/framework/eventstore-pg";
+import { describeSystem } from "@lemol/framework/inspect";
 import {
 	PgCommandBus,
 	installPgCommandBus,
@@ -61,6 +62,7 @@ import { Context, Effect, Layer, Result, Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import { say } from "../bank/domain";
 import { layerExampleDatabase } from "../bank/pg";
+import { expectDescribed } from "../inspect";
 
 // Commands and events for a small customer directory, as in pg-forget.
 const RegisterCustomer = Schema.TaggedStruct("RegisterCustomer", {
@@ -607,3 +609,12 @@ if (
 ) {
 	throw new Error(`Unexpected outcome: ${JSON.stringify(result)}`);
 }
+
+// What it declares, described, and checked like the rest of its outcome.
+expectDescribed(
+	describeSystem({ name: "customers-kept-apart", sources: [customerSource] }),
+	{
+		aggregates: ["Customer"],
+		personal: 3,
+	},
+);

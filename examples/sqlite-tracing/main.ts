@@ -31,6 +31,8 @@ import {
 	accountWorkflows,
 	say,
 } from "../bank/domain";
+import { describeBank } from "../bank/inspect";
+import { expectDescribed } from "../inspect";
 
 // Changing drivers is changing which module `layerSqlite` comes from.
 const layerSqlite =
@@ -204,3 +206,9 @@ if (
 console.log(
 	"each store kept its own policy; the key held after it was cleared",
 );
+
+// What it declares, described, and checked like the rest of its outcome.
+expectDescribed(describeBank({ name: "bank-traced" }), {
+	aggregates: ["Account"],
+	personal: 1,
+});

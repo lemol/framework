@@ -20,6 +20,7 @@ import { parseProtectedValue } from "@lemol/framework/privacy";
 import { findSqliteAsyncValues } from "@lemol/framework/privacy-sqlite";
 import { Effect } from "effect";
 import { Miniflare } from "miniflare";
+import { expectDescribed } from "../inspect";
 
 // Whole names: a value as short as "Bob" can turn up in ciphertext by
 // chance, and the bank's accounts below are Alice's and Bob's in the clear.
@@ -263,6 +264,12 @@ try {
 	) {
 		throw new Error(`Unexpected outcome: ${balancesOf(final.body)}`);
 	}
+
+	// What the worker declares, asked of the worker and checked like the rest.
+	expectDescribed((await call("GET", "/description")).body, {
+		aggregates: ["Account", "Campus", "Customer"],
+		personal: 2,
+	});
 } finally {
 	await miniflare.dispose();
 }

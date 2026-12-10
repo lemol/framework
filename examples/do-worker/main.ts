@@ -11,6 +11,8 @@
  */
 import { join } from "node:path";
 import { Miniflare } from "miniflare";
+import { describeBank } from "../bank/inspect";
+import { expectDescribed } from "../inspect";
 import type { SummaryRow } from "./worker";
 
 const built = await Bun.build({
@@ -163,3 +165,9 @@ try {
 } finally {
 	await miniflare.dispose();
 }
+
+// What it declares, described, and checked like the rest of its outcome.
+expectDescribed(describeBank({ name: "bank-do" }), {
+	aggregates: ["Account"],
+	personal: 1,
+});

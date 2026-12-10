@@ -57,6 +57,7 @@ import {
 	accountRepositoryConfig,
 	accountWorkflows,
 } from "../bank/domain";
+import { describeBank } from "../bank/inspect";
 import { campusSource, register } from "../campus/domain";
 
 export interface Env {
@@ -265,6 +266,20 @@ const handle = Effect.fnUntraced(function* (request: Request) {
 	// Cheap and idempotent. A real deployment keeps its schema in
 	// `wrangler d1 migrations` instead: see `makeD1EventStoreSchemaSql`.
 	yield* install;
+
+	if (request.method === "GET" && pathname === "/description") {
+		// What this worker declares, as JSON: read from its definitions, with
+		// no store asked.
+		return json(
+			describeBank({
+				name: "bank-d1",
+				sources: [
+					{ ...customerSource, snapshots: { codec: CustomerState } },
+					campusSource,
+				],
+			}),
+		);
+	}
 
 	if (request.method === "GET" && pathname === "/balances") {
 		// Read your writes: apply whatever the log has that the model lacks.

@@ -42,6 +42,8 @@ import {
 	say,
 } from "../bank/domain";
 import { campusSource, register } from "../campus/domain";
+import { describeCampus } from "../campus/inspect";
+import { expectDescribed } from "../inspect";
 
 const dbPath =
 	process.env.LIBSQL_PATH ?? join(tmpdir(), "framework-example-libsql.db");
@@ -241,3 +243,9 @@ const main = Effect.gen(function* () {
 });
 
 await Effect.runPromise(main.pipe(Effect.provide(app)));
+
+// What it declares, described, and checked like the rest of its outcome.
+expectDescribed(describeCampus("campus-libsql"), {
+	aggregates: ["Campus"],
+	personal: 0,
+});

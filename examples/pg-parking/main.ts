@@ -39,7 +39,9 @@ import {
 	accountWorkflows,
 	say,
 } from "../bank/domain";
+import { describeBank } from "../bank/inspect";
 import { layerExampleDatabase } from "../bank/pg";
+import { expectDescribed } from "../inspect";
 
 type AccountRepository = PgRepository<string, Account, AccountEvent>;
 
@@ -255,3 +257,9 @@ if (
 ) {
 	throw new Error(`Unexpected outcome: ${JSON.stringify(result)}`);
 }
+
+// What it declares, described, and checked like the rest of its outcome.
+expectDescribed(describeBank({ name: "bank-parking" }), {
+	aggregates: ["Account"],
+	personal: 1,
+});

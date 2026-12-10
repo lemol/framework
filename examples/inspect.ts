@@ -37,6 +37,32 @@ export const publishBundle = (
 	return bundle;
 };
 
+/**
+ * Fails the example when its description does not hold what it declares:
+ * the aggregates it stores and how many fields it declared personal.
+ */
+export const expectDescribed = (
+	description: SystemDescription,
+	expected: {
+		readonly aggregates: ReadonlyArray<string>;
+		readonly personal: number;
+	},
+): void => {
+	const found = description.aggregates
+		.map((each) => each.type)
+		.toSorted()
+		.join();
+
+	if (
+		found !== expected.aggregates.toSorted().join() ||
+		description.personalData.length !== expected.personal
+	) {
+		throw new Error(
+			`The description of ${description.name} holds ${found || "no aggregate"} and ${description.personalData.length} personal fields, not ${expected.aggregates.join()} and ${expected.personal}`,
+		);
+	}
+};
+
 /** Fails the example when its recording holds a value it declared personal. */
 export const expectMasked = (
 	recording: Recording,

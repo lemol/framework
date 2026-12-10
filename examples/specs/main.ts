@@ -28,6 +28,8 @@ import {
 	decideAccount,
 	say,
 } from "../bank/domain";
+import { describeBank } from "../bank/inspect";
+import { expectDescribed } from "../inspect";
 
 // The repository's config already says where an account starts and how it
 // moves; the spec adds how it decides.
@@ -178,3 +180,9 @@ const summary = rows
 if (summary !== "alice=70/2,bob=30/1") {
 	throw new Error(`Unexpected balances: ${summary}`);
 }
+
+// What it declares, described, and checked like the rest of its outcome.
+expectDescribed(describeBank({ name: "bank-specified" }), {
+	aggregates: ["Account"],
+	personal: 1,
+});

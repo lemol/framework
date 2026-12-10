@@ -32,6 +32,8 @@ import {
 	register,
 	registration,
 } from "../campus/domain";
+import { describeCampus } from "../campus/inspect";
+import { expectDescribed } from "../inspect";
 
 // Changing drivers is changing which module `layerSqlite` comes from.
 const layerSqlite =
@@ -157,3 +159,9 @@ if (JSON.stringify(result) !== JSON.stringify(expected)) {
 }
 
 console.log("exactly one ana; bob takes algebra, logic");
+
+// What it declares, described, and checked like the rest of its outcome.
+expectDescribed(describeCampus("campus"), {
+	aggregates: ["Campus"],
+	personal: 0,
+});

@@ -23,6 +23,7 @@ import {
 	installSchema,
 	makePgRepository,
 } from "@lemol/framework/eventstore-pg";
+import { describeSystem } from "@lemol/framework/inspect";
 import {
 	type AccessRecord,
 	accesses,
@@ -41,6 +42,7 @@ import { Config, Effect, Layer, Redacted, Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import { say } from "../bank/domain";
 import { layerExampleDatabase } from "../bank/pg";
+import { expectDescribed } from "../inspect";
 
 const health = (erased: string) =>
 	personal(Schema.String, { category: "health", erased });
@@ -255,3 +257,12 @@ if (
 ) {
 	throw new Error(`Unexpected outcome: ${JSON.stringify(result)}`);
 }
+
+// What it declares, described, and checked like the rest of its outcome.
+expectDescribed(
+	describeSystem({ name: "patients", sources: [patientSource] }),
+	{
+		aggregates: ["Patient"],
+		personal: 3,
+	},
+);

@@ -37,6 +37,7 @@ import {
 	makePgRepository,
 } from "@lemol/framework/eventstore-pg";
 import { installPgEventRewrites } from "@lemol/framework/eventstore-pg/rewrite";
+import { describeSystem } from "@lemol/framework/inspect";
 import {
 	PgCommandBus,
 	installPgCommandBus,
@@ -74,6 +75,7 @@ import {
 import { SqlClient } from "effect/sql/SqlClient";
 import { say } from "../bank/domain";
 import { layerExampleDatabase } from "../bank/pg";
+import { expectDescribed } from "../inspect";
 
 // Commands for the customer directory.
 const RegisterCustomer = Schema.TaggedStruct("RegisterCustomer", {
@@ -776,3 +778,12 @@ if (
 ) {
 	throw new Error(`Unexpected outcome: ${JSON.stringify(result)}`);
 }
+
+// What it declares, described, and checked like the rest of its outcome.
+expectDescribed(
+	describeSystem({ name: "customers-adopted", sources: [customerSource] }),
+	{
+		aggregates: ["Customer"],
+		personal: 3,
+	},
+);

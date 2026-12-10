@@ -26,6 +26,8 @@ import {
 	register,
 	registration,
 } from "../campus/domain";
+import { describeCampus } from "../campus/inspect";
+import { expectDescribed } from "../inspect";
 
 const outcome = <A, E extends { readonly _tag: string }, R>(
 	effect: Effect.Effect<A, E, R>,
@@ -146,3 +148,9 @@ if (JSON.stringify(result) !== JSON.stringify(expected)) {
 }
 
 console.log("exactly one ana; bob takes algebra, logic");
+
+// What it declares, described, and checked like the rest of its outcome.
+expectDescribed(describeCampus("campus-pg"), {
+	aggregates: ["Campus"],
+	personal: 0,
+});
