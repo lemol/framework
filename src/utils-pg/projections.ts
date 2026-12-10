@@ -5,7 +5,9 @@ import {
 	type Projection,
 	applyProjection,
 	count,
+	correctedStream,
 	forgottenStream,
+	isCorrectedMarker,
 	isSubjectMarker,
 	prepareProjection,
 	projectionInterest,
@@ -189,7 +191,7 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 
 			const rows = yield* sql<EventRow>`
 				SELECT ${eventColumns} FROM ${eventsTable}
-				WHERE aggregate_type = ${forgottenStream}
+				WHERE aggregate_type IN (${forgottenStream}, ${correctedStream})
 					AND ${sql.in("aggregate_id", subjects)}
 					AND (transaction_id, global_seq) <= (${upTo.transactionId.toString()}::text::xid8, ${upTo.globalSeq}::bigint)
 				ORDER BY transaction_id, global_seq
@@ -206,7 +208,10 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 			);
 
 			for (const marker of markers) {
-				if (isSubjectMarker(marker, marker.aggregateId)) {
+				if (
+					isSubjectMarker(marker, marker.aggregateId) ||
+					isCorrectedMarker(marker, marker.aggregateId)
+				) {
 					yield* applyProjection(projection, marker);
 				}
 			}

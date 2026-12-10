@@ -2,10 +2,12 @@ import { Effect, Predicate, Result, type Schema } from "effect";
 import { readingAs } from "./access";
 import type { Tagged } from "./event";
 import {
+	type SubjectCorrectedEvent,
 	type SubjectEvent,
 	type SubjectForgottenEvent,
 	type SubjectRestrictedEvent,
 	type SubjectRestrictionLiftedEvent,
+	correctedSource,
 	subjectSource,
 } from "./forget";
 import {
@@ -560,7 +562,12 @@ export const subjectsNamedBy = (
 	projection: Projection<any, any, any>,
 	events: ReadonlyArray<StoredEvent>,
 ): ReadonlyArray<string> => {
-	if (typeof projection.forget !== "function") return [];
+	if (
+		typeof projection.forget !== "function" &&
+		projection.correct === undefined
+	) {
+		return [];
+	}
 
 	const subjects = new Set<string>();
 
@@ -630,6 +637,18 @@ export interface Projection<
 		| ((
 				subject: string,
 				event: SubjectRestrictionLiftedEvent,
+		  ) => Effect.Effect<unknown, E, R>)
+		| undefined;
+	/**
+	 * What the read model does when it reaches a subject's `SubjectCorrected`
+	 * marker: a source on the `$corrected` stream runs it, so it runs in the
+	 * correcting transaction when the projection is inline, at the marker when
+	 * it is behind a checkpoint, and at the same place in a rebuild.
+	 */
+	readonly correct?:
+		| ((
+				subject: string,
+				correction: SubjectCorrectedEvent,
 		  ) => Effect.Effect<unknown, E, R>)
 		| undefined;
 }
@@ -703,6 +722,17 @@ export function defineProjection<
 				event: SubjectRestrictionLiftedEvent,
 		  ) => Effect.Effect<unknown, E, R>)
 		| undefined;
+	/**
+	 * Run when the projection reaches a subject's `SubjectCorrected` marker,
+	 * with the subject's id and the marker (what was addressed, reason, actor;
+	 * never the value).
+	 */
+	readonly correct?:
+		| ((
+				subject: string,
+				correction: SubjectCorrectedEvent,
+		  ) => Effect.Effect<unknown, E, R>)
+		| undefined;
 }): Projection<
 	SourceError<Sources[number]> | E,
 	SourceServices<Sources[number]> | R,
@@ -722,6 +752,7 @@ export function defineProjection<
 	const forget = definition.forget;
 	const restrict = definition.restrict;
 	const liftRestriction = definition.liftRestriction;
+	const correct = definition.correct;
 
 	// Refused where it is defined: a read model over declared fields that
 	// says nothing of forgetting would keep a forgotten subject's rows.
@@ -772,16 +803,29 @@ export function defineProjection<
 				) as unknown as Source)
 			: undefined;
 
+	const correctionSource =
+		correct !== undefined
+			? (projectionSource<SubjectCorrectedEvent, E, R>(correctedSource, {
+					SubjectCorrected: (event) => correct(event.subject, event),
+				}) as unknown as Source)
+			: undefined;
+
+	const extra: Array<Source> = [];
+
+	if (lifecycleSource !== undefined) extra.push(lifecycleSource);
+
+	if (correctionSource !== undefined) extra.push(correctionSource);
+
 	return {
 		name: definition.name,
 		version: definition.version,
-		sources:
-			lifecycleSource === undefined ? sources : [...sources, lifecycleSource],
+		sources: extra.length === 0 ? sources : [...sources, ...extra],
 		reset: definition.reset,
 		export: definition.export,
 		forget,
 		restrict,
 		liftRestriction,
+		correct,
 	};
 }
 

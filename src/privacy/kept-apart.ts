@@ -146,6 +146,10 @@ export const isKeptApartProtection = (protect: unknown): boolean =>
 	protect !== null &&
 	(protect as { readonly keptApart?: unknown }).keptApart === true;
 
+/** Whether a JSON value contains a string starting with the kept-value prefix. */
+export const hasKeptReference = (value: Schema.Json): boolean =>
+	prefixedStrings(value, keptValuePrefix).length > 0;
+
 /**
  * Each declared field kept out of the log, in a row of the values table
  * beside the events, and read as its erased value once that row is gone: a

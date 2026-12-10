@@ -3,9 +3,12 @@ import { Effect, Schema } from "effect";
 import {
 	type StoredEvent,
 	applyProjection,
+	correctedSource,
+	correctedStream,
 	defineProjection,
 	forgottenSource,
 	forgottenStream,
+	isCorrectedMarker,
 	isForgottenMarker,
 	isProcessingRestricted,
 	isRestrictedMarker,
@@ -240,5 +243,119 @@ describe("the marker stream is the framework's own", () => {
 			"lift:cus-1:corrected",
 			"forget:cus-1",
 		]);
+	});
+
+	test("recognizes SubjectCorrected markers on $corrected and runs projection correct hook", async () => {
+		const categoryMarker: StoredEvent = {
+			globalSeq: 9,
+			eventId: "00000000-0000-4000-8000-000000000009",
+			aggregateType: correctedStream,
+			aggregateId: "cus-1",
+			version: 1,
+			eventType: "SubjectCorrected",
+			schemaVersion: 1,
+			payload: {
+				_tag: "SubjectCorrected",
+				subject: "cus-1",
+				target: { category: "name" },
+				reason: "rectification",
+				actor: "dpo",
+			},
+			metadata: {},
+			occurredAt: new Date(0),
+		};
+
+		const eventPathMarker: StoredEvent = {
+			...categoryMarker,
+			globalSeq: 10,
+			eventId: "00000000-0000-4000-8000-000000000010",
+			version: 2,
+			payload: {
+				_tag: "SubjectCorrected",
+				subject: "cus-1",
+				target: {
+					eventId: "00000000-0000-4000-8000-000000000001",
+					path: "email",
+				},
+				reason: "typo",
+				actor: "support",
+			},
+		};
+
+		expect(correctedStream).toBe("$corrected");
+		expect(correctedSource.aggregateType).toBe("$corrected");
+		expect(() =>
+			refuseReservedAggregateType({ aggregateType: correctedStream }),
+		).toThrow(/\$corrected.*framework/);
+
+		expect(isCorrectedMarker(categoryMarker, "cus-1")).toBe(true);
+		expect(isCorrectedMarker(categoryMarker, "cus-2")).toBe(false);
+		expect(isCorrectedMarker(eventPathMarker, "cus-1")).toBe(true);
+		expect(isCorrectedMarker(marker("cus-1"), "cus-1")).toBe(false);
+		expect(isSubjectMarker(categoryMarker, "cus-1")).toBe(false);
+
+		expect(
+			Schema.decodeUnknownSync(correctedSource.events)(categoryMarker.payload),
+		).toEqual({
+			_tag: "SubjectCorrected",
+			subject: "cus-1",
+			target: { category: "name" },
+			reason: "rectification",
+			actor: "dpo",
+		});
+
+		const seen: Array<string> = [];
+
+		const withCorrect = defineProjection({
+			name: "people-correct",
+			on: [on(personSource, { Registered: () => Effect.void })],
+			forget: (subject) => Effect.sync(() => seen.push(`forget:${subject}`)),
+			correct: (subject, correction) =>
+				Effect.sync(() => {
+					const what =
+						"category" in correction.target
+							? `category:${correction.target.category}`
+							: `event:${correction.target.eventId}:${correction.target.path}`;
+
+					seen.push(`correct:${subject}:${what}:${correction.reason}`);
+				}),
+		});
+
+		expect(projectionInterest(withCorrect)).toEqual({
+			aggregateTypes: ["Person", forgottenStream, correctedStream],
+			eventTypes: ["Registered", "SubjectForgotten", "SubjectCorrected"],
+		});
+
+		expect(
+			await Effect.runPromise(applyProjection(withCorrect, categoryMarker)),
+		).toBe(true);
+		expect(
+			await Effect.runPromise(applyProjection(withCorrect, eventPathMarker)),
+		).toBe(true);
+		expect(
+			await Effect.runPromise(applyProjection(withCorrect, marker("cus-1"))),
+		).toBe(true);
+
+		expect(seen).toEqual([
+			"correct:cus-1:category:name:rectification",
+			"correct:cus-1:event:00000000-0000-4000-8000-000000000001:email:typo",
+			"forget:cus-1",
+		]);
+
+		// A projection without a correct hook keeps working and does not subscribe to $corrected.
+		const withoutCorrect = defineProjection({
+			name: "people-no-correct",
+			on: [on(personSource, { Registered: () => Effect.void })],
+			forget: (subject) =>
+				Effect.sync(() => seen.push(`only-forget:${subject}`)),
+		});
+
+		expect(projectionInterest(withoutCorrect)).toEqual({
+			aggregateTypes: ["Person", forgottenStream],
+			eventTypes: ["Registered", "SubjectForgotten"],
+		});
+		expect(
+			await Effect.runPromise(applyProjection(withoutCorrect, categoryMarker)),
+		).toBe(false);
 	});
 });

@@ -1,8 +1,10 @@
 import {
+	type CorrectionTarget,
 	type DataError,
 	type EventSource,
 	type EventSubject,
 	type PersonalSubject,
+	type SubjectCorrectedEvent,
 	type SubjectForgottenEvent,
 	type SubjectRestrictedEvent,
 	type SubjectRestrictionLiftedEvent,
@@ -72,6 +74,41 @@ export interface Forgotten {
 	 * `personalTag`): the events stay, no longer found by them.
 	 */
 	readonly tagsDeleted: number;
+}
+
+/** Correcting every kept-apart field of a subject in one category. */
+export interface CorrectByCategory {
+	readonly category: string;
+	readonly value: Schema.Json;
+	readonly reason?: string | undefined;
+	readonly actor?: string | undefined;
+}
+
+/** Correcting one kept-apart field of a subject in one event, by declared path. */
+export interface CorrectByEventPath {
+	readonly eventId: string;
+	readonly path: string;
+	readonly value: Schema.Json;
+	readonly reason?: string | undefined;
+	readonly actor?: string | undefined;
+}
+
+/** What to correct for a kept-apart subject, and optionally why and by whom. */
+export type CorrectOptions = CorrectByCategory | CorrectByEventPath;
+
+/** What one `correct` did. */
+export interface Corrected {
+	readonly subject: string;
+	/** What was addressed: a category, or one event and path. */
+	readonly target: CorrectionTarget;
+	/** When the correction was recorded, as ISO. */
+	readonly correctedAt: string;
+	/** How many kept-value fields were updated. */
+	readonly fieldsUpdated: number;
+	/** How many rows of the values table were updated. */
+	readonly rowsUpdated: number;
+	/** The snapshot rows this call deleted. */
+	readonly snapshotsDeleted: number;
 }
 
 export type ErasureStatus = "open" | "met" | "all";
@@ -281,6 +318,24 @@ export const restrictionLiftedMarker = (
 	subject,
 	reason: options.reason,
 	actor: options.actor,
+});
+
+/** What a `correct` call addresses, without the replacement value. */
+export const correctionTarget = (options: CorrectOptions): CorrectionTarget =>
+	"category" in options
+		? { category: options.category }
+		: { eventId: options.eventId, path: options.path };
+
+/** The `SubjectCorrected` marker as it is appended: never holds the value. */
+export const correctedMarker = (
+	subject: string,
+	options: CorrectOptions,
+): SubjectCorrectedEvent => ({
+	_tag: "SubjectCorrected",
+	subject,
+	target: correctionTarget(options),
+	reason: options.reason ?? "",
+	actor: options.actor ?? "system",
 });
 
 /** The ledger's row as an entry, its age measured against `now`. */
@@ -564,6 +619,26 @@ export const inlineForgetFailed =
 				? (error as DataError)
 				: storageError(
 						`Projection ${projection} failed to forget ${subject}`,
+						error,
+					),
+		);
+
+/**
+ * An inline projection's `correct` that fails takes the whole `correct` back;
+ * what it failed with is told as a `DataError`, the one error `correct` has.
+ */
+export const inlineCorrectFailed =
+	(projection: string, subject: string) =>
+	<A, R>(
+		effect: Effect.Effect<A, unknown, R>,
+	): Effect.Effect<A, DataError, R> =>
+		Effect.mapError(effect, (error) =>
+			typeof error === "object" &&
+			error !== null &&
+			dataErrorTags.has((error as { readonly _tag?: unknown })._tag)
+				? (error as DataError)
+				: storageError(
+						`Projection ${projection} failed to correct ${subject}`,
 						error,
 					),
 		);

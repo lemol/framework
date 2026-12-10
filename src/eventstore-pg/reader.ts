@@ -4,6 +4,7 @@ import {
 	Metrics,
 	SpanAttributes,
 	Spans,
+	correctedStream,
 	forgottenStream,
 	setSeconds,
 } from "@lemol/framework/core";
@@ -335,7 +336,7 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 
 			clauses.push(
 				filter.markersInEveryPartition === true
-					? sql`(aggregate_type = ${forgottenStream} OR ${lane})`
+					? sql`(aggregate_type = ${forgottenStream} OR aggregate_type = ${correctedStream} OR ${lane})`
 					: lane,
 			);
 		}

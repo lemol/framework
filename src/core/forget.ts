@@ -18,6 +18,9 @@ export const forgottenStream = "$subject";
 /** Alias for `forgottenStream`: holds erasure and restriction markers alike. */
 export const subjectStream = forgottenStream;
 
+/** The aggregate type of the framework's correction marker streams, one per subject. */
+export const correctedStream = "$corrected";
+
 /** A subject's lifecycle state as the framework tracks it. */
 export type SubjectStatus = "active" | "restricted" | "forgotten";
 
@@ -73,6 +76,33 @@ export const SubjectEvent = Schema.Union([
 export type SubjectEvent = Schema.Schema.Type<typeof SubjectEvent>;
 
 /**
+ * What a `SubjectCorrected` marker addressed: a category across the subject's
+ * kept-apart events, or one event and declared path. Never the value itself.
+ */
+export const CorrectionTarget = Schema.Union([
+	Schema.Struct({ category: Schema.String }),
+	Schema.Struct({ eventId: Schema.String, path: Schema.String }),
+]);
+
+export type CorrectionTarget = Schema.Schema.Type<typeof CorrectionTarget>;
+
+/**
+ * The correction marker (GDPR Art. 16). It names the subject, what was
+ * addressed, why and by whom, and never the value: the log keeps no personal
+ * data.
+ */
+export const SubjectCorrectedEvent = Schema.TaggedStruct("SubjectCorrected", {
+	subject: Schema.String,
+	target: CorrectionTarget,
+	reason: Schema.String,
+	actor: Schema.String,
+});
+
+export type SubjectCorrectedEvent = Schema.Schema.Type<
+	typeof SubjectCorrectedEvent
+>;
+
+/**
  * The erasure marker's stream as a source, read like any other: a process
  * manager answers it with `react(forgottenSource, { SubjectForgotten: … })`,
  * which is how a system that was sent the subject's data is told (GDPR Art. 19).
@@ -90,6 +120,17 @@ export const forgottenSource = {
 export const subjectSource = {
 	aggregateType: forgottenStream,
 	events: Schema.toCodecJson(SubjectEvent),
+	schemaVersion: 1,
+} as const;
+
+/**
+ * The correction marker's stream as a source, read like any other: a
+ * projection's `correct` hook rides on it, and a process manager answers it
+ * with `react(correctedSource, { SubjectCorrected: … })`.
+ */
+export const correctedSource = {
+	aggregateType: correctedStream,
+	events: Schema.toCodecJson(SubjectCorrectedEvent),
 	schemaVersion: 1,
 } as const;
 
@@ -159,6 +200,7 @@ interface MarkerCandidate {
 const isForgottenPayload = Schema.is(SubjectForgottenEvent);
 const isRestrictedPayload = Schema.is(SubjectRestrictedEvent);
 const isRestrictionLiftedPayload = Schema.is(SubjectRestrictionLiftedEvent);
+const isCorrectedPayload = Schema.is(SubjectCorrectedEvent);
 
 const isSubjectStreamEvent = (
 	event: MarkerCandidate,
@@ -212,3 +254,17 @@ export const isSubjectMarker = (
 	isForgottenMarker(event, subject) ||
 	isRestrictedMarker(event, subject) ||
 	isRestrictionLiftedMarker(event, subject);
+
+/** Whether a stored event is a `SubjectCorrected` marker of `subject`. */
+export const isCorrectedMarker = (
+	event: MarkerCandidate,
+	subject: string,
+): boolean =>
+	event.aggregateType === correctedStream &&
+	event.aggregateId === subject &&
+	Number.isInteger(event.version) &&
+	event.version >= 1 &&
+	event.schemaVersion === 1 &&
+	event.eventType === "SubjectCorrected" &&
+	isCorrectedPayload(event.payload) &&
+	event.payload.subject === subject;

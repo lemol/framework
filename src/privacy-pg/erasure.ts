@@ -4,11 +4,14 @@ import {
 	type StoredEvent,
 	type SubjectStatus,
 	applyProjection,
+	correctedStream,
+	declaredPersonalFields,
 	forgottenStream,
 	isForgottenMarker,
 	isSubjectMarker,
 	makeEventMetadata,
 	projectionVersionName,
+	serializationError,
 	storageError,
 	subjectForgotten,
 	toSafeInteger,
@@ -30,6 +33,8 @@ import {
 } from "@lemol/framework/eventstore-pg";
 import {
 	DEFAULT_LEDGER_TABLE,
+	type CorrectOptions,
+	type Corrected,
 	type Erasure,
 	type ErasureLedgerEntry,
 	type ErasureOptions,
@@ -38,14 +43,20 @@ import {
 	type ErasureSource,
 	type ForgetOptions,
 	type Forgotten,
+	type KeptField,
 	KeptValues,
 	type Restricted,
 	type RestrictionLifted,
 	type RestrictionOptions,
 	SubjectKeyStore,
 	SubjectKeys,
+	correctedMarker,
+	correctionTarget,
+	coverageOf,
 	erasureRequestOf,
 	forgottenMarker,
+	hasKeptReference,
+	inlineCorrectFailed,
 	inlineForgetFailed,
 	isKeptApartProtection,
 	reapplyReason,
@@ -58,7 +69,6 @@ import {
 	storedEventSubjects,
 	uncoveredIndex,
 	uncoveredTypes,
-	coverageOf,
 } from "@lemol/framework/privacy";
 import { Clock, Effect, Option, type Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
@@ -321,6 +331,21 @@ interface LedgerRow {
 export type InlineProjectionServices<P> =
 	P extends Projection<any, infer R, any> ? Exclude<R, SqlClient> : never;
 
+/** Postgres erasure, adding in-place correction for kept-apart sources. */
+export interface PgErasure<R = never> extends Erasure<R> {
+	/**
+	 * Replaces kept-apart values of `subject` — by category across all their
+	 * events, or by one event and declared path — in one transaction, deletes
+	 * the subject's snapshots, appends a `SubjectCorrected` marker to
+	 * `$corrected` (never holding the value) and runs admitted inline
+	 * projections. Refused for a forgotten subject or an encrypted source.
+	 */
+	readonly correct: (
+		subject: string,
+		options: CorrectOptions,
+	) => Effect.Effect<Corrected, DataError, R>;
+}
+
 /** The dates the ledger is closed with: a replay's are the entry's own. */
 interface LedgerDates {
 	readonly requestedAt?: string | undefined;
@@ -348,7 +373,11 @@ export const makePgErasure = <
 	P extends Projection<any, any, any> = Projection<never, never>,
 >(
 	options: PgErasureOptions<P>,
-): Effect.Effect<Erasure<InlineProjectionServices<P>>, DataError, SqlClient> =>
+): Effect.Effect<
+	PgErasure<InlineProjectionServices<P>>,
+	DataError,
+	SqlClient
+> =>
 	Effect.gen(function* () {
 		yield* Effect.try({
 			try: () => refuseUnprotectedSources(options.sources),
@@ -493,6 +522,29 @@ export const makePgErasure = <
 		const sourceOf = new Map(
 			options.sources.map((source) => [source.aggregateType, source] as const),
 		);
+
+		const encryptedCategoriesByType = new Map<string, ReadonlySet<string>>();
+
+		for (const source of options.sources) {
+			if (
+				source.protect === undefined ||
+				isKeptApartProtection(source.protect)
+			) {
+				continue;
+			}
+
+			try {
+				const categories = new Set(
+					declaredPersonalFields(source.events, {
+						subject: source.subject,
+					}).map((field) => field.category),
+				);
+
+				encryptedCategoriesByType.set(source.aggregateType, categories);
+			} catch {
+				encryptedCategoriesByType.set(source.aggregateType, new Set());
+			}
+		}
 
 		const inline = (options.projections ?? []).map((projection) => ({
 			projection,
@@ -1300,8 +1352,308 @@ export const makePgErasure = <
 				return restricted.length > 0 ? "restricted" : "active";
 			});
 
+		const appendCorrectedMarker = (
+			subject: string,
+			version: number,
+			correctOptions: CorrectOptions,
+		) =>
+			Effect.gen(function* () {
+				const eventId = crypto.randomUUID();
+				const occurredAt = new Date(yield* Clock.currentTimeMillis);
+				const payload = correctedMarker(subject, correctOptions);
+				const actor = payload.actor;
+
+				const metadata = makeEventMetadata({
+					correlationId: crypto.randomUUID(),
+					causationId: null,
+					actor,
+				});
+
+				const rows = yield* sql<{
+					readonly global_seq: string | number | bigint;
+				}>`
+					INSERT INTO ${events}
+						(event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
+					VALUES (${eventId}::uuid, ${correctedStream}, ${subject}, ${version}, 'SubjectCorrected', 1,
+						${JSON.stringify(payload)}::text::jsonb, ${JSON.stringify(metadata)}::text::jsonb,
+						${occurredAt.toISOString()}::timestamptz)
+					RETURNING global_seq
+				`.pipe(
+					asDataError(`Failed to append the correction marker of ${subject}`),
+				);
+
+				return {
+					globalSeq: toSafeInteger(rows[0]!.global_seq, "global_seq"),
+					eventId,
+					aggregateType: correctedStream,
+					aggregateId: subject,
+					version,
+					eventType: "SubjectCorrected",
+					schemaVersion: 1,
+					payload,
+					metadata: metadata as unknown as Schema.Json,
+					occurredAt,
+				} satisfies StoredEvent;
+			});
+
+		const correct: PgErasure<InlineProjectionServices<P>>["correct"] = (
+			subject,
+			correctOptions,
+		) =>
+			Effect.gen(function* () {
+				if (!needsValues) {
+					return yield* Effect.fail(
+						storageError(
+							"correct replaces kept-apart values: encrypted sources cannot be corrected in place",
+							undefined,
+						),
+					);
+				}
+
+				if (hasKeptReference(correctOptions.value)) {
+					return yield* Effect.fail(
+						serializationError(
+							`A corrected value for ${subject} holds a string that reads as a kept value's reference`,
+							undefined,
+						),
+					);
+				}
+
+				return yield* transactional(
+					sql,
+					`Failed to correct ${subject}`,
+				)(
+					Effect.gen(function* () {
+						yield* requireCoverage;
+
+						const applying = yield* admitted;
+
+						const [valuesPresent] = yield* sql<{ readonly present: boolean }>`
+							SELECT to_regclass(${literal(keptValuesTableName)}) IS NOT NULL AS present
+						`.pipe(asDataError("Failed to look for the kept values"));
+
+						if (valuesPresent?.present !== true) {
+							return yield* Effect.fail(
+								storageError(
+									`The kept values table ${keptValuesTableName} is missing: create it with installPgKeptValues()`,
+									undefined,
+								),
+							);
+						}
+
+						// Same lock order as forget: kept-subject -> $subject -> key row.
+						yield* sql`
+							SELECT pg_advisory_xact_lock(hashtext('kept-subject'), hashtext(${subject}))
+						`.pipe(asDataError(`Failed to lock the kept values of ${subject}`));
+
+						yield* sql`SELECT pg_advisory_xact_lock(hashtext(${`${forgottenStream}/${subject}`}))`.pipe(
+							asDataError(`Failed to lock lifecycle of ${subject}`),
+						);
+
+						if (needsKeys) {
+							yield* sql`
+								SELECT version FROM ${keysTable}
+								WHERE subject = ${subject} AND version = 1
+								FOR UPDATE
+							`.pipe(asDataError(`Failed to lock the key of ${subject}`));
+						}
+
+						const stream = yield* readSubjectStream(subject);
+
+						if (
+							stream.forgotten ||
+							(needsKeys && (yield* isSubjectForgottenInTx(subject)))
+						) {
+							return yield* Effect.fail(
+								subjectForgotten(forgottenStream, subject),
+							);
+						}
+
+						if (needsKeys) {
+							if ("eventId" in correctOptions) {
+								const [eventRow] = yield* sql<{
+									readonly aggregate_type: string;
+								}>`
+									SELECT aggregate_type FROM ${events}
+									WHERE event_id = ${correctOptions.eventId}::uuid
+								`.pipe(
+									asDataError(`Failed to read event ${correctOptions.eventId}`),
+								);
+
+								if (eventRow !== undefined) {
+									const source = sourceOf.get(eventRow.aggregate_type);
+
+									if (
+										source !== undefined &&
+										!isKeptApartProtection(source.protect)
+									) {
+										return yield* Effect.fail(
+											storageError(
+												`Event ${correctOptions.eventId} belongs to encrypted source ${source.aggregateType}: encrypted sources cannot be corrected in place`,
+												undefined,
+											),
+										);
+									}
+								}
+							} else {
+								const encryptedTypes = [...encryptedCategoriesByType]
+									.filter(([, categories]) =>
+										categories.has(correctOptions.category),
+									)
+									.map(([aggregateType]) => aggregateType);
+
+								if (encryptedTypes.length > 0) {
+									const [found] = yield* sql<{
+										readonly aggregate_type: string;
+									}>`
+										SELECT e.aggregate_type FROM ${events} AS e
+										JOIN ${index} AS x ON x.event_id = e.event_id
+										WHERE x.subject = ${subject}
+											AND ${sql.in("e.aggregate_type", encryptedTypes)}
+										LIMIT 1
+									`.pipe(
+										asDataError(
+											`Failed to check encrypted sources for ${subject}`,
+										),
+									);
+
+									if (found !== undefined) {
+										return yield* Effect.fail(
+											storageError(
+												`Subject ${subject} has events in encrypted source ${found.aggregate_type} declaring category ${correctOptions.category}: encrypted sources cannot be corrected in place`,
+												undefined,
+											),
+										);
+									}
+								}
+							}
+						}
+
+						const candidateRows = yield* (
+							"category" in correctOptions
+								? sql<{ readonly owner: string; readonly fields: string }>`
+										SELECT owner, fields::text AS fields
+										FROM ${keptValues}
+										WHERE subject = ${subject}
+											AND NOT starts_with(owner, 'snapshot:')
+										ORDER BY owner
+									`
+								: sql<{ readonly owner: string; readonly fields: string }>`
+										SELECT owner, fields::text AS fields
+										FROM ${keptValues}
+										WHERE subject = ${subject}
+											AND owner = ${correctOptions.eventId}
+											AND NOT starts_with(owner, 'snapshot:')
+									`
+						).pipe(asDataError(`Failed to read the kept values of ${subject}`));
+
+						let fieldsUpdated = 0;
+						let rowsUpdated = 0;
+
+						for (const row of candidateRows) {
+							const fields = JSON.parse(row.fields) as Record<
+								string,
+								KeptField
+							>;
+
+							const updated: Record<string, KeptField> = {};
+							let matchedInRow = 0;
+
+							for (const [slot, field] of Object.entries(fields)) {
+								const matches =
+									"category" in correctOptions
+										? field.category === correctOptions.category
+										: field.path === correctOptions.path;
+
+								if (matches) {
+									updated[slot] = { ...field, value: correctOptions.value };
+									matchedInRow += 1;
+								} else {
+									updated[slot] = field;
+								}
+							}
+
+							if (matchedInRow > 0) {
+								yield* sql`
+									UPDATE ${keptValues}
+									SET fields = ${JSON.stringify(updated)}::text::jsonb,
+										written_at = now()
+									WHERE owner = ${row.owner} AND subject = ${subject}
+								`.pipe(
+									asDataError(`Failed to update the kept values of ${subject}`),
+								);
+								rowsUpdated += 1;
+								fieldsUpdated += matchedInRow;
+							}
+						}
+
+						let snapshotsDeleted = 0;
+
+						for (const table of snapshotsTables) {
+							const deleted = yield* sql`
+								DELETE FROM ${sql(table)} AS s
+								USING (${aggregatesOf(subject)}) AS a
+								WHERE s.aggregate_type = a.aggregate_type
+									AND s.aggregate_id = a.aggregate_id
+								RETURNING s.aggregate_id
+							`.pipe(
+								asDataError(`Failed to delete the snapshots of ${subject}`),
+							);
+
+							snapshotsDeleted += deleted.length;
+						}
+
+						// Remove snapshot value rows for every deleted snapshot (and any
+						// snapshot row of this subject) so no old value remains in any table.
+						yield* sql`
+							DELETE FROM ${keptValues}
+							WHERE (subject = ${subject} AND starts_with(owner, 'snapshot:'))
+								OR owner IN (
+									SELECT 'snapshot:' || a.aggregate_type || ':' || a.aggregate_id
+									FROM (${aggregatesOf(subject)}) AS a
+								)
+						`.pipe(
+							asDataError(
+								`Failed to delete snapshot kept values of ${subject}`,
+							),
+						);
+
+						const [last] = yield* sql<{ readonly version: number | string }>`
+							SELECT coalesce(max(version), 0) AS version
+							FROM ${events}
+							WHERE aggregate_type = ${correctedStream} AND aggregate_id = ${subject}
+						`.pipe(
+							asDataError(`Failed to read the correction stream of ${subject}`),
+						);
+
+						const stored = yield* appendCorrectedMarker(
+							subject,
+							Number(last?.version ?? 0) + 1,
+							correctOptions,
+						);
+
+						for (const projection of applying) {
+							yield* inlineCorrectFailed(
+								projection.name,
+								subject,
+							)(applyProjection(projection, stored));
+						}
+
+						return {
+							subject,
+							target: correctionTarget(correctOptions),
+							correctedAt: stored.occurredAt.toISOString(),
+							fieldsUpdated,
+							rowsUpdated,
+							snapshotsDeleted,
+						} satisfies Corrected;
+					}),
+				);
+			}) as Effect.Effect<Corrected, DataError, InlineProjectionServices<P>>;
+
 		return {
 			forget,
+			correct,
 			requestErasure,
 			erasureRequests,
 			verifyForgotten,
