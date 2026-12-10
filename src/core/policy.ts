@@ -1,4 +1,4 @@
-import { Effect, type Schema } from "effect";
+import { DateTime, Effect, type Schema } from "effect";
 import {
 	aggregateSubject,
 	checkSourceSubject,
@@ -14,7 +14,9 @@ import {
 import type { EventSource } from "./projection";
 import { refuseProtectWithPayload } from "./protection";
 import {
+	addRetentionDuration,
 	parseRetentionDuration,
+	type CategoryRetentionRules,
 	type RetentionDuration,
 	resolveRetentionRule,
 	validateCategoryRetentionRules,
@@ -100,7 +102,11 @@ export type BuiltInPolicyRule =
 	| "undeclared-field"
 	| "unknown-category"
 	| "forbidden-category"
-	| "protection";
+	| "protection"
+	| "failure-text"
+	| "reads"
+	| "retention"
+	| "erasure";
 
 export type PolicyRule = BuiltInPolicyRule | (string & {});
 
@@ -146,9 +152,37 @@ export interface PolicySource extends EventSource<any, any> {
 	readonly snapshots?: { readonly codec: Schema.Top } | undefined;
 }
 
+/** A consumer and the sources it reads. Pass the same options used to run it. */
+export interface PolicyConsumer {
+	readonly name: string;
+	readonly sources: ReadonlyArray<{ readonly aggregateType: string }>;
+	readonly forget?: "nothing to do" | ((...args: any[]) => unknown) | undefined;
+	readonly failureText?: PolicyFailureText | undefined;
+}
+
 /** What `checkPolicy` holds to the policy. */
 export interface PolicyWiring {
 	readonly sources?: ReadonlyArray<PolicySource> | undefined;
+	readonly projections?: ReadonlyArray<PolicyConsumer> | undefined;
+	readonly readModels?: ReadonlyArray<PolicyConsumer> | undefined;
+	readonly queues?: ReadonlyArray<PolicyConsumer> | undefined;
+	readonly subscriptions?: ReadonlyArray<PolicyConsumer> | undefined;
+	/** Access log options; its presence means an access log is installed. */
+	readonly access?:
+		| {
+				readonly record?:
+					| { readonly queries?: boolean | undefined }
+					| undefined;
+		  }
+		| undefined;
+	/** Erasure options passed to the store. */
+	readonly erasure?:
+		| {
+				readonly sources: ReadonlyArray<{ readonly aggregateType: string }>;
+				readonly retention?: CategoryRetentionRules | undefined;
+		  }
+		| undefined;
+	readonly retention?: CategoryRetentionRules | undefined;
 }
 
 /**
@@ -671,6 +705,161 @@ const schemaFindings = (
 	return findings;
 };
 
+const wiringFindings = (
+	policy: Policy,
+	wiring: PolicyWiring,
+	fields: ReadonlyArray<PolicyField>,
+): Array<PolicyFinding> => {
+	const findings: Array<PolicyFinding> = [];
+
+	validateCategoryRetentionRules(wiring.retention);
+	validateCategoryRetentionRules(wiring.erasure?.retention);
+	const emit = (
+		field: PolicyField,
+		rule: BuiltInPolicyRule,
+		detail: string,
+		consumer?: PolicyConsumer,
+		schema?: PolicyFindingSchema,
+	) => {
+		findings.push({
+			rule,
+			source: consumer?.name ?? field.source,
+			schema: schema ?? field.schema,
+			event: field.event,
+			path: field.path,
+			category: field.category,
+			message: `${consumer === undefined ? "" : `${consumer.name} over `}${placeOf(field.source, field.schema, field.event, field.path)} ${detail} (${rule})`,
+		});
+	};
+
+	for (const field of fields) {
+		const category = Object.hasOwn(policy.categories, field.category)
+			? policy.categories[field.category]
+			: undefined;
+
+		if (category === undefined || category.forbidden) continue;
+
+		const source = wiring.sources?.find(
+			(s) => s.aggregateType === field.source,
+		);
+
+		if (source === undefined) continue;
+
+		validateSourceRetention(source.retention);
+		const retention = resolveRetentionRule(
+			source.retention,
+			field.category,
+			wiring.erasure?.retention ?? wiring.retention,
+		);
+
+		const requirement = category.retention;
+
+		if (
+			(requirement?.required === true || requirement?.minimum !== undefined) &&
+			retention === undefined
+		) {
+			emit(field, "retention", "requires a retention rule");
+		}
+
+		if (requirement?.minimum !== undefined && retention !== undefined) {
+			const anchor = DateTime.makeUnsafe("2000-01-01T00:00:00Z");
+
+			if (
+				retention.keepAtLeast === undefined ||
+				DateTime.toEpochMillis(
+					addRetentionDuration(anchor, retention.keepAtLeast),
+				) <
+					DateTime.toEpochMillis(
+						addRetentionDuration(anchor, requirement.minimum),
+					)
+			) {
+				emit(
+					field,
+					"retention",
+					`requires a minimum of ${requirement.minimum}`,
+				);
+			}
+		}
+
+		if (
+			category.reads === "recorded" &&
+			(wiring.access === undefined || wiring.access.record?.queries === false)
+		) {
+			emit(field, "reads", "requires recorded reads");
+		}
+
+		const erasure = category.erasure ?? policy.erasure;
+		const included =
+			wiring.erasure?.sources.some((s) => s.aggregateType === field.source) ===
+			true;
+
+		if ((erasure === "allowed" || erasure === "deferred") && !included) {
+			emit(field, "erasure", `requires ${erasure} erasure`);
+		}
+
+		if (
+			erasure === "allowed" &&
+			included &&
+			retention?.keepAtLeast !== undefined
+		) {
+			emit(field, "erasure", "requires erasure without a retention minimum");
+		}
+
+		if (
+			erasure === "deferred" &&
+			included &&
+			retention?.keepAtLeast === undefined
+		) {
+			emit(field, "erasure", "requires a retention minimum to defer erasure");
+		}
+
+		if (
+			erasure === "never" &&
+			(included || retention?.then === "forget-subject")
+		) {
+			emit(field, "erasure", "forbids erasure");
+		}
+
+		for (const [consumers, schema] of [
+			[wiring.projections, "projection"],
+			[wiring.readModels, "read-model"],
+		] as const) {
+			for (const consumer of consumers ?? []) {
+				if (
+					consumer.sources.some((s) => s.aggregateType === field.source) &&
+					(erasure === "allowed" || erasure === "deferred") &&
+					consumer.forget === undefined
+				) {
+					emit(field, "erasure", "requires a forget hook", consumer, schema);
+				}
+			}
+		}
+
+		for (const [consumers, schema] of [
+			[wiring.queues, "queue"],
+			[wiring.subscriptions, "queue"],
+		] as const) {
+			for (const consumer of consumers ?? []) {
+				if (
+					consumer.sources.some((s) => s.aggregateType === field.source) &&
+					category.failureText === "safe" &&
+					consumer.failureText !== "safe"
+				) {
+					emit(
+						field,
+						"failure-text",
+						"requires safe failure text",
+						consumer,
+						schema,
+					);
+				}
+			}
+		}
+	}
+
+	return findings;
+};
+
 const findingSchemas: ReadonlySet<unknown> = new Set([
 	"events",
 	"snapshot",
@@ -765,6 +954,8 @@ export const policyFindings = (
 	const findings = (wiring.sources ?? []).flatMap((source) =>
 		placesOf(source).flatMap((place) => schemaFindings(policy, place, fields)),
 	);
+
+	findings.push(...wiringFindings(policy, wiring, fields));
 
 	if (policy.rules.length === 0) return findings;
 
@@ -868,7 +1059,15 @@ export const describePersonalData = (
 
 	if (policy === undefined) return entries;
 
-	const custom = ruleFindings(policy, Object.freeze(fields), { sources });
+	const custom = [
+		...wiringFindings(
+			policy,
+			{ sources, retention: options?.retention },
+			fields,
+		).filter((finding) => finding.rule === "retention"),
+		...ruleFindings(policy, Object.freeze(fields), { sources }),
+	];
+
 	const index = new Map<string, Array<PolicyFinding>>();
 
 	const key = (

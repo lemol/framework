@@ -18,7 +18,7 @@ const policy = definePolicy({
 	categories: {
 		name: { protection: "either", failureText: "safe" },
 		contact: { protection: "either", failureText: "safe" },
-		health: { protection: "encrypted", reads: "recorded", special: true },
+		health: { protection: "encrypted", special: true },
 		"card-verification": { forbidden: true },
 	},
 });

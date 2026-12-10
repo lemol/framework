@@ -19,7 +19,7 @@ const policy = definePolicy({
 	strict: true,
 	categories: {
 		name: { protection: "either", failureText: "safe" },
-		health: { protection: "encrypted", reads: "recorded", special: true },
+		health: { protection: "encrypted", special: true },
 		tokenized: { protection: "tokenized" },
 		note: { protection: "none" },
 	},
