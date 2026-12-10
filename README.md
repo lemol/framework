@@ -880,8 +880,10 @@ Durable Objects and libSQL (`makePgErasure`, `makeSqliteErasure`,
 subject's rows of the values table — appends the marker, runs the inline
 projections' `forget`, deletes the snapshot of every aggregate the subject
 index names, deletes the subject's personal tags (`tagsDeleted`; see
-[Pseudonyms and opaque ids](#pseudonyms-and-opaque-ids)), and closes the
-request in the ledger. On
+[Pseudonyms and opaque ids](#pseudonyms-and-opaque-ids)), on Postgres deletes
+the subject's queued messages not yet delivered (see [Personal data in the
+queues](#personal-data-in-the-queues)), and closes the request in the
+ledger. On
 Postgres it takes the subject's key row before it writes anything: an append
 of an encrypted source reads that row in its own transaction, so it either
 commits before the marker or fails with `SubjectForgotten`, on every instance,
@@ -1943,6 +1945,73 @@ The queues are Effect's `PersistedQueue` on its SQL store. For work that
 must run on exactly one instance, Effect's cluster `Singleton` is the tool —
 nothing here needs it.
 
+#### Personal data in the queues
+
+A queued message is stored as JSON text in `effect_queue.element`, or in
+`effect_queue_scheduled.element` until it is due. A command waits there with
+its envelope — `actor`, `correlationId`, `causationId` and `context` — until
+a worker takes it. Once done it stays as a completed row until the cleanup
+prunes it (seven days with `cleanup: true`, for good without it). A
+message that failed its last attempt stays, with `last_failure`, until it is
+deleted by hand. Unprotected, all of that is in the clear.
+
+A command schema and an outbox schema take the same declarations as an
+event's, and `protect: encrypted()` seals each declared field under its
+subject's key before the message is stored:
+
+```ts
+const RegisterCustomer = Schema.TaggedStruct("RegisterCustomer", {
+	id: Schema.String,
+	name: personal(Schema.String, { category: "name", subject: "id", erased: "" }),
+});
+
+const queue = yield* makeCommandQueue({
+	commands: RegisterCustomer,
+	protect: encrypted(),
+});
+
+// effect_queue.element:
+// {"command":{"_tag":"RegisterCustomer","id":"cus-1","name":"pd1.A256GCM.…"},"actor":"clerk-1",…}
+
+// The outbox takes the same option.
+const welcomes = yield* makeOutbox({ name: "welcomes", schema: Welcome, protect: encrypted() });
+```
+
+- **Every declared field names its subject.** A message has no aggregate to
+  fall back on: a field without `subject`, or with `aggregateSubject`, is
+  refused when the queue is made. The subject's id is in the clear, as an
+  event's is.
+- **Only the command is sealed.** The envelope stays as it is: keep the
+  `actor` and `context` opaque ids, as the metadata of an event.
+- **Indexed by subject.** Publishing writes the message, its seal and a row
+  per subject in `effect_queue_subjects`, in one transaction. `installPgQueues`
+  makes the table.
+- **`forget` deletes what has not been delivered.** In its transaction, it
+  deletes the subject's waiting, failed and scheduled messages and its index
+  rows. A failed message goes too: its `last_failure` may name what the
+  command held, and a failure of a forgotten subject is not worth the risk.
+  A completed message stays for the cleanup, holding ciphertext under a key
+  that is gone. `verifyForgotten` reports a message still there as
+  `kind: "message"`. When no event source is encrypted, tell the erasure
+  the queues are: `makePgErasure({ sources, queues: { encrypted: true } })`.
+- **A message whose subject is forgotten is not delivered.** A worker that
+  took it before `forget` deleted it opens it after: the key is gone, so it
+  is not dispatched, `onRejected` is told with `SubjectForgotten` (the
+  erased values in place of the declared ones), and the message is done, not
+  retried. A relay says so to `onForgotten`. Publishing one is refused with
+  `SubjectForgotten`.
+- **Declare a command's field as its event declares the value.** Nothing
+  checks that a command declares what the events it leads to declare: a
+  `decide` function maps one to the other, so no declaration can say which
+  command field becomes which event field.
+- **`keptApart()` is refused for a queue.** Its values would outlive the
+  delivered message in the values table, which the queue's cleanup does not
+  reach.
+- **The idempotency table is not protected.** `command_idempotency` holds a
+  key and an aggregate's id. A queued command's key is `<queue>:<message
+  id>`; a caller's key is the caller's. Never derive either from a personal
+  value — an email, a phone number — or it sits there in the clear.
+
 #### Process managers: timeouts
 
 A reaction answers with a command, which is enqueued now, or with
@@ -2041,7 +2110,8 @@ const Housekeeping = Layer.mergeAll(
 - **Dead letters and pending schedules are kept.** A message that failed its
   last attempt is a record of something that went wrong, not a cache; neither
   prune touches it, nor pending scheduled rows, events, snapshots or a
-  subscription's dead letters.
+  subscription's dead letters. `forget` deletes a forgotten subject's: see
+  [Personal data in the queues](#personal-data-in-the-queues).
 - **Install first.** Both prunes start as their layer is built. Build them
   after the schema is installed, as `examples/pg-distributed` does; a round
   that finds no table logs a warning, and the next one tries again.

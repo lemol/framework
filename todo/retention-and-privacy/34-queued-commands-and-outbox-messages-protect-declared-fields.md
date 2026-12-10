@@ -24,7 +24,7 @@ Record the choices in this task before building.
 - A message whose subject is forgotten — any of its declared fields reads as erased — is not delivered, and neither is the rest of it.
 - Protection on a queue takes `encrypted()`. `keptApart()` is refused when the queue is made: its values would outlive the delivered message in the values table, which the queue's cleanup does not reach. Filed as a follow-up.
 - A publish of a protected message seals, offers and indexes in one transaction: `keyFor` reads the key row `FOR SHARE` there (`grep -n "FOR SHARE" src/privacy-pg/store.ts` → lines 134 and 182), so a publish either commits before `forget` takes the row or reads it destroyed and is refused with `SubjectForgotten`.
-- The subject index of messages is distributed-pg's table, `<queue table>_subjects` (`effect_queue_subjects`), made by `installPgQueues`; `makePgErasure` deletes through it when it is there, and `verifyForgotten` reports what is left as `kind: "message"`.
+- The subject index of messages is distributed-pg's table, `<queue table>_subjects` (`effect_queue_subjects`), made by `installPgQueues`; `makePgErasure` deletes through it when it is there, and `verifyForgotten` reports what is left as `kind: "message"`. An erasure destroys keys only for an encrypted source, so `makePgErasure` takes `queues: { encrypted: true }` for an application whose only encrypted data is in a queue (found building: `needsKeys` in `src/privacy-pg/erasure.ts` read the sources alone). The SQLite erasures have no queue to reach.
 
 **Tests first.**
 - A queued command's declared fields are not readable in `effect_queue`; a worker on another node still dispatches it.

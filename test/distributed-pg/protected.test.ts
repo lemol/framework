@@ -533,6 +533,65 @@ describe.skipIf(!pgAvailable)("protected queues on Postgres", () => {
 				]);
 			});
 
+			it("a relay tells onForgotten of a message whose key is gone, and delivers the rest", async () => {
+				const node = await pg.node(nodeLayer);
+				const delivered: Array<string> = [];
+				const forgotten: Array<{
+					readonly message: typeof Welcome.Type;
+					readonly id: string;
+					readonly tag: string;
+				}> = [];
+
+				const rows = await node.run(
+					Effect.gen(function* () {
+						const outbox = yield* welcomes;
+						const keys = yield* SubjectKeys;
+
+						yield* outbox.publish(
+							{ customerId: "cus-1", email: "ada@example.org" },
+							{ id: "w-1" },
+						);
+						yield* outbox.publish(
+							{ customerId: "cus-2", email: "bob@example.org" },
+							{ id: "w-2" },
+						);
+						yield* keys.destroy("cus-1");
+
+						yield* Effect.forkScoped(
+							outbox.relay(
+								(message) => Effect.sync(() => delivered.push(message.email)),
+								{
+									onForgotten: (message, error, info) =>
+										Effect.sync(() =>
+											forgotten.push({ message, id: info.id, tag: error._tag }),
+										),
+								},
+							),
+						);
+						yield* eventually(
+							Effect.sync(() => delivered.length + forgotten.length),
+							(count) => count >= 2,
+						);
+						yield* Effect.sleep("100 millis");
+
+						return yield* queueRows;
+					}).pipe(Effect.scoped),
+				);
+
+				expect(delivered).toEqual(["bob@example.org"]);
+				expect(forgotten).toEqual([
+					{
+						message: { customerId: "cus-1", email: "" },
+						id: "w-1",
+						tag: "SubjectForgotten",
+					},
+				]);
+				expect(rows.map((row) => [row.id, row.state])).toEqual([
+					["w-1", "completed"],
+					["w-2", "completed"],
+				]);
+			});
+
 			it("refuses to enqueue a command for a subject forgotten by an erasure that knows only the queue", async () => {
 				const node = await pg.node(nodeLayer);
 

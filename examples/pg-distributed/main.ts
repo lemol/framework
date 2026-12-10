@@ -14,10 +14,13 @@
  * that does not even run it, inspected, and resumed; a process manager that
  * times out an unpaid order, its timeout withdrawn when the order is paid; and
  * housekeeping on every node, pruning idempotency keys and completed queue
- * rows past a retention — seconds here, days in production; and a dispatch
- * whose purpose reaches the event at the end of the chain it starts.
+ * rows past a retention — seconds here, days in production; a dispatch
+ * whose purpose reaches the event at the end of the chain it starts; and a
+ * command holding a name, sealed while it waits, whose subject is forgotten
+ * before it is due: it never runs, and nothing of it is left.
  */
-import { eventMetadata } from "@lemol/framework/core";
+import { randomBytes } from "node:crypto";
+import { eventMetadata, personal } from "@lemol/framework/core";
 import {
 	layerCommandWorkers,
 	layerPartitionedProjector,
@@ -43,15 +46,24 @@ import {
 	layerPgIdempotencyCleanup,
 	makePgCommandBusLayer,
 } from "@lemol/framework/monolith-pg";
+import { encrypted, layerLocalKeyWrap } from "@lemol/framework/privacy";
+import {
+	installPgErasure,
+	installPgSubjectKeys,
+	layerPgSubjectKeys,
+	makePgErasure,
+} from "@lemol/framework/privacy-pg";
 import {
 	installPgSubscriptions,
 	listPgSubscriptions,
 } from "@lemol/framework/utils-pg";
 import {
+	Config,
 	Context,
 	Effect,
 	Layer,
 	ManagedRuntime,
+	Redacted,
 	Schedule,
 	Schema,
 } from "effect";
@@ -121,12 +133,38 @@ const Mail = Schema.Struct({ to: Schema.String, text: Schema.String });
 
 const mailOptions = { name: "mail", schema: Mail };
 
+/**
+ * A signup holds a name, declared: it waits in the queue sealed under the
+ * customer's key, and is indexed by the customer so `forget` can find it.
+ */
+const RegisterCustomer = Schema.TaggedStruct("RegisterCustomer", {
+	id: Schema.String,
+	name: personal(Schema.String, {
+		category: "name",
+		subject: "id",
+		erased: "",
+	}),
+});
+
+const signupOptions = {
+	name: "signups",
+	commands: RegisterCustomer,
+	protect: encrypted(),
+};
+
+/** One master key for every node, as a secret store would give them. */
+const KeyWrap = layerLocalKeyWrap(
+	Config.succeed(Redacted.make(randomBytes(32).toString("base64"))),
+	"master-1",
+).pipe(Layer.orDie);
+
 // What each node did, to print at the end.
 const handled = new Map<string, number>();
 const delivered: Array<string> = [];
 const rejected: Array<string> = [];
 const cancelledOrders: Array<string> = [];
 const withdrawn: Array<boolean> = [];
+const signedUp: Array<string> = [];
 
 /** The database, the queues, and the write side: what every node has. */
 const node = (name: string) => {
@@ -233,6 +271,11 @@ const node = (name: string) => {
 				every: "200 millis",
 			}),
 		),
+		Layer.provideMerge(
+			layerPgSubjectKeys({ cacheFor: "30 seconds" }).pipe(
+				Layer.provideMerge(KeyWrap),
+			),
+		),
 		Layer.provideMerge(Layer.orDie(layerSchema(SCHEMA))),
 	);
 };
@@ -291,6 +334,23 @@ const Background = Layer.mergeAll(
 	// One read model, four lanes. Nodes compete for each lane's checkpoint;
 	// the events of one account always go through the same lane, in order.
 	layerPartitionedProjector(balances, { partitions: 4 }),
+	// Signups, opened only to be dispatched: here, to a bus that notes the name.
+	Layer.effectDiscard(
+		Effect.gen(function* () {
+			const signups = yield* makeCommandQueue(signupOptions);
+
+			yield* Effect.forkScoped(
+				signups.work({
+					dispatch: (command) =>
+						Effect.sync(() => {
+							signedUp.push(command.name);
+
+							return command.id;
+						}),
+				}),
+			);
+		}),
+	),
 	// Deliver the outbox, at least once.
 	Layer.effectDiscard(
 		Effect.gen(function* () {
@@ -359,6 +419,17 @@ const scheduledState = (id: string) =>
 		return rows[0]?.state ?? "none";
 	});
 
+/** The signups the queue holds, waiting or scheduled, with what they hold. */
+const signupRows = Effect.gen(function* () {
+	const sql = yield* SqlClient;
+
+	return yield* sql<{ readonly id: string; readonly element: string }>`
+		SELECT id, element FROM effect_queue WHERE queue_name = 'signups' AND state <> 'completed'
+		UNION ALL
+		SELECT id, element FROM effect_queue_scheduled WHERE queue_name = 'signups' AND state = 'pending'
+	`;
+});
+
 const dispatchCount = () =>
 	[...handled.values()].reduce((sum, count) => sum + count, 0);
 
@@ -375,6 +446,8 @@ await installer.runPromise(
 		yield* installPgCommandBus();
 		yield* installPgSubscriptions();
 		yield* installSchema([BALANCES_TABLE_SQL]);
+		yield* installPgSubjectKeys();
+		yield* installPgErasure({ sources: [] });
 	}),
 );
 await installer.dispose();
@@ -637,7 +710,59 @@ const result = await api.runPromise(
 			(count) => count > owners.length,
 		);
 
-		return { resumed, first, repeat, rows, timedOut, bonus };
+		yield* say("9. A signup waits, sealed; its customer is forgotten first");
+
+		const signups = yield* makeCommandQueue(signupOptions);
+		const due = new Date(Date.now() + 1500);
+
+		yield* signups.enqueue(
+			{ _tag: "RegisterCustomer", id: "cus-heidi", name: "Heidi" },
+			{ id: "signup:heidi", deliverAt: due },
+		);
+		yield* signups.enqueue(
+			{ _tag: "RegisterCustomer", id: "cus-ivan", name: "Ivan" },
+			{ id: "signup:ivan", deliverAt: due },
+		);
+
+		const waiting = yield* signupRows;
+
+		const inClear = waiting.some(
+			(row) => row.element.includes("Heidi") || row.element.includes("Ivan"),
+		);
+
+		// No source of this application is encrypted: the queue is.
+		const erasure = yield* makePgErasure({
+			sources: [],
+			queues: { encrypted: true },
+		});
+
+		yield* erasure.forget("cus-heidi", {
+			reason: "erasure request",
+			actor: "dpo",
+		});
+
+		// Past the time both were due, on every node.
+		yield* eventually(
+			Effect.sync(() => signedUp.length),
+			(count) => count > 0,
+		);
+		yield* Effect.sleep("1 second");
+
+		const left = (yield* signupRows).map((row) => row.id);
+		const verified = yield* erasure.verifyForgotten("cus-heidi");
+
+		yield* say(
+			`    ${waiting.length} waiting, ${inClear ? "a name in the clear" : "no name in the clear"}; signed up: ${signedUp.join()}; left of Heidi's: ${left.length === 0 && verified.remaining.length === 0 ? "nothing" : left.join()}`,
+		);
+
+		const signup = {
+			waiting: waiting.length,
+			inClear,
+			left,
+			remaining: verified.remaining.length,
+		};
+
+		return { resumed, first, repeat, rows, timedOut, bonus, signup };
 	}),
 );
 
@@ -661,9 +786,14 @@ if (
 	!result.timedOut[0]?.startsWith("order-2 by node-") ||
 	result.bonus.actor !== "agent-7" ||
 	result.bonus.context.purpose !== "onboarding" ||
-	result.bonus.context.onBehalfOf !== "customer-grace"
+	result.bonus.context.onBehalfOf !== "customer-grace" ||
+	result.signup.waiting !== 2 ||
+	result.signup.inClear ||
+	signedUp.join() !== "Ivan" ||
+	result.signup.left.length > 0 ||
+	result.signup.remaining > 0
 ) {
 	throw new Error(
-		`Unexpected outcome: ${dispatches} dispatches, ${formatBalances(result.resumed)}, mail to ${delivered.join()}, queue rows ${JSON.stringify(result.rows)}, timeouts withdrawn ${withdrawn.join()}, orders cancelled ${result.timedOut.join()}, bonus metadata ${JSON.stringify(result.bonus)}`,
+		`Unexpected outcome: ${dispatches} dispatches, ${formatBalances(result.resumed)}, mail to ${delivered.join()}, queue rows ${JSON.stringify(result.rows)}, timeouts withdrawn ${withdrawn.join()}, orders cancelled ${result.timedOut.join()}, bonus metadata ${JSON.stringify(result.bonus)}, signups ${signedUp.join()} ${JSON.stringify(result.signup)}`,
 	);
 }
