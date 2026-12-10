@@ -240,7 +240,7 @@ export const adoptPgProtection = <R>(
 									paths: row.paths,
 								})),
 							)}::text::jsonb) AS r(event_id uuid, subject text, paths jsonb)
-							ON CONFLICT DO NOTHING
+							ON CONFLICT (event_id, subject) DO UPDATE SET paths = excluded.paths
 						`.pipe(
 							Effect.mapError(
 								toDataError(`Failed to index the subjects of ${event.eventId}`),
@@ -275,7 +275,9 @@ const uuidPattern =
  * value, or `null` where its source declares nothing there, on Postgres: see
  * `rewriteEvents`. Its position, version, type and every other event are
  * left as they were, and the change is recorded. A path that reaches
- * nothing, and an event that is not there, are refused.
+ * nothing, and an event that is not there, are refused. A snapshot written
+ * by a load that read the event before the redaction committed still holds
+ * the old value: see `rewritePgEvents`.
  */
 export const redactPgEvent = (
 	eventId: string,

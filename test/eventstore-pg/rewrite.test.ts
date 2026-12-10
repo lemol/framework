@@ -601,6 +601,7 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 
 					const [first] = yield* rows;
 					let meddling: Promise<void> | undefined;
+					let whileHeld: "waiting" | "landed" | undefined;
 
 					const result = succeeded(
 						yield* rewrite({
@@ -608,7 +609,9 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 								aggregate: { aggregateType: "Counter", aggregateId: "c-1" },
 							},
 							transform: (event) =>
-								Effect.sync(() => {
+								Effect.gen(function* () {
+									const started = meddling === undefined;
+
 									meddling ??= other.run(
 										Effect.flatMap(
 											sql,
@@ -618,6 +621,21 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 											`,
 										).pipe(Effect.asVoid),
 									);
+
+									// Inside the batch: the change beside it must still be
+									// waiting, not committed between the read and the write.
+									if (started) {
+										const pending = meddling;
+
+										whileHeld = yield* Effect.promise(() =>
+											Promise.race([
+												pending.then(() => "landed" as const),
+												new Promise<"waiting">((resolve) =>
+													setTimeout(() => resolve("waiting"), 300),
+												),
+											]),
+										);
+									}
 
 									const payload = event.payload as Record<string, Schema.Json>;
 
@@ -633,6 +651,7 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 					return {
 						first,
 						result,
+						whileHeld,
 						after: yield* rows,
 						recorded: yield* records,
 					};
@@ -640,6 +659,7 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 			);
 
 			expect(out.result.rewritten).toBe(2);
+			expect(out.whileHeld).toBe("waiting");
 			// The change beside it waited for the batch, and landed after it.
 			expect(JSON.parse(out.after[0]?.payload ?? "").amount).toBe("40");
 			expect(JSON.parse(out.after[1]?.payload ?? "").amount).toBe("20");

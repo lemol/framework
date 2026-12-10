@@ -138,6 +138,12 @@ const uuidPattern =
  * is read when its batch comes, and one whose transaction commits after the
  * run has passed its position is not. A transform that matters for new
  * events, such as a protection, is on the writers before the run starts.
+ *
+ * A batch deletes the snapshots of the aggregates it touches, but a load
+ * that read the events before the batch committed can still write its
+ * snapshot afterwards, from the old payloads. A redaction that must leave no
+ * copy is followed by deleting that aggregate's snapshot, or by a later
+ * write that supersedes it.
  */
 export const rewritePgEvents = <E = never, R = never>(
 	options: PgRewriteEventsOptions<E, R>,

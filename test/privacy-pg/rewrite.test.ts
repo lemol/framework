@@ -707,6 +707,23 @@ describe.skipIf(!pgAvailable).each(cases)(
 						WHERE event_id = ${first!.event_id}::uuid
 					`;
 
+					// And its index row, written before `email` was declared, lacks it.
+					const row = (yield* indexed).find(
+						(each) => each.event_id === first!.event_id,
+					)!;
+
+					const full: Array<string> = JSON.parse(row.paths);
+
+					yield* sql`
+						UPDATE events_subjects
+						SET paths = ${JSON.stringify(full.filter((path) => path !== "email"))}::text::jsonb
+						WHERE event_id = ${first!.event_id}::uuid AND subject = ${row.subject}
+					`;
+
+					const lacking = (yield* indexed).find(
+						(each) => each.event_id === first!.event_id,
+					)!;
+
 					const adopted = succeeded(
 						yield* adopt({ ...adoptOptions, run: "a second adoption" }),
 					);
@@ -715,6 +732,13 @@ describe.skipIf(!pgAvailable).each(cases)(
 
 					return {
 						sealed,
+						full,
+						lacking: JSON.parse(lacking.paths) as Array<string>,
+						paths: JSON.parse(
+							(yield* indexed).find(
+								(each) => each.event_id === first!.event_id,
+							)!.paths,
+						) as Array<string>,
 						adopted,
 						after: after!,
 						ada: yield* load("cus-1"),
@@ -738,6 +762,10 @@ describe.skipIf(!pgAvailable).each(cases)(
 				email: "ada+2@example.org",
 			});
 			expect(out.recorded).toBe(5);
+			// The index row names the late field too, as a new event's would.
+			expect(out.full).toContain("email");
+			expect(out.lacking).not.toContain("email");
+			expect(out.paths.toSorted()).toEqual(out.full.toSorted());
 		});
 
 		it("seals a restricted subject's fields, and the restriction stands", async () => {
