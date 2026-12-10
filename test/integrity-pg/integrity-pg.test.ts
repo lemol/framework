@@ -1057,15 +1057,26 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 	describe("access record sealing", () => {
 		interface AccessRowSummary {
 			readonly seq: number;
+			readonly transactionText: string;
 			readonly id: string;
 		}
 
 		const accessRows = Effect.flatMap(Effect.service(SqlClient), (sql) =>
-			sql<{ readonly seq: string; readonly id: string }>`
-				SELECT seq::text AS seq, id FROM subject_access ORDER BY seq
+			sql<{
+				readonly seq: string;
+				readonly transaction_text: string;
+				readonly id: string;
+			}>`
+				SELECT sa.seq::text AS seq, sa.transaction_id::text AS transaction_text, sa.id
+				FROM subject_access AS sa
+				ORDER BY sa.transaction_id, sa.seq
 			`.pipe(
 				Effect.map((rows): ReadonlyArray<AccessRowSummary> =>
-					rows.map((row) => ({ seq: Number(row.seq), id: row.id })),
+					rows.map((row) => ({
+						seq: Number(row.seq),
+						transactionText: row.transaction_text,
+						id: row.id,
+					})),
 				),
 			),
 		);
@@ -1285,11 +1296,12 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 					yield* sealer.sealNow;
 
 					const rows = yield* accessRows;
-					const gapSeq = (rows[0]?.seq ?? 0) + 1;
+					const first = rows[0] as AccessRowSummary;
+					const gapSeq = first.seq + 1;
 
 					yield* exec(
-						`INSERT INTO subject_access (seq, id, subject, actor, purpose, emergency, what, at, instance, kind)
-						VALUES (${gapSeq}, 'forged-access', 'pat-x', 'mallory', 'treatment', false, '{"kind":"read-model","model":"chart","id":"pat-x"}'::jsonb, now(), 'host:1', 'query')`,
+						`INSERT INTO subject_access (seq, transaction_id, id, subject, actor, purpose, emergency, what, at, instance, kind)
+						VALUES (${gapSeq}, '${first.transactionText}'::xid8, 'forged-access', 'pat-x', 'mallory', 'treatment', false, '{"kind":"read-model","model":"chart","id":"pat-x"}'::jsonb, now(), 'host:1', 'query')`,
 					);
 
 					return { gapSeq, report: yield* verifyPgLog({ verifier: key }) };
@@ -1375,8 +1387,8 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 
 					yield* sealer.sealNow;
 					yield* exec(
-						`INSERT INTO subject_access (seq, id, subject, actor, purpose, emergency, what, at, instance, kind)
-						VALUES (0, 'forged-zero', 'pat-x', 'mallory', 'treatment', false, '{"kind":"read-model","model":"chart","id":"pat-x"}'::jsonb, now(), 'host:1', 'query')`,
+						`INSERT INTO subject_access (seq, transaction_id, id, subject, actor, purpose, emergency, what, at, instance, kind)
+						VALUES (0, '0'::xid8, 'forged-zero', 'pat-x', 'mallory', 'treatment', false, '{"kind":"read-model","model":"chart","id":"pat-x"}'::jsonb, now(), 'host:1', 'query')`,
 					);
 
 					return yield* verifyPgLog({ verifier: key });
@@ -1469,7 +1481,7 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 			expect(out.inserted).toBe(1);
 		});
 
-		it("waits for an in-flight lower access seq even when a higher seq commits with an older XID", async () => {
+		it("seals access records in (transaction_id, seq) order across concurrent overlapping transactions", async () => {
 			await pg.run(installPgSubjectAccess());
 
 			const runAccessTx = (
@@ -1505,8 +1517,10 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 					).pipe(Effect.catch(() => Effect.void)),
 				);
 
-			// Commit case: A acquires older XID, B allocates seq 1 and stays open,
-			// A allocates seq 2 and commits while B is still open.
+			// Commit case: A acquires older XID, B allocates seq 1 with newer XID and
+			// stays open, A allocates seq 2 with older XID and commits. Under
+			// (transaction_id, seq) order, A is finalized immediately while B is still
+			// open, and B seals after it commits with no skipped records.
 			const aReady = Promise.withResolvers<void>();
 			const aProceed = Promise.withResolvers<void>();
 			const bReady = Promise.withResolvers<void>();
@@ -1532,7 +1546,7 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 					}),
 				);
 
-				expect(whileOpen).toBeUndefined();
+				expect(whileOpen?.sealSeq).toBe(1);
 			} finally {
 				aProceed.resolve();
 				bProceed.resolve();
@@ -1551,33 +1565,24 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 				}),
 			);
 
-			expect(afterCommit.seals).toHaveLength(2);
+			expect(afterCommit.seals.map((seal) => seal.sealSeq)).toEqual([2]);
 			expect(afterCommit.report).toMatchObject({
 				status: "sound",
 				verifiedAccesses: 2,
 				unsealedAccesses: 0,
 			});
 
-			// Abort case: A2 acquires older XID, B2 allocates seq 3 and stays open,
-			// A2 allocates seq 4 and commits, then B2 aborts.
-			const a2Ready = Promise.withResolvers<void>();
-			const a2Proceed = Promise.withResolvers<void>();
-			const b2Ready = Promise.withResolvers<void>();
-			const b2Proceed = Promise.withResolvers<void>();
-
-			const txA2 = runAccessTx(true, a2Ready, a2Proceed, false);
-			let txB2: Promise<void> | undefined;
+			// Older XID open while newer XID commits: the newer XID is held back
+			// behind pg_snapshot_xmin until the older XID finishes (commit or abort).
+			const olderReady = Promise.withResolvers<void>();
+			const olderProceed = Promise.withResolvers<void>();
+			const olderTx = runAccessTx(false, olderReady, olderProceed, true);
 
 			try {
-				await a2Ready.promise;
+				await olderReady.promise;
+				await pg.run(writeAccesses(1));
 
-				txB2 = runAccessTx(false, b2Ready, b2Proceed, true);
-
-				await b2Ready.promise;
-				a2Proceed.resolve();
-				await txA2;
-
-				const whileOpen2 = await pg.run(
+				const heldBack = await pg.run(
 					Effect.gen(function* () {
 						const sealer = yield* makePgLogSealer({ every: 1, sign: key });
 
@@ -1585,13 +1590,10 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 					}),
 				);
 
-				expect(whileOpen2).toBeUndefined();
+				expect(heldBack).toBeUndefined();
 			} finally {
-				a2Proceed.resolve();
-				b2Proceed.resolve();
-				await txA2;
-
-				if (txB2 !== undefined) await txB2;
+				olderProceed.resolve();
+				await olderTx;
 			}
 
 			const afterAbort = await pg.run(
@@ -1604,7 +1606,7 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 				}),
 			);
 
-			expect(afterAbort.seals).toHaveLength(1);
+			expect(afterAbort.seals.map((seal) => seal.sealSeq)).toEqual([3]);
 			expect(afterAbort.report).toMatchObject({
 				status: "sound",
 				verifiedAccesses: 3,
@@ -1621,13 +1623,18 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 
 					yield* sealer.catchUp;
 
-					// Simulate an existing deployment created before events_access_hashes existed.
+					// Simulate an existing deployment created before events_access_hashes
+					// and subject_access.transaction_id existed.
 					yield* exec(`DROP TABLE events_access_hashes`);
 					yield* installPgSubjectAccess();
-					yield* writeAccesses(2);
+					yield* exec(`ALTER TABLE subject_access DROP COLUMN transaction_id`);
+					yield* writeAccesses(1);
 
-					// Re-running the installer adds the access hashes table without touching existing seals.
+					// Re-running the installers adds transaction_id and events_access_hashes
+					// without touching existing seals or rows.
+					yield* installPgSubjectAccess();
 					yield* installPgLogSealer();
+					yield* writeAccesses(1);
 					yield* sealer.sealNow;
 
 					return yield* verifyPgLog({ verifier: key });
@@ -1640,6 +1647,209 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 				verifiedEvents: 2,
 				verifiedAccesses: 2,
 				unsealed: 0,
+				unsealedAccesses: 0,
+			});
+		});
+
+		it("seals and verifies access records past seq 10 through step, catchUp, sealNow and anchored verify", async () => {
+			const out = await pg.run(
+				Effect.gen(function* () {
+					yield* installPgSubjectAccess();
+					yield* writeAccesses(14);
+
+					const sealer = yield* makePgLogSealer({ every: 4, sign: key });
+					const first = yield* sealer.step;
+					const caughtUp = yield* sealer.catchUp;
+					const flushed = yield* sealer.sealNow;
+					const full = yield* verifyPgLog({ verifier: key });
+					const anchoredBySeal = yield* verifyPgLog({
+						verifier: key,
+						afterSealSeq: 3,
+					});
+
+					yield* writeCounters(1, 2, "a");
+					yield* writeAccesses(2);
+
+					const eventSeal = yield* sealer.sealNow;
+
+					yield* writeCounters(1, 2, "b");
+					yield* writeAccesses(2);
+					yield* sealer.sealNow;
+
+					const anchoredByPos = yield* verifyPgLog({
+						verifier: key,
+						from: eventSeal[0]?.position,
+					});
+
+					return {
+						first,
+						caughtUp,
+						flushed,
+						full,
+						anchoredBySeal,
+						eventSeal,
+						anchoredByPos,
+					};
+				}),
+			);
+
+			expect(out.first?.sealSeq).toBe(1);
+			expect(out.caughtUp.map((seal) => seal.sealSeq)).toEqual([2, 3]);
+			expect(out.flushed.map((seal) => seal.sealSeq)).toEqual([4]);
+			expect(out.full).toMatchObject({
+				status: "sound",
+				sealCount: 4,
+				lastSealSeq: 4,
+				verifiedAccesses: 14,
+				unsealedAccesses: 0,
+				accessSealedTo: 14,
+			});
+			expect(out.anchoredBySeal).toMatchObject({
+				status: "sound",
+				sealCount: 1,
+				lastSealSeq: 4,
+				verifiedAccesses: 2,
+				unsealedAccesses: 0,
+				accessSealedTo: 14,
+			});
+			expect(out.eventSeal.map((seal) => seal.sealSeq)).toEqual([5]);
+			expect(out.anchoredByPos).toMatchObject({
+				status: "sound",
+				sealCount: 1,
+				lastSealSeq: 6,
+				verifiedEvents: 2,
+				verifiedAccesses: 2,
+				unsealed: 0,
+				unsealedAccesses: 0,
+				accessSealedTo: 18,
+			});
+		});
+
+		it("does not let an open writer that starts after a committed access block sealNow", async () => {
+			await pg.run(
+				Effect.gen(function* () {
+					yield* installPgSubjectAccess();
+					yield* writeAccesses(1);
+				}),
+			);
+
+			const openReady = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+
+			const writer = pg.run(
+				Effect.flatMap(Effect.service(SqlClient), (sql) =>
+					sql.withTransaction(
+						Effect.gen(function* () {
+							yield* withAccess(
+								{ actor: "open-writer", purpose: "treatment" },
+								recordAccess("pat-open", { what: { readModel: "chart" } }),
+							).pipe(Effect.provide(layerPgAccessLog()));
+							openReady.resolve();
+							yield* Effect.promise(() => release.promise);
+						}),
+					),
+				),
+			);
+
+			try {
+				await openReady.promise;
+
+				const sealedWhileOpen = await pg.run(
+					Effect.gen(function* () {
+						const sealer = yield* makePgLogSealer({ every: 1000, sign: key });
+
+						return yield* sealer.sealNow.pipe(Effect.timeout("1500 millis"));
+					}),
+				);
+
+				expect(sealedWhileOpen.map((seal) => seal.sealSeq)).toEqual([1]);
+			} finally {
+				release.resolve();
+				await writer;
+			}
+
+			const afterRelease = await pg.run(
+				Effect.gen(function* () {
+					const sealer = yield* makePgLogSealer({ every: 1000, sign: key });
+					const seals = yield* sealer.sealNow;
+					const report = yield* verifyPgLog({ verifier: key });
+
+					return { seals, report };
+				}),
+			);
+
+			expect(afterRelease.seals.map((seal) => seal.sealSeq)).toEqual([2]);
+			expect(afterRelease.report).toMatchObject({
+				status: "sound",
+				sealCount: 2,
+				verifiedAccesses: 2,
+				unsealedAccesses: 0,
+			});
+		});
+
+		it("seals access records steadily under sustained concurrent writers", async () => {
+			await pg.run(installPgSubjectAccess());
+
+			let stop = false;
+			let written = 0;
+
+			const isRunning = () => !stop;
+
+			const writers = Array.from({ length: 4 }, (_, worker) =>
+				pg.run(
+					Effect.gen(function* () {
+						const log = layerPgAccessLog();
+
+						while (isRunning()) {
+							yield* withAccess(
+								{ actor: `worker-${worker}`, purpose: "treatment" },
+								recordAccess(`pat-${worker}`, {
+									what: { readModel: "chart" },
+								}),
+							).pipe(Effect.provide(log));
+							written++;
+						}
+					}),
+				),
+			);
+
+			let sealedDuringLoad = 0;
+
+			try {
+				const deadline = Date.now() + 1000;
+
+				while (Date.now() < deadline && sealedDuringLoad < 5) {
+					const seal = await pg.run(
+						Effect.gen(function* () {
+							const sealer = yield* makePgLogSealer({ every: 4, sign: key });
+
+							return yield* sealer.step;
+						}),
+					);
+
+					if (seal !== undefined) sealedDuringLoad++;
+				}
+			} finally {
+				stop = true;
+				await Promise.all(writers);
+			}
+
+			expect(written).toBeGreaterThan(20);
+			expect(sealedDuringLoad).toBeGreaterThanOrEqual(3);
+
+			const final = await pg.run(
+				Effect.gen(function* () {
+					const sealer = yield* makePgLogSealer({ every: 4, sign: key });
+
+					yield* sealer.sealNow;
+
+					return yield* verifyPgLog({ verifier: key });
+				}),
+			);
+
+			expect(final).toMatchObject({
+				status: "sound",
+				verifiedAccesses: written,
 				unsealedAccesses: 0,
 			});
 		});

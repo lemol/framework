@@ -5,26 +5,29 @@ import {
 } from "@lemol/framework/core";
 import {
 	type EventPosition,
+	horizonPosition,
 	quoteIdentifier,
 	toDataError,
 	tombstonesTableName,
 } from "@lemol/framework/eventstore-pg";
-import type {
-	LogIntegrityReads,
-	PositionedAccessRecord,
-	PositionedEvent,
-	RecordedRewrite,
-	Seal,
-	SealPosition,
-	SealSignature,
-	SealedRecord,
-	SealedRewriteEntry,
-	SealedTombstoneEntry,
-	StoredAccessHash,
-	StoredEventHash,
-	StoredTombstone,
-	UncoveredAccessRecord,
-	UncoveredEvent,
+import {
+	type AccessPosition,
+	type LogIntegrityReads,
+	type PositionedAccessRecord,
+	type PositionedEvent,
+	type RecordedRewrite,
+	type Seal,
+	type SealPosition,
+	type SealSignature,
+	type SealedRecord,
+	type SealedRewriteEntry,
+	type SealedTombstoneEntry,
+	type StoredAccessHash,
+	type StoredEventHash,
+	type StoredTombstone,
+	type UncoveredAccessRecord,
+	type UncoveredEvent,
+	compareAccessPositions,
 } from "@lemol/framework/integrity";
 import { Effect, type Schema } from "effect";
 import type { SqlClient } from "effect/sql/SqlClient";
@@ -109,6 +112,7 @@ interface RewriteRow {
 
 interface AccessRow {
 	readonly seq: number | bigint | string;
+	readonly transaction_text: string;
 	readonly id: string;
 	readonly subject: string;
 	readonly actor: string | null;
@@ -120,8 +124,13 @@ interface AccessRow {
 	readonly kind: string;
 }
 
+interface AccessBatchRow extends Partial<AccessRow> {
+	readonly xmin: string;
+}
+
 interface AccessHashRow {
 	readonly seq: number | bigint | string;
+	readonly transaction_text: string;
 	readonly access_id: string;
 	readonly access_hash: string;
 	readonly seal_seq: number | string;
@@ -203,6 +212,7 @@ const toRewrite = (row: RewriteRow): RecordedRewrite => ({
 
 const toAccess = (row: AccessRow): PositionedAccessRecord => ({
 	seq: toSafeInteger(row.seq, "seq"),
+	transactionId: row.transaction_text,
 	id: row.id,
 	subject: row.subject,
 	actor: row.actor,
@@ -216,6 +226,7 @@ const toAccess = (row: AccessRow): PositionedAccessRecord => ({
 
 const toAccessHash = (row: AccessHashRow): StoredAccessHash => ({
 	seq: toSafeInteger(row.seq, "seq"),
+	transactionId: row.transaction_text,
 	accessId: row.access_id,
 	accessHash: row.access_hash,
 	sealSeq: Number(row.seal_seq),
@@ -224,6 +235,24 @@ const toAccessHash = (row: AccessHashRow): StoredAccessHash => ({
 /** A position as the row-comparison operands of a statement. */
 const positionSql = (sql: SqlClient, position: SealPosition) =>
 	sql`(${position.transactionId ?? "0"}::text::xid8, ${position.globalSeq}::bigint)`;
+
+const accessPositionSql = (sql: SqlClient, position: AccessPosition) =>
+	sql`(${position.transactionId ?? "0"}::text::xid8, ${position.seq}::bigint)`;
+
+const horizonAccessPosition = (xmin: bigint): AccessPosition => {
+	const horizon = horizonPosition(xmin);
+
+	return {
+		seq: horizon.globalSeq,
+		transactionId: horizon.transactionId.toString(),
+	};
+};
+
+const maxAccessPosition = (
+	a: AccessPosition | undefined,
+	b: AccessPosition,
+): AccessPosition =>
+	a === undefined || compareAccessPositions(b, a) >= 0 ? b : a;
 
 /** The tables one log's integrity lives in, and the reads on them. */
 export const makeIntegrityStore = (
@@ -453,107 +482,132 @@ export const makeIntegrityStore = (
 		Effect.map((rows) => rows[0]?.present === true),
 	);
 
-	const latestAccessSeq = sql<{ readonly seq: string }>`
-		SELECT seq::text AS seq FROM ${accessHashes} ORDER BY seq DESC LIMIT 1
+	const eventTip = sql<{
+		readonly global_seq: string;
+		readonly transaction_text: string;
+	}>`
+		SELECT ev.global_seq::text AS global_seq, ev.transaction_id::text AS transaction_text
+		FROM ${events} AS ev
+		ORDER BY ev.transaction_id DESC, ev.global_seq DESC
+		LIMIT 1
 	`.pipe(
-		Effect.mapError(toDataError("Failed to read the last sealed access seq")),
-		Effect.map((rows) =>
-			rows[0] === undefined ? undefined : toSafeInteger(rows[0].seq, "seq"),
+		Effect.mapError(toDataError("Failed to read the event log tip")),
+		Effect.map((rows): EventPosition | undefined =>
+			rows[0] === undefined
+				? undefined
+				: {
+						transactionId: BigInt(rows[0].transaction_text),
+						globalSeq: toSafeInteger(rows[0].global_seq, "global_seq"),
+					},
+		),
+	);
+
+	const latestAccessPosition = sql<{
+		readonly seq: string;
+		readonly transaction_text: string;
+	}>`
+		SELECT ah.seq::text AS seq, ah.transaction_id::text AS transaction_text
+		FROM ${accessHashes} AS ah
+		ORDER BY ah.transaction_id DESC, ah.seq DESC
+		LIMIT 1
+	`.pipe(
+		Effect.mapError(
+			toDataError("Failed to read the last sealed access position"),
+		),
+		Effect.map((rows): AccessPosition | undefined =>
+			rows[0] === undefined
+				? undefined
+				: {
+						seq: toSafeInteger(rows[0].seq, "seq"),
+						transactionId: rows[0].transaction_text,
+					},
 		),
 	);
 
 	const accessTip = Effect.flatMap(hasAccess, (present) =>
 		present
-			? sql<{ readonly seq: string }>`
-					SELECT seq::text AS seq FROM ${accesses} ORDER BY seq DESC LIMIT 1
+			? sql<{
+					readonly seq: string;
+					readonly transaction_text: string;
+				}>`
+					SELECT sa.seq::text AS seq, sa.transaction_id::text AS transaction_text
+					FROM ${accesses} AS sa
+					ORDER BY sa.transaction_id DESC, sa.seq DESC
+					LIMIT 1
 				`.pipe(
 					Effect.mapError(toDataError("Failed to read the access log tip")),
-					Effect.map((rows) =>
+					Effect.map((rows): AccessPosition | undefined =>
 						rows[0] === undefined
 							? undefined
-							: toSafeInteger(rows[0].seq, "seq"),
+							: {
+									seq: toSafeInteger(rows[0].seq, "seq"),
+									transactionId: rows[0].transaction_text,
+								},
 					),
 				)
 			: Effect.succeed(undefined),
 	);
 
-	// Because `subject_access.seq` is a non-transactional sequence, an older
-	// transaction can commit a higher `seq` while a newer transaction still
-	// holds a lower `seq` open. To guarantee a finalized `seq` prefix:
-	//   1. Capture `cap = MAX(seq)` currently visible.
-	//   2. Check `pg_locks` for any other backend holding a write lock on the
-	//      access table. Any transaction that allocated `seq <= cap` acquired
-	//      `RowExclusiveLock` before `cap` was visible and holds it until commit
-	//      or rollback.
-	//   3. If no write lock is held, read `seq <= cap` in a fresh statement
-	//      snapshot: every committed row with `seq <= cap` is now visible.
-	const readFinalAccesses = (afterSeq: number | undefined, limit: number) =>
+	// The same snapshot-horizon rule as `PgEventStoreReader.readAll`: every
+	// row with `transaction_id < pg_snapshot_xmin(s)` belongs to a transaction
+	// older than every running or prepared transaction, so `(transaction_id, seq)`
+	// is a total order with no late arrivals and no lock waits on writers.
+	const readFinalAccesses = (
+		after: AccessPosition | undefined,
+		limit: number,
+	) =>
 		Effect.gen(function* () {
 			if (!(yield* hasAccess)) {
 				return {
 					records: [] as ReadonlyArray<PositionedAccessRecord>,
-					settled: true,
+					next: after,
 				};
 			}
 
-			const cap = yield* accessTip;
-
-			const lockRows = yield* sql<{ readonly busy: boolean }>`
-				SELECT EXISTS (
-					SELECT 1 FROM pg_locks
-					WHERE relation = to_regclass(${quoteIdentifier(accessTable)})
-						AND pid <> pg_backend_pid()
-						AND mode IN (
-							'RowExclusiveLock',
-							'ShareUpdateExclusiveLock',
-							'ShareRowExclusiveLock',
-							'ExclusiveLock',
-							'AccessExclusiveLock'
-						)
-				) AS busy
-			`.pipe(
-				Effect.mapError(toDataError("Failed to check active access writers")),
-			);
-
-			if (lockRows[0]?.busy === true) {
-				return {
-					records: [] as ReadonlyArray<PositionedAccessRecord>,
-					settled: false,
-				};
-			}
-
-			if (cap === undefined || (afterSeq !== undefined && cap <= afterSeq)) {
-				return {
-					records: [] as ReadonlyArray<PositionedAccessRecord>,
-					settled: true,
-				};
-			}
-
-			const rows = yield* sql<AccessRow>`
-				SELECT sa.seq, sa.id, sa.subject, sa.actor, sa.purpose, sa.emergency,
-					sa.what::text AS what, ${accessAt} AS at, sa.instance, sa.kind
-				FROM ${accesses} AS sa
-				WHERE ${afterSeq === undefined ? sql.literal("TRUE") : sql`sa.seq > ${afterSeq}`}
-					AND sa.seq <= ${cap}
-				ORDER BY sa.seq ASC
-				LIMIT ${limit}
+			const rows = yield* sql<AccessBatchRow>`
+				WITH snap AS (
+					SELECT pg_snapshot_xmin(pg_current_snapshot()) AS xmin
+				)
+				SELECT snap.xmin::text AS xmin, a.*
+				FROM snap
+				LEFT JOIN LATERAL (
+					SELECT sa.seq, sa.transaction_id::text AS transaction_text,
+						sa.id, sa.subject, sa.actor, sa.purpose, sa.emergency,
+						sa.what::text AS what, ${accessAt} AS at, sa.instance, sa.kind
+					FROM ${accesses} AS sa
+					WHERE ${after === undefined ? sql.literal("TRUE") : sql`(sa.transaction_id, sa.seq) > ${accessPositionSql(sql, after)}`}
+						AND sa.transaction_id < snap.xmin
+					ORDER BY sa.transaction_id ASC, sa.seq ASC
+					LIMIT ${limit}
+				) a ON true
 			`.pipe(Effect.mapError(toDataError("Failed to read the access log")));
 
 			const records = yield* decode(
-				rows,
+				rows.filter((row): row is AccessBatchRow & AccessRow => row.id != null),
 				toAccess,
 				"Failed to read the access log",
 			);
 
-			return { records, settled: true };
+			const last = records.at(-1);
+			const caughtUp = records.length < limit;
+			const xmin = BigInt(rows[0]?.xmin ?? "0");
+
+			const next: AccessPosition | undefined = caughtUp
+				? maxAccessPosition(after, horizonAccessPosition(xmin))
+				: last === undefined
+					? after
+					: { seq: last.seq, transactionId: last.transactionId };
+
+			return { records, next };
 		});
 
 	const accessHashesOf = (sealSeq: number) =>
 		sql<AccessHashRow>`
-			SELECT seq, access_id, access_hash, seal_seq
-			FROM ${accessHashes}
-			WHERE seal_seq = ${sealSeq}
-			ORDER BY seq
+			SELECT ah.seq, ah.transaction_id::text AS transaction_text,
+				ah.access_id, ah.access_hash, ah.seal_seq
+			FROM ${accessHashes} AS ah
+			WHERE ah.seal_seq = ${sealSeq}
+			ORDER BY ah.transaction_id, ah.seq
 		`.pipe(
 			Effect.mapError(
 				toDataError(`Failed to read the access hashes of seal ${sealSeq}`),
@@ -567,19 +621,26 @@ export const makeIntegrityStore = (
 			),
 		);
 
-	const accessSeqUpTo = (sealSeq: number) =>
-		sql<{ readonly seq: string }>`
-			SELECT seq::text AS seq
-			FROM ${accessHashes}
-			WHERE seal_seq <= ${sealSeq}
-			ORDER BY seal_seq DESC, seq DESC
+	const accessPositionUpTo = (sealSeq: number) =>
+		sql<{ readonly seq: string; readonly transaction_text: string }>`
+			SELECT ah.seq::text AS seq, ah.transaction_id::text AS transaction_text
+			FROM ${accessHashes} AS ah
+			WHERE ah.seal_seq <= ${sealSeq}
+			ORDER BY ah.seal_seq DESC, ah.transaction_id DESC, ah.seq DESC
 			LIMIT 1
 		`.pipe(
 			Effect.mapError(
-				toDataError(`Failed to read the sealed access seq up to ${sealSeq}`),
+				toDataError(
+					`Failed to read the sealed access position up to ${sealSeq}`,
+				),
 			),
-			Effect.map((rows) =>
-				rows[0] === undefined ? undefined : toSafeInteger(rows[0].seq, "seq"),
+			Effect.map((rows): AccessPosition | undefined =>
+				rows[0] === undefined
+					? undefined
+					: {
+							seq: toSafeInteger(rows[0].seq, "seq"),
+							transactionId: rows[0].transaction_text,
+						},
 			),
 		);
 
@@ -589,7 +650,8 @@ export const makeIntegrityStore = (
 			: Effect.flatMap(hasAccess, (present) =>
 					present
 						? sql<AccessRow>`
-								SELECT sa.seq, sa.id, sa.subject, sa.actor, sa.purpose, sa.emergency,
+								SELECT sa.seq, sa.transaction_id::text AS transaction_text,
+									sa.id, sa.subject, sa.actor, sa.purpose, sa.emergency,
 									sa.what::text AS what, ${accessAt} AS at, sa.instance, sa.kind
 								FROM ${accesses} AS sa
 								WHERE sa.id IN (
@@ -614,8 +676,8 @@ export const makeIntegrityStore = (
 				);
 
 	const firstUncoveredAccess = (
-		afterSeq: number | undefined,
-		upToSeq: number,
+		after: AccessPosition | undefined,
+		upTo: AccessPosition,
 		sealSeq: number,
 	) =>
 		Effect.flatMap(hasAccess, (present) =>
@@ -623,18 +685,19 @@ export const makeIntegrityStore = (
 				? sql<{
 						readonly id: string;
 						readonly seq: number | bigint | string;
+						readonly transaction_text: string;
 						readonly hashed: boolean;
 					}>`
-						SELECT sa.id, sa.seq,
+						SELECT sa.id, sa.seq, sa.transaction_id::text AS transaction_text,
 							EXISTS (SELECT 1 FROM ${accessHashes} AS ah WHERE ah.access_id = sa.id) AS hashed
 						FROM ${accesses} AS sa
-						WHERE ${afterSeq === undefined ? sql.literal("TRUE") : sql`sa.seq > ${afterSeq}`}
-							AND sa.seq <= ${upToSeq}
+						WHERE ${after === undefined ? sql.literal("TRUE") : sql`(sa.transaction_id, sa.seq) > ${accessPositionSql(sql, after)}`}
+							AND (sa.transaction_id, sa.seq) <= ${accessPositionSql(sql, upTo)}
 							AND NOT EXISTS (
 								SELECT 1 FROM ${accessHashes} AS ah
 								WHERE ah.access_id = sa.id AND ah.seal_seq = ${sealSeq}
 							)
-						ORDER BY sa.seq
+						ORDER BY sa.transaction_id, sa.seq
 						LIMIT 1
 					`.pipe(
 						Effect.mapError(
@@ -650,6 +713,7 @@ export const makeIntegrityStore = (
 							return {
 								accessId: row.id,
 								seq: toSafeInteger(row.seq, "seq"),
+								transactionId: row.transaction_text,
 								hashed: row.hashed,
 							};
 						}),
@@ -657,12 +721,12 @@ export const makeIntegrityStore = (
 				: Effect.succeed(undefined),
 		);
 
-	const countAccessesAfter = (afterSeq: number | undefined) =>
+	const countAccessesAfter = (after: AccessPosition | undefined) =>
 		Effect.flatMap(hasAccess, (present) =>
 			present
 				? sql<{ readonly n: number | string | bigint }>`
-						SELECT count(*) AS n FROM ${accesses}
-						${afterSeq === undefined ? sql.literal("") : sql`WHERE seq > ${afterSeq}`}
+						SELECT count(*) AS n FROM ${accesses} AS sa
+						${after === undefined ? sql.literal("") : sql`WHERE (sa.transaction_id, sa.seq) > ${accessPositionSql(sql, after)}`}
 					`.pipe(
 						Effect.mapError(
 							toDataError("Failed to count the unsealed access records"),
@@ -684,7 +748,7 @@ export const makeIntegrityStore = (
 		firstUncovered,
 		countAfter,
 		accessHashesOf,
-		accessSeqUpTo,
+		accessPositionUpTo,
 		accessesById,
 		firstUncoveredAccess,
 		countAccessesAfter,
@@ -698,7 +762,8 @@ export const makeIntegrityStore = (
 		seals,
 		entries,
 		eventById,
-		latestAccessSeq,
+		eventTip,
+		latestAccessPosition,
 		accessTip,
 		readFinalAccesses,
 	};

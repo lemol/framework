@@ -10,6 +10,7 @@ import {
 	tombstonesTableName,
 } from "@lemol/framework/eventstore-sqlite";
 import type {
+	AccessPosition,
 	LogIntegrityReads,
 	PositionedAccessRecord,
 	PositionedEvent,
@@ -455,7 +456,7 @@ export const makeIntegrityStore = (
 	const latestAccessSeq = Effect.map(
 		query<{ readonly seq: Integer }>(
 			"Failed to read the last sealed access seq",
-			`SELECT CAST(seq AS TEXT) AS seq FROM ${accessHashes} ORDER BY seq DESC LIMIT 1`,
+			`SELECT CAST(seq AS TEXT) AS seq FROM ${accessHashes} ORDER BY ${accessHashes}.seq DESC LIMIT 1`,
 		),
 		(rows) =>
 			rows[0] === undefined ? undefined : toSafeInteger(rows[0].seq, "seq"),
@@ -466,7 +467,7 @@ export const makeIntegrityStore = (
 			? Effect.map(
 					query<{ readonly seq: Integer }>(
 						"Failed to read the access log tip",
-						`SELECT CAST(seq AS TEXT) AS seq FROM ${quotedAccess} ORDER BY seq DESC LIMIT 1`,
+						`SELECT CAST(seq AS TEXT) AS seq FROM ${quotedAccess} ORDER BY ${quotedAccess}.seq DESC LIMIT 1`,
 					),
 					(rows) =>
 						rows[0] === undefined
@@ -504,15 +505,17 @@ export const makeIntegrityStore = (
 			sealSeq,
 		);
 
-	const accessSeqUpTo = (sealSeq: number) =>
+	const accessPositionUpTo = (sealSeq: number) =>
 		Effect.map(
 			query<{ readonly seq: Integer }>(
 				`Failed to read the sealed access seq up to ${sealSeq}`,
-				`SELECT CAST(seq AS TEXT) AS seq FROM ${accessHashes} WHERE seal_seq <= ? ORDER BY seal_seq DESC, seq DESC LIMIT 1`,
+				`SELECT CAST(seq AS TEXT) AS seq FROM ${accessHashes} WHERE ${accessHashes}.seal_seq <= ? ORDER BY ${accessHashes}.seal_seq DESC, ${accessHashes}.seq DESC LIMIT 1`,
 				sealSeq,
 			),
-			(rows) =>
-				rows[0] === undefined ? undefined : toSafeInteger(rows[0].seq, "seq"),
+			(rows): AccessPosition | undefined =>
+				rows[0] === undefined
+					? undefined
+					: { seq: toSafeInteger(rows[0].seq, "seq") },
 		);
 
 	const accessesById = (ids: ReadonlyArray<string>) =>
@@ -533,8 +536,8 @@ export const makeIntegrityStore = (
 				);
 
 	const firstUncoveredAccess = (
-		afterSeq: number | undefined,
-		upToSeq: number,
+		after: AccessPosition | undefined,
+		upTo: AccessPosition,
 		sealSeq: number,
 	): Effect.Effect<UncoveredAccessRecord | undefined, DataError> =>
 		Effect.flatMap(hasAccess, (present) =>
@@ -551,7 +554,7 @@ export const makeIntegrityStore = (
 								seq: toSafeInteger(row.seq, "seq"),
 								hashed: Number(row.hashed) === 1,
 							}),
-							afterSeq === undefined
+							after === undefined
 								? `SELECT sa.id, CAST(sa.seq AS TEXT) AS seq,
 									EXISTS (SELECT 1 FROM ${accessHashes} AS ah WHERE ah.access_id = sa.id) AS hashed
 								FROM ${quotedAccess} AS sa
@@ -566,20 +569,20 @@ export const makeIntegrityStore = (
 									AND NOT EXISTS (SELECT 1 FROM ${accessHashes} AS ah WHERE ah.access_id = sa.id AND ah.seal_seq = ?)
 								ORDER BY sa.seq
 								LIMIT 1`,
-							...(afterSeq === undefined
-								? [upToSeq, sealSeq]
-								: [afterSeq, upToSeq, sealSeq]),
+							...(after === undefined
+								? [upTo.seq, sealSeq]
+								: [after.seq, upTo.seq, sealSeq]),
 						),
 						(rows) => rows[0],
 					)
 				: Effect.succeed(undefined),
 		);
 
-	const countAccessesAfter = (afterSeq: number | undefined) =>
+	const countAccessesAfter = (after: AccessPosition | undefined) =>
 		Effect.flatMap(hasAccess, (present) =>
 			present
 				? Effect.map(
-						afterSeq === undefined
+						after === undefined
 							? query<{ readonly n: Integer }>(
 									"Failed to count the unsealed access records",
 									`SELECT CAST(count(*) AS TEXT) AS n FROM ${quotedAccess}`,
@@ -587,7 +590,7 @@ export const makeIntegrityStore = (
 							: query<{ readonly n: Integer }>(
 									"Failed to count the unsealed access records",
 									`SELECT CAST(count(*) AS TEXT) AS n FROM ${quotedAccess} WHERE seq > ?`,
-									afterSeq,
+									after.seq,
 								),
 						(rows) => Number(rows[0]?.n ?? 0),
 					)
@@ -694,7 +697,7 @@ export const makeIntegrityStore = (
 		firstUncovered,
 		countAfter,
 		accessHashesOf,
-		accessSeqUpTo,
+		accessPositionUpTo,
 		accessesById,
 		firstUncoveredAccess,
 		countAccessesAfter,

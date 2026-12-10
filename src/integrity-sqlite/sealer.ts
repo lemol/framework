@@ -316,8 +316,11 @@ const everyOf = (every: number | undefined) =>
 const latestSealSql = (eventsTable: string) =>
 	`SELECT CAST(COALESCE(MAX(seal_seq), 0) AS TEXT) AS seq FROM ${sealsTableName(eventsTable)}`;
 
-const latestAccessSql = (eventsTable: string) =>
-	`SELECT CAST(seq AS TEXT) AS seq FROM ${accessHashesTableName(eventsTable)} ORDER BY seq DESC LIMIT 1`;
+const latestAccessSql = (eventsTable: string) => {
+	const table = accessHashesTableName(eventsTable);
+
+	return `SELECT CAST(seq AS TEXT) AS seq FROM ${table} ORDER BY ${table}.seq DESC LIMIT 1`;
+};
 
 const tipSql = (eventsTable: string) =>
 	`SELECT CAST(COALESCE(MAX(global_seq), 0) AS TEXT) AS seq FROM ${eventsTable}`;

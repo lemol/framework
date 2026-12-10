@@ -63,6 +63,7 @@ export const makePgSubjectAccessTableSql = (
 	return [
 		`CREATE TABLE IF NOT EXISTS ${quoted} (
 			seq bigserial PRIMARY KEY,
+			transaction_id xid8 NOT NULL DEFAULT pg_current_xact_id(),
 			id text NOT NULL UNIQUE,
 			subject text NOT NULL,
 			actor text,
@@ -73,6 +74,12 @@ export const makePgSubjectAccessTableSql = (
 			instance text NOT NULL,
 			kind text NOT NULL
 		)`,
+		`ALTER TABLE ${quoted}
+			ADD COLUMN IF NOT EXISTS transaction_id xid8 NOT NULL DEFAULT '0'::xid8`,
+		`ALTER TABLE ${quoted}
+			ALTER COLUMN transaction_id SET DEFAULT pg_current_xact_id()`,
+		`CREATE INDEX IF NOT EXISTS ${quoteIdentifier(`${bare}_by_tx_seq`)}
+			ON ${quoted} (transaction_id, seq)`,
 		`CREATE INDEX IF NOT EXISTS ${quoteIdentifier(`${bare}_by_subject`)}
 			ON ${quoted} (subject, at)`,
 		`CREATE INDEX IF NOT EXISTS ${quoteIdentifier(`${bare}_by_actor`)}

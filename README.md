@@ -986,10 +986,11 @@ the same bytes. The payload is hashed as stored, after any protection:
 destroying a subject's key changes no hash. The hashes go in tables of the
 sealer's own (`events_hashes` and `events_access_hashes` beside the default
 `events`); the events and access tables and their appends are as they were,
-and an application that adds no sealer pays nothing. Existing deployments
-upgrading to access-record sealing re-run `installPgLogSealer` (or
-`installSqliteLogSealer` / `installSqliteAsyncLogSealer`), which is idempotent,
-before starting the sealer or verifier so `events_access_hashes` is in place.
+and an application that adds no sealer pays nothing. Existing deployments upgrading to access-record sealing re-run
+`installPgSubjectAccess` (on Postgres, when `subject_access` is in use) and
+`installPgLogSealer` (or `installSqliteLogSealer` / `installSqliteAsyncLogSealer`),
+which are idempotent, before starting the sealer or verifier so
+`subject_access.transaction_id` and `events_access_hashes` are in place.
 
 **A seal whenever `every` events or `every` access records are ready.** The
 sealer is a consumer behind a checkpoint, like a projector. It walks the whole

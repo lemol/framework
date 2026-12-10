@@ -1079,7 +1079,7 @@ describe.each(kinds)("integrity on %s", (_name, open) => {
 		const accessRows = async (): Promise<ReadonlyArray<AccessRowSummary>> =>
 			(
 				await fx.all<{ readonly seq: number | string; readonly id: string }>(
-					"SELECT CAST(seq AS TEXT) AS seq, id FROM subject_access ORDER BY seq",
+					"SELECT CAST(sa.seq AS TEXT) AS seq, sa.id FROM subject_access AS sa ORDER BY sa.seq",
 				)
 			).map((row) => ({ seq: Number(row.seq), id: row.id }));
 
@@ -1409,6 +1409,78 @@ describe.each(kinds)("integrity on %s", (_name, open) => {
 				verifiedAccesses: 2,
 				unsealed: 0,
 				unsealedAccesses: 0,
+			});
+		});
+
+		it("seals and verifies access records past seq 10 through step, catchUp, sealNow and anchored verify", async () => {
+			await fx.installAccess();
+			await fx.writeAccesses(14);
+
+			const sealer = await fx.sealer({ every: 4, sign: key });
+			const first = await Effect.runPromise(sealer.step);
+
+			expect(first?.sealSeq).toBe(1);
+
+			const caughtUp = await Effect.runPromise(sealer.catchUp);
+
+			expect(caughtUp.map((seal) => seal.sealSeq)).toEqual([2, 3]);
+
+			const flushed = await Effect.runPromise(sealer.sealNow);
+
+			expect(flushed.map((seal) => seal.sealSeq)).toEqual([4]);
+
+			const full = await fx.verify({ verifier: key });
+
+			expect(full).toMatchObject({
+				status: "sound",
+				sealCount: 4,
+				lastSealSeq: 4,
+				verifiedAccesses: 14,
+				unsealedAccesses: 0,
+				accessSealedTo: 14,
+			});
+
+			// Anchor past seq 10 (seal 3 covers seq 9..12) and verify seal 4 (seq 13..14).
+			const anchoredBySeal = await fx.verify({
+				verifier: key,
+				afterSealSeq: 3,
+			});
+
+			expect(anchoredBySeal).toMatchObject({
+				status: "sound",
+				sealCount: 1,
+				lastSealSeq: 4,
+				verifiedAccesses: 2,
+				unsealedAccesses: 0,
+				accessSealedTo: 14,
+			});
+
+			// Write events and more accesses so `from` anchors past seq 10 too.
+			await writeCounters(1, 2, "a");
+			await fx.writeAccesses(2);
+
+			const eventSeal = await Effect.runPromise(sealer.sealNow);
+
+			expect(eventSeal.map((seal) => seal.sealSeq)).toEqual([5]);
+
+			await writeCounters(1, 2, "b");
+			await fx.writeAccesses(2);
+			await Effect.runPromise(sealer.sealNow);
+
+			const anchoredByPos = await fx.verify({
+				verifier: key,
+				from: eventSeal[0]?.position,
+			});
+
+			expect(anchoredByPos).toMatchObject({
+				status: "sound",
+				sealCount: 1,
+				lastSealSeq: 6,
+				verifiedEvents: 2,
+				verifiedAccesses: 2,
+				unsealed: 0,
+				unsealedAccesses: 0,
+				accessSealedTo: 18,
 			});
 		});
 	});
