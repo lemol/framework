@@ -1,7 +1,13 @@
 import { Effect, Predicate, Result, type Schema } from "effect";
 import { readingAs } from "./access";
 import type { Tagged } from "./event";
-import { type SubjectForgottenEvent, forgottenSource } from "./forget";
+import {
+	type SubjectEvent,
+	type SubjectForgottenEvent,
+	type SubjectRestrictedEvent,
+	type SubjectRestrictionLiftedEvent,
+	subjectSource,
+} from "./forget";
 import {
 	type PayloadContext,
 	type PayloadDecoder,
@@ -606,6 +612,26 @@ export interface Projection<
 	 * when it is behind a checkpoint, and at the same place in a rebuild.
 	 */
 	readonly forget?: ProjectionForget<E, R> | undefined;
+	/**
+	 * What the read model does when it reaches a subject's `SubjectRestricted`
+	 * marker (for example, flagging or hiding the subject's rows).
+	 */
+	readonly restrict?:
+		| ((
+				subject: string,
+				event: SubjectRestrictedEvent,
+		  ) => Effect.Effect<unknown, E, R>)
+		| undefined;
+	/**
+	 * What the read model does when it reaches a subject's
+	 * `SubjectRestrictionLifted` marker.
+	 */
+	readonly liftRestriction?:
+		| ((
+				subject: string,
+				event: SubjectRestrictionLiftedEvent,
+		  ) => Effect.Effect<unknown, E, R>)
+		| undefined;
 }
 
 /**
@@ -657,6 +683,26 @@ export function defineProjection<
 	 * over a source with declared personal fields.
 	 */
 	readonly forget?: ProjectionForget<E, R> | undefined;
+	/**
+	 * Run when the projection reaches a subject's `SubjectRestricted` marker,
+	 * so a read model can flag or hide the subject's rows.
+	 */
+	readonly restrict?:
+		| ((
+				subject: string,
+				event: SubjectRestrictedEvent,
+		  ) => Effect.Effect<unknown, E, R>)
+		| undefined;
+	/**
+	 * Run when the projection reaches a subject's `SubjectRestrictionLifted`
+	 * marker, so a read model can restore the subject's rows.
+	 */
+	readonly liftRestriction?:
+		| ((
+				subject: string,
+				event: SubjectRestrictionLiftedEvent,
+		  ) => Effect.Effect<unknown, E, R>)
+		| undefined;
 }): Projection<
 	SourceError<Sources[number]> | E,
 	SourceServices<Sources[number]> | R,
@@ -674,6 +720,8 @@ export function defineProjection<
 
 	const sources = definition.on as unknown as ReadonlyArray<Source>;
 	const forget = definition.forget;
+	const restrict = definition.restrict;
+	const liftRestriction = definition.liftRestriction;
 
 	// Refused where it is defined: a read model over declared fields that
 	// says nothing of forgetting would keep a forgotten subject's rows.
@@ -687,22 +735,53 @@ export function defineProjection<
 		}
 	}
 
-	// The marker is an event like any other, so the hook rides on a source
-	// of its own: every projector, bus and rebuild reaches it in log order.
-	const forgetSource =
-		typeof forget === "function"
-			? (projectionSource<SubjectForgottenEvent, E, R>(forgottenSource, {
-					SubjectForgotten: (event) => forget(event.subject),
-				}) as unknown as Source)
+	// Each lifecycle marker is an event like any other, so the hooks ride on a
+	// source of their own: every projector, bus and rebuild reaches them in
+	// log order.
+	const subjectHandlers: {
+		SubjectForgotten?: (
+			event: SubjectForgottenEvent,
+		) => Effect.Effect<unknown, E, R>;
+		SubjectRestricted?: (
+			event: SubjectRestrictedEvent,
+		) => Effect.Effect<unknown, E, R>;
+		SubjectRestrictionLifted?: (
+			event: SubjectRestrictionLiftedEvent,
+		) => Effect.Effect<unknown, E, R>;
+	} = {};
+
+	if (typeof forget === "function") {
+		subjectHandlers.SubjectForgotten = (event) => forget(event.subject);
+	}
+
+	if (restrict !== undefined) {
+		subjectHandlers.SubjectRestricted = (event) =>
+			restrict(event.subject, event);
+	}
+
+	if (liftRestriction !== undefined) {
+		subjectHandlers.SubjectRestrictionLifted = (event) =>
+			liftRestriction(event.subject, event);
+	}
+
+	const lifecycleSource =
+		Object.keys(subjectHandlers).length > 0
+			? (projectionSource<SubjectEvent, E, R>(
+					subjectSource,
+					subjectHandlers,
+				) as unknown as Source)
 			: undefined;
 
 	return {
 		name: definition.name,
 		version: definition.version,
-		sources: forgetSource === undefined ? sources : [...sources, forgetSource],
+		sources:
+			lifecycleSource === undefined ? sources : [...sources, lifecycleSource],
 		reset: definition.reset,
 		export: definition.export,
 		forget,
+		restrict,
+		liftRestriction,
 	};
 }
 

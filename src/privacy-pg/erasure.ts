@@ -2,12 +2,15 @@ import {
 	type DataError,
 	type Projection,
 	type StoredEvent,
+	type SubjectStatus,
 	applyProjection,
 	forgottenStream,
 	isForgottenMarker,
+	isSubjectMarker,
 	makeEventMetadata,
 	projectionVersionName,
 	storageError,
+	subjectForgotten,
 	toSafeInteger,
 } from "@lemol/framework/core";
 import {
@@ -32,6 +35,9 @@ import {
 	type ErasureSource,
 	type ForgetOptions,
 	type Forgotten,
+	type Restricted,
+	type RestrictionLifted,
+	type RestrictionOptions,
 	SubjectKeyStore,
 	SubjectKeys,
 	erasureRequestOf,
@@ -39,6 +45,8 @@ import {
 	inlineForgetFailed,
 	reapplyReason,
 	refuseUnprotectedSources,
+	restrictedMarker,
+	restrictionLiftedMarker,
 	snapshotCodecs,
 	snapshotRemainder,
 	storedEventRemainder,
@@ -49,7 +57,11 @@ import {
 } from "@lemol/framework/privacy";
 import { Clock, Effect, Option, type Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
-import { DEFAULT_SUBJECT_KEYS_TABLE } from "./schema";
+import {
+	DEFAULT_SUBJECT_KEYS_TABLE,
+	DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
+	makePgSubjectRestrictionsTableSql,
+} from "./schema";
 
 /**
  * Forgetting a subject on Postgres, in one transaction of the `SqlClient` in
@@ -63,6 +75,8 @@ export interface PgErasureOptions<P> extends ErasureOptions<P> {
 	readonly eventsTable?: string | undefined;
 	/** The wrapped-key table; `subject_keys` by default. */
 	readonly keysTable?: string | undefined;
+	/** The restricted-subjects table; `subject_restrictions` by default. */
+	readonly restrictionsTable?: string | undefined;
 	/** Snapshot tables to clear; `["snapshots"]` by default. */
 	readonly snapshotsTables?: ReadonlyArray<string> | undefined;
 	/** The bus's projection versions table, for an inline version's handover. */
@@ -136,6 +150,7 @@ export const installPgErasure = (options: {
 	readonly sources: ReadonlyArray<ErasureSource>;
 	readonly eventsTable?: string | undefined;
 	readonly ledgerTable?: string | undefined;
+	readonly restrictionsTable?: string | undefined;
 }): Effect.Effect<void, DataError, SqlClient> =>
 	Effect.gen(function* () {
 		const sql = (yield* SqlClient).withoutTransforms();
@@ -154,6 +169,7 @@ export const installPgErasure = (options: {
 			...makePgEventSubjectsTableSql(eventsTableName),
 			...makePgSubjectsCoverageSql(eventsTableName),
 			...makePgErasureLedgerSql(options.ledgerTable),
+			...makePgSubjectRestrictionsTableSql(options.restrictionsTable),
 		];
 
 		const sweep = (
@@ -362,6 +378,10 @@ export const makePgErasure = <
 		const index = sql(subjectsTable);
 		const coverage = sql(coverageTable);
 		const keysTable = sql(keysTableName);
+		const restrictionsTableName =
+			options.restrictionsTable ?? DEFAULT_SUBJECT_RESTRICTIONS_TABLE;
+
+		const restrictionsTable = sql(restrictionsTableName);
 		const ledger = sql(options.ledgerTable ?? DEFAULT_LEDGER_TABLE);
 
 		const snapshotsTables =
@@ -480,16 +500,68 @@ export const makePgErasure = <
 			return applying;
 		});
 
-		const appendMarker = (subject: string, forgetOptions: ForgetOptions) =>
+		const readSubjectStream = (subject: string) =>
+			Effect.gen(function* () {
+				const rows = yield* sql<{
+					readonly version: number;
+					readonly event_type: string;
+					readonly schema_version: number;
+					readonly payload: string;
+				}>`
+					SELECT version, event_type, schema_version, payload::text AS payload
+					FROM ${events}
+					WHERE aggregate_type = ${forgottenStream} AND aggregate_id = ${subject}
+					ORDER BY version
+				`.pipe(asDataError(`Failed to read the markers of ${subject}`));
+
+				let forgotten = false;
+				let lastVersion = 0;
+
+				for (const row of rows) {
+					const candidate = {
+						aggregateType: forgottenStream,
+						aggregateId: subject,
+						version: Number(row.version),
+						eventType: row.event_type,
+						schemaVersion: Number(row.schema_version),
+						payload: JSON.parse(row.payload) as unknown,
+					};
+
+					if (!isSubjectMarker(candidate, subject)) {
+						return yield* Effect.fail(
+							storageError(
+								`The stream ${forgottenStream}/${subject} holds an event that is not the framework's marker: forget will not take it for one`,
+								undefined,
+							),
+						);
+					}
+
+					if (isForgottenMarker(candidate, subject)) forgotten = true;
+
+					lastVersion = Math.max(lastVersion, candidate.version);
+				}
+
+				return { forgotten, nextVersion: lastVersion + 1 };
+			});
+
+		const appendSubjectMarker = (
+			subject: string,
+			version: number,
+			eventType:
+				| "SubjectForgotten"
+				| "SubjectRestricted"
+				| "SubjectRestrictionLifted",
+			payload: Schema.Json,
+			actor: string,
+		) =>
 			Effect.gen(function* () {
 				const eventId = crypto.randomUUID();
-				const payload = forgottenMarker(subject, forgetOptions);
 				const occurredAt = new Date(yield* Clock.currentTimeMillis);
 
 				const metadata = makeEventMetadata({
 					correlationId: crypto.randomUUID(),
 					causationId: null,
-					actor: forgetOptions.actor,
+					actor,
 				});
 
 				const rows = yield* sql<{
@@ -497,7 +569,7 @@ export const makePgErasure = <
 				}>`
 					INSERT INTO ${events}
 						(event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
-					VALUES (${eventId}::uuid, ${forgottenStream}, ${subject}, 1, 'SubjectForgotten', 1,
+					VALUES (${eventId}::uuid, ${forgottenStream}, ${subject}, ${version}, ${eventType}, 1,
 						${JSON.stringify(payload)}::text::jsonb, ${JSON.stringify(metadata)}::text::jsonb,
 						${occurredAt.toISOString()}::timestamptz)
 					RETURNING global_seq
@@ -508,14 +580,27 @@ export const makePgErasure = <
 					eventId,
 					aggregateType: forgottenStream,
 					aggregateId: subject,
-					version: 1,
-					eventType: "SubjectForgotten",
+					version,
+					eventType,
 					schemaVersion: 1,
 					payload,
 					metadata: metadata as unknown as Schema.Json,
 					occurredAt,
 				} satisfies StoredEvent;
 			});
+
+		const appendMarker = (
+			subject: string,
+			version: number,
+			forgetOptions: ForgetOptions,
+		) =>
+			appendSubjectMarker(
+				subject,
+				version,
+				"SubjectForgotten",
+				forgottenMarker(subject, forgetOptions),
+				forgetOptions.actor,
+			);
 
 		const forgetOnce = (
 			subject: string,
@@ -549,6 +634,11 @@ export const makePgErasure = <
 							);
 						}
 
+						// Serialize lifecycle transitions for this subject even before a key exists.
+						yield* sql`SELECT pg_advisory_xact_lock(hashtext(${`${forgottenStream}/${subject}`}))`.pipe(
+							asDataError(`Failed to lock lifecycle of ${subject}`),
+						);
+
 						// The key row first, before anything is written: an
 						// append holding it commits before the marker, and one
 						// after reads it destroyed.
@@ -560,47 +650,21 @@ export const makePgErasure = <
 
 						yield* keys.destroy(subject);
 
-						const existing = yield* sql<{
-							readonly version: number;
-							readonly event_type: string;
-							readonly schema_version: number;
-							readonly payload: string;
-						}>`
-							SELECT version, event_type, schema_version, payload::text AS payload
-							FROM ${events}
-							WHERE aggregate_type = ${forgottenStream} AND aggregate_id = ${subject}
-							ORDER BY version
-							LIMIT 1
-						`.pipe(asDataError(`Failed to read the marker of ${subject}`));
+						yield* sql`
+							DELETE FROM ${restrictionsTable} WHERE subject = ${subject}
+						`.pipe(
+							asDataError(`Failed to clear the restriction of ${subject}`),
+						);
 
-						const first = existing[0];
-
-						if (
-							first !== undefined &&
-							!isForgottenMarker(
-								{
-									aggregateType: forgottenStream,
-									aggregateId: subject,
-									version: Number(first.version),
-									eventType: first.event_type,
-									schemaVersion: Number(first.schema_version),
-									payload: JSON.parse(first.payload) as unknown,
-								},
-								subject,
-							)
-						) {
-							return yield* Effect.fail(
-								storageError(
-									`The stream ${forgottenStream}/${subject} holds an event that is not the framework's marker: forget will not take it for one`,
-									undefined,
-								),
-							);
-						}
-
-						const appended = first === undefined;
+						const stream = yield* readSubjectStream(subject);
+						const appended = !stream.forgotten;
 
 						if (appended) {
-							const stored = yield* appendMarker(subject, forgetOptions);
+							const stored = yield* appendMarker(
+								subject,
+								stream.nextVersion,
+								forgetOptions,
+							);
 
 							// The bus never sees the marker: its inline
 							// projections reach it here, in the same transaction.
@@ -856,11 +920,194 @@ export const makePgErasure = <
 				return appended;
 			});
 
+		const isSubjectForgottenInTx = (subject: string) =>
+			Effect.gen(function* () {
+				const now = yield* Clock.currentTimeMillis;
+				const keyStatus = yield* keys.status(subject);
+
+				if (keyStatus.state === "destroyed") return true;
+
+				if (
+					keyStatus.state === "active" &&
+					keyStatus.expiresAt !== undefined &&
+					keyStatus.expiresAt <= now
+				) {
+					return true;
+				}
+
+				return false;
+			});
+
+		const restrict: Erasure<InlineProjectionServices<P>>["restrict"] = (
+			subject,
+			restrictOptions: RestrictionOptions,
+		) =>
+			transactional(
+				sql,
+				`Failed to restrict ${subject}`,
+			)(
+				Effect.gen(function* () {
+					const applying = yield* admitted;
+
+					yield* sql`SELECT pg_advisory_xact_lock(hashtext(${`${forgottenStream}/${subject}`}))`.pipe(
+						asDataError(`Failed to lock lifecycle of ${subject}`),
+					);
+
+					yield* sql`
+						SELECT version FROM ${keysTable}
+						WHERE subject = ${subject} AND version = 1
+						FOR UPDATE
+					`.pipe(asDataError(`Failed to lock the key of ${subject}`));
+
+					const stream = yield* readSubjectStream(subject);
+
+					if (stream.forgotten || (yield* isSubjectForgottenInTx(subject))) {
+						return yield* Effect.fail(
+							subjectForgotten(forgottenStream, subject),
+						);
+					}
+
+					const now = new Date(yield* Clock.currentTimeMillis).toISOString();
+
+					const inserted = yield* sql<{
+						readonly restricted_at: Date | string;
+					}>`
+						INSERT INTO ${restrictionsTable} (subject, restricted_at, reason, actor)
+						VALUES (${subject}, ${now}::timestamptz, ${restrictOptions.reason}, ${restrictOptions.actor})
+						ON CONFLICT (subject) DO NOTHING
+						RETURNING restricted_at
+					`.pipe(asDataError(`Failed to restrict ${subject}`));
+
+					if (inserted.length === 0) {
+						const existing = yield* sql<{
+							readonly restricted_at: Date | string;
+						}>`
+							SELECT restricted_at FROM ${restrictionsTable}
+							WHERE subject = ${subject}
+						`.pipe(asDataError(`Failed to read the restriction of ${subject}`));
+
+						return {
+							subject,
+							restrictedAt:
+								existing[0] === undefined
+									? now
+									: new Date(existing[0].restricted_at).toISOString(),
+							appended: false,
+						} satisfies Restricted;
+					}
+
+					const stored = yield* appendSubjectMarker(
+						subject,
+						stream.nextVersion,
+						"SubjectRestricted",
+						restrictedMarker(subject, restrictOptions),
+						restrictOptions.actor,
+					);
+
+					for (const projection of applying) {
+						yield* inlineForgetFailed(
+							projection.name,
+							subject,
+						)(applyProjection(projection, stored));
+					}
+
+					return {
+						subject,
+						restrictedAt: new Date(inserted[0]!.restricted_at).toISOString(),
+						appended: true,
+					} satisfies Restricted;
+				}),
+			);
+
+		const liftRestriction: Erasure<
+			InlineProjectionServices<P>
+		>["liftRestriction"] = (subject, liftOptions: RestrictionOptions) =>
+			transactional(
+				sql,
+				`Failed to lift the restriction of ${subject}`,
+			)(
+				Effect.gen(function* () {
+					const applying = yield* admitted;
+
+					yield* sql`SELECT pg_advisory_xact_lock(hashtext(${`${forgottenStream}/${subject}`}))`.pipe(
+						asDataError(`Failed to lock lifecycle of ${subject}`),
+					);
+
+					yield* sql`
+						SELECT version FROM ${keysTable}
+						WHERE subject = ${subject} AND version = 1
+						FOR UPDATE
+					`.pipe(asDataError(`Failed to lock the key of ${subject}`));
+
+					const stream = yield* readSubjectStream(subject);
+
+					if (stream.forgotten || (yield* isSubjectForgottenInTx(subject))) {
+						return yield* Effect.fail(
+							subjectForgotten(forgottenStream, subject),
+						);
+					}
+
+					const now = new Date(yield* Clock.currentTimeMillis).toISOString();
+
+					const deleted = yield* sql<{ readonly subject: string }>`
+						DELETE FROM ${restrictionsTable}
+						WHERE subject = ${subject}
+						RETURNING subject
+					`.pipe(asDataError(`Failed to lift the restriction of ${subject}`));
+
+					if (deleted.length === 0) {
+						return {
+							subject,
+							liftedAt: now,
+							appended: false,
+						} satisfies RestrictionLifted;
+					}
+
+					const stored = yield* appendSubjectMarker(
+						subject,
+						stream.nextVersion,
+						"SubjectRestrictionLifted",
+						restrictionLiftedMarker(subject, liftOptions),
+						liftOptions.actor,
+					);
+
+					for (const projection of applying) {
+						yield* inlineForgetFailed(
+							projection.name,
+							subject,
+						)(applyProjection(projection, stored));
+					}
+
+					return {
+						subject,
+						liftedAt: stored.occurredAt.toISOString(),
+						appended: true,
+					} satisfies RestrictionLifted;
+				}),
+			);
+
+		const subjectStatus: Erasure<
+			InlineProjectionServices<P>
+		>["subjectStatus"] = (subject) =>
+			Effect.gen(function* (): Effect.fn.Return<SubjectStatus, DataError> {
+				if (yield* isSubjectForgottenInTx(subject)) return "forgotten";
+
+				const restricted = yield* sql<{ readonly subject: string }>`
+					SELECT subject FROM ${restrictionsTable}
+					WHERE subject = ${subject}
+				`.pipe(asDataError(`Failed to read the restriction of ${subject}`));
+
+				return restricted.length > 0 ? "restricted" : "active";
+			});
+
 		return {
 			forget,
 			requestErasure,
 			erasureRequests,
 			verifyForgotten,
 			reapplyErasures,
+			restrict,
+			liftRestriction,
+			subjectStatus,
 		};
 	});

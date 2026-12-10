@@ -6,8 +6,11 @@ import {
 import type { SubjectKeyRow } from "@lemol/framework/privacy";
 import { Effect } from "effect";
 
+export const DEFAULT_SUBJECT_RESTRICTIONS_TABLE = "subject_restrictions";
+
 export interface SqliteSubjectKeysSchemaOptions {
 	readonly table?: string | undefined;
+	readonly restrictionsTable?: string | undefined;
 }
 
 export const tableOf = (table = "subject_keys"): string =>
@@ -24,6 +27,12 @@ export const makeSqliteSubjectKeysTableSql = (
 export const makeSqliteSubjectKeysIndexSql = (table = "subject_keys"): string =>
 	`CREATE INDEX IF NOT EXISTS ${tableOf(`${table}_expiring`)} ON ${tableOf(table)} (expires_at) WHERE destroyed_at IS NULL AND expires_at IS NOT NULL`;
 
+/** The restricted-subjects table: one row while a subject's processing is restricted. */
+export const makeSqliteSubjectRestrictionsTableSql = (
+	table: string = DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
+): string =>
+	`CREATE TABLE IF NOT EXISTS ${tableOf(table)} (subject TEXT PRIMARY KEY NOT NULL, restricted_at TEXT NOT NULL, reason TEXT NOT NULL, actor TEXT NOT NULL)`;
+
 export const installSqliteSubjectKeys = (
 	options: SqliteSubjectKeysSchemaOptions = {},
 ) =>
@@ -32,6 +41,9 @@ export const installSqliteSubjectKeys = (
 			try: () => {
 				db.exec(makeSqliteSubjectKeysTableSql(options.table));
 				db.exec(makeSqliteSubjectKeysIndexSql(options.table));
+				db.exec(
+					makeSqliteSubjectRestrictionsTableSql(options.restrictionsTable),
+				);
 			},
 			catch: (e) => storageError("Failed to install subject keys", e),
 		}),
@@ -45,6 +57,9 @@ export const installSqliteAsyncSubjectKeys = (
 			try: async () => {
 				await db.exec(makeSqliteSubjectKeysTableSql(options.table));
 				await db.exec(makeSqliteSubjectKeysIndexSql(options.table));
+				await db.exec(
+					makeSqliteSubjectRestrictionsTableSql(options.restrictionsTable),
+				);
 			},
 			catch: (e) => storageError("Failed to install subject keys", e),
 		}),

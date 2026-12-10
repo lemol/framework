@@ -1,4 +1,5 @@
 import {
+	AllowRestricted,
 	type AnyWorkflowDef,
 	type BatchStatement,
 	type BusError,
@@ -61,6 +62,12 @@ export interface CommandBusConfig<Command extends Tagged, Error, R> {
 	readonly eventHandlers?: ReadonlyArray<AnyEventHandlerDef<R>>;
 	readonly transactionalListeners?: ReadonlyArray<EventListener<unknown, R>>;
 	readonly postCommitListeners?: ReadonlyArray<EventListener<unknown, R>>;
+	/**
+	 * Command tags permitted to append events holding a restricted subject's
+	 * declared data (GDPR Art. 18(2)). Checked per command, including cascaded
+	 * commands.
+	 */
+	readonly allowWhenRestricted?: ReadonlyArray<Command["_tag"]> | undefined;
 }
 
 /** Scoped to a single root dispatch so concurrent dispatches cannot interleave. */
@@ -112,6 +119,12 @@ export interface BatchCommandBusConfig<Command extends Tagged, Error, R> {
 	) => BatchStatement | ReadonlyArray<BatchStatement>;
 	readonly postCommitListeners?: ReadonlyArray<EventListener<unknown, R>>;
 	readonly db?: SqliteAsyncDatabase;
+	/**
+	 * Command tags permitted to append events holding a restricted subject's
+	 * declared data (GDPR Art. 18(2)). Checked per command, including cascaded
+	 * commands.
+	 */
+	readonly allowWhenRestricted?: ReadonlyArray<Command["_tag"]> | undefined;
 }
 
 export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
@@ -156,6 +169,10 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 				Effect.service(workflow.model.repositoryService).pipe(
 					Effect.provide(context),
 				) as Effect.Effect<AsyncSQLiteRepository<string, unknown, Tagged>>;
+
+			const allowedWhenRestricted = new Set<string>(
+				config.allowWhenRestricted ?? [],
+			);
 
 			const dispatch = (
 				root: Command,
@@ -214,20 +231,24 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 									// Suspended, so the span times the work.
 									const formatId = aggregateIdFormatterOf(repo);
 
-									const saved = yield* Effect.suspend(() =>
-										repo.appendStatements(
-											output.aggregate.id,
-											output.aggregate.version,
-											output.events,
-											makeEventMetadata({
-												correlationId,
-												causationId:
-													(isRoot ? options?.causationId : undefined) ??
-													command._tag,
-												actor,
-												context: eventContext,
-											}),
+									const saved = yield* Effect.provideService(
+										Effect.suspend(() =>
+											repo.appendStatements(
+												output.aggregate.id,
+												output.aggregate.version,
+												output.events,
+												makeEventMetadata({
+													correlationId,
+													causationId:
+														(isRoot ? options?.causationId : undefined) ??
+														command._tag,
+													actor,
+													context: eventContext,
+												}),
+											),
 										),
+										AllowRestricted,
+										allowedWhenRestricted.has(command._tag),
 									).pipe(
 										Effect.withSpan(Spans.append, {
 											attributes: aggregateSpanAttributes(
@@ -396,6 +417,10 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					Effect.provide(context),
 				) as Effect.Effect<TaggedEventStore<unknown, unknown>>;
 
+			const allowedWhenRestricted = new Set<string>(
+				config.allowWhenRestricted ?? [],
+			);
+
 			const handlersByTag = new Map<string, Array<AnyEventHandlerDef<R>>>();
 
 			for (const handler of config.eventHandlers ?? []) {
@@ -537,20 +562,24 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					// Suspended, so the span times the write.
 					const formatId = aggregateIdFormatterOf(repo);
 
-					yield* Effect.suspend(() =>
-						Effect.fromResult(
-							repo.save(
-								output.aggregate.id,
-								output.aggregate.version,
-								output.events,
-								makeEventMetadata({
-									correlationId: state.correlationId,
-									causationId,
-									actor: state.actor,
-									context: state.context,
-								}),
+					yield* Effect.provideService(
+						Effect.suspend(() =>
+							Effect.fromResult(
+								repo.save(
+									output.aggregate.id,
+									output.aggregate.version,
+									output.events,
+									makeEventMetadata({
+										correlationId: state.correlationId,
+										causationId,
+										actor: state.actor,
+										context: state.context,
+									}),
+								),
 							),
 						),
+						AllowRestricted,
+						allowedWhenRestricted.has(command._tag),
 					).pipe(
 						Effect.withSpan(Spans.append, {
 							attributes: aggregateSpanAttributes(
@@ -676,11 +705,15 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 							runSqliteImmediateTransaction(db.value, () =>
 								Effect.runSyncWith(fiber)(
 									Effect.result(
-										dispatchDecision(
-											workflow,
-											command,
-											state,
-											options?.causationId,
+										Effect.provideService(
+											dispatchDecision(
+												workflow,
+												command,
+												state,
+												options?.causationId,
+											),
+											AllowRestricted,
+											allowedWhenRestricted.has(command._tag),
 										),
 									),
 								),

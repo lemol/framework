@@ -6,7 +6,7 @@ import {
 	applyProjection,
 	count,
 	forgottenStream,
-	isForgottenMarker,
+	isSubjectMarker,
 	prepareProjection,
 	projectionInterest,
 	projectionVersionName,
@@ -206,7 +206,7 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 			);
 
 			for (const marker of markers) {
-				if (isForgottenMarker(marker, marker.aggregateId)) {
+				if (isSubjectMarker(marker, marker.aggregateId)) {
 					yield* applyProjection(projection, marker);
 				}
 			}

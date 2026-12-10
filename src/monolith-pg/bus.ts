@@ -1,4 +1,5 @@
 import {
+	AllowRestricted,
 	type AnyWorkflowDef,
 	type BusError,
 	type CommandBus,
@@ -163,6 +164,12 @@ export interface PgCommandBusConfig<Command extends Tagged, Error, R> {
 	readonly conflictRetry?: Schedule.Schedule<unknown> | undefined;
 	readonly idempotencyTable?: string | undefined;
 	readonly projectionVersionsTable?: string | undefined;
+	/**
+	 * Command tags permitted to append events holding a restricted subject's
+	 * declared data (GDPR Art. 18(2)). Checked per command, including cascaded
+	 * commands.
+	 */
+	readonly allowWhenRestricted?: ReadonlyArray<Command["_tag"]> | undefined;
 }
 
 /** Scoped to a single root dispatch so concurrent dispatches cannot interleave. */
@@ -454,6 +461,10 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 					return appended[0]?.stored.eventId ?? "";
 				});
 
+			const allowedWhenRestricted = new Set<string>(
+				config.allowWhenRestricted ?? [],
+			);
+
 			const run = (
 				command: Command,
 				state: DispatchState<R>,
@@ -469,8 +480,14 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 					);
 				}
 
+				const allow = allowedWhenRestricted.has(command._tag);
+
 				if (isDecisionWorkflowDef(workflow)) {
-					return runDecision(workflow, command, state, causationId);
+					return Effect.provideService(
+						runDecision(workflow, command, state, causationId),
+						AllowRestricted,
+						allow,
+					);
 				}
 
 				return Effect.gen(function* () {
@@ -491,11 +508,15 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 						const aggregateType = repository.aggregateType ?? "unknown";
 
 						if (repository.append) {
-							const stored = yield* repository.append(
-								output.aggregate.id,
-								output.aggregate.version,
-								output.events,
-								metadata,
+							const stored = yield* Effect.provideService(
+								repository.append(
+									output.aggregate.id,
+									output.aggregate.version,
+									output.events,
+									metadata,
+								),
+								AllowRestricted,
+								allow,
 							);
 
 							yield* project(stored, state.skipping);
@@ -506,11 +527,15 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 								),
 							);
 						} else {
-							yield* repository.save(
-								output.aggregate.id,
-								output.aggregate.version,
-								output.events,
-								metadata,
+							yield* Effect.provideService(
+								repository.save(
+									output.aggregate.id,
+									output.aggregate.version,
+									output.events,
+									metadata,
+								),
+								AllowRestricted,
+								allow,
 							);
 						}
 

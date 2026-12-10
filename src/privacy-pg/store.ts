@@ -12,11 +12,16 @@ import { SubjectKeyStore, type SubjectKeyRow } from "@lemol/framework/privacy";
 import { Effect, Layer } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
-import { DEFAULT_SUBJECT_KEYS_TABLE } from "./schema";
+import {
+	DEFAULT_SUBJECT_KEYS_TABLE,
+	DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
+} from "./schema";
 
 export interface PgSubjectKeyStoreOptions {
 	/** The wrapped-key table; `subject_keys` by default. */
 	readonly table?: string | undefined;
+	/** The restricted-subjects table; `subject_restrictions` by default. */
+	readonly restrictionsTable?: string | undefined;
 }
 
 /**
@@ -85,6 +90,10 @@ export const makePgSubjectKeyStore = Effect.fnUntraced(function* (
 	const sql = client.withoutTransforms();
 	const tableName = options.table ?? DEFAULT_SUBJECT_KEYS_TABLE;
 	const table = sql(tableName);
+	const restrictionsTable = sql(
+		options.restrictionsTable ?? DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
+	);
+
 	const quoted = quoteIdentifier(tableName);
 	const columns = sql.literal(COLUMNS);
 
@@ -118,6 +127,15 @@ export const makePgSubjectKeyStore = Effect.fnUntraced(function* (
 
 	const store: SubjectKeyStore = {
 		transactionBinding: client,
+		isRestricted: (subject) =>
+			sql<{ readonly subject: string }>`
+				SELECT subject FROM ${restrictionsTable}
+				WHERE subject = ${subject}
+				FOR SHARE
+			`.pipe(
+				asDataError(`Failed to read the restriction of ${subject}`),
+				Effect.map((rows) => rows.length > 0),
+			),
 		insert: (row) => {
 			const insert = sql<{ readonly version: number }>`
 				INSERT INTO ${table}

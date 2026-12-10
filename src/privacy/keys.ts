@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import {
 	type BatchStatement,
 	type DataError,
+	type ProcessingRestricted,
 	storageError,
 } from "@lemol/framework/core";
 import {
@@ -107,6 +108,10 @@ export interface SubjectKeys {
 	readonly sweepExpired: (
 		now?: DateTime.DateTime | undefined,
 	) => Effect.Effect<{ readonly destroyed: number }, DataError>;
+	/** Whether `subject` currently has processing restricted (GDPR Art. 18). */
+	readonly isRestricted?:
+		| ((subject: string) => Effect.Effect<boolean, DataError>)
+		| undefined;
 }
 
 export const SubjectKeys = Context.Service<SubjectKeys>(
@@ -121,6 +126,8 @@ export interface SyncSubjectKeys {
 	readonly subjectOf?:
 		| ((keyId: string, version: number) => string | undefined)
 		| undefined;
+	/** Whether `subject` currently has processing restricted (GDPR Art. 18). */
+	readonly isRestricted?: ((subject: string) => boolean) | undefined;
 }
 
 export const SyncSubjectKeys = Context.Service<SyncSubjectKeys>(
@@ -136,9 +143,10 @@ export interface PreparedBatchKey extends SubjectKey {
 export interface BatchSubjectKeys {
 	readonly prepare: (
 		subject: string,
+		options?: { readonly allowRestricted?: boolean | undefined } | undefined,
 	) => Effect.Effect<
 		PreparedBatchKey,
-		SubjectForgotten | KeyWrapError | DataError
+		SubjectForgotten | ProcessingRestricted | KeyWrapError | DataError
 	>;
 }
 
@@ -535,6 +543,11 @@ export const layerSubjectKeys = (
 			const evict: SubjectKeys["evict"] = (subject) =>
 				Effect.andThen(dropSubject(subject), notifications.notify(subject));
 
+			const isRestricted: SubjectKeys["isRestricted"] =
+				store.isRestricted === undefined
+					? undefined
+					: (subject) => store.isRestricted!(subject);
+
 			return SubjectKeys.of({
 				keyFor,
 				open,
@@ -544,6 +557,7 @@ export const layerSubjectKeys = (
 				status,
 				rotateSubject,
 				sweepExpired,
+				...(isRestricted === undefined ? {} : { isRestricted }),
 			});
 		}),
 	);

@@ -1,4 +1,5 @@
 import {
+	AllowRestricted,
 	type BatchEncodedPayload,
 	type BatchPayloadTransform,
 	type BatchProtection,
@@ -16,6 +17,7 @@ import {
 	aggregateSubject,
 	erasedPayload,
 	forgotten,
+	processingRestricted,
 	serializationError,
 	storageError,
 } from "@lemol/framework/core";
@@ -82,7 +84,10 @@ const cipherFailed =
 		);
 
 /** What a transform needs of the keys: `SubjectKeys`, or the synchronous pair lifted. */
-type TransformKeys = Pick<SubjectKeys, "keyFor" | "open" | "subjectOf">;
+type TransformKeys = Pick<
+	SubjectKeys,
+	"keyFor" | "open" | "subjectOf" | "isRestricted"
+>;
 
 /**
  * Whose a protected value is, from the declarations, for keys that cannot
@@ -204,6 +209,15 @@ export function encrypted(
 								: {
 										subjectOf: (id: string, version: number) =>
 											Effect.sync(() => keys.subjectOf!(id, version)),
+									}),
+							...(keys.isRestricted === undefined
+								? {}
+								: {
+										isRestricted: (subject: string) =>
+											Effect.try({
+												try: () => keys.isRestricted!(subject),
+												catch: (error) => error as DataError,
+											}),
 									}),
 						};
 
@@ -376,6 +390,7 @@ const makeBatchTransform = (
 			if (located.length === 0) return { payload };
 
 			const statements: Array<BatchStatement> = [];
+			const allowed = context.kind !== "event" || (yield* AllowRestricted);
 
 			for (const { field } of located) {
 				const subject = subjectOf(field, payload, context);
@@ -400,13 +415,17 @@ const makeBatchTransform = (
 					continue;
 				}
 
-				const prepared = yield* batchKeys.prepare(subject).pipe(
-					Effect.map((key): PreparedBatchKey | undefined => key),
-					Effect.catchTag("SubjectForgotten", () => Effect.succeed(undefined)),
-					Effect.catchTag("KeyWrapError", (error) =>
-						Effect.fail(keyWrapFailed(error)),
-					),
-				);
+				const prepared = yield* batchKeys
+					.prepare(subject, { allowRestricted: allowed })
+					.pipe(
+						Effect.map((key): PreparedBatchKey | undefined => key),
+						Effect.catchTag("SubjectForgotten", () =>
+							Effect.succeed(undefined),
+						),
+						Effect.catchTag("KeyWrapError", (error) =>
+							Effect.fail(keyWrapFailed(error)),
+						),
+					);
 
 				if (prepared === undefined && context.kind === "event") {
 					return forgotten;
@@ -499,6 +518,10 @@ const makeTransform = (
 			if (located.length === 0) return payload;
 
 			const keyBySubject = new Map<string, SubjectKey | undefined>();
+			const checkRestricted =
+				context.kind === "event" &&
+				keys.isRestricted !== undefined &&
+				!(yield* AllowRestricted);
 
 			for (const { field } of located) {
 				const subject = subjectOf(field, payload, context);
@@ -514,6 +537,12 @@ const makeTransform = (
 
 				if (keyBySubject.has(subject)) continue;
 
+				// Check before minting/fetching a key so a restricted never-seen
+				// subject is refused without minting a key.
+				if (checkRestricted && (yield* keys.isRestricted!(subject))) {
+					return yield* Effect.fail(processingRestricted(subject));
+				}
+
 				const key = yield* keys.keyFor(subject).pipe(
 					Effect.map((key): SubjectKey | undefined => key),
 					Effect.catchTag("SubjectForgotten", () => Effect.succeed(undefined)),
@@ -525,6 +554,12 @@ const makeTransform = (
 				// No key to write under, and minting one would resurrect the
 				// subject: the event is refused.
 				if (key === undefined && context.kind === "event") return forgotten;
+
+				// Re-check after keyFor (which takes FOR SHARE on subject_keys on
+				// Postgres) so a concurrent restrict that won the lock is observed.
+				if (checkRestricted && (yield* keys.isRestricted!(subject))) {
+					return yield* Effect.fail(processingRestricted(subject));
+				}
 
 				if (key !== undefined && !isWritableKeyId(key.keyId)) {
 					return yield* Effect.fail(

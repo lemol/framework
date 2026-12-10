@@ -883,6 +883,51 @@ subject, so a second telling changes nothing. A process that stops between
 the commit and the telling misses one; reconcile the copy against
 `erasureRequests({ status: "met" })` from time to time.
 
+### Restricting processing
+
+Between normal processing and erasure, a subject can ask for their data to be
+kept while its use is paused (GDPR Art. 18 — for example while accuracy or the
+ground for processing is disputed):
+
+```ts
+yield* erasure.restrict("cus-1", {
+  reason: "accuracy contested",
+  actor: "dpo-2",
+});
+
+yield* bus.dispatch({ _tag: "SendOffer", id: "cus-1", offer: "SPRING20" });
+// fails: { _tag: "ProcessingRestricted", subject: "cus-1" }
+
+yield* erasure.subjectStatus("cus-1"); // "restricted"
+
+yield* erasure.liftRestriction("cus-1", {
+  reason: "corrected",
+  actor: "dpo-2",
+});
+```
+
+- **What restriction stops.** Any dispatch that would append an event holding
+  the subject's declared personal fields fails with `ProcessingRestricted` on
+  every instance (on both Postgres drivers, on SQLite, and on D1), unless the
+  command's tag is listed in the bus's `allowWhenRestricted` config (for Art.
+  18(2) exceptions such as storage, correction, legal claims, or consented
+  actions). Queued commands for a restricted subject are rejected rather than
+  held waiting (`onRejected` is called), unless their tag is in
+  `allowWhenRestricted`. Restricting twice appends one `SubjectRestricted`
+  marker; lifting appends `SubjectRestrictionLifted` and restores dispatch.
+- **What restriction leaves running.** The subject's key and stored data stay
+  intact. Projections and subscriptions keep running and follow
+  `SubjectRestricted` and `SubjectRestrictionLifted` on `$subject` in log order
+  — via `defineProjection({ restrict, liftRestriction })` or `on(subjectSource,
+  …)` — so a read model can flag or hide the subject's rows and rebuild to the
+  same state. `exportSubject` and `forget` both work on a restricted subject,
+  and `subjectStatus(subject)` answers `"active"`, `"restricted"` or
+  `"forgotten"`.
+- **Reads of read models are the application's to gate.** The framework does
+  not intercept queries against application read-model tables; use the
+  projection's `restrict`/`liftRestriction` hooks to flag or hide rows, or
+  check `subjectStatus(subject)` on query paths the framework does not see.
+
 ## Archiving and tombstoning an aggregate
 
 The log only grows. A finished aggregate can leave the hot path, and one that

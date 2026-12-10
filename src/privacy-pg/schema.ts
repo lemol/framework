@@ -5,9 +5,13 @@ import type { SqlClient } from "effect/sql/SqlClient";
 
 export const DEFAULT_SUBJECT_KEYS_TABLE = "subject_keys";
 
+export const DEFAULT_SUBJECT_RESTRICTIONS_TABLE = "subject_restrictions";
+
 export interface PgSubjectKeysSchemaOptions {
 	/** The wrapped-key table; `subject_keys` by default. */
 	readonly table?: string | undefined;
+	/** The restricted-subjects table; `subject_restrictions` by default. */
+	readonly restrictionsTable?: string | undefined;
 }
 
 /**
@@ -45,11 +49,27 @@ export const makePgSubjectKeysTableSql = (
 	];
 };
 
+/** The restricted-subjects table: one row while a subject's processing is restricted. */
+export const makePgSubjectRestrictionsTableSql = (
+	table: string = DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
+): ReadonlyArray<string> => [
+	`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(table)} (
+		subject text PRIMARY KEY,
+		restricted_at timestamptz NOT NULL,
+		reason text NOT NULL,
+		actor text NOT NULL
+	)`,
+];
+
 /**
- * Creates the wrapped-key table if it is missing. Safe to run on every start.
- * Run it on the key store's own client when the keys live apart.
+ * Creates the wrapped-key and restriction tables if they are missing. Safe to
+ * run on every start. Run it on the key store's own client when the keys live
+ * apart.
  */
 export const installPgSubjectKeys = (
 	options: PgSubjectKeysSchemaOptions = {},
 ): Effect.Effect<void, DataError, SqlClient> =>
-	installSchema(makePgSubjectKeysTableSql(options.table));
+	installSchema([
+		...makePgSubjectKeysTableSql(options.table),
+		...makePgSubjectRestrictionsTableSql(options.restrictionsTable),
+	]);

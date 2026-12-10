@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import {
 	type BatchStatement,
 	type BatchStatementResult,
+	type ProcessingRestricted,
 	type StorageError,
+	processingRestricted,
 	storageError,
 } from "@lemol/framework/core";
 import type {
@@ -18,6 +20,7 @@ import {
 } from "@lemol/framework/privacy";
 import { DateTime, Effect } from "effect";
 import {
+	DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
 	type Row,
 	type SqliteSubjectKeysSchemaOptions,
 	isGone,
@@ -30,6 +33,8 @@ import {
 export interface SqliteAppendKeyOptions {
 	/** The new key's end; a key that already exists keeps its own. */
 	readonly expiresAt?: DateTime.DateTime | undefined;
+	/** Permit preparing a key for a restricted subject (GDPR Art. 18(2)). */
+	readonly allowRestricted?: boolean | undefined;
 }
 
 const millisOf = (options: SqliteAppendKeyOptions): number | null =>
@@ -59,6 +64,9 @@ export function makeSqliteKeyAccess(
 	const wrapSync = wrap.wrapSync;
 	const unwrapSync = wrap.unwrapSync;
 	const table = tableOf(options.table);
+	const restrictionsTable = tableOf(
+		options.restrictionsTable ?? DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
+	);
 
 	return {
 		open(keyId: string, version: number): Uint8Array {
@@ -89,6 +97,15 @@ export function makeSqliteKeyAccess(
 			) as { readonly subject: string } | null | undefined;
 
 			return raw?.subject ?? undefined;
+		},
+		/** Whether `subject` currently has processing restricted, in the same transaction. */
+		isRestricted(subject: string): boolean {
+			const raw = db.get(
+				`SELECT subject FROM ${restrictionsTable} WHERE subject = ?`,
+				subject,
+			) as { readonly subject: string } | null | undefined;
+
+			return raw != null;
 		},
 		/** Throws `SubjectForgotten` for a destroyed or expired subject. */
 		keyFor(
@@ -161,14 +178,20 @@ export interface PreparedSqliteBatchKey extends SubjectKey {
 	 */
 	readonly recheck: Effect.Effect<
 		void,
-		SubjectForgotten | SqliteSubjectKeyChanged | StorageError
+		| SubjectForgotten
+		| ProcessingRestricted
+		| SqliteSubjectKeyChanged
+		| StorageError
 	>;
 	/** Runs `statements` and `append` as one batch, explaining a refusal. */
 	readonly commit: (
 		append: ReadonlyArray<BatchStatement>,
 	) => Effect.Effect<
 		ReadonlyArray<BatchStatementResult>,
-		SubjectForgotten | SqliteSubjectKeyChanged | StorageError
+		| SubjectForgotten
+		| ProcessingRestricted
+		| SqliteSubjectKeyChanged
+		| StorageError
 	>;
 }
 
@@ -185,17 +208,46 @@ export const prepareSqliteBatchKey = (
 	options: SqliteSubjectKeysSchemaOptions & SqliteAppendKeyOptions = {},
 ): Effect.Effect<
 	PreparedSqliteBatchKey,
-	SubjectForgotten | KeyWrapError | StorageError
+	SubjectForgotten | ProcessingRestricted | KeyWrapError | StorageError
 > =>
 	Effect.gen(function* () {
 		const table = tableOf(options.table);
+		const restrictionsTable = tableOf(
+			options.restrictionsTable ?? DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
+		);
+
+		const allowRestricted = options.allowRestricted === true;
 
 		const latest = Effect.tryPromise({
 			try: () => db.get<Row>(latestSql(table), subject),
 			catch: (e) => storageError("Failed to read subject key", e),
 		});
 
+		const readRestriction = Effect.tryPromise({
+			try: () =>
+				db.get<{ readonly subject: string }>(
+					`SELECT subject FROM ${restrictionsTable} WHERE subject = ?`,
+					subject,
+				),
+			catch: (e) => storageError("Failed to read subject restriction", e),
+		});
+
 		const raw = yield* latest;
+
+		if (raw != null) {
+			const existing = rowOf(raw);
+
+			if (isGone(existing, Date.now()) || existing.wrappedKey === undefined) {
+				return yield* Effect.fail(
+					subjectKeyForgotten(subject, existing.destroyedAt),
+				);
+			}
+		}
+
+		if (!allowRestricted && (yield* readRestriction) != null) {
+			return yield* Effect.fail(processingRestricted(subject));
+		}
+
 		const statements: Array<BatchStatement> = [];
 		let prepared: SubjectKey;
 
@@ -219,16 +271,10 @@ export const prepareSqliteBatchKey = (
 		} else {
 			const row = rowOf(raw);
 
-			if (isGone(row, Date.now()) || row.wrappedKey === undefined) {
-				return yield* Effect.fail(
-					subjectKeyForgotten(subject, row.destroyedAt),
-				);
-			}
-
 			prepared = {
 				keyId: row.keyId,
 				version: row.version,
-				key: yield* wrap.unwrap(row.keyId, row.version, row.wrappedKey),
+				key: yield* wrap.unwrap(row.keyId, row.version, row.wrappedKey!),
 			};
 		}
 
@@ -240,25 +286,38 @@ export const prepareSqliteBatchKey = (
 			params: [subject, subject, prepared.version, prepared.keyId, subject],
 		});
 
+		if (!allowRestricted) {
+			statements.push({
+				sql: `INSERT INTO ${restrictionsTable} (subject,restricted_at,reason,actor) SELECT NULL,'','','' WHERE EXISTS (SELECT 1 FROM ${restrictionsTable} WHERE subject = ?)`,
+				params: [subject],
+			});
+		}
+
 		const recheck = (cause: unknown) =>
 			Effect.gen(function* () {
 				const current = yield* latest;
 
-				// No row: the prepared mint was refused with the rest of its batch.
-				if (current == null) return;
+				if (current != null) {
+					const row = rowOf(current);
 
-				const row = rowOf(current);
+					if (isGone(row, Date.now())) {
+						return yield* Effect.fail(
+							subjectKeyForgotten(subject, row.destroyedAt),
+						);
+					}
 
-				if (isGone(row, Date.now())) {
-					return yield* Effect.fail(
-						subjectKeyForgotten(subject, row.destroyedAt),
-					);
+					if (
+						row.keyId !== prepared.keyId ||
+						row.version !== prepared.version
+					) {
+						return yield* Effect.fail(
+							new SqliteSubjectKeyChanged(subject, { cause }),
+						);
+					}
 				}
 
-				if (row.keyId !== prepared.keyId || row.version !== prepared.version) {
-					return yield* Effect.fail(
-						new SqliteSubjectKeyChanged(subject, { cause }),
-					);
+				if (!allowRestricted && (yield* readRestriction) != null) {
+					return yield* Effect.fail(processingRestricted(subject));
 				}
 			});
 

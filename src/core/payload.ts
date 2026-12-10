@@ -269,6 +269,7 @@ const dataTags: ReadonlySet<unknown> = new Set([
 	"LifecycleMigrationRequired",
 	"SubjectForgotten",
 	"AccessNotDeclared",
+	"ProcessingRestricted",
 ]);
 
 const isDataError = (error: unknown): error is DataError =>

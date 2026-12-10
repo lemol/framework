@@ -18,6 +18,10 @@ depends_on: [32]
 
 Record the choices in this task before building.
 
+**Decided.**
+- Allowed commands under restriction are declared by tag in the bus's config (`allowWhenRestricted?: ReadonlyArray<Command["_tag"]>`). That keeps the GDPR Art. 18(2) exceptions static, compile-time checked against `Command["_tag"]`, centrally auditable beside `workflows`, safe across cascaded `nextCommands` (each command is checked individually so an allowed command cannot cascade into a disallowed one), and unchanged across `CommandQueue` without widening `DispatchOptions`. Callers that also want to record a specific consent or legal-claim reference already pass it in `DispatchOptions.context`, which lands in every event's metadata.
+- Queued commands of a restricted subject are rejected, not held waiting. A restriction under Art. 18 lasts as long as a dispute (days or weeks, or until erasure); holding commands in `effect_queue` would either exhaust `maxAttempts` or deliver stale commands once lifted. `ProcessingRestricted` is not in `CommandQueue`'s `retryable` set (`StorageError` and `ConcurrencyConflict` only), so the worker treats it as a terminal rejection and passes it to `onRejected` (while a queued command whose tag is in `allowWhenRestricted` runs normally).
+
 **Tests first.**
 - A restricted subject's command fails with `ProcessingRestricted` on three nodes; an allowed one runs; another subject's runs.
 - A read model flags the subject at the marker and clears it when the restriction is lifted, and a rebuild gives the same.

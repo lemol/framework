@@ -23,6 +23,12 @@
  * read model still shows the customer, a write about them is refused with
  * `SubjectForgotten`, the request reads as met, `verifyForgotten` finds
  * nothing, and the other customer is whole.
+ *
+ * A third customer contests the accuracy of their data and asks for
+ * processing to be restricted: `restrict` appends `SubjectRestricted`, both
+ * read models flag the row, `SendOffer` fails with `ProcessingRestricted`
+ * while `ChangeEmail` (allowed under restriction) still runs, and
+ * `liftRestriction` restores `SendOffer` and clears the flag.
  */
 import { randomBytes } from "node:crypto";
 import {
@@ -85,7 +91,17 @@ const ChangeEmail = Schema.TaggedStruct("ChangeEmail", {
 	email: Schema.String,
 });
 
-const CustomerCommand = Schema.Union([RegisterCustomer, ChangeEmail]);
+const SendOffer = Schema.TaggedStruct("SendOffer", {
+	id: Schema.String,
+	offer: Schema.String,
+});
+
+const CustomerCommand = Schema.Union([
+	RegisterCustomer,
+	ChangeEmail,
+	SendOffer,
+]);
+
 type CustomerCommand = Schema.Schema.Type<typeof CustomerCommand>;
 
 const name = personal(Schema.String, { category: "name", erased: "" });
@@ -105,7 +121,18 @@ const EmailChanged = Schema.TaggedStruct("EmailChanged", {
 	email,
 });
 
-const CustomerEvent = Schema.Union([CustomerRegistered, EmailChanged]);
+const OfferSent = Schema.TaggedStruct("OfferSent", {
+	id: Schema.String,
+	email,
+	offer: Schema.String,
+});
+
+const CustomerEvent = Schema.Union([
+	CustomerRegistered,
+	EmailChanged,
+	OfferSent,
+]);
+
 type CustomerEvent = Schema.Schema.Type<typeof CustomerEvent>;
 
 interface Customer {
@@ -147,6 +174,8 @@ const evolveCustomer = (state: Customer, event: CustomerEvent): Customer => {
 			};
 		case "EmailChanged":
 			return { ...state, email: event.email };
+		case "OfferSent":
+			return state;
 	}
 };
 
@@ -167,11 +196,24 @@ const decideCustomer = (
 				]);
 	}
 
-	return state.registered
-		? Result.succeed([
-				{ _tag: "EmailChanged", id: command.id, email: command.email },
-			])
-		: Result.fail({ _tag: "CustomerNotFound", id: state.id });
+	if (!state.registered) {
+		return Result.fail({ _tag: "CustomerNotFound", id: state.id });
+	}
+
+	if (command._tag === "SendOffer") {
+		return Result.succeed([
+			{
+				_tag: "OfferSent",
+				id: command.id,
+				email: state.email,
+				offer: command.offer,
+			},
+		]);
+	}
+
+	return Result.succeed([
+		{ _tag: "EmailChanged", id: command.id, email: command.email },
+	]);
 };
 
 // The source states its subject once, and how its declared fields are kept.
@@ -212,18 +254,20 @@ const READ_MODELS_SQL = [
 	`CREATE TABLE IF NOT EXISTS customer_directory (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
-  email TEXT NOT NULL
+  email TEXT NOT NULL,
+  restricted BOOLEAN NOT NULL DEFAULT FALSE
 )`,
 	`CREATE TABLE IF NOT EXISTS mailing_list (
   id TEXT PRIMARY KEY,
-  email TEXT NOT NULL
+  email TEXT NOT NULL,
+  restricted BOOLEAN NOT NULL DEFAULT FALSE
 )`,
 ];
 
 const sqlClient = Effect.service(SqlClient);
 
-// Inline: the bus applies it in each command's transaction, and `forget` in
-// its own. `forget` finds the customer's row by id; it needs no key.
+// Inline: the bus applies it in each command's transaction, and `forget`,
+// `restrict` and `liftRestriction` in their own.
 const directory = defineProjection({
 	name: "customer_directory",
 	on: [
@@ -247,10 +291,22 @@ const directory = defineProjection({
 			sqlClient,
 			(sql) => sql`DELETE FROM customer_directory WHERE id = ${subject}`,
 		),
+	restrict: (subject) =>
+		Effect.flatMap(
+			sqlClient,
+			(sql) =>
+				sql`UPDATE customer_directory SET restricted = TRUE WHERE id = ${subject}`,
+		),
+	liftRestriction: (subject) =>
+		Effect.flatMap(
+			sqlClient,
+			(sql) =>
+				sql`UPDATE customer_directory SET restricted = FALSE WHERE id = ${subject}`,
+		),
 	reset: Effect.flatMap(sqlClient, (sql) => sql`TRUNCATE customer_directory`),
 });
 
-// Behind a checkpoint: it reaches the marker in log order, after every event
+// Behind a checkpoint: it reaches each marker in log order, after every event
 // before it.
 const mailingList = defineProjection({
 	name: "mailing_list",
@@ -275,6 +331,18 @@ const mailingList = defineProjection({
 			sqlClient,
 			(sql) => sql`DELETE FROM mailing_list WHERE id = ${subject}`,
 		),
+	restrict: (subject) =>
+		Effect.flatMap(
+			sqlClient,
+			(sql) =>
+				sql`UPDATE mailing_list SET restricted = TRUE WHERE id = ${subject}`,
+		),
+	liftRestriction: (subject) =>
+		Effect.flatMap(
+			sqlClient,
+			(sql) =>
+				sql`UPDATE mailing_list SET restricted = FALSE WHERE id = ${subject}`,
+		),
 	reset: Effect.flatMap(sqlClient, (sql) => sql`TRUNCATE mailing_list`),
 });
 
@@ -282,16 +350,18 @@ interface Row {
 	readonly id: string;
 	readonly name?: string;
 	readonly email: string;
+	readonly restricted: boolean;
 }
 
 const readDirectory = Effect.flatMap(
 	sqlClient,
-	(sql) => sql<Row>`SELECT id, name, email FROM customer_directory ORDER BY id`,
+	(sql) =>
+		sql<Row>`SELECT id, name, email, restricted FROM customer_directory ORDER BY id`,
 );
 
 const readMailingList = Effect.flatMap(
 	sqlClient,
-	(sql) => sql<Row>`SELECT id, email FROM mailing_list ORDER BY id`,
+	(sql) => sql<Row>`SELECT id, email, restricted FROM mailing_list ORDER BY id`,
 );
 
 const formatRows = (rows: ReadonlyArray<Row>) =>
@@ -325,6 +395,7 @@ const workflows = {
 		(command) => command.id,
 	),
 	ChangeEmail: decideWorkflow(model, ChangeEmail, (command) => command.id),
+	SendOffer: decideWorkflow(model, SendOffer, (command) => command.id),
 };
 
 const Bus = PgCommandBus<CustomerCommand, CustomerError>();
@@ -350,6 +421,7 @@ const makeAppLayer = (wrap: Layer.Layer<KeyWrap>) =>
 	>({
 		workflows,
 		projections: [directory],
+		allowWhenRestricted: ["ChangeEmail"],
 	}).pipe(
 		Layer.provideMerge(CustomerRepositoryLive),
 		Layer.provideMerge(
@@ -555,10 +627,73 @@ const phaseAfterRotation = Effect.gen(function* () {
 		`    open: ${stillOpen.length}, met: ${met.map((entry) => entry.subject)}, remaining: ${verified.remaining.length}`,
 	);
 
+	yield* say(
+		"7. cust-3 is restricted: SendOffer is refused, ChangeEmail runs, then lifted",
+	);
+
+	yield* bus.dispatch({
+		_tag: "RegisterCustomer",
+		id: "cust-3",
+		name: "Carol",
+		email: "carol@example.com",
+	});
+	yield* erasure.restrict("cust-3", {
+		reason: "accuracy contested",
+		actor: "dpo-2",
+	});
+
+	const carolRestrictedStatus = yield* erasure.subjectStatus("cust-3");
+	const refusedOffer = yield* Effect.result(
+		bus.dispatch({ _tag: "SendOffer", id: "cust-3", offer: "SPRING20" }),
+	);
+
+	const offerError = Result.isFailure(refusedOffer)
+		? (refusedOffer.failure as { readonly _tag?: string })._tag
+		: undefined;
+
+	// Correcting the contested email is allowed under restriction.
+	yield* bus.dispatch({
+		_tag: "ChangeEmail",
+		id: "cust-3",
+		email: "carol+corrected@example.com",
+	});
+
+	yield* mailing.catchUp;
+
+	const dirWhileRestricted = yield* readDirectory;
+	const mailWhileRestricted = yield* readMailingList;
+
+	const carolFlagged =
+		dirWhileRestricted.find((row) => row.id === "cust-3")?.restricted ===
+			true &&
+		mailWhileRestricted.find((row) => row.id === "cust-3")?.restricted === true;
+
+	yield* say(
+		`    cust-3 status: ${carolRestrictedStatus}, SendOffer refused: ${offerError}, flagged in read models: ${carolFlagged}`,
+	);
+
+	yield* erasure.liftRestriction("cust-3", {
+		reason: "corrected",
+		actor: "dpo-2",
+	});
+
+	const carolRestoredStatus = yield* erasure.subjectStatus("cust-3");
+
+	// Lifting restores SendOffer and clears the read model flag.
+	yield* bus.dispatch({ _tag: "SendOffer", id: "cust-3", offer: "SPRING20" });
+	yield* mailing.catchUp;
 	yield* mailing.rebuild;
 
 	const rebuilt = yield* readMailingList;
+	const dirAfterLift = yield* readDirectory;
 
+	const carolCleared =
+		dirAfterLift.find((row) => row.id === "cust-3")?.restricted === false &&
+		rebuilt.find((row) => row.id === "cust-3")?.restricted === false;
+
+	yield* say(
+		`    cust-3 restored: ${carolRestoredStatus}, flag cleared after rebuild: ${carolCleared}`,
+	);
 	yield* say(`    rebuilt mailing list: ${formatRows(rebuilt)}`);
 
 	const erased = (customer: Customer) =>
@@ -586,6 +721,11 @@ const phaseAfterRotation = Effect.gen(function* () {
 			met[0]?.forgottenAt !== undefined,
 		remaining: verified.remaining.length,
 		rebuilt: formatRows(rebuilt),
+		carolRestrictedStatus,
+		offerError,
+		carolFlagged,
+		carolRestoredStatus,
+		carolCleared,
 	};
 });
 
@@ -635,7 +775,13 @@ if (
 	!result.bobWhole ||
 	!result.requestMet ||
 	result.remaining !== 0 ||
-	result.rebuilt !== "cust-2 (bob+2@example.com)"
+	result.rebuilt !==
+		"cust-2 (bob+2@example.com), cust-3 (carol+corrected@example.com)" ||
+	result.carolRestrictedStatus !== "restricted" ||
+	result.offerError !== "ProcessingRestricted" ||
+	!result.carolFlagged ||
+	result.carolRestoredStatus !== "active" ||
+	!result.carolCleared
 ) {
 	throw new Error(`Unexpected outcome: ${JSON.stringify(result)}`);
 }

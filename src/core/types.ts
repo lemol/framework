@@ -7,6 +7,7 @@ import {
 } from "effect";
 import type { AccessNotDeclared } from "./access";
 import { rememberFrameworkError } from "./diagnostics";
+import type { ProcessingRestricted } from "./forget";
 import type { SubjectForgotten } from "./payload";
 
 export interface Aggregate<Id, State> {
@@ -82,7 +83,8 @@ export type DataError =
 	| StreamDeleted
 	| LifecycleMigrationRequired
 	| SubjectForgotten
-	| AccessNotDeclared;
+	| AccessNotDeclared
+	| ProcessingRestricted;
 
 export const concurrencyConflict = (
 	aggregateId: string,

@@ -16,6 +16,7 @@ import {
 import { Effect, Layer } from "effect";
 import { makeSqliteKeyAccess, prepareSqliteBatchKey } from "./append";
 import {
+	DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
 	type Row,
 	type SqliteSubjectKeysSchemaOptions,
 	latestSql,
@@ -36,8 +37,15 @@ interface Adapter {
 	) => Promise<ReadonlyArray<{ readonly affectedRows: number }>>;
 }
 
-const makeStore = (db: Adapter, tableName?: string): SubjectKeyStore => {
+const makeStore = (
+	db: Adapter,
+	tableName?: string,
+	restrictionsTableName?: string,
+): SubjectKeyStore => {
 	const table = tableOf(tableName);
+	const restrictionsTable = tableOf(
+		restrictionsTableName ?? DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
+	);
 
 	const attempt = <A>(message: string, f: () => Promise<A>) =>
 		Effect.tryPromise({ try: f, catch: (e) => storageError(message, e) });
@@ -134,6 +142,17 @@ const makeStore = (db: Adapter, tableName?: string): SubjectKeyStore => {
 					)
 				).map((r) => r.subject),
 			),
+		isRestricted: (subject) =>
+			attempt(
+				`Failed to read the restriction of ${subject}`,
+				async () =>
+					(
+						await db.all(
+							`SELECT subject FROM ${restrictionsTable} WHERE subject = ?`,
+							[subject],
+						)
+					).length > 0,
+			),
 	};
 };
 
@@ -162,6 +181,7 @@ export const layerSqliteSubjectKeyStore = (
 						)(),
 				},
 				options.table,
+				options.restrictionsTable,
 			),
 		),
 	);
@@ -178,6 +198,7 @@ export const layerSqliteAsyncSubjectKeyStore = (
 					batch: (statements) => db.batch(statements),
 				},
 				options.table,
+				options.restrictionsTable,
 			),
 		),
 	);
@@ -222,8 +243,16 @@ export const layerSqliteAsyncSubjectKeys = (
 				const wrap = yield* KeyWrap;
 
 				return {
-					prepare: (subject: string) =>
-						prepareSqliteBatchKey(db, wrap, subject, options),
+					prepare: (
+						subject: string,
+						prepareOptions?:
+							| { readonly allowRestricted?: boolean | undefined }
+							| undefined,
+					) =>
+						prepareSqliteBatchKey(db, wrap, subject, {
+							...options,
+							allowRestricted: prepareOptions?.allowRestricted,
+						}),
 				};
 			}),
 		),

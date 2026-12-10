@@ -7,10 +7,16 @@ import {
 	forgottenSource,
 	forgottenStream,
 	isForgottenMarker,
+	isProcessingRestricted,
+	isRestrictedMarker,
+	isRestrictionLiftedMarker,
+	isSubjectMarker,
 	on,
 	personal,
+	processingRestricted,
 	projectionInterest,
 	refuseReservedAggregateType,
+	subjectSource,
 } from "../../src/core";
 
 const Registered = Schema.TaggedStruct("Registered", {
@@ -123,18 +129,19 @@ describe("the marker stream is the framework's own", () => {
 		).not.toThrow();
 	});
 
-	test("takes only a version-1 SubjectForgotten of the same subject as a marker", () => {
+	test("takes a SubjectForgotten of version >= 1 of the same subject as a marker", () => {
 		const row = (overrides: Partial<StoredEvent>) => ({
 			...marker("cus-1"),
 			...overrides,
 		});
 
 		expect(isForgottenMarker(row({}), "cus-1")).toBe(true);
+		expect(isForgottenMarker(row({ version: 2 }), "cus-1")).toBe(true);
+		expect(isForgottenMarker(row({ version: 0 }), "cus-1")).toBe(false);
 		expect(isForgottenMarker(row({}), "cus-2")).toBe(false);
 		expect(
 			isForgottenMarker(row({ eventType: "CustomerRegistered" }), "cus-1"),
 		).toBe(false);
-		expect(isForgottenMarker(row({ version: 2 }), "cus-1")).toBe(false);
 		expect(isForgottenMarker(row({ schemaVersion: 2 }), "cus-1")).toBe(false);
 		expect(
 			isForgottenMarker(
@@ -145,5 +152,93 @@ describe("the marker stream is the framework's own", () => {
 		expect(isForgottenMarker(row({ aggregateType: "Customer" }), "cus-1")).toBe(
 			false,
 		);
+	});
+
+	test("recognizes restriction and lift markers and runs projection hooks", async () => {
+		const restrictedMarker: StoredEvent = {
+			...marker("cus-1"),
+			version: 1,
+			eventType: "SubjectRestricted",
+			payload: {
+				_tag: "SubjectRestricted",
+				subject: "cus-1",
+				reason: "accuracy contested",
+				actor: "dpo-2",
+			},
+		};
+
+		const liftedMarker: StoredEvent = {
+			...marker("cus-1"),
+			version: 2,
+			eventType: "SubjectRestrictionLifted",
+			payload: {
+				_tag: "SubjectRestrictionLifted",
+				subject: "cus-1",
+				reason: "corrected",
+				actor: "dpo-2",
+			},
+		};
+
+		expect(isRestrictedMarker(restrictedMarker, "cus-1")).toBe(true);
+		expect(isRestrictedMarker(restrictedMarker, "cus-2")).toBe(false);
+		expect(isRestrictionLiftedMarker(liftedMarker, "cus-1")).toBe(true);
+		expect(isSubjectMarker(restrictedMarker, "cus-1")).toBe(true);
+		expect(isSubjectMarker(liftedMarker, "cus-1")).toBe(true);
+		expect(isSubjectMarker(marker("cus-1"), "cus-1")).toBe(true);
+
+		expect(subjectSource.aggregateType).toBe("$subject");
+		expect(
+			Schema.decodeUnknownSync(subjectSource.events)(restrictedMarker.payload),
+		).toEqual({
+			_tag: "SubjectRestricted",
+			subject: "cus-1",
+			reason: "accuracy contested",
+			actor: "dpo-2",
+		});
+
+		const err = processingRestricted("cus-1");
+
+		expect(err._tag).toBe("ProcessingRestricted");
+		expect(err.subject).toBe("cus-1");
+		expect(isProcessingRestricted(err)).toBe(true);
+		expect(isProcessingRestricted({ _tag: "Other" })).toBe(false);
+
+		const log: Array<string> = [];
+
+		const projection = defineProjection({
+			name: "people",
+			on: [on(personSource, { Registered: () => Effect.void })],
+			forget: (subject) => Effect.sync(() => log.push(`forget:${subject}`)),
+			restrict: (subject, event) =>
+				Effect.sync(() => log.push(`restrict:${subject}:${event.reason}`)),
+			liftRestriction: (subject, event) =>
+				Effect.sync(() => log.push(`lift:${subject}:${event.reason}`)),
+		});
+
+		expect(projectionInterest(projection)).toEqual({
+			aggregateTypes: ["Person", forgottenStream],
+			eventTypes: [
+				"Registered",
+				"SubjectForgotten",
+				"SubjectRestricted",
+				"SubjectRestrictionLifted",
+			],
+		});
+
+		expect(
+			await Effect.runPromise(applyProjection(projection, restrictedMarker)),
+		).toBe(true);
+		expect(
+			await Effect.runPromise(applyProjection(projection, liftedMarker)),
+		).toBe(true);
+		expect(
+			await Effect.runPromise(applyProjection(projection, marker("cus-1"))),
+		).toBe(true);
+
+		expect(log).toEqual([
+			"restrict:cus-1:accuracy contested",
+			"lift:cus-1:corrected",
+			"forget:cus-1",
+		]);
 	});
 });

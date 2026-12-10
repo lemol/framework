@@ -3,11 +3,14 @@ import {
 	type DataError,
 	type Projection,
 	type StoredEvent,
+	type SubjectStatus,
 	applyProjection,
 	constraintViolation,
 	forgottenStream,
 	isForgottenMarker,
+	isSubjectMarker,
 	storageError,
+	subjectForgotten,
 	toSafeInteger,
 } from "@lemol/framework/core";
 import {
@@ -29,6 +32,9 @@ import {
 	type ErasureVerification,
 	type ForgetOptions,
 	type Forgotten,
+	type Restricted,
+	type RestrictionLifted,
+	type RestrictionOptions,
 	type SubjectKeyEvidence,
 	SubjectKeyStore,
 	SubjectKeys,
@@ -37,6 +43,8 @@ import {
 	inlineForgetFailed,
 	reapplyReason,
 	refuseUnprotectedSources,
+	restrictedMarker,
+	restrictionLiftedMarker,
 	snapshotCodecs,
 	snapshotRemainder,
 	storedEventRemainder,
@@ -55,7 +63,11 @@ import {
 	Result,
 	type Schema,
 } from "effect";
-import { tableOf } from "./schema";
+import {
+	DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
+	makeSqliteSubjectRestrictionsTableSql,
+	tableOf,
+} from "./schema";
 
 /**
  * Forgetting a subject on SQLite, in one transaction, and on D1, Durable
@@ -75,6 +87,8 @@ export interface SqliteErasureOptions<P> extends ErasureOptions<P> {
 	readonly eventsTable?: string | undefined;
 	/** The wrapped-key table; `subject_keys` by default. */
 	readonly keysTable?: string | undefined;
+	/** The restricted-subjects table; `subject_restrictions` by default. */
+	readonly restrictionsTable?: string | undefined;
 	/**
 	 * The snapshot tables to clear. A SQLite snapshot table holds one
 	 * aggregate type's snapshots by id, so each is named with its type.
@@ -117,6 +131,7 @@ interface InstallOptions {
 	readonly sources: ReadonlyArray<ErasureSource>;
 	readonly eventsTable?: string | undefined;
 	readonly ledgerTable?: string | undefined;
+	readonly restrictionsTable?: string | undefined;
 }
 
 const BACKFILL_PAGE = 500;
@@ -154,6 +169,7 @@ const installStatements = (options: InstallOptions) => {
 			makeEventSubjectsTableSql(eventsTable),
 			makeSqliteSubjectsCoverageSql(eventsTable),
 			...makeSqliteErasureLedgerSql(options.ledgerTable),
+			makeSqliteSubjectRestrictionsTableSql(options.restrictionsTable),
 		],
 		recorded: `SELECT aggregate_type, fingerprint, swept_through FROM ${coverageTable}`,
 		eventsPresent: `SELECT name FROM sqlite_master WHERE type = 'table' AND name = '${eventsTable.replaceAll("'", "''")}'`,
@@ -436,6 +452,10 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 	const subjectsTable = eventSubjectsTableName(eventsTable);
 	const coverageTable = sqliteSubjectsCoverageTableName(eventsTable);
 	const keysTable = tableOf(options.keysTable);
+	const restrictionsTable = tableOf(
+		options.restrictionsTable ?? DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
+	);
+
 	const ledgerTable = tableOf(options.ledgerTable ?? DEFAULT_LEDGER_TABLE);
 	const snapshots = options.snapshots ?? [];
 
@@ -448,7 +468,24 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 		snapshots,
 		covered: `SELECT 1 AS found FROM sqlite_master AS m WHERE m.type = 'table' AND m.name = '${coverageTable.replaceAll("'", "''")}' AND EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '${subjectsTable.replaceAll("'", "''")}')`,
 		coverageRows: `SELECT aggregate_type, fingerprint FROM ${coverageTable}`,
-		markerRow: `SELECT version, event_type, schema_version, payload FROM ${eventsTable} WHERE aggregate_type = ? AND aggregate_id = ? ORDER BY version LIMIT 1`,
+		markerRows: `SELECT version, event_type, schema_version, payload FROM ${eventsTable} WHERE aggregate_type = ? AND aggregate_id = ? ORDER BY version`,
+		readRestriction: `SELECT subject, restricted_at FROM ${restrictionsTable} WHERE subject = ?`,
+		insertRestriction: (
+			subject: string,
+			at: string,
+			restrictOptions: RestrictionOptions,
+		): BatchStatement => ({
+			sql: `INSERT INTO ${restrictionsTable} (subject, restricted_at, reason, actor) VALUES (?, ?, ?, ?)`,
+			params: [subject, at, restrictOptions.reason, restrictOptions.actor],
+		}),
+		deleteRestriction: (subject: string): BatchStatement => ({
+			sql: `DELETE FROM ${restrictionsTable} WHERE subject = ?`,
+			params: [subject],
+		}),
+		guardNotForgotten: (subject: string): BatchStatement => ({
+			sql: `INSERT INTO ${keysTable} (subject,version,key_id,wrapped_key,wrapped_by,created_at) SELECT ?,NULL,'',NULL,'','' WHERE EXISTS (SELECT 1 FROM ${keysTable} WHERE subject = ? AND destroyed_at IS NOT NULL)`,
+			params: [subject, subject],
+		}),
 		destroyKey: (
 			subject: string,
 			at: string,
@@ -462,19 +499,27 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 				params: [at, subject],
 			},
 		],
-		marker: (
+		subjectMarker: (
 			eventId: string,
 			subject: string,
-			forget: ForgetOptions,
+			version: number,
+			eventType:
+				| "SubjectForgotten"
+				| "SubjectRestricted"
+				| "SubjectRestrictionLifted",
+			payload: Schema.Json,
+			actor: string,
 			at: string,
 		): BatchStatement => ({
-			sql: `INSERT INTO ${eventsTable} (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at) VALUES (?, ?, ?, 1, 'SubjectForgotten', 1, ?, ?, ?)`,
+			sql: `INSERT INTO ${eventsTable} (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)`,
 			params: [
 				eventId,
 				forgottenStream,
 				subject,
-				JSON.stringify(forgottenMarker(subject, forget)),
-				JSON.stringify(markerMetadata(forget)),
+				version,
+				eventType,
+				JSON.stringify(payload),
+				JSON.stringify(markerMetadata(actor)),
 				at,
 			],
 		}),
@@ -516,68 +561,88 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 	};
 };
 
-const markerMetadata = (forget: ForgetOptions) => ({
+const markerMetadata = (actor: string) => ({
 	correlationId: crypto.randomUUID(),
 	causationId: null,
-	actor: forget.actor,
+	actor,
 });
 
-const markerEvent = (
+const subjectMarkerEvent = (
 	eventId: string,
 	globalSeq: number,
 	subject: string,
-	forget: ForgetOptions,
+	version: number,
+	eventType:
+		| "SubjectForgotten"
+		| "SubjectRestricted"
+		| "SubjectRestrictionLifted",
+	payload: Schema.Json,
+	actor: string,
 	at: string,
 ): StoredEvent => ({
 	globalSeq,
 	eventId,
 	aggregateType: forgottenStream,
 	aggregateId: subject,
-	version: 1,
-	eventType: "SubjectForgotten",
+	version,
+	eventType,
 	schemaVersion: 1,
-	payload: forgottenMarker(subject, forget),
-	metadata: markerMetadata(forget),
+	payload,
+	metadata: markerMetadata(actor),
 	occurredAt: new Date(at),
 });
 
-/**
- * Whether the subject's stream already holds its marker: none answers
- * false, the marker true, and anything else in that stream is refused, so
- * no event the framework did not write stands in the marker's place.
- */
-const markerFound = (
-	subject: string,
-	row: MarkerRow | null | undefined,
-): Result.Result<boolean, DataError> => {
-	if (row == null) return Result.succeed(false);
+interface RestrictionRow {
+	readonly subject: string;
+	readonly restricted_at: string;
+}
 
-	const marker = (() => {
-		try {
-			return isForgottenMarker(
-				{
+/**
+ * Inspects a subject's `$subject` stream: validates every event is a framework
+ * lifecycle marker, reports whether `SubjectForgotten` is already present, and
+ * answers the next version to append.
+ */
+const inspectSubjectStream = (
+	subject: string,
+	rows: ReadonlyArray<MarkerRow>,
+): Result.Result<
+	{ readonly forgotten: boolean; readonly nextVersion: number },
+	DataError
+> => {
+	let forgotten = false;
+	let lastVersion = 0;
+
+	for (const row of rows) {
+		const candidate = (() => {
+			try {
+				return {
 					aggregateType: forgottenStream,
 					aggregateId: subject,
 					version: Number(row.version),
 					eventType: row.event_type,
 					schemaVersion: Number(row.schema_version),
 					payload: JSON.parse(row.payload) as unknown,
-				},
-				subject,
-			);
-		} catch {
-			return false;
-		}
-	})();
+				};
+			} catch {
+				return undefined;
+			}
+		})();
 
-	return marker
-		? Result.succeed(true)
-		: Result.fail(
+		if (candidate === undefined || !isSubjectMarker(candidate, subject)) {
+			return Result.fail(
 				storageError(
 					`The stream ${forgottenStream}/${subject} holds an event that is not the framework's marker: forget will not take it for one`,
 					undefined,
 				),
 			);
+		}
+
+		if (isForgottenMarker(candidate, subject)) forgotten = true;
+
+		lastVersion = Math.max(lastVersion, candidate.version);
+	}
+
+	return Result.succeed({ forgotten, nextVersion: lastVersion + 1 });
 };
 
 const requestOf = (row: LedgerRow, now: number): ErasureRequest =>
@@ -838,21 +903,36 @@ export const makeSqliteErasure = <
 						run(statement);
 					}
 
-					const there = yield* Effect.fromResult(
-						markerFound(
+					run(statements.deleteRestriction(subject));
+
+					const stream = yield* Effect.fromResult(
+						inspectSubjectStream(
 							subject,
-							db.get(statements.markerRow, forgottenStream, subject) as
-								| MarkerRow
-								| undefined,
+							db.all(
+								statements.markerRows,
+								forgottenStream,
+								subject,
+							) as ReadonlyArray<MarkerRow>,
 						),
 					);
 
-					const appended = !there;
+					const appended = !stream.forgotten;
 
 					if (appended) {
 						const eventId = crypto.randomUUID();
+						const payload = forgottenMarker(subject, forget);
 
-						run(statements.marker(eventId, subject, forget, at));
+						run(
+							statements.subjectMarker(
+								eventId,
+								subject,
+								stream.nextVersion,
+								"SubjectForgotten",
+								payload,
+								forget.actor,
+								at,
+							),
+						);
 
 						const globalSeq = toSafeInteger(
 							(
@@ -863,7 +943,16 @@ export const makeSqliteErasure = <
 							"global_seq",
 						);
 
-						const stored = markerEvent(eventId, globalSeq, subject, forget, at);
+						const stored = subjectMarkerEvent(
+							eventId,
+							globalSeq,
+							subject,
+							stream.nextVersion,
+							"SubjectForgotten",
+							payload,
+							forget.actor,
+							at,
+						);
 
 						for (const projection of inline) {
 							yield* inlineForgetFailed(
@@ -972,6 +1061,245 @@ export const makeSqliteErasure = <
 						),
 					);
 				}),
+			restrict: (subject, restrictOptions) =>
+				Effect.gen(function* () {
+					const context =
+						yield* Effect.context<SqliteInlineProjectionServices<P>>();
+
+					const now = yield* Clock.currentTimeMillis;
+					const at = new Date(now).toISOString();
+					const keyStatus = yield* keys.status(subject);
+
+					const keyForgotten =
+						keyStatus.state === "destroyed" ||
+						(keyStatus.state === "active" &&
+							keyStatus.expiresAt !== undefined &&
+							keyStatus.expiresAt <= now);
+
+					const body = Effect.gen(function* () {
+						const stream = yield* Effect.fromResult(
+							inspectSubjectStream(
+								subject,
+								db.all(
+									statements.markerRows,
+									forgottenStream,
+									subject,
+								) as ReadonlyArray<MarkerRow>,
+							),
+						);
+
+						if (stream.forgotten || keyForgotten) {
+							return yield* Effect.fail(
+								subjectForgotten(forgottenStream, subject),
+							);
+						}
+
+						const existing = db.get(statements.readRestriction, subject) as
+							| RestrictionRow
+							| null
+							| undefined;
+
+						if (existing != null) {
+							return {
+								subject,
+								restrictedAt: existing.restricted_at,
+								appended: false,
+							} satisfies Restricted;
+						}
+
+						run(statements.insertRestriction(subject, at, restrictOptions));
+
+						const eventId = crypto.randomUUID();
+						const payload = restrictedMarker(subject, restrictOptions);
+
+						run(
+							statements.subjectMarker(
+								eventId,
+								subject,
+								stream.nextVersion,
+								"SubjectRestricted",
+								payload,
+								restrictOptions.actor,
+								at,
+							),
+						);
+
+						const globalSeq = toSafeInteger(
+							(
+								db.get("SELECT last_insert_rowid() AS seq") as {
+									readonly seq: number | bigint;
+								}
+							).seq,
+							"global_seq",
+						);
+
+						const stored = subjectMarkerEvent(
+							eventId,
+							globalSeq,
+							subject,
+							stream.nextVersion,
+							"SubjectRestricted",
+							payload,
+							restrictOptions.actor,
+							at,
+						);
+
+						for (const projection of inline) {
+							yield* inlineForgetFailed(
+								projection.name,
+								subject,
+							)(applyProjection(projection, stored));
+						}
+
+						return {
+							subject,
+							restrictedAt: at,
+							appended: true,
+						} satisfies Restricted;
+					});
+
+					return yield* Effect.fromResult(
+						runSqliteImmediateTransaction(db, () =>
+							runNow(
+								Effect.catchDefect(body, (defect) =>
+									Effect.fail(
+										storageError(`Failed to restrict ${subject}`, defect),
+									),
+								),
+								context,
+							),
+						),
+					);
+				}),
+			liftRestriction: (subject, liftOptions) =>
+				Effect.gen(function* () {
+					const context =
+						yield* Effect.context<SqliteInlineProjectionServices<P>>();
+
+					const now = yield* Clock.currentTimeMillis;
+					const at = new Date(now).toISOString();
+					const keyStatus = yield* keys.status(subject);
+
+					const keyForgotten =
+						keyStatus.state === "destroyed" ||
+						(keyStatus.state === "active" &&
+							keyStatus.expiresAt !== undefined &&
+							keyStatus.expiresAt <= now);
+
+					const body = Effect.gen(function* () {
+						const stream = yield* Effect.fromResult(
+							inspectSubjectStream(
+								subject,
+								db.all(
+									statements.markerRows,
+									forgottenStream,
+									subject,
+								) as ReadonlyArray<MarkerRow>,
+							),
+						);
+
+						if (stream.forgotten || keyForgotten) {
+							return yield* Effect.fail(
+								subjectForgotten(forgottenStream, subject),
+							);
+						}
+
+						const removed = run(statements.deleteRestriction(subject));
+
+						if (removed === 0) {
+							return {
+								subject,
+								liftedAt: at,
+								appended: false,
+							} satisfies RestrictionLifted;
+						}
+
+						const eventId = crypto.randomUUID();
+						const payload = restrictionLiftedMarker(subject, liftOptions);
+
+						run(
+							statements.subjectMarker(
+								eventId,
+								subject,
+								stream.nextVersion,
+								"SubjectRestrictionLifted",
+								payload,
+								liftOptions.actor,
+								at,
+							),
+						);
+
+						const globalSeq = toSafeInteger(
+							(
+								db.get("SELECT last_insert_rowid() AS seq") as {
+									readonly seq: number | bigint;
+								}
+							).seq,
+							"global_seq",
+						);
+
+						const stored = subjectMarkerEvent(
+							eventId,
+							globalSeq,
+							subject,
+							stream.nextVersion,
+							"SubjectRestrictionLifted",
+							payload,
+							liftOptions.actor,
+							at,
+						);
+
+						for (const projection of inline) {
+							yield* inlineForgetFailed(
+								projection.name,
+								subject,
+							)(applyProjection(projection, stored));
+						}
+
+						return {
+							subject,
+							liftedAt: at,
+							appended: true,
+						} satisfies RestrictionLifted;
+					});
+
+					return yield* Effect.fromResult(
+						runSqliteImmediateTransaction(db, () =>
+							runNow(
+								Effect.catchDefect(body, (defect) =>
+									Effect.fail(
+										storageError(
+											`Failed to lift the restriction of ${subject}`,
+											defect,
+										),
+									),
+								),
+								context,
+							),
+						),
+					);
+				}),
+			subjectStatus: (subject) =>
+				Effect.gen(function* (): Effect.fn.Return<SubjectStatus, DataError> {
+					const now = yield* Clock.currentTimeMillis;
+					const keyStatus = yield* keys.status(subject);
+
+					if (
+						keyStatus.state === "destroyed" ||
+						(keyStatus.state === "active" &&
+							keyStatus.expiresAt !== undefined &&
+							keyStatus.expiresAt <= now)
+					) {
+						return "forgotten";
+					}
+
+					const restricted = yield* attempt(
+						`Failed to read the restriction of ${subject}`,
+						() => db.get(statements.readRestriction, subject) != null,
+					);
+
+					return restricted ? "restricted" : "active";
+				}),
 		});
 	});
 
@@ -1048,12 +1376,22 @@ export const makeSqliteAsyncErasure = <
 				db.get<LedgerRow>(statements.readRequest, subject),
 			);
 
-		const markerThere = (subject: string) =>
+		const readSubjectStream = (subject: string) =>
 			Effect.flatMap(
-				attempt(`Failed to read the marker of ${subject}`, () =>
-					db.get<MarkerRow>(statements.markerRow, forgottenStream, subject),
+				attempt(`Failed to read the markers of ${subject}`, () =>
+					db.all<MarkerRow>(statements.markerRows, forgottenStream, subject),
 				),
-				(row) => Effect.fromResult(markerFound(subject, row)),
+				(rows) => Effect.fromResult(inspectSubjectStream(subject, rows)),
+			);
+
+		const isKeyForgotten = (subject: string, now: number) =>
+			Effect.map(
+				keys.status(subject),
+				(keyStatus) =>
+					keyStatus.state === "destroyed" ||
+					(keyStatus.state === "active" &&
+						keyStatus.expiresAt !== undefined &&
+						keyStatus.expiresAt <= now),
 			);
 
 		const batchOnce = (
@@ -1063,17 +1401,40 @@ export const makeSqliteAsyncErasure = <
 		) =>
 			Effect.gen(function* () {
 				const at = new Date(yield* Clock.currentTimeMillis).toISOString();
-				const append = !(yield* markerThere(subject));
+				const stream = yield* readSubjectStream(subject);
+				const append = !stream.forgotten;
+
 				const batch: Array<BatchStatement> = [
 					...statements.destroyKey(subject, at),
+					statements.deleteRestriction(subject),
 				];
 
 				if (append) {
 					const eventId = crypto.randomUUID();
+					const payload = forgottenMarker(subject, forget);
 
-					batch.push(statements.marker(eventId, subject, forget, at));
+					batch.push(
+						statements.subjectMarker(
+							eventId,
+							subject,
+							stream.nextVersion,
+							"SubjectForgotten",
+							payload,
+							forget.actor,
+							at,
+						),
+					);
 
-					const stored = markerEvent(eventId, 0, subject, forget, at);
+					const stored = subjectMarkerEvent(
+						eventId,
+						0,
+						subject,
+						stream.nextVersion,
+						"SubjectForgotten",
+						payload,
+						forget.actor,
+						at,
+					);
 
 					for (const projection of inline) {
 						yield* Effect.provideService(
@@ -1122,8 +1483,8 @@ export const makeSqliteAsyncErasure = <
 				// batch with it: run again, it finds the marker there.
 				const result = yield* batchOnce(subject, forget, dates).pipe(
 					Effect.catchTag("ConstraintViolation", (violation) =>
-						Effect.flatMap(markerThere(subject), (there) =>
-							there
+						Effect.flatMap(readSubjectStream(subject), (stream) =>
+							stream.forgotten
 								? batchOnce(subject, forget, dates)
 								: Effect.fail(violation),
 						),
@@ -1226,6 +1587,193 @@ export const makeSqliteAsyncErasure = <
 						now,
 					);
 				}),
+			restrict: (subject, restrictOptions) =>
+				Effect.gen(function* () {
+					const now = yield* Clock.currentTimeMillis;
+					const at = new Date(now).toISOString();
+					const stream = yield* readSubjectStream(subject);
+
+					if (stream.forgotten || (yield* isKeyForgotten(subject, now))) {
+						return yield* Effect.fail(
+							subjectForgotten(forgottenStream, subject),
+						);
+					}
+
+					const existing = yield* attempt(
+						`Failed to read the restriction of ${subject}`,
+						() => db.get<RestrictionRow>(statements.readRestriction, subject),
+					);
+
+					if (existing != null) {
+						return {
+							subject,
+							restrictedAt: existing.restricted_at,
+							appended: false,
+						} satisfies Restricted;
+					}
+
+					const eventId = crypto.randomUUID();
+					const payload = restrictedMarker(subject, restrictOptions);
+
+					const batch: Array<BatchStatement> = [
+						statements.guardNotForgotten(subject),
+						statements.insertRestriction(subject, at, restrictOptions),
+						statements.subjectMarker(
+							eventId,
+							subject,
+							stream.nextVersion,
+							"SubjectRestricted",
+							payload,
+							restrictOptions.actor,
+							at,
+						),
+					];
+
+					const stored = subjectMarkerEvent(
+						eventId,
+						0,
+						subject,
+						stream.nextVersion,
+						"SubjectRestricted",
+						payload,
+						restrictOptions.actor,
+						at,
+					);
+
+					for (const projection of inline) {
+						yield* Effect.provideService(
+							inlineForgetFailed(
+								projection.name,
+								subject,
+							)(applyProjection(projection, stored)),
+							SqliteDatabase,
+							recorder(batch),
+						);
+					}
+
+					return yield* Effect.tryPromise({
+						try: () => db.batch(batch),
+						catch: (error): DataError => {
+							const constraint = uniqueConstraintOf(error);
+
+							return constraint === undefined
+								? storageError(`Failed to restrict ${subject}`, error)
+								: constraintViolation(constraint, error);
+						},
+					}).pipe(
+						Effect.as({
+							subject,
+							restrictedAt: at,
+							appended: true,
+						} satisfies Restricted),
+						Effect.catchTag("ConstraintViolation", (violation) =>
+							Effect.gen(function* () {
+								const raced = yield* attempt(
+									`Failed to read the restriction of ${subject}`,
+									() =>
+										db.get<RestrictionRow>(statements.readRestriction, subject),
+								);
+
+								if (raced != null) {
+									return {
+										subject,
+										restrictedAt: raced.restricted_at,
+										appended: false,
+									} satisfies Restricted;
+								}
+
+								return yield* Effect.fail(violation);
+							}),
+						),
+					);
+				}),
+			liftRestriction: (subject, liftOptions) =>
+				Effect.gen(function* () {
+					const now = yield* Clock.currentTimeMillis;
+					const at = new Date(now).toISOString();
+					const stream = yield* readSubjectStream(subject);
+
+					if (stream.forgotten || (yield* isKeyForgotten(subject, now))) {
+						return yield* Effect.fail(
+							subjectForgotten(forgottenStream, subject),
+						);
+					}
+
+					const existing = yield* attempt(
+						`Failed to read the restriction of ${subject}`,
+						() => db.get<RestrictionRow>(statements.readRestriction, subject),
+					);
+
+					if (existing == null) {
+						return {
+							subject,
+							liftedAt: at,
+							appended: false,
+						} satisfies RestrictionLifted;
+					}
+
+					const eventId = crypto.randomUUID();
+					const payload = restrictionLiftedMarker(subject, liftOptions);
+
+					const batch: Array<BatchStatement> = [
+						statements.guardNotForgotten(subject),
+						statements.deleteRestriction(subject),
+						statements.subjectMarker(
+							eventId,
+							subject,
+							stream.nextVersion,
+							"SubjectRestrictionLifted",
+							payload,
+							liftOptions.actor,
+							at,
+						),
+					];
+
+					const stored = subjectMarkerEvent(
+						eventId,
+						0,
+						subject,
+						stream.nextVersion,
+						"SubjectRestrictionLifted",
+						payload,
+						liftOptions.actor,
+						at,
+					);
+
+					for (const projection of inline) {
+						yield* Effect.provideService(
+							inlineForgetFailed(
+								projection.name,
+								subject,
+							)(applyProjection(projection, stored)),
+							SqliteDatabase,
+							recorder(batch),
+						);
+					}
+
+					yield* attempt(`Failed to lift the restriction of ${subject}`, () =>
+						db.batch(batch),
+					);
+
+					return {
+						subject,
+						liftedAt: at,
+						appended: true,
+					} satisfies RestrictionLifted;
+				}),
+			subjectStatus: (subject) =>
+				Effect.gen(function* (): Effect.fn.Return<SubjectStatus, DataError> {
+					const now = yield* Clock.currentTimeMillis;
+
+					if (yield* isKeyForgotten(subject, now)) return "forgotten";
+
+					const restricted = yield* attempt(
+						`Failed to read the restriction of ${subject}`,
+						() => db.get<RestrictionRow>(statements.readRestriction, subject),
+					);
+
+					return restricted != null ? "restricted" : "active";
+				}),
 		});
 	});
 
@@ -1274,6 +1822,17 @@ const makeErasure = <R>(parts: {
 	readonly verifyForgotten: (
 		subject: string,
 	) => Effect.Effect<ErasureVerification, DataError>;
+	readonly restrict: (
+		subject: string,
+		options: RestrictionOptions,
+	) => Effect.Effect<Restricted, DataError, R>;
+	readonly liftRestriction: (
+		subject: string,
+		options: RestrictionOptions,
+	) => Effect.Effect<RestrictionLifted, DataError, R>;
+	readonly subjectStatus: (
+		subject: string,
+	) => Effect.Effect<SubjectStatus, DataError>;
 }): Erasure<R> => {
 	const forgetWith = (
 		subject: string,
@@ -1311,6 +1870,9 @@ const makeErasure = <R>(parts: {
 				return rows.map((row) => requestOf(row, now));
 			}),
 		verifyForgotten: parts.verifyForgotten,
+		restrict: parts.restrict,
+		liftRestriction: parts.liftRestriction,
+		subjectStatus: parts.subjectStatus,
 		reapplyErasures: (entries, reapplyOptions) =>
 			Effect.gen(function* () {
 				let appended = 0;

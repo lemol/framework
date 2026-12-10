@@ -4,6 +4,9 @@ import {
 	type EventSubject,
 	type PersonalSubject,
 	type SubjectForgottenEvent,
+	type SubjectRestrictedEvent,
+	type SubjectRestrictionLiftedEvent,
+	type SubjectStatus,
 	aggregateSubject,
 	declaredPersonalFields,
 	isAggregateSubject,
@@ -28,6 +31,31 @@ export interface ForgetOptions {
 	/** Names the request, never the person: it is stored for good. */
 	readonly reason: string;
 	readonly actor: string;
+}
+
+/** Why a subject's processing is restricted or lifted, and who asked. */
+export interface RestrictionOptions {
+	/** Names the request, never the person: it is stored for good. */
+	readonly reason: string;
+	readonly actor: string;
+}
+
+/** What one `restrict` did. */
+export interface Restricted {
+	readonly subject: string;
+	/** When the restriction took effect, as ISO: the first `restrict`'s, on a rerun. */
+	readonly restrictedAt: string;
+	/** Whether this call appended the marker; false when already restricted. */
+	readonly appended: boolean;
+}
+
+/** What one `liftRestriction` did. */
+export interface RestrictionLifted {
+	readonly subject: string;
+	/** When the restriction was lifted, as ISO. */
+	readonly liftedAt: string;
+	/** Whether this call appended the marker; false when not restricted. */
+	readonly appended: boolean;
 }
 
 /** What one `forget` did. */
@@ -133,6 +161,31 @@ export interface Erasure<R = never> {
 		entries: Iterable<ErasureLedgerEntry>,
 		options?: ForgetOptions | undefined,
 	) => Effect.Effect<number, DataError, R>;
+	/**
+	 * Restricts processing of `subject` (GDPR Art. 18): keeps the data, appends
+	 * `SubjectRestricted` to the subject's `$subject` stream, runs inline
+	 * projections, and refuses dispatches that would append events holding the
+	 * subject's declared data unless the command is marked allowed. Run again,
+	 * it appends nothing; on a forgotten subject it fails with `SubjectForgotten`.
+	 */
+	readonly restrict: (
+		subject: string,
+		options: RestrictionOptions,
+	) => Effect.Effect<Restricted, DataError, R>;
+	/**
+	 * Lifts a processing restriction on `subject`: removes the restriction,
+	 * appends `SubjectRestrictionLifted` to the subject's `$subject` stream,
+	 * runs inline projections, and restores dispatch. Run on an active subject,
+	 * it appends nothing; on a forgotten subject it fails with `SubjectForgotten`.
+	 */
+	readonly liftRestriction: (
+		subject: string,
+		options: RestrictionOptions,
+	) => Effect.Effect<RestrictionLifted, DataError, R>;
+	/** Answers `"active"`, `"restricted"` or `"forgotten"` for `subject`. */
+	readonly subjectStatus: (
+		subject: string,
+	) => Effect.Effect<SubjectStatus, DataError>;
 }
 
 /**
@@ -198,6 +251,28 @@ export const forgottenMarker = (
 	options: ForgetOptions,
 ): SubjectForgottenEvent => ({
 	_tag: "SubjectForgotten",
+	subject,
+	reason: options.reason,
+	actor: options.actor,
+});
+
+/** The `SubjectRestricted` marker as it is appended. */
+export const restrictedMarker = (
+	subject: string,
+	options: RestrictionOptions,
+): SubjectRestrictedEvent => ({
+	_tag: "SubjectRestricted",
+	subject,
+	reason: options.reason,
+	actor: options.actor,
+});
+
+/** The `SubjectRestrictionLifted` marker as it is appended. */
+export const restrictionLiftedMarker = (
+	subject: string,
+	options: RestrictionOptions,
+): SubjectRestrictionLiftedEvent => ({
+	_tag: "SubjectRestrictionLifted",
 	subject,
 	reason: options.reason,
 	actor: options.actor,

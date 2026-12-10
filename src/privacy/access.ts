@@ -3,6 +3,7 @@ import {
 	AccessCall,
 	type AccessNotDeclared,
 	type AccessWhat,
+	AllowRestricted,
 	type DataError,
 	type ReadKind,
 	ReadScope,
@@ -436,6 +437,7 @@ export const provideCallerAccess = <A, E, R>(
 		Effect.provideService(ReadScope, caller.getRef(ReadScope)),
 		Effect.provideService(AccessCall, caller.getRef(AccessCall)),
 		Effect.provideService(CurrentReader, caller.getRef(CurrentReader)),
+		Effect.provideService(AllowRestricted, caller.getRef(AllowRestricted)),
 	);
 
 	return Option.isSome(log)
