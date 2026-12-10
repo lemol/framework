@@ -15,6 +15,8 @@ import {
 	eventMetadata,
 	eventPayloadContext,
 	readablePayload,
+	oneAccessCall,
+	readingFor,
 	storageError,
 	subjectPaths,
 	toSafeInteger,
@@ -183,10 +185,27 @@ const decodeSyncRow = (
 		catch: (error) =>
 			storageError(`Failed to read event ${row.event_id}`, error),
 	}).pipe(
-		Effect.flatMap((stored) => {
-			const readable = readablePayload(
-				reader.decode(stored.payload, eventPayloadContext(stored)),
-			);
+		// Lifted, so a failure the decoder throws — a field that does not
+		// authenticate, a read that needs a reader — fails typed.
+		Effect.flatMap((stored) =>
+			Effect.map(
+				effectPayloadDecoder({
+					decode: (payload, context) =>
+						reader.decode(payload, context as EventPayloadContext),
+				}).decode(stored.payload, eventPayloadContext(stored)),
+				(
+					decoded,
+				): {
+					readonly stored: StoredEvent;
+					readonly decoded: DecodedPayload;
+				} => ({
+					stored,
+					decoded,
+				}),
+			),
+		),
+		Effect.flatMap(({ stored, decoded: decodedPayload }) => {
+			const readable = readablePayload(decodedPayload);
 
 			if (readable === undefined) return Effect.succeed(undefined);
 
@@ -359,7 +378,7 @@ export const makeSqliteSubjectIndex = <
 				}
 
 				return records;
-			});
+			}).pipe(readingFor({ export: subject }), oneAccessCall);
 
 		// No decoding: an aggregate counts whether or not its events still
 		// decode — a forgotten event reads as erased, but it still names the
@@ -451,7 +470,7 @@ export const makeSqliteSubjectIndex = <
 						sources: options.sources,
 					}),
 				} satisfies SubjectReport;
-			});
+			}).pipe(readingFor({ export: subject }), oneAccessCall);
 
 		return { subjectEvents, aggregatesOf, subjectsIn, exportSubject };
 	});
@@ -703,7 +722,7 @@ export const makeSqliteAsyncSubjectIndex = <
 				const rows = yield* eventRows(subject, query.actedAs === true);
 
 				return yield* decodeRows(rows, subject);
-			});
+			}).pipe(readingFor({ export: subject }), oneAccessCall);
 
 		// No decoding: an aggregate counts whether or not its events still
 		// decode — a forgotten event reads as erased, but it still names the
@@ -795,7 +814,7 @@ export const makeSqliteAsyncSubjectIndex = <
 						sources: options.sources,
 					}),
 				} satisfies SubjectReport;
-			});
+			}).pipe(readingFor({ export: subject }), oneAccessCall);
 
 		return { subjectEvents, aggregatesOf, subjectsIn, exportSubject };
 	});

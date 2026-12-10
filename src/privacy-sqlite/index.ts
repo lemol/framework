@@ -20,3 +20,4 @@ export * from "./schema";
 export * from "./store";
 export * from "./append";
 export * from "./subjects";
+export * from "./access";

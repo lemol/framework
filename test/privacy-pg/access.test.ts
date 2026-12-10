@@ -41,6 +41,7 @@ import {
 import {
 	type Customer,
 	type CustomerEvent,
+	CustomerState,
 	customerSource,
 	evolveCustomer,
 	initialCustomer,
@@ -218,6 +219,39 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 					instance: "node-a",
 				},
 			]);
+		});
+
+		it("records a load from a snapshot and its tail once", async () => {
+			const app = await node();
+
+			const records = await app.run(
+				Effect.gen(function* () {
+					yield* seed;
+
+					const snapshotting = yield* makePgRepository({
+						...source,
+						evolve: evolveCustomer,
+						initial: initialCustomer,
+						snapshots: { codec: CustomerState, schemaVersion: 1, every: 1 },
+					});
+
+					// Writes the snapshot, with the subject's fields sealed in it.
+					yield* withAccess(clinician, snapshotting.load("cus-1"));
+					yield* snapshotting.save(
+						"cus-1",
+						1,
+						[{ _tag: "EmailChanged", id: "cus-1", email: "ada@new.example" }],
+						metadata,
+					);
+
+					// Opens cus-1 in the snapshot and again in the event after it.
+					yield* snapshotting.load("cus-1");
+
+					return yield* accesses({ subject: "cus-1" });
+				}),
+			);
+
+			expect(records.map((record) => record.actor)).toEqual(["dr-7", null]);
 		});
 
 		it("records nothing for a dispatch or a projector by default", async () => {
