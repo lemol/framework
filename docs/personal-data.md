@@ -23,6 +23,7 @@ application must assess which obligations apply and implement the remaining work
 | HIPAA 164.528 | `accesses`, `recordAccess` | Identify and record actual reportable disclosures, including recipients and details, even when a protected read was logged. |
 | PCI DSS 3 | `definePolicy`, `checkPolicy`, `encrypted` | Forbid card-verification data after authorization under 3.3.1; encryption does not permit its retention. Control keys and retention. |
 | PCI DSS 10 | `withAccess`, `recordAccess` | Collect, protect, review and retain audit logs across systems. |
+| GDPR, HIPAA and PCI DSS: presets | `gdpr`, `hipaa`, `pciDss`, `definePreset`, `combine`, `PresetConflict` | Choose the regimes that apply, decide where two disagree, and meet what each regime asks that no setting provides. A preset serves the clauses it names, and certifies nothing. |
 | Protection reference operations | `keptValuePrefix`, `KeptValues`, `SyncKeptValues`, `BatchKeptValues`, `snapshotOwner`, `messageOwnerPrefix`, `messageOwner`, `parseMessageOwner`, `slotOf`, `formatKeptReference`, `parseKeptReference`, `isKeptApartProtection`, `hasKeptReference` | Operate the value store and protect its references and copies, including queued message values. |
 | GDPR Art. 5 and 30: declaration and inventory | `PersonalDeclarationError`, `personalAnnotationKey`, `notPersonalAnnotationKey`, `knownPersonalCategories`, `specialPersonalCategories`, `aggregateSubject`, `isAggregateSubject`, `classifyPersonalCategory`, `isSpecialPersonalCategory`, `resolvePersonalLabel`, `personalFields`, `declaredPersonalFields`, `undeclaredFields`, `checkSourceSubject`, `warnUnretainedSources` | Declare fields accurately and maintain a complete inventory. |
 | HIPAA 164.312: read scope | `ReadScope`, `readingAs`, `readingFor`, `AccessCall`, `oneAccessCall`, `accessKey`, `accessNotDeclared`, `isAccessNotDeclared` | Authenticate callers and supply accurate purpose and identity. |
@@ -60,6 +61,39 @@ eligible field. The check inspects source event and snapshot schemas, and the
 consumer options supplied to it; it does not discover command schemas in a
 queue. Declare and assess those separately. `describePersonalData` reports
 fields and their status against the same policy.
+
+## Presets
+
+A preset is what a regime asks of the framework, written down once: each
+setting with the clause it serves, as a plain value that can be read, printed
+and compared. `gdpr()`, `hipaa({ keepAtLeast })` and `pciDss()` are written
+with `definePreset`, the same function an application writes a regime of its
+own with.
+
+```ts
+import { combine, definePreset } from "@lemol/framework/core";
+import { gdpr, pciDss } from "@lemol/framework/privacy";
+
+const preset = combine(gdpr({ retention }), pciDss());
+
+preset.settings;
+// [{ setting: "protection", value: ["encrypted", "kept-apart"],
+//    preset: "gdpr", from: "preset", clause: "GDPR Art. 32(1)(a)" }, …]
+
+yield* checkPolicy(preset.policy, { sources, projections, queues, access });
+```
+
+`combine` takes the stricter of two settings. Where two presets ask for
+opposite things, such as erasure on request against erasure deferred, it
+throws `PresetConflict` naming the setting until the application decides which
+holds for which category:
+`combine(gdpr(), hipaa({ keepAtLeast }), { decide: { erasure: { health: "deferred" } } })`.
+
+A preset written outside the package combines settings the framework's parts
+already read, and checks what it likes at start with its own `rules`. A
+behaviour no part has, such as a new state of a subject or a new place data is
+kept, is a change to the framework, not a preset. A preset changes with the
+package: when a rule changes, the preset changes in a release that says so.
 
 ## Choosing protection
 

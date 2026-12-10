@@ -7,6 +7,7 @@ import * as sqlite from "@lemol/framework/privacy-sqlite";
 import * as sqliteRewrite from "@lemol/framework/privacy-sqlite/rewrite";
 import * as personal from "../src/core/personal";
 import * as policy from "../src/core/policy";
+import * as preset from "../src/core/preset";
 
 const capabilities = (guide: string) => {
 	const table = guide.split("<!-- capabilities -->")[1] ?? "";
@@ -27,6 +28,7 @@ const coverageNames = () =>
 		...Object.keys(sqliteRewrite),
 		...Object.keys(personal),
 		...Object.keys(policy),
+		...Object.keys(preset),
 	]);
 
 test("the obligation table covers public privacy capabilities", () => {
@@ -47,6 +49,8 @@ test("core policy and declaration exports are included in coverage", () => {
 		"checkPolicy",
 		"personal",
 		"notPersonal",
+		"definePreset",
+		"combine",
 	]) {
 		expect(coverageNames()).toContain(name);
 	}
