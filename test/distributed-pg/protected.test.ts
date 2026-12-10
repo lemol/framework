@@ -533,14 +533,18 @@ describe.skipIf(!pgAvailable)("protected queues on Postgres", () => {
 				]);
 			});
 
-			it("refuses to enqueue a command for a forgotten subject", async () => {
+			it("refuses to enqueue a command for a subject forgotten by an erasure that knows only the queue", async () => {
 				const node = await pg.node(nodeLayer);
 
 				const result = await node.run(
 					Effect.gen(function* () {
 						const queue = yield* commands;
+
+						// No source is encrypted: the queue alone says there
+						// is a key to destroy.
 						const erasure = yield* makePgErasure({
-							sources: [protectedCustomer],
+							sources: [],
+							queues: { encrypted: true },
 						});
 
 						yield* erasure.forget("cus-1", forgetOptions);

@@ -104,11 +104,19 @@ export interface PgErasureOptions<P> extends ErasureOptions<P> {
 	/** The bus's projection versions table, for an inline version's handover. */
 	readonly projectionVersionsTable?: string | undefined;
 	/**
-	 * The queue table, as `layerPgQueues` was given it; `effect_queue` by
-	 * default. `forget` deletes the subject's messages not yet delivered,
-	 * found by the queues' subject index, when that index is there.
+	 * The queues, as `layerPgQueues` was given them. `forget` deletes the
+	 * subject's messages not yet delivered, found by the queues' subject
+	 * index, whenever that index is there. `encrypted` says a queue is
+	 * protected by `encrypted()`: `forget` then destroys the subject's key
+	 * even when no source is encrypted.
 	 */
-	readonly queueTable?: string | undefined;
+	readonly queues?:
+		| {
+				/** The queue table; `effect_queue` by default. */
+				readonly tableName?: string | undefined;
+				readonly encrypted?: boolean | undefined;
+		  }
+		| undefined;
 }
 
 /** The ledger of erasure requests: a subject's id and its dates. */
@@ -398,10 +406,13 @@ export const makePgErasure = <
 				),
 		});
 
-		const needsKeys = options.sources.some(
-			(source) =>
-				source.protect !== undefined && !isKeptApartProtection(source.protect),
-		);
+		const needsKeys =
+			options.queues?.encrypted === true ||
+			options.sources.some(
+				(source) =>
+					source.protect !== undefined &&
+					!isKeptApartProtection(source.protect),
+			);
 
 		const needsValues = options.sources.some((source) =>
 			isKeptApartProtection(source.protect),
@@ -419,7 +430,7 @@ export const makePgErasure = <
 		) {
 			return yield* Effect.fail(
 				storageError(
-					"forget destroys the subject's key: an encrypted source needs SubjectKeys and SubjectKeyStore in context",
+					"forget destroys the subject's key: an encrypted source or queue needs SubjectKeys and SubjectKeyStore in context",
 					undefined,
 				),
 			);
@@ -857,7 +868,7 @@ export const makePgErasure = <
 						// After the key row: a publish holding it commits its
 						// message first, and one after it is refused.
 						yield* deletePgMessagesOf(subject, {
-							tableName: options.queueTable,
+							tableName: options.queues?.tableName,
 						}).pipe(
 							Effect.provideService(SqlClient, client),
 							asDataError(`Failed to delete the messages of ${subject}`),
@@ -1140,7 +1151,7 @@ export const makePgErasure = <
 				}
 
 				const messages = yield* pgPendingMessagesOf(subject, {
-					tableName: options.queueTable,
+					tableName: options.queues?.tableName,
 				}).pipe(
 					Effect.provideService(SqlClient, client),
 					asDataError(`Failed to read the messages of ${subject}`),
