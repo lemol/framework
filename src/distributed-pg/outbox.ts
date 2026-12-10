@@ -202,9 +202,13 @@ export interface OutboxOptions<A, R = never> {
 	readonly schema: Schema.Codec<A, any>;
 	/**
 	 * How the message's declared fields are stored: `encrypted()` seals each
-	 * under its subject's key; `keptApart()` stores it in the values table until
-	 * completion or cancellation. Every declared field names
-	 * the field of the message that holds its subject's id. A message is
+	 * under its subject's key; `keptApart()` writes each to the values table,
+	 * owned by the message (`messageOwner`), in the publish's transaction,
+	 * and deletes them in the transaction that completes the message or
+	 * cancels its schedule — not when the cleanup prunes it. A failed message
+	 * keeps them until its subject is forgotten or the cleanup prunes it.
+	 * Every declared field names the field of the message that holds its
+	 * subject's id. A message is
 	 * indexed by its subjects when it is published, `forget` deletes the
 	 * subject's messages not yet delivered, and one whose subject is
 	 * forgotten meanwhile is not delivered: see `RelayOptions.onForgotten`.

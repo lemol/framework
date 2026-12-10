@@ -32,8 +32,9 @@ export interface CommandQueueOptions<Command, R = never> {
 	readonly commands: Schema.Codec<Command, any>;
 	/**
 	 * How the command's declared fields are stored while it waits:
-	 * `encrypted()` seals each under its subject's key, as an event's are,
-	 * and names each declared field's subject field. The rest of the
+	 * `encrypted()` seals each under its subject's key, as an event's are;
+	 * `keptApart()` keeps each in the values table until the command is
+	 * done. Each declared field names its subject field. The rest of the
 	 * envelope — the actor, the correlation and the context — stays in the
 	 * clear. A command whose subject is forgotten before a worker reads it is
 	 * not dispatched: `onRejected` is told with `SubjectForgotten`, and the

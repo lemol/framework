@@ -1098,11 +1098,21 @@ const welcomes = yield* makeOutbox({ name: "welcomes", schema: Welcome, protect:
   checks that a command declares what the events it leads to declare: a
   `decide` function maps one to the other, so no declaration can say which
   command field becomes which event field.
-- **`keptApart()` stores a message's values separately.** Install and provide
-  `layerPgKeptValues()` as for events. Values are written with the message and
-  deleted in the transaction that marks it completed, or cancels its schedule.
-  Failed messages keep their values until forgotten. Completed message rows
-  retain references until queue cleanup prunes them.
+- **`keptApart()` keeps a message's values out of the queue.** Install and
+  provide `layerPgKeptValues()` as for events. Publishing writes the declared
+  values to `personal_values`, owned by the message (`message:<queue>:<id>`),
+  in the publish's transaction, and the message holds references to them; a
+  rolled-back publish leaves no row, and a second publish of a kept id writes
+  none. Delivery reads the values back.
+- **A kept-apart message's values go on completion, not at cleanup.** The
+  transaction that marks a message completed deletes its rows, as does the
+  one that cancels a scheduled message; the completed row the cleanup prunes
+  later holds only references. A failed message keeps its values, as it keeps
+  its `last_failure`, until its subject is forgotten (`forget` deletes the
+  subject's rows). A `PersistedQueue.layerCleanup` given `failedTimeToLive`
+  deletes a failed message's values as it prunes the message, when it runs in
+  a process that made the queue; deleting a failed message by hand leaves
+  them, to delete by its owner.
 - **The idempotency table is not protected.** `command_idempotency` holds a
   key and an aggregate's id. A queued command's key is `<queue>:<message
   id>`; a caller's key is the caller's. Never derive either from a personal

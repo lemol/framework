@@ -475,22 +475,42 @@ export const makePgQueueStore = Effect.fnUntraced(function* (
 		idleTimeToLive: Duration.seconds(30),
 	});
 
+	// A pruned message's kept-apart values go in the transaction that prunes
+	// it. A completed message's went when it completed; a failed one keeps
+	// its values until then.
 	const cleanupBatch = (state: string, seconds: number) =>
-		sql<{ readonly count: number }>`
-			WITH deleted_entries AS (
-				DELETE FROM ${tableNameSql}
-				WHERE sequence IN (
-					SELECT sequence FROM ${tableNameSql}
-					WHERE state = ${state} AND updated_at <= ${secondsAgo(seconds)}
-					LIMIT ${sql.literal(String(CLEANUP_BATCH_SIZE))}
-				)
-				RETURNING queue_name, id
-			), unindexed AS (
-				DELETE FROM ${subjectsSql} AS x USING deleted_entries AS d
-				WHERE x.queue_name = d.queue_name AND x.id = d.id
-			)
-			SELECT COUNT(*)::INT AS count FROM deleted_entries
-		`.pipe(Effect.map((rows) => rows[0]?.count ?? 0));
+		sql.withTransaction(
+			Effect.gen(function* () {
+				const pruned = yield* sql<{
+					readonly queue_name: string;
+					readonly id: string;
+				}>`
+						WITH deleted_entries AS (
+							DELETE FROM ${tableNameSql}
+							WHERE sequence IN (
+								SELECT sequence FROM ${tableNameSql}
+								WHERE state = ${state} AND updated_at <= ${secondsAgo(seconds)}
+								LIMIT ${sql.literal(String(CLEANUP_BATCH_SIZE))}
+							)
+							RETURNING queue_name, id
+						), unindexed AS (
+							DELETE FROM ${subjectsSql} AS x USING deleted_entries AS d
+							WHERE x.queue_name = d.queue_name AND x.id = d.id
+						)
+						SELECT queue_name, id FROM deleted_entries
+					`;
+
+				if (state === "failed") {
+					for (const row of pruned) {
+						const cleanup = cleanups.get(row.queue_name);
+
+						if (cleanup !== undefined) yield* cleanup(row.id);
+					}
+				}
+
+				return pruned.length;
+			}),
+		);
 
 	const cleanupState = (state: string, timeToLive: Duration.Duration) =>
 		cleanupBatch(state, Duration.toSeconds(timeToLive)).pipe(

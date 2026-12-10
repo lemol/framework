@@ -32,6 +32,7 @@ import {
 import { installPgSubscriptions } from "@lemol/framework/utils-pg";
 import {
 	Cause,
+	Duration,
 	Deferred,
 	Effect,
 	Exit,
@@ -40,6 +41,7 @@ import {
 	Schedule,
 	Schema,
 } from "effect";
+import * as PersistedQueue from "effect/persistence/PersistedQueue";
 import { SqlClient } from "effect/sql/SqlClient";
 import {
 	customerSource,
@@ -297,6 +299,50 @@ describe.skipIf(!pgAvailable)("protected queues on Postgres", () => {
 				expect(delivered).toEqual(["ada@example.org"]);
 			});
 
+			it("keeps a failed message's values until the cleanup prunes it", async () => {
+				const node = await pg.node(
+					queuesLayer.pipe(Layer.provideMerge(layerPgKeptValues())),
+				);
+
+				await node.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+						const store = yield* PersistedQueue.PersistedQueueStore;
+						const outbox = yield* makeOutbox({
+							name: "kept-failing",
+							schema: Welcome,
+							protect: keptApart(),
+							maxAttempts: 1,
+						});
+
+						const owners = () =>
+							sql<{
+								readonly owner: string;
+							}>`SELECT owner FROM personal_values`.pipe(
+								Effect.map((rows) => rows.map((row) => row.owner)),
+							);
+
+						yield* outbox.publish(
+							{ customerId: "cus-1", email: "ada@example.org" },
+							{ id: "w-1" },
+						);
+						yield* Effect.forkScoped(
+							outbox.relay(() => Effect.fail("unreachable")),
+						);
+						yield* eventually(queueRows, (rows) =>
+							rows.some((row) => row.state === "failed"),
+						);
+						expect(yield* owners()).toEqual(["message:kept-failing:w-1"]);
+						yield* store.cleanup({
+							timeToLive: Duration.zero,
+							failedTimeToLive: Duration.zero,
+						});
+						expect(yield* queueRows).toEqual([]);
+						expect(yield* owners()).toEqual([]);
+					}).pipe(Effect.scoped),
+				);
+			});
+
 			it("keeps command values transactionally and removes cancelled and forgotten values", async () => {
 				const node = await pg.node(
 					queuesLayer.pipe(Layer.provideMerge(layerPgKeptValues())),
@@ -356,6 +402,14 @@ describe.skipIf(!pgAvailable)("protected queues on Postgres", () => {
 							queues: {},
 						});
 
+						expect((yield* rows()).map((row) => row.owner)).toEqual([
+							"message:commands:forgotten",
+						]);
+						expect(
+							(yield* erasure.verifyForgotten("cus-2")).remaining.map(
+								(left) => left.kind,
+							),
+						).toContain("message");
 						yield* erasure.forget("cus-2", forgetOptions);
 						expect((yield* erasure.verifyForgotten("cus-2")).remaining).toEqual(
 							[],
