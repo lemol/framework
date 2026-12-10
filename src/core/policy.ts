@@ -153,8 +153,66 @@ const refuse = (detail: string): never => {
 	throw new RangeError(`invalid policy: ${detail}`);
 };
 
+const policyKeys: ReadonlySet<string> = new Set([
+	"strict",
+	"erasure",
+	"categories",
+]);
+
+const categoryKeys: ReadonlySet<string> = new Set([
+	"protection",
+	"failureText",
+	"reads",
+	"retention",
+	"erasure",
+	"special",
+	"forbidden",
+]);
+
+const retentionKeys: ReadonlySet<string> = new Set(["required", "minimum"]);
+
+const isObject = (value: unknown): boolean =>
+	typeof value === "object" && value !== null && !Array.isArray(value);
+
+const refuseUnknownKeys = (
+	where: string,
+	value: object,
+	known: ReadonlySet<string>,
+): void => {
+	for (const key of Object.keys(value)) {
+		if (!known.has(key)) {
+			refuse(
+				`${where} states "${key}", which is not a setting; it takes ${[...known].join(", ")}`,
+			);
+		}
+	}
+};
+
+const refuseNonBoolean = (where: string, value: unknown): void => {
+	if (value !== undefined && typeof value !== "boolean") {
+		refuse(`${where} must be true or false`);
+	}
+};
+
 const validateCategory = (name: string, entry: CategoryPolicy): void => {
 	if (name === "") refuse("a category name must not be empty");
+
+	const at = `category "${name}"`;
+
+	if (!isObject(entry)) refuse(`${at} must be an object of settings`);
+
+	refuseUnknownKeys(at, entry, categoryKeys);
+	refuseNonBoolean(`${at} forbidden`, entry.forbidden);
+	refuseNonBoolean(`${at} special`, entry.special);
+
+	if (entry.retention !== undefined) {
+		if (!isObject(entry.retention)) {
+			refuse(`${at} retention must be an object of settings`);
+		}
+
+		refuseUnknownKeys(`${at} retention`, entry.retention, retentionKeys);
+		refuseNonBoolean(`${at} retention required`, entry.retention.required);
+	}
 
 	const stated = Object.entries(entry)
 		.filter(([key, value]) => key !== "forbidden" && value !== undefined)
@@ -206,6 +264,15 @@ const validateCategory = (name: string, entry: CategoryPolicy): void => {
  * all. Refuses a setting it does not know, naming the category.
  */
 export const definePolicy = (definition: PolicyDefinition): Policy => {
+	if (!isObject(definition)) refuse("a policy must be an object of settings");
+
+	refuseUnknownKeys("policy", definition, policyKeys);
+	refuseNonBoolean("strict", definition.strict);
+
+	if (!isObject(definition.categories)) {
+		refuse("a policy states its categories, as an object keyed by name");
+	}
+
 	if (definition.erasure !== undefined && !erasures.has(definition.erasure)) {
 		refuse(`erasure must be "allowed", "deferred" or "never"`);
 	}

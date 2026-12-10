@@ -5,6 +5,7 @@ import {
 	definePolicy,
 	notPersonal,
 	PersonalDeclarationError,
+	type PolicyDefinition,
 	type PolicyFinding,
 	PolicyViolation,
 	personal,
@@ -134,6 +135,79 @@ describe("definePolicy", () => {
 		expect(() => definePolicy({ categories: { "": {} } })).toThrow(
 			/category name/,
 		);
+	});
+
+	test("refuses a key it does not know, naming the category and the key", () => {
+		const loose = (value: unknown) => value as PolicyDefinition;
+
+		expect(() => definePolicy(loose({ strcit: true, categories: {} }))).toThrow(
+			/policy states "strcit"/,
+		);
+
+		expect(() => definePolicy(loose({ strict: true }))).toThrow(/categories/);
+
+		expect(() =>
+			definePolicy(
+				loose({ categories: { health: { protecton: "encrypted" } } }),
+			),
+		).toThrow(/category "health" states "protecton"/);
+
+		expect(() =>
+			definePolicy(
+				loose({
+					categories: { health: { retention: { minimun: "6 years" } } },
+				}),
+			),
+		).toThrow(/category "health" retention states "minimun"/);
+
+		expect(() =>
+			definePolicy(loose({ categories: { health: "encrypted" } })),
+		).toThrow(/category "health"/);
+
+		expect(() =>
+			definePolicy(loose({ categories: { health: { retention: "6 years" } } })),
+		).toThrow(/category "health" retention/);
+	});
+
+	test("refuses a flag that is not a boolean, naming the category and the key", () => {
+		const loose = (value: unknown) => value as PolicyDefinition;
+
+		expect(() =>
+			definePolicy(loose({ strict: "yes", categories: {} })),
+		).toThrow(/strict must be true or false/);
+
+		expect(() =>
+			definePolicy(loose({ categories: { health: { forbidden: "yes" } } })),
+		).toThrow(/category "health" forbidden must be true or false/);
+
+		expect(() =>
+			definePolicy(loose({ categories: { health: { special: "yes" } } })),
+		).toThrow(/category "health" special must be true or false/);
+
+		expect(() =>
+			definePolicy(
+				loose({ categories: { health: { retention: { required: 1 } } } }),
+			),
+		).toThrow(/category "health" retention required must be true or false/);
+	});
+
+	test("accepts every key it knows, a spread one included", () => {
+		const base = {
+			protection: "encrypted",
+			failureText: "safe",
+			reads: "recorded",
+			retention: { required: true, minimum: "6 years" },
+			erasure: "deferred",
+			special: true,
+		} as const;
+
+		const policy = definePolicy({
+			strict: false,
+			erasure: "allowed",
+			categories: { health: { ...base }, card: { forbidden: true } },
+		});
+
+		expect(policy.categories.health).toEqual(base);
 	});
 });
 
