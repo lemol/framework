@@ -21,7 +21,19 @@ import {
  * Read once per process: a bundle is a file, and a file that is not one
  * should stop the server rather than a page.
  */
-const fromFiles = loadSystems();
+let fromFiles = loadSystems();
+
+/**
+ * Stands these bundles in for the data directory's: what the serve command
+ * was given, and given again whenever one of its files changes.
+ */
+export const show = (
+	bundles: ReadonlyArray<Bundle>,
+): ReadonlyArray<LoadedSystem> => {
+	fromFiles = bundles.map(loadSystem);
+
+	return fromFiles;
+};
 
 /** Opened from a page: kept until the server stops, written nowhere. */
 const opened = new Map<string, LoadedSystem>();

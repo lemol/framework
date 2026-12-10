@@ -6,5 +6,5 @@
 		"jsxImportSource": "remix/component",
 		"allowImportingTsExtensions": true
 	},
-	"include": ["app", "scripts", "test", "server.ts", "report.ts"]
+	"include": ["app", "scripts", "test", "server.ts", "serve.ts", "report.ts"]
 }

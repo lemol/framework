@@ -60,6 +60,9 @@ try {
 	const build = Bun.spawn(
 		["bun", path.join(import.meta.dirname, "scripts/build.ts"), out],
 		{
+			// Bun takes its JSX settings from the directory a command starts
+			// in: the pages render from here, wherever the report was asked for.
+			cwd: import.meta.dirname,
 			env: {
 				...process.env,
 				NODE_ENV: "production",

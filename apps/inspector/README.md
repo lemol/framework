@@ -5,10 +5,45 @@ and what a run of it did. It reads bundles, the JSON `describeSystem` and
 `exportRecording` produce, and draws them. It never connects to a store.
 
 ```sh
-bun run dev      # http://localhost:4600, bundles from ./data
-bun run build    # the same pages as files, in ./dist
-bun run check    # typecheck and tests
+bun serve.ts bundle.json   # the inspector on this machine, over what you name
+bun run dev                # http://localhost:4600, bundles from ./data, reloading as the app's code changes
+bun run build              # the same pages as files, in ./dist
+bun run check              # typecheck and tests
 ```
+
+## Serving it on this machine
+
+`serve.ts` starts the inspector over what it is given and says where:
+
+```sh
+bun apps/inspector/serve.ts bundle.json
+bun apps/inspector/serve.ts description.json recording.json
+bun apps/inspector/serve.ts out/
+bun apps/inspector/serve.ts http://localhost:4700/_inspect
+bun apps/inspector/serve.ts
+```
+
+A file is a bundle, or a description and the recordings of the system it
+names. A directory is every `*.json` in it. An address is where a running
+system mounts `inspectHandler`, and is followed as under "Following a running
+system". Any number of them, in any order; what is named is all that is
+shown, and with nothing named it shows the bundles the app ships with. From
+the framework's root, `bun run inspect` is the same command, and it can be
+called from any other directory by its path: a relative path is read from
+where the command was called.
+
+- It listens on this machine alone (`127.0.0.1`), since a page can act on a
+  system it follows and takes in whatever file is handed to it.
+- The port is 4600. When something answers there already it takes a free
+  one and says which; `--port` (or `PORT`) names one, which is refused when
+  taken, and `--port 0` asks for any.
+- A file is read again when it changes, and a directory when a `*.json` in
+  it does: run the system again and reload the page. A file that stops being
+  what an export writes is named in the terminal, and the pages keep the
+  last read that held.
+- `--open` opens the address in the browser.
+- What is wrong with what it was given is said in one line, and nothing is
+  served.
 
 ## What it shows
 
@@ -72,7 +107,14 @@ plain data, and a bundle is `{ description, recordings }` as JSON.
 
 A system exports itself with `describeSystem` and `exportRecording`, as the
 framework's README shows under "Seeing a system". What they return, written
-as JSON, is all the inspector reads. Three ways in:
+as JSON, is all the inspector reads. Four ways in:
+
+- **The serve command.** The inspector on this machine over your files,
+  read again as they change: see "Serving it on this machine".
+
+  ```sh
+  bun apps/inspector/serve.ts description.json recording.json
+  ```
 
 - **A report.** Pages as files, for any server of files to serve from its
   root. Give it a bundle, or a description and the recordings of the system
