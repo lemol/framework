@@ -1,6 +1,10 @@
 import type { DataError } from "@lemol/framework/core";
 import { Effect } from "effect";
-import type { FindValuesOptions, FoundValue } from "./find-values";
+import {
+	type FindValuesOptions,
+	type FoundValue,
+	appendAll,
+} from "./find-values";
 
 /**
  * Whether a forget leaves anything behind: the part of the conformance suite
@@ -28,7 +32,10 @@ export interface HeldIn {
 }
 
 export interface ForgetScenario<R> {
-	/** The subject's declared values the steps write, as they are written. */
+	/**
+	 * The subject's declared values the steps write, as they are written: at
+	 * least one, and none empty.
+	 */
 	readonly values: ReadonlyArray<string>;
 	/**
 	 * What the application does with the subject before it is forgotten, in
@@ -44,8 +51,9 @@ export interface ForgetScenario<R> {
 	 */
 	readonly settle?: Effect.Effect<unknown, unknown, R> | undefined;
 	/**
-	 * The tables the log is in: `events` by default. Each must exist; a name
-	 * that is no table fails the check rather than read as clean.
+	 * The tables the log is in: `events` by default. At least one, and each
+	 * must exist: a name that is no table, or no name at all, fails the check
+	 * rather than read as clean.
 	 */
 	readonly eventsTable?: string | ReadonlyArray<string> | undefined;
 	/**
@@ -74,6 +82,14 @@ export interface ForgetReport {
 	readonly remaining: ReadonlyArray<FoundValue>;
 }
 
+/**
+ * A scenario the check cannot prove anything with: no value to look for, or
+ * no log to look in. It fails before any step runs.
+ */
+export class InvalidForgetScenario extends Error {
+	override readonly name = "InvalidForgetScenario";
+}
+
 /** How a store scans; `findPgValues` and `findSqliteValues` are. */
 export type FindValues<R> = (
 	needles: ReadonlyArray<string>,
@@ -96,11 +112,35 @@ export const checkForgotten = <R, F>(
 				? [scenario.eventsTable]
 				: (scenario.eventsTable ?? ["events"]);
 
+		// An empty selector reads no table, and an empty value matches none:
+		// either would let every scan read as clean.
+		if (events.length === 0) {
+			return yield* Effect.fail(
+				new InvalidForgetScenario(
+					"eventsTable names no table: the log would never be scanned",
+				),
+			);
+		}
+
+		if (
+			scenario.values.length === 0 ||
+			scenario.values.some((value) => value === "")
+		) {
+			return yield* Effect.fail(
+				new InvalidForgetScenario(
+					"values must hold at least one value, and no empty one: there is nothing to look for",
+				),
+			);
+		}
+
 		const inEvents: Array<FoundValue & { readonly step: string }> = [];
 
 		const scanLog = (step: string) =>
 			Effect.map(find(scenario.values, { tables: events }), (found) => {
-				inEvents.push(...found.map((each) => ({ ...each, step })));
+				appendAll(
+					inEvents,
+					found.map((each) => ({ ...each, step })),
+				);
 			});
 
 		// Before anything: a log that is not where the scenario says fails here.

@@ -75,6 +75,33 @@ describe("checkForgotten", () => {
 		),
 	};
 
+	const untouched = () =>
+		handle.db.all(
+			"SELECT * FROM actual_events UNION ALL SELECT id, name FROM read_model",
+		);
+
+	test("an empty list of log tables fails the check before anything runs", async () => {
+		const result = await check({ ...inTheClear, eventsTable: [] });
+
+		expect(result._tag).toBe("Failure");
+		expect(String(result._tag === "Failure" && result.failure)).toContain(
+			"eventsTable",
+		);
+		expect(untouched()).toEqual([]);
+	});
+
+	test("a scenario with no value to look for fails the check before anything runs", async () => {
+		for (const values of [[], [""], ["", NAME]]) {
+			const result = await check({ ...inTheClear, values });
+
+			expect(result._tag).toBe("Failure");
+			expect(String(result._tag === "Failure" && result.failure)).toContain(
+				"values",
+			);
+			expect(untouched()).toEqual([]);
+		}
+	});
+
 	test("a log table that does not exist fails the check, not reads clean", async () => {
 		const result = await check({ ...inTheClear, eventsTable: "events_typo" });
 
