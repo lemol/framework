@@ -14,6 +14,7 @@ import {
 	projectionVersionName,
 	storageError,
 	subjectsNamedBy,
+	checkConsumerPrivacy,
 	registerPrivacyConsumer,
 } from "@lemol/framework/core";
 import {
@@ -504,6 +505,17 @@ export const layerPgProjector = <E, R>(
 		Effect.gen(function* () {
 			const projector = yield* makePgProjector(projection, options);
 
+			// A setting the preset refuses fails the layer, not the fiber.
+			yield* checkConsumerPrivacy({
+				place: projectionVersionName(
+					options?.name ?? projection.name,
+					projection.version ?? 1,
+				),
+				kind: "projection",
+				sources: projection.sources,
+				failureText: options?.failureText,
+				failureTextReason: options?.failureTextReason,
+			});
 			yield* Effect.forkScoped(projector.run(options));
 		}),
 	);

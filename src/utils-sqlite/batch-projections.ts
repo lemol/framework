@@ -15,6 +15,10 @@ import {
 	projectionVersionName,
 	storageError,
 	subscriptionRemoved,
+	aggregateIdFormatterOf,
+	checkConsumerPrivacy,
+	consumerPrivacy,
+	registerPrivacyConsumer,
 } from "@lemol/framework/core";
 import {
 	AsyncSQLiteEventStoreReader,
@@ -137,6 +141,14 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 				`Invalid version ${version} for projection ${projection.name}`,
 				error,
 			),
+	});
+
+	// Held to the preset in force, if any, before anything else is made.
+	yield* registerPrivacyConsumer({
+		place: name,
+		kind: "projection",
+		sources: projection.sources,
+		forget: projection.forget,
 	});
 
 	const batchSize = options.batchSize ?? 500;
@@ -341,7 +353,15 @@ export const makeSqliteBatchProjector = Effect.fnUntraced(function* <E, R>(
 		run: (runOptions) =>
 			Effect.gen(function* () {
 				const pollInterval = runOptions?.pollInterval ?? "1 second";
-				const failureText = runOptions?.failureText ?? "full";
+				// Held to the preset in force before anything is delivered.
+				const { failureText } = yield* consumerPrivacy({
+					place: name,
+					kind: "projection",
+					sources: projection.sources,
+					failureText: runOptions?.failureText,
+					failureTextReason: runOptions?.failureTextReason,
+					aggregateIds: aggregateIdFormatterOf(db),
+				});
 				const onFailure = runOptions?.onFailure;
 				let removed = false;
 
@@ -419,6 +439,17 @@ export const layerSqliteBatchProjector = <E, R>(
 		Effect.gen(function* () {
 			const projector = yield* makeSqliteBatchProjector(projection, options);
 
+			// A setting the preset refuses fails the layer, not the fiber.
+			yield* checkConsumerPrivacy({
+				place: projectionVersionName(
+					options?.name ?? projection.name,
+					projection.version ?? 1,
+				),
+				kind: "projection",
+				sources: projection.sources,
+				failureText: options?.failureText,
+				failureTextReason: options?.failureTextReason,
+			});
 			yield* Effect.forkScoped(projector.run(options));
 		}),
 	);

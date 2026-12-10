@@ -7,6 +7,7 @@ import {
 	Spans,
 	type SubscriptionRemoved,
 	aggregateIdFormatterOf,
+	checkConsumerPrivacy,
 	consumerPrivacy,
 	count,
 	type PrivacyConsumerKind,
@@ -1966,6 +1967,18 @@ export const layerPgSubscription = <E, R>(
 		Effect.gen(function* () {
 			const subscription = yield* makePgSubscription(config);
 
+			// A setting the preset refuses fails the layer, not the fiber.
+			yield* checkConsumerPrivacy({
+				place: config.name,
+				kind: config.consumer?.kind ?? "subscription",
+				sources:
+					config.consumer?.sources ??
+					config.filter?.aggregateTypes?.map((aggregateType) => ({
+						aggregateType,
+					})),
+				failureText: options?.failureText,
+				failureTextReason: options?.failureTextReason,
+			});
 			yield* Effect.forkScoped(subscription.run(options));
 		}),
 	);

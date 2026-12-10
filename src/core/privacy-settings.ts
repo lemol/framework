@@ -1174,3 +1174,18 @@ export const consumerPrivacy = (
 
 		return Effect.succeed({ failureText, aggregateIds });
 	});
+
+/**
+ * What `consumerPrivacy` checks, alone: a layer that runs a consumer calls
+ * it before it forks the run, so a setting the preset refuses fails the
+ * layer at start and not a fiber no one awaits.
+ */
+export const checkConsumerPrivacy = (
+	options: Omit<ConsumerPrivacyOptions, "aggregateIds">,
+): Effect.Effect<void> =>
+	Effect.asVoid(
+		consumerPrivacy({
+			...options,
+			aggregateIds: makeAggregateIdFormatter(),
+		}),
+	);
