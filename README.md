@@ -954,8 +954,11 @@ What it asks of the application, and refuses otherwise:
   subject's id hashes to, like any event of that stream.
 - **The ledger.** `requestErasure` records when a request came in; `forget`
   records when it was met. `erasureRequests({ status: "open" })` lists what is
-  open with its `age`, so a deadline of a month can be watched. The ledger holds
-  a subject's id and dates, nothing else.
+  open with its `age`, so a deadline of a month can be watched. Each entry's
+  `status` is `open`, `deferred` (until its `deferredUntil`: a retention rule's
+  `keepAtLeast` holds the data, so `forget` restricted the subject and the
+  sweeper erases on that date) or `done`. The ledger holds a subject's id and
+  dates, nothing else.
 - **The evidence.** `verifyForgotten` answers with what of the subject the
   framework's own tables still hold, by the subject index, read off the stored
   values themselves: an event whose value at one of the subject's paths is in

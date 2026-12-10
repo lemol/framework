@@ -2,6 +2,7 @@ import {
 	type CategoryRetentionRules,
 	type DataError,
 	type RetentionRule,
+	type SubjectStatus,
 	declaredPersonalFields,
 	evaluateRetention,
 	isScopedSourceRetention,
@@ -11,7 +12,13 @@ import {
 	validateRetentionRule,
 } from "@lemol/framework/core";
 import { DateTime, Duration, Effect, Layer, Schedule } from "effect";
-import type { ErasureSource, ForgetOptions } from "./erasure";
+import type {
+	ErasureRequest,
+	ErasureSource,
+	ForgetOptions,
+	ForgetOutcome,
+	Forgotten,
+} from "./erasure";
 
 /**
  * The retention sweeper's plan, the same on every store: which rules each
@@ -23,6 +30,11 @@ import type { ErasureSource, ForgetOptions } from "./erasure";
  * destroys the subject's key through `forget`, and `archive` sets the flag
  * `archive` sets. Both leave every event in place, so a consumer behind them
  * still sees it at its position.
+ *
+ * A rule's `keepAtLeast` is a duty to keep: `forget` inside it restricts the
+ * subject and defers the request, and the sweeper completes the request
+ * when the minimum ends. A rule that falls due for a subject still kept by
+ * another aggregate's minimum waits for that one.
  *
  * @module privacy/retention
  */
@@ -42,7 +54,20 @@ export type RetentionAction =
 			readonly aggregate: readonly [string, string];
 			/** When the rule fell due, as ISO. */
 			readonly dueAt: string;
+	  }
+	| {
+			/** An erasure request `forget` deferred, completed now its minimum ended. */
+			readonly then: "forget-deferred";
+			readonly subject: string;
+			/** The date the request was deferred until, as ISO. */
+			readonly dueAt: string;
 	  };
+
+/** A request of the ledger deferred until a date, and not yet met. */
+export interface DeferredRequest {
+	readonly subject: string;
+	readonly until: Date;
+}
 
 /** What `retentionDue` is asked. */
 export interface RetentionDueOptions {
@@ -71,9 +96,11 @@ export interface RetentionSweeper<R = never> {
 		options?: RetentionDueOptions | undefined,
 	) => Effect.Effect<ReadonlyArray<RetentionAction>, DataError>;
 	/**
-	 * One run at the clock's now, in bounded batches: reads a page of
-	 * aggregates, forgets each due subject and archives each due aggregate,
-	 * then reads the next. Answers what this run changed: a subject another
+	 * One run at the clock's now, in bounded batches: first completes each
+	 * deferred request whose date has come — or moves its date, when a
+	 * minimum it is under now ends later — then reads a page of aggregates,
+	 * forgets each due subject and archives each due aggregate, then reads
+	 * the next. Answers what this run changed: a subject another
 	 * node forgot first, or an aggregate it archived first, is left out, so
 	 * any number of instances can sweep at once and each change is told once.
 	 */
@@ -136,7 +163,32 @@ export interface RetentionStore<R> {
 		afterId: string | undefined,
 		limit: number,
 	) => Effect.Effect<ReadonlyArray<RetentionCandidate>, DataError>;
-	/** Forgets the subject; answers whether this call appended the marker. */
+	/**
+	 * The aggregates of the plan's type the index finds `subject` in, with
+	 * only that subject among their subjects: what its minimum is judged on.
+	 */
+	readonly subjectCandidates: (
+		plan: RetentionPlan,
+		subject: string,
+	) => Effect.Effect<ReadonlyArray<RetentionCandidate>, DataError>;
+	/**
+	 * Up to `limit` requests deferred until no later than `at` and not yet
+	 * met, by date then subject, after `after` in that order.
+	 */
+	readonly deferredRequests: (
+		at: Date,
+		after: DeferredRequest | undefined,
+		limit: number,
+	) => Effect.Effect<ReadonlyArray<DeferredRequest>, DataError>;
+	/** Moves a deferred request's date, when a minimum now ends later. */
+	readonly redefer: (
+		subject: string,
+		until: Date,
+	) => Effect.Effect<void, DataError>;
+	/**
+	 * Forgets the subject, its minimum already judged; answers whether this
+	 * call appended the marker.
+	 */
 	readonly forget: (
 		subject: string,
 		options: ForgetOptions,
@@ -158,6 +210,12 @@ export const retentionForgetOptions = (
 	reason: `retention rule of ${aggregateType}`,
 	actor: retentionActor,
 });
+
+/** The marker's reason for a deferred request the sweeper completes. */
+export const deferredForgetOptions: ForgetOptions = {
+	reason: "erasure request deferred by a retention minimum",
+	actor: retentionActor,
+};
 
 const DEFAULT_BATCH_SIZE = 100;
 
@@ -310,6 +368,77 @@ const governs = (
 	});
 };
 
+const anchorInputOf = (candidate: RetentionCandidate) => ({
+	eventAt: DateTime.fromDateUnsafe(candidate.firstAt),
+	lastEventAt: DateTime.fromDateUnsafe(candidate.lastAt),
+	events: [...candidate.closing].map(([type, when]) => ({
+		type,
+		at: DateTime.fromDateUnsafe(when),
+	})),
+});
+
+/** When a subject's data may go, by every minimum it is under at `at`. */
+export type RetentionKeptUntil = (
+	subject: string,
+	at: Date,
+) => Effect.Effect<Date | undefined, DataError>;
+
+/**
+ * The latest end of a `keepAtLeast` still in force at `at` over any of the
+ * subject's data: each aggregate the index finds the subject in, under each
+ * rule with a minimum that governs one of the subject's fields there.
+ * Undefined when no minimum holds the subject; with no rule that has one,
+ * the store is not asked.
+ */
+export const makeRetentionKeptUntil = (
+	plans: ReadonlyArray<RetentionPlan>,
+	store: Pick<RetentionStore<never>, "subjectCandidates">,
+): RetentionKeptUntil => {
+	const minimums = plans.flatMap((plan) => {
+		const groups = plan.groups.filter(
+			(group) => group.rule.keepAtLeast !== undefined,
+		);
+
+		return groups.length === 0 ? [] : [{ plan, groups }];
+	});
+
+	return (subject, at) =>
+		Effect.gen(function* () {
+			const now = DateTime.fromDateUnsafe(at);
+			let latest: DateTime.Utc | undefined;
+
+			for (const { plan, groups } of minimums) {
+				const candidates = yield* store.subjectCandidates(plan, subject);
+
+				for (const candidate of candidates) {
+					const input = anchorInputOf(candidate);
+
+					const own = candidate.subjects.filter(
+						(entry) => entry.subject === subject,
+					);
+
+					for (const group of groups) {
+						if (!own.some((entry) => governs(plan, group, entry))) continue;
+
+						const evaluation = evaluateRetention(group.rule, input, now);
+						const keepUntil = evaluation?.keepUntil;
+
+						if (
+							evaluation?.withinMinimum === true &&
+							keepUntil !== undefined &&
+							(latest === undefined ||
+								DateTime.isGreaterThan(keepUntil, latest))
+						) {
+							latest = keepUntil;
+						}
+					}
+				}
+			}
+
+			return latest === undefined ? undefined : DateTime.toDateUtc(latest);
+		});
+};
+
 /**
  * What one candidate makes due at `at`: each subject a due `forget-subject`
  * rule governs there, sorted and not in `seen` — which it adds them to — and
@@ -325,14 +454,7 @@ export const dueRetentionActions = (
 	const forgetting = new Map<string, string>();
 	const aggregate = [plan.aggregateType, candidate.aggregateId] as const;
 
-	const input = {
-		eventAt: DateTime.fromDateUnsafe(candidate.firstAt),
-		lastEventAt: DateTime.fromDateUnsafe(candidate.lastAt),
-		events: [...candidate.closing].map(([type, when]) => ({
-			type,
-			at: DateTime.fromDateUnsafe(when),
-		})),
-	};
+	const input = anchorInputOf(candidate);
 
 	let archiveDueAt: string | undefined;
 
@@ -378,20 +500,56 @@ export const dueRetentionActions = (
 };
 
 /**
- * Walks every plan in pages of `batchSize` candidates and hands each page's
- * due actions to `onPage` before the next page is read.
+ * Walks the deferred requests whose date has come, then every plan, in
+ * pages of `batchSize`, and hands each page's due actions to `onPage`
+ * before the next page is read. A subject still under a minimum is left
+ * out: a deferred request's date is moved when `moving`, which only a
+ * sweep is.
  */
 const walk = <E, R>(
 	plans: ReadonlyArray<RetentionPlan>,
 	store: RetentionStore<any>,
+	keptUntil: RetentionKeptUntil,
 	at: Date,
 	batchSize: number,
+	moving: boolean,
 	onPage: (
 		actions: ReadonlyArray<RetentionAction>,
 	) => Effect.Effect<void, E, R>,
 ): Effect.Effect<void, E | DataError, R> =>
 	Effect.gen(function* () {
 		const seen = new Set<string>();
+		let afterRequest: DeferredRequest | undefined;
+
+		for (;;) {
+			const page = yield* store.deferredRequests(at, afterRequest, batchSize);
+			const actions: Array<RetentionAction> = [];
+
+			for (const request of page) {
+				if (seen.has(request.subject)) continue;
+
+				const kept = yield* keptUntil(request.subject, at);
+
+				if (kept !== undefined) {
+					if (moving) yield* store.redefer(request.subject, kept);
+
+					continue;
+				}
+
+				seen.add(request.subject);
+				actions.push({
+					then: "forget-deferred",
+					subject: request.subject,
+					dueAt: request.until.toISOString(),
+				});
+			}
+
+			if (actions.length > 0) yield* onPage(actions);
+
+			if (page.length < batchSize) break;
+
+			afterRequest = page.at(-1)!;
+		}
 
 		for (const plan of plans) {
 			const cutoff = retentionCutoff(plan, at);
@@ -399,10 +557,20 @@ const walk = <E, R>(
 
 			for (;;) {
 				const page = yield* store.candidates(plan, cutoff, afterId, batchSize);
+				const actions: Array<RetentionAction> = [];
 
-				const actions = page.flatMap((candidate) =>
-					dueRetentionActions(plan, candidate, at, seen),
-				);
+				for (const candidate of page) {
+					for (const action of dueRetentionActions(plan, candidate, at, seen)) {
+						if (
+							action.then === "forget-subject" &&
+							(yield* keptUntil(action.subject, at)) !== undefined
+						) {
+							continue;
+						}
+
+						actions.push(action);
+					}
+				}
 
 				if (actions.length > 0) yield* onPage(actions);
 
@@ -427,6 +595,7 @@ export const makeRetentionSweeper = <R>(
 	store: RetentionStore<R>,
 ): RetentionSweeper<R> => {
 	const plans = makeRetentionPlans(sources, categoryRules);
+	const keptUntil = makeRetentionKeptUntil(plans, store);
 
 	const batchOf = (batchSize: number | undefined) =>
 		Effect.try({
@@ -442,7 +611,7 @@ export const makeRetentionSweeper = <R>(
 
 			const due: Array<RetentionAction> = [];
 
-			yield* walk(plans, store, at, batchSize, (actions) =>
+			yield* walk(plans, store, keptUntil, at, batchSize, false, (actions) =>
 				Effect.sync(() => {
 					due.push(...actions);
 				}),
@@ -457,16 +626,18 @@ export const makeRetentionSweeper = <R>(
 			const at = DateTime.toDateUtc(yield* DateTime.now);
 			const done: Array<RetentionAction> = [];
 
-			yield* walk(plans, store, at, batchSize, (actions) =>
+			yield* walk(plans, store, keptUntil, at, batchSize, true, (actions) =>
 				Effect.gen(function* () {
 					for (const action of actions) {
 						const changed =
 							action.then === "archive"
 								? yield* store.archive(...action.aggregate)
-								: yield* store.forget(
-										action.subject,
-										retentionForgetOptions(action.aggregate[0]),
-									);
+								: action.then === "forget-deferred"
+									? yield* store.forget(action.subject, deferredForgetOptions)
+									: yield* store.forget(
+											action.subject,
+											retentionForgetOptions(action.aggregate[0]),
+										);
 
 						if (changed) done.push(action);
 					}
@@ -478,6 +649,66 @@ export const makeRetentionSweeper = <R>(
 
 	return { retentionDue, sweepRetention };
 };
+
+/** What `forgetOrDefer` is made of, on one store. */
+export interface DeferringErasure<R> {
+	readonly keptUntil: RetentionKeptUntil;
+	readonly subjectStatus: (
+		subject: string,
+	) => Effect.Effect<SubjectStatus, DataError>;
+	/**
+	 * Restricts the subject for the request's reason and actor, and records
+	 * the request deferred until `until`, keeping its first date: answers the
+	 * ledger's entry.
+	 */
+	readonly defer: (
+		subject: string,
+		until: Date,
+		options: ForgetOptions,
+	) => Effect.Effect<ErasureRequest, DataError, R>;
+	/** Forgets the subject, its minimum already judged. */
+	readonly forget: (
+		subject: string,
+		options: ForgetOptions,
+	) => Effect.Effect<Forgotten, DataError, R>;
+}
+
+/**
+ * `forget` as every store offers it: inside a minimum, at the clock's now,
+ * it restricts the subject and defers the request instead of erasing; a
+ * subject already forgotten is forgotten again, which changes nothing.
+ */
+export const forgetOrDefer =
+	<R>(parts: DeferringErasure<R>) =>
+	(
+		subject: string,
+		options: ForgetOptions,
+	): Effect.Effect<ForgetOutcome, DataError, R> =>
+		Effect.gen(function* () {
+			const at = DateTime.toDateUtc(yield* DateTime.now);
+			const until = yield* parts.keptUntil(subject, at);
+
+			if (
+				until !== undefined &&
+				(yield* parts.subjectStatus(subject)) !== "forgotten"
+			) {
+				const request = yield* parts.defer(subject, until, options);
+
+				return {
+					status: "deferred",
+					subject,
+					until: until.toISOString(),
+					restricted: true,
+					requestedAt: request.requestedAt,
+					forgottenAt: undefined,
+					appended: false,
+					snapshotsDeleted: 0,
+					tagsDeleted: 0,
+				} as const;
+			}
+
+			return yield* parts.forget(subject, options);
+		});
 
 /** How often the sweeper layer runs, and how big its batches are. */
 export interface RetentionSweeperLayerOptions extends RetentionSweepOptions {

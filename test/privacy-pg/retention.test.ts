@@ -45,6 +45,17 @@ const retainedCustomer = {
 	},
 } as const;
 
+/** Kept at least a year from the close, then forgotten after two. */
+const keptCustomer = {
+	...retainedCustomer,
+	retention: {
+		keepAtLeast: "1 year",
+		after: "2 years",
+		from: { event: "CustomerDeactivated" },
+		then: "forget-subject",
+	},
+} as const;
+
 const OrderPlaced = Schema.TaggedStruct("OrderPlaced", {
 	id: Schema.String,
 	total: Schema.Number,
@@ -84,6 +95,16 @@ const markerCount = (subject: string) =>
 			sql<{
 				readonly count: string;
 			}>`SELECT count(*)::text AS count FROM events WHERE aggregate_type = '$subject' AND aggregate_id = ${subject}`,
+			(rows) => Number(rows[0]?.count ?? 0),
+		),
+	);
+
+const markersOfType = (subject: string, eventType: string) =>
+	Effect.flatMap(sqlClient, (sql) =>
+		Effect.map(
+			sql<{
+				readonly count: string;
+			}>`SELECT count(*)::text AS count FROM events WHERE aggregate_type = '$subject' AND aggregate_id = ${subject} AND event_type = ${eventType}`,
 			(rows) => Number(rows[0]?.count ?? 0),
 		),
 	);
@@ -341,6 +362,184 @@ describe.skipIf(!pgAvailable)("retention on Postgres", () => {
 						action.then === "archive" ? action.aggregate[1] : action.subject,
 					),
 				).toEqual(["cus-1", "cus-2", "cus-3", "o-1", "o-2"]);
+			});
+
+			it("defers a forget inside a minimum, restricting the subject, and the sweeper completes it at the date", async () => {
+				const main = await pg.node(nodeLayer());
+				const request = { reason: "erasure request", actor: "dpo" };
+
+				const before = await main.run(
+					Effect.gen(function* () {
+						const customers = yield* makeCustomers;
+
+						yield* customers.save(
+							"cus-1",
+							0,
+							[
+								registered("cus-1", "Ada", "ada@example.org"),
+								deactivated("cus-1"),
+							],
+							metadata,
+						);
+						yield* clock.adjust("10 days");
+
+						const erasure = yield* makePgErasure({
+							sources: [keptCustomer, orderSource],
+						});
+
+						yield* erasure.requestErasure("cus-2");
+
+						const stranger = yield* erasure.forget("cus-9", request);
+						const deferred = yield* erasure.forget("cus-1", request);
+
+						yield* clock.adjust("1 day");
+
+						const again = yield* erasure.forget("cus-1", request);
+
+						return {
+							stranger: stranger.status,
+							deferred,
+							again,
+							status: yield* erasure.subjectStatus("cus-1"),
+							loaded: (yield* customers.load("cus-1")).state,
+							forgotten: yield* markersOfType("cus-1", "SubjectForgotten"),
+							restricted: yield* markersOfType("cus-1", "SubjectRestricted"),
+							ledger: (yield* erasure.erasureRequests()).map((entry) => [
+								entry.subject,
+								entry.status,
+								entry.deferredUntil,
+							]),
+							open: (yield* erasure.erasureRequests({ status: "open" })).map(
+								(entry) => entry.subject,
+							),
+							waiting: (yield* erasure.erasureRequests({
+								status: "deferred",
+							})).map((entry) => entry.subject),
+							done: (yield* erasure.erasureRequests({ status: "done" })).map(
+								(entry) => entry.subject,
+							),
+							dueNow: yield* erasure.retentionDue(),
+							dueThen: yield* erasure.retentionDue({
+								at: new Date("2027-01-01T00:00:00.000Z"),
+							}),
+							sweptEarly: yield* erasure.sweepRetention(),
+						};
+					}),
+				);
+
+				expect(before.stranger).toBe("forgotten");
+				expect(before.deferred).toEqual({
+					status: "deferred",
+					subject: "cus-1",
+					until: "2027-01-01T00:00:00.000Z",
+					restricted: true,
+					requestedAt: "2026-01-11T00:00:00.000Z",
+					forgottenAt: undefined,
+					appended: false,
+					snapshotsDeleted: 0,
+					tagsDeleted: 0,
+				});
+				// A second request keeps the first date and restricts no more.
+				expect(before.again).toEqual(before.deferred);
+				expect(before.status).toBe("restricted");
+				expect(before.loaded).toMatchObject({ name: "Ada" });
+				expect(before.forgotten).toBe(0);
+				expect(before.restricted).toBe(1);
+				expect(before.ledger).toEqual([
+					["cus-1", "deferred", "2027-01-01T00:00:00.000Z"],
+					["cus-2", "open", undefined],
+					["cus-9", "done", undefined],
+				]);
+				expect(before.open).toEqual(["cus-2"]);
+				expect(before.waiting).toEqual(["cus-1"]);
+				expect(before.done).toEqual(["cus-9"]);
+				expect(before.dueNow).toEqual([]);
+				expect(before.dueThen).toEqual([
+					{
+						then: "forget-deferred",
+						subject: "cus-1",
+						dueAt: "2027-01-01T00:00:00.000Z",
+					},
+				]);
+				expect(before.sweptEarly).toEqual([]);
+
+				const after = await main.run(
+					Effect.gen(function* () {
+						yield* clock.setTime(Date.parse("2027-01-01T00:00:00.000Z"));
+
+						const erasure = yield* makePgErasure({
+							sources: [keptCustomer, orderSource],
+						});
+
+						const swept = yield* erasure.sweepRetention();
+
+						return {
+							swept,
+							again: yield* erasure.sweepRetention(),
+							status: yield* erasure.subjectStatus("cus-1"),
+							forgotten: yield* markersOfType("cus-1", "SubjectForgotten"),
+							entry: (yield* erasure.erasureRequests({ status: "done" })).find(
+								(entry) => entry.subject === "cus-1",
+							),
+						};
+					}),
+				);
+
+				expect(after.swept).toEqual(before.dueThen);
+				expect(after.again).toEqual([]);
+				expect(after.status).toBe("forgotten");
+				expect(after.forgotten).toBe(1);
+				expect(after.entry).toMatchObject({
+					status: "done",
+					requestedAt: "2026-01-11T00:00:00.000Z",
+					deferredUntil: "2027-01-01T00:00:00.000Z",
+					forgottenAt: "2027-01-01T00:00:00.000Z",
+				});
+			});
+
+			it("brings a ledger made before deferral up, and defers on it", async () => {
+				const main = await pg.node(nodeLayer());
+
+				const result = await main.run(
+					Effect.gen(function* () {
+						const sql = yield* sqlClient;
+
+						yield* sql`ALTER TABLE erasure_requests DROP COLUMN deferred_until`;
+						yield* installPgErasure({ sources: [keptCustomer, orderSource] });
+
+						const customers = yield* makeCustomers;
+
+						yield* customers.save(
+							"cus-1",
+							0,
+							[registered("cus-1", "Ada", "ada@example.org")],
+							metadata,
+						);
+
+						const erasure = yield* makePgErasure({
+							sources: [keptCustomer, orderSource],
+						});
+
+						const deferred = yield* erasure.forget("cus-1", {
+							reason: "erasure request",
+							actor: "dpo",
+						});
+
+						return {
+							deferred: deferred.status,
+							ledger: (yield* erasure.erasureRequests()).map((entry) => [
+								entry.subject,
+								entry.status,
+								entry.deferredUntil,
+							]),
+						};
+					}),
+				);
+
+				expect(result.deferred).toBe("deferred");
+				expect(result.ledger).toEqual([
+					["cus-1", "deferred", "2027-01-01T00:00:00.000Z"],
+				]);
 			});
 		});
 	}

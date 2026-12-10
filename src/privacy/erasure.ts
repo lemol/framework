@@ -62,8 +62,9 @@ export interface RestrictionLifted {
 	readonly appended: boolean;
 }
 
-/** What one `forget` did. */
+/** What one `forget` did when it erased. */
 export interface Forgotten {
+	readonly status: "forgotten";
 	readonly subject: string;
 	/** When the request was met, as ISO: the first `forget`'s, on a rerun. */
 	readonly forgottenAt: string;
@@ -77,6 +78,30 @@ export interface Forgotten {
 	 */
 	readonly tagsDeleted: number;
 }
+
+/**
+ * What one `forget` did inside a rule's `keepAtLeast`: it erased nothing,
+ * restricted the subject, and recorded the request as deferred until the
+ * minimum ends, when the sweeper completes it. The counts say what it did
+ * not do, so code that reads a `Forgotten` reads this the same way.
+ */
+export interface ForgetDeferred {
+	readonly status: "deferred";
+	readonly subject: string;
+	/** When the minimum ends and the sweeper erases, as ISO. */
+	readonly until: string;
+	/** The subject is restricted while the request waits. */
+	readonly restricted: true;
+	/** When the request came in, as ISO: the first request's, on a rerun. */
+	readonly requestedAt: string;
+	readonly forgottenAt: undefined;
+	readonly appended: false;
+	readonly snapshotsDeleted: 0;
+	readonly tagsDeleted: 0;
+}
+
+/** What one `forget` answers: erased now, or deferred by a duty to keep. */
+export type ForgetOutcome = Forgotten | ForgetDeferred;
 
 /** Correcting every kept-apart field of a subject in one category. */
 export interface CorrectByCategory {
@@ -113,16 +138,30 @@ export interface Corrected {
 	readonly snapshotsDeleted: number;
 }
 
-export type ErasureStatus = "open" | "met" | "all";
+/**
+ * Which entries of the ledger to list: `open` ones wait on nobody but the
+ * controller, `deferred` ones on a duty to keep, `done` (or `met`, its older
+ * name) ones are erased.
+ */
+export type ErasureStatus = "open" | "deferred" | "done" | "met" | "all";
+
+/** Where one request stands. */
+export type ErasureRequestStatus = "open" | "deferred" | "done";
 
 /**
  * One entry of the ledger: a subject's id and dates, nothing else. `age` is
- * how long it waited — until now while open, until it was met once met —
- * so a deadline of a month can be watched.
+ * how long it waited — until now while open or deferred, until it was met
+ * once met — so a deadline of a month can be watched.
  */
 export interface ErasureRequest {
 	readonly subject: string;
+	readonly status: ErasureRequestStatus;
 	readonly requestedAt: string;
+	/**
+	 * When a duty to keep ends and the sweeper erases, as ISO: set once a
+	 * `forget` was deferred, and kept once it is done.
+	 */
+	readonly deferredUntil: string | undefined;
 	readonly forgottenAt: string | undefined;
 	readonly age: Duration.Duration;
 }
@@ -186,11 +225,17 @@ export interface Erasure<R = never> extends RetentionSweeper<R> {
 	 * index names, runs the inline projections' `forget`, and closes the
 	 * ledger's entry. Run again, it appends nothing and changes nothing; a
 	 * subject never seen is recorded all the same, and fenced.
+	 *
+	 * Inside a retention rule's `keepAtLeast` for any of the subject's data,
+	 * it erases nothing and does not fail: it restricts the subject, records
+	 * the request as deferred until the latest such minimum ends, and
+	 * answers `{ status: "deferred", until, restricted: true }`. The sweeper
+	 * completes it on that date.
 	 */
 	readonly forget: (
 		subject: string,
 		options: ForgetOptions,
-	) => Effect.Effect<Forgotten, DataError, R>;
+	) => Effect.Effect<ForgetOutcome, DataError, R>;
 	/** Records when the request came in; a second request keeps the first date. */
 	readonly requestErasure: (
 		subject: string,
@@ -359,11 +404,19 @@ export const erasureRequestOf = (
 		readonly subject: string;
 		readonly requestedAt: Date;
 		readonly forgottenAt: Date | undefined;
+		readonly deferredUntil?: Date | undefined;
 	},
 	now: number,
 ): ErasureRequest => ({
 	subject: row.subject,
+	status:
+		row.forgottenAt !== undefined
+			? "done"
+			: row.deferredUntil !== undefined
+				? "deferred"
+				: "open",
 	requestedAt: row.requestedAt.toISOString(),
+	deferredUntil: row.deferredUntil?.toISOString(),
 	forgottenAt: row.forgottenAt?.toISOString(),
 	age: Duration.millis(
 		Math.max(

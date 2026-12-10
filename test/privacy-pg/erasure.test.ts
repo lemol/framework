@@ -590,13 +590,16 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 				expect(result.met).toHaveLength(1);
 				expect(result.met[0]).toMatchObject({
 					subject: "cus-1",
+					status: "done",
 					requestedAt: result.receivedAt.toISOString(),
 				});
 				expect(result.met[0]?.forgottenAt).toBeDefined();
 				expect(Object.keys(result.met[0]!).toSorted()).toEqual([
 					"age",
+					"deferredUntil",
 					"forgottenAt",
 					"requestedAt",
+					"status",
 					"subject",
 				]);
 			});

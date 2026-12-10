@@ -73,6 +73,17 @@ const retainedCustomer = {
 	},
 } as const;
 
+/** Kept at least a year from the close, then forgotten after two. */
+const keptCustomer = {
+	...retainedCustomer,
+	retention: {
+		keepAtLeast: "1 year",
+		after: "2 years",
+		from: { event: "CustomerDeactivated" },
+		then: "forget-subject",
+	},
+} as const;
+
 const OrderPlaced = Schema.TaggedStruct("OrderPlaced", {
 	id: Schema.String,
 	total: Schema.Number,
@@ -118,6 +129,8 @@ interface Face {
 	readonly run: <A, E>(effect: Effect.Effect<A, E, any>) => Promise<A>;
 	readonly close: () => void;
 	readonly erasure: Effect.Effect<Erasure, DataError, any>;
+	/** The erasure over the customer whose invoices are kept a year. */
+	readonly keptErasure: Effect.Effect<Erasure, DataError, any>;
 	readonly customer: (
 		id: string,
 		version: number,
@@ -138,10 +151,11 @@ const syncFace = async (
 		readonly db: SqliteDatabase;
 		readonly close: () => void;
 	},
+	before: ReadonlyArray<string> = [],
 ): Promise<Face> => {
 	const handle = open();
 
-	for (const statement of schema) handle.db.exec(statement);
+	for (const statement of [...schema, ...before]) handle.db.exec(statement);
 
 	const db = Layer.succeed(SqliteDatabase, handle.db);
 
@@ -163,6 +177,10 @@ const syncFace = async (
 			),
 		close: handle.close,
 		erasure: makeSqliteErasure({ sources, snapshots }),
+		keptErasure: makeSqliteErasure({
+			sources: [keptCustomer, orderSource],
+			snapshots,
+		}),
 		customer: (id, version, events) =>
 			Effect.flatMap(makeSQLiteRepository(retainedCustomer), (customers) =>
 				Effect.asVoid(
@@ -190,10 +208,11 @@ const asyncFace = async (
 		readonly db: SqliteAsyncDatabase;
 		readonly close: () => void;
 	}>,
+	before: ReadonlyArray<string> = [],
 ): Promise<Face> => {
 	const handle = await open();
 
-	await handle.db.batch(schema.map((sql) => ({ sql })));
+	await handle.db.batch([...schema, ...before].map((sql) => ({ sql })));
 
 	const db = Layer.succeed(SqliteAsyncDatabase, handle.db);
 
@@ -215,6 +234,10 @@ const asyncFace = async (
 			),
 		close: handle.close,
 		erasure: makeSqliteAsyncErasure({ sources, snapshots }),
+		keptErasure: makeSqliteAsyncErasure({
+			sources: [keptCustomer, orderSource],
+			snapshots,
+		}),
 		customer: (id, version, events) =>
 			Effect.flatMap(makeAsyncSQLiteRepository(retainedCustomer), (customers) =>
 				Effect.asVoid(customers.save(id, version, events, metadata)),
@@ -243,6 +266,13 @@ const markersOf = (face: Face, subject: string) =>
 		subject,
 	);
 
+const markersOfType = (face: Face, subject: string, eventType: string) =>
+	face.count(
+		"SELECT count(*) AS count FROM events WHERE aggregate_type = '$subject' AND aggregate_id = ? AND event_type = ?",
+		subject,
+		eventType,
+	);
+
 const unarchivedOf = (face: Face, aggregateId: string) =>
 	face.count(
 		"SELECT count(*) AS count FROM events WHERE aggregate_type = 'Order' AND aggregate_id = ? AND archived = 0",
@@ -258,13 +288,33 @@ const onTestClock = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
 		return yield* effect;
 	}).pipe(Effect.provide(TestClock.layer()));
 
-const faces: ReadonlyArray<readonly [string, () => Promise<Face>]> = [
+const faces: ReadonlyArray<
+	readonly [string, (before?: ReadonlyArray<string>) => Promise<Face>]
+> = [
 	...sqliteDrivers.map(
-		([name, open]) => [`synchronous ${name}`, () => syncFace(open)] as const,
+		([name, open]) =>
+			[
+				`synchronous ${name}`,
+				(before?: ReadonlyArray<string>) => syncFace(open, before),
+			] as const,
 	),
 	...asyncSqliteDrivers.map(
-		([name, open]) => [`asynchronous ${name}`, () => asyncFace(open)] as const,
+		([name, open]) =>
+			[
+				`asynchronous ${name}`,
+				(before?: ReadonlyArray<string>) => asyncFace(open, before),
+			] as const,
 	),
+];
+
+/** The ledger as it was made before a request could be deferred. */
+const ledgerBeforeDeferral = [
+	`CREATE TABLE erasure_requests (
+		subject TEXT PRIMARY KEY,
+		requested_at TEXT NOT NULL,
+		forgotten_at TEXT
+	)`,
+	"INSERT INTO erasure_requests (subject, requested_at) VALUES ('cus-0', '2025-12-01T00:00:00.000Z')",
 ];
 
 describe("retention on SQLite", () => {
@@ -419,6 +469,180 @@ describe("retention on SQLite", () => {
 						action.then === "archive" ? action.aggregate[1] : action.subject,
 					),
 				).toEqual(["cus-1", "cus-2", "cus-3", "o-1", "o-2"]);
+			} finally {
+				face.close();
+			}
+		});
+
+		it(`defers a forget inside a minimum, restricting the subject, and the sweeper completes it at the date, on ${name}`, async () => {
+			const face = await makeFace();
+			const request = { reason: "erasure request", actor: "dpo" };
+
+			try {
+				const result = await face.run(
+					onTestClock(
+						Effect.gen(function* () {
+							yield* face.customer("cus-1", 0, [
+								registered("cus-1", "Ada", "ada@example.org"),
+								deactivated("cus-1"),
+							]);
+							yield* advance("10 days");
+
+							const erasure = yield* face.keptErasure;
+
+							yield* erasure.requestErasure("cus-2");
+
+							const stranger = yield* erasure.forget("cus-9", request);
+							const deferred = yield* erasure.forget("cus-1", request);
+
+							yield* advance("1 day");
+
+							const again = yield* erasure.forget("cus-1", request);
+
+							const before = {
+								stranger: stranger.status,
+								deferred,
+								again,
+								status: yield* erasure.subjectStatus("cus-1"),
+								forgotten: yield* markersOfType(
+									face,
+									"cus-1",
+									"SubjectForgotten",
+								),
+								restricted: yield* markersOfType(
+									face,
+									"cus-1",
+									"SubjectRestricted",
+								),
+								ledger: (yield* erasure.erasureRequests()).map((entry) => [
+									entry.subject,
+									entry.status,
+									entry.deferredUntil,
+								]),
+								open: (yield* erasure.erasureRequests({ status: "open" })).map(
+									(entry) => entry.subject,
+								),
+								waiting: (yield* erasure.erasureRequests({
+									status: "deferred",
+								})).map((entry) => entry.subject),
+								done: (yield* erasure.erasureRequests({ status: "done" })).map(
+									(entry) => entry.subject,
+								),
+								dueNow: yield* erasure.retentionDue(),
+								dueThen: yield* erasure.retentionDue({
+									at: new Date("2027-01-01T00:00:00.000Z"),
+								}),
+								sweptEarly: yield* erasure.sweepRetention(),
+							};
+
+							yield* TestClock.setTime(Date.parse("2027-01-01T00:00:00.000Z"));
+
+							const swept = yield* erasure.sweepRetention();
+
+							return {
+								before,
+								swept,
+								sweptAgain: yield* erasure.sweepRetention(),
+								status: yield* erasure.subjectStatus("cus-1"),
+								forgotten: yield* markersOfType(
+									face,
+									"cus-1",
+									"SubjectForgotten",
+								),
+								entry: (yield* erasure.erasureRequests({
+									status: "done",
+								})).find((entry) => entry.subject === "cus-1"),
+							};
+						}),
+					),
+				);
+
+				const { before } = result;
+
+				expect(before.stranger).toBe("forgotten");
+				expect(before.deferred).toEqual({
+					status: "deferred",
+					subject: "cus-1",
+					until: "2027-01-01T00:00:00.000Z",
+					restricted: true,
+					requestedAt: "2026-01-11T00:00:00.000Z",
+					forgottenAt: undefined,
+					appended: false,
+					snapshotsDeleted: 0,
+					tagsDeleted: 0,
+				});
+				// A second request keeps the first date and restricts no more.
+				expect(before.again).toEqual(before.deferred);
+				expect(before.status).toBe("restricted");
+				expect(before.forgotten).toBe(0);
+				expect(before.restricted).toBe(1);
+				expect(before.ledger).toEqual([
+					["cus-1", "deferred", "2027-01-01T00:00:00.000Z"],
+					["cus-2", "open", undefined],
+					["cus-9", "done", undefined],
+				]);
+				expect(before.open).toEqual(["cus-2"]);
+				expect(before.waiting).toEqual(["cus-1"]);
+				expect(before.done).toEqual(["cus-9"]);
+				expect(before.dueNow).toEqual([]);
+				expect(before.dueThen).toEqual([
+					{
+						then: "forget-deferred",
+						subject: "cus-1",
+						dueAt: "2027-01-01T00:00:00.000Z",
+					},
+				]);
+				expect(before.sweptEarly).toEqual([]);
+				expect(result.swept).toEqual(before.dueThen);
+				expect(result.sweptAgain).toEqual([]);
+				expect(result.status).toBe("forgotten");
+				expect(result.forgotten).toBe(1);
+				expect(result.entry).toMatchObject({
+					status: "done",
+					requestedAt: "2026-01-11T00:00:00.000Z",
+					deferredUntil: "2027-01-01T00:00:00.000Z",
+					forgottenAt: "2027-01-01T00:00:00.000Z",
+				});
+			} finally {
+				face.close();
+			}
+		});
+
+		it(`brings a ledger made before deferral up, and defers on it, on ${name}`, async () => {
+			const face = await makeFace(ledgerBeforeDeferral);
+
+			try {
+				const result = await face.run(
+					onTestClock(
+						Effect.gen(function* () {
+							yield* face.customer("cus-1", 0, [
+								registered("cus-1", "Ada", "ada@example.org"),
+							]);
+
+							const erasure = yield* face.keptErasure;
+
+							const deferred = yield* erasure.forget("cus-1", {
+								reason: "erasure request",
+								actor: "dpo",
+							});
+
+							return {
+								deferred: deferred.status,
+								ledger: (yield* erasure.erasureRequests()).map((entry) => [
+									entry.subject,
+									entry.status,
+									entry.deferredUntil,
+								]),
+							};
+						}),
+					),
+				);
+
+				expect(result.deferred).toBe("deferred");
+				expect(result.ledger).toEqual([
+					["cus-0", "open", undefined],
+					["cus-1", "deferred", "2027-01-01T00:00:00.000Z"],
+				]);
 			} finally {
 				face.close();
 			}

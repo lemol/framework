@@ -54,6 +54,7 @@ import {
 	type RestrictionLifted,
 	type RestrictionOptions,
 	type RetentionCandidate,
+	type RetentionPlan,
 	type RetentionStore,
 	SubjectKeyStore,
 	SubjectKeys,
@@ -66,6 +67,9 @@ import {
 	inlineCorrectFailed,
 	inlineForgetFailed,
 	isKeptApartProtection,
+	forgetOrDefer,
+	makeRetentionKeptUntil,
+	makeRetentionPlans,
 	makeRetentionSweeper,
 	reapplyReason,
 	refuseUnprotectedSources,
@@ -124,7 +128,11 @@ export interface PgErasureOptions<P> extends ErasureOptions<P> {
 		| undefined;
 }
 
-/** The ledger of erasure requests: a subject's id and its dates. */
+/**
+ * The ledger of erasure requests: a subject's id and its dates. A request a
+ * minimum deferred holds the date it waits for in `deferred_until`, added
+ * to a ledger made before.
+ */
 export const makePgErasureLedgerSql = (
 	table: string = DEFAULT_LEDGER_TABLE,
 ): ReadonlyArray<string> => {
@@ -134,11 +142,17 @@ export const makePgErasureLedgerSql = (
 		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(table)} (
 			subject text PRIMARY KEY,
 			requested_at timestamptz NOT NULL,
-			forgotten_at timestamptz
+			forgotten_at timestamptz,
+			deferred_until timestamptz
 		)`,
+		`ALTER TABLE ${quoteIdentifier(table)}
+			ADD COLUMN IF NOT EXISTS deferred_until timestamptz`,
 		`CREATE INDEX IF NOT EXISTS ${quoteIdentifier(`${bare}_open`)}
 			ON ${quoteIdentifier(table)} (requested_at)
 			WHERE forgotten_at IS NULL`,
+		`CREATE INDEX IF NOT EXISTS ${quoteIdentifier(`${bare}_deferred`)}
+			ON ${quoteIdentifier(table)} (deferred_until, subject)
+			WHERE forgotten_at IS NULL AND deferred_until IS NOT NULL`,
 	];
 };
 
@@ -348,6 +362,7 @@ interface LedgerRow {
 	readonly subject: string;
 	readonly requested_at: Date | string;
 	readonly forgotten_at: Date | string | null;
+	readonly deferred_until: Date | string | null;
 }
 
 /** What the inline projections need, beside the client this service has. */
@@ -651,6 +666,10 @@ export const makePgErasure = <
 					requestedAt: new Date(row.requested_at),
 					forgottenAt:
 						row.forgotten_at === null ? undefined : new Date(row.forgotten_at),
+					deferredUntil:
+						row.deferred_until == null
+							? undefined
+							: new Date(row.deferred_until),
 				},
 				now,
 			);
@@ -930,19 +949,20 @@ export const makePgErasure = <
 							ON CONFLICT (subject) DO UPDATE
 							SET requested_at = least(l.requested_at, excluded.requested_at),
 								forgotten_at = coalesce(least(l.forgotten_at, excluded.forgotten_at), excluded.forgotten_at)
-							RETURNING subject, requested_at, forgotten_at
+							RETURNING subject, requested_at, forgotten_at, deferred_until
 						`.pipe(asDataError(`Failed to close the request of ${subject}`));
 
 						const request = toRequest(rows[0]!, nowMillis);
 
 						return {
 							forgotten: {
+								status: "forgotten",
 								subject,
 								forgottenAt: request.forgottenAt ?? now,
 								appended,
 								snapshotsDeleted,
 								tagsDeleted,
-							},
+							} satisfies Forgotten,
 							request,
 						};
 					}),
@@ -969,11 +989,6 @@ export const makePgErasure = <
 				return forgotten;
 			}) as Effect.Effect<Forgotten, DataError, InlineProjectionServices<P>>;
 
-		const forget: Erasure<InlineProjectionServices<P>>["forget"] = (
-			subject,
-			forgetOptions,
-		) => forgetWith(subject, forgetOptions, {});
-
 		const requestErasure: Erasure["requestErasure"] = (
 			subject,
 			requestOptions,
@@ -988,7 +1003,7 @@ export const makePgErasure = <
 					INSERT INTO ${ledger} AS l (subject, requested_at)
 					VALUES (${subject}, ${receivedAt}::timestamptz)
 					ON CONFLICT (subject) DO UPDATE SET subject = l.subject
-					RETURNING subject, requested_at, forgotten_at
+					RETURNING subject, requested_at, forgotten_at, deferred_until
 				`.pipe(asDataError(`Failed to record the request of ${subject}`));
 
 				return toRequest(rows[0]!, now);
@@ -999,24 +1014,20 @@ export const makePgErasure = <
 				const now = yield* Clock.currentTimeMillis;
 				const status = listOptions?.status ?? "all";
 
-				const rows = yield* (
+				const where =
 					status === "open"
-						? sql<LedgerRow>`
-							SELECT subject, requested_at, forgotten_at FROM ${ledger}
-							WHERE forgotten_at IS NULL
-							ORDER BY requested_at, subject
-						`
-						: status === "met"
-							? sql<LedgerRow>`
-								SELECT subject, requested_at, forgotten_at FROM ${ledger}
-								WHERE forgotten_at IS NOT NULL
-								ORDER BY requested_at, subject
-							`
-							: sql<LedgerRow>`
-								SELECT subject, requested_at, forgotten_at FROM ${ledger}
-								ORDER BY requested_at, subject
-							`
-				).pipe(asDataError("Failed to read the erasure requests"));
+						? sql`WHERE forgotten_at IS NULL AND deferred_until IS NULL`
+						: status === "deferred"
+							? sql`WHERE forgotten_at IS NULL AND deferred_until IS NOT NULL`
+							: status === "met" || status === "done"
+								? sql`WHERE forgotten_at IS NOT NULL`
+								: sql``;
+
+				const rows = yield* sql<LedgerRow>`
+					SELECT subject, requested_at, forgotten_at, deferred_until FROM ${ledger}
+					${where}
+					ORDER BY requested_at, subject
+				`.pipe(asDataError("Failed to read the erasure requests"));
 
 				return rows.map((row) => toRequest(row, now));
 			});
@@ -1177,7 +1188,7 @@ export const makePgErasure = <
 				}
 
 				const entry = yield* sql<LedgerRow>`
-					SELECT subject, requested_at, forgotten_at FROM ${ledger}
+					SELECT subject, requested_at, forgotten_at, deferred_until FROM ${ledger}
 					WHERE subject = ${subject}
 				`.pipe(asDataError(`Failed to read the request of ${subject}`));
 
@@ -1716,6 +1727,100 @@ export const makePgErasure = <
 			)
 		`;
 
+		interface PageRow {
+			readonly aggregate_id: string;
+			readonly first_at: Date | string;
+			readonly last_at: Date | string;
+		}
+
+		/**
+		 * A page's closing events, subjects not yet forgotten — or only
+		 * `subjectOnly`, when given — and liveness, read over its ids.
+		 */
+		const enrich = (
+			plan: RetentionPlan,
+			page: ReadonlyArray<PageRow>,
+			subjectOnly: string | undefined,
+		) =>
+			Effect.gen(function* () {
+				const type = plan.aggregateType;
+
+				if (page.length === 0) return [];
+
+				const ids = JSON.stringify(page.map((row) => row.aggregate_id));
+				const inPage = sql`(SELECT jsonb_array_elements_text(${ids}::text::jsonb))`;
+
+				const closing =
+					plan.closingEvents.length === 0
+						? []
+						: yield* sql<{
+								readonly aggregate_id: string;
+								readonly event_type: string;
+								readonly at: Date | string;
+							}>`
+								SELECT aggregate_id, event_type, max(occurred_at) AS at
+								FROM ${events}
+								WHERE aggregate_type = ${type}
+									AND aggregate_id IN ${inPage}
+									AND event_type IN (SELECT jsonb_array_elements_text(${JSON.stringify(plan.closingEvents)}::text::jsonb))
+								GROUP BY aggregate_id, event_type
+							`;
+
+				const which =
+					subjectOnly === undefined
+						? sql`NOT ${forgottenSubject(sql`x.subject`)}`
+						: sql`x.subject = ${subjectOnly}`;
+
+				const subjects =
+					plan.forgets || subjectOnly !== undefined
+						? yield* sql<{
+								readonly aggregate_id: string;
+								readonly event_type: string;
+								readonly subject: string;
+								readonly paths: string;
+							}>`
+								SELECT DISTINCT s.aggregate_id, s.event_type, x.subject,
+									x.paths::text AS paths
+								FROM ${events} AS s
+								JOIN ${index} AS x ON x.event_id = s.event_id
+								WHERE s.aggregate_type = ${type}
+									AND s.aggregate_id IN ${inPage}
+									AND ${which}
+							`
+						: [];
+
+				const live =
+					plan.archives && subjectOnly === undefined
+						? yield* sql<{ readonly aggregate_id: string }>`
+								SELECT DISTINCT aggregate_id FROM ${events}
+								WHERE aggregate_type = ${type}
+									AND aggregate_id IN ${inPage}
+									AND archived = false
+							`
+						: [];
+
+				const liveIds = new Set(live.map((row) => row.aggregate_id));
+
+				return page.map((row): RetentionCandidate => ({
+					aggregateId: row.aggregate_id,
+					firstAt: new Date(row.first_at),
+					lastAt: new Date(row.last_at),
+					closing: new Map(
+						closing
+							.filter((entry) => entry.aggregate_id === row.aggregate_id)
+							.map((entry) => [entry.event_type, new Date(entry.at)]),
+					),
+					live: liveIds.has(row.aggregate_id),
+					subjects: subjects
+						.filter((entry) => entry.aggregate_id === row.aggregate_id)
+						.map((entry) => ({
+							subject: entry.subject,
+							eventType: entry.event_type,
+							paths: JSON.parse(entry.paths) as ReadonlyArray<string>,
+						})),
+				}));
+			});
+
 		const retentionStore: RetentionStore<InlineProjectionServices<P>> = {
 			candidates: (plan, cutoff, afterId, limit) =>
 				Effect.gen(function* () {
@@ -1745,11 +1850,7 @@ export const makePgErasure = <
 							)`
 						: sql`false`;
 
-					const page = yield* sql<{
-						readonly aggregate_id: string;
-						readonly first_at: Date | string;
-						readonly last_at: Date | string;
-					}>`
+					const page = yield* sql<PageRow>`
 						SELECT g.aggregate_id, g.first_at, g.last_at
 						FROM (
 							SELECT e.aggregate_id, min(e.occurred_at) AS first_at,
@@ -1764,76 +1865,65 @@ export const makePgErasure = <
 						LIMIT ${limit}
 					`;
 
-					if (page.length === 0) return [];
-
-					const ids = JSON.stringify(page.map((row) => row.aggregate_id));
-					const inPage = sql`(SELECT jsonb_array_elements_text(${ids}::text::jsonb))`;
-
-					const closing =
-						plan.closingEvents.length === 0
-							? []
-							: yield* sql<{
-									readonly aggregate_id: string;
-									readonly event_type: string;
-									readonly at: Date | string;
-								}>`
-									SELECT aggregate_id, event_type, max(occurred_at) AS at
-									FROM ${events}
-									WHERE aggregate_type = ${type}
-										AND aggregate_id IN ${inPage}
-										AND event_type IN (SELECT jsonb_array_elements_text(${JSON.stringify(plan.closingEvents)}::text::jsonb))
-									GROUP BY aggregate_id, event_type
-								`;
-
-					const subjects = plan.forgets
-						? yield* sql<{
-								readonly aggregate_id: string;
-								readonly event_type: string;
-								readonly subject: string;
-								readonly paths: string;
-							}>`
-								SELECT DISTINCT s.aggregate_id, s.event_type, x.subject,
-									x.paths::text AS paths
-								FROM ${events} AS s
-								JOIN ${index} AS x ON x.event_id = s.event_id
-								WHERE s.aggregate_type = ${type}
-									AND s.aggregate_id IN ${inPage}
-									AND NOT ${forgottenSubject(sql`x.subject`)}
-							`
-						: [];
-
-					const live = plan.archives
-						? yield* sql<{ readonly aggregate_id: string }>`
-								SELECT DISTINCT aggregate_id FROM ${events}
-								WHERE aggregate_type = ${type}
-									AND aggregate_id IN ${inPage}
-									AND archived = false
-							`
-						: [];
-
-					const liveIds = new Set(live.map((row) => row.aggregate_id));
-
-					return page.map((row): RetentionCandidate => ({
-						aggregateId: row.aggregate_id,
-						firstAt: new Date(row.first_at),
-						lastAt: new Date(row.last_at),
-						closing: new Map(
-							closing
-								.filter((entry) => entry.aggregate_id === row.aggregate_id)
-								.map((entry) => [entry.event_type, new Date(entry.at)]),
-						),
-						live: liveIds.has(row.aggregate_id),
-						subjects: subjects
-							.filter((entry) => entry.aggregate_id === row.aggregate_id)
-							.map((entry) => ({
-								subject: entry.subject,
-								eventType: entry.event_type,
-								paths: JSON.parse(entry.paths) as ReadonlyArray<string>,
-							})),
-					}));
+					return yield* enrich(plan, page, undefined);
 				}).pipe(asDataError("Failed to read what retention makes due")),
+			subjectCandidates: (plan, subject) =>
+				Effect.gen(function* () {
+					const type = plan.aggregateType;
+
+					const page = yield* sql<PageRow>`
+						SELECT e.aggregate_id, min(e.occurred_at) AS first_at,
+							max(e.occurred_at) AS last_at
+						FROM ${events} AS e
+						WHERE e.aggregate_type = ${type}
+							AND e.aggregate_id IN (
+								SELECT s.aggregate_id FROM ${events} AS s
+								JOIN ${index} AS x ON x.event_id = s.event_id
+								WHERE x.subject = ${subject} AND s.aggregate_type = ${type}
+							)
+						GROUP BY e.aggregate_id
+						ORDER BY e.aggregate_id
+					`;
+
+					return yield* enrich(plan, page, subject);
+				}).pipe(asDataError(`Failed to read what keeps ${subject}`)),
+			deferredRequests: (at, after, limit) =>
+				Effect.map(
+					sql<{
+						readonly subject: string;
+						readonly deferred_until: Date | string;
+					}>`
+						SELECT subject, deferred_until FROM ${ledger}
+						WHERE forgotten_at IS NULL
+							AND deferred_until IS NOT NULL
+							AND deferred_until <= ${at.toISOString()}::timestamptz
+							${
+								after === undefined
+									? sql``
+									: sql`AND (deferred_until, subject) > (${after.until.toISOString()}::timestamptz, ${after.subject})`
+							}
+						ORDER BY deferred_until, subject
+						LIMIT ${limit}
+					`,
+					(rows) =>
+						rows.map((row) => ({
+							subject: row.subject,
+							until: new Date(row.deferred_until),
+						})),
+				).pipe(asDataError("Failed to read the deferred erasure requests")),
+			redefer: (subject, until) =>
+				sql`
+					UPDATE ${ledger} SET deferred_until = ${until.toISOString()}::timestamptz
+					WHERE subject = ${subject} AND forgotten_at IS NULL
+				`.pipe(
+					Effect.asVoid,
+					asDataError(`Failed to move the request of ${subject}`),
+				),
 			forget: (subject, forgetOptions) =>
-				Effect.map(forget(subject, forgetOptions), (done) => done.appended),
+				Effect.map(
+					forgetWith(subject, forgetOptions, {}),
+					(done) => done.appended,
+				),
 			archive: (aggregateType, aggregateId) =>
 				sql`
 					UPDATE ${events} SET archived = true
@@ -1860,6 +1950,42 @@ export const makePgErasure = <
 					error,
 				),
 		});
+
+		const forget: Erasure<InlineProjectionServices<P>>["forget"] =
+			forgetOrDefer({
+				keptUntil: makeRetentionKeptUntil(
+					makeRetentionPlans(options.sources, options.retention),
+					retentionStore,
+				),
+				subjectStatus,
+				// The restriction and the deferral commit together.
+				defer: (subject, until, forgetOptions) =>
+					transactional(
+						sql,
+						`Failed to defer the erasure of ${subject}`,
+					)(
+						Effect.gen(function* () {
+							yield* restrict(subject, forgetOptions);
+
+							const nowMillis = yield* Clock.currentTimeMillis;
+							const now = new Date(nowMillis).toISOString();
+
+							// A request met already keeps its dates.
+							const rows = yield* sql<LedgerRow>`
+								INSERT INTO ${ledger} AS l (subject, requested_at, deferred_until)
+								VALUES (${subject}, ${now}::timestamptz, ${until.toISOString()}::timestamptz)
+								ON CONFLICT (subject) DO UPDATE
+								SET deferred_until = CASE WHEN l.forgotten_at IS NULL
+									THEN excluded.deferred_until ELSE l.deferred_until END
+								RETURNING subject, requested_at, forgotten_at, deferred_until
+							`.pipe(asDataError(`Failed to defer the request of ${subject}`));
+
+							return toRequest(rows[0]!, nowMillis);
+						}),
+					),
+				forget: (subject, forgetOptions) =>
+					forgetWith(subject, forgetOptions, {}),
+			});
 
 		return {
 			forget,

@@ -27,12 +27,14 @@ import {
 } from "@lemol/framework/eventstore-sqlite";
 import {
 	DEFAULT_LEDGER_TABLE,
+	type DeferredRequest,
 	type Erasure,
 	type ErasureLedgerEntry,
 	type ErasureOptions,
 	type ErasureRemainder,
 	type ErasureRequest,
 	type ErasureSource,
+	type ErasureStatus,
 	type ErasureVerification,
 	type ForgetOptions,
 	type Forgotten,
@@ -46,8 +48,11 @@ import {
 	SubjectKeyStore,
 	SubjectKeys,
 	erasureRequestOf,
+	forgetOrDefer,
 	forgottenMarker,
 	inlineForgetFailed,
+	makeRetentionKeptUntil,
+	makeRetentionPlans,
 	makeRetentionSweeper,
 	reapplyReason,
 	refuseUnprotectedSources,
@@ -104,17 +109,41 @@ export interface SqliteErasureOptions<P> extends ErasureOptions<P> {
 	readonly snapshots?: ReadonlyArray<SqliteSnapshotTable> | undefined;
 }
 
-/** The ledger of erasure requests: a subject's id and its dates. */
+/**
+ * The ledger of erasure requests: a subject's id and its dates. A ledger
+ * made before deferral lacks `deferred_until`: the install adds it (see
+ * `makeSqliteErasureLedgerUpgrade`), and this index then.
+ */
 export const makeSqliteErasureLedgerSql = (
 	table: string = DEFAULT_LEDGER_TABLE,
 ): ReadonlyArray<string> => [
 	`CREATE TABLE IF NOT EXISTS ${tableOf(table)} (
 		subject TEXT PRIMARY KEY,
 		requested_at TEXT NOT NULL,
-		forgotten_at TEXT
+		forgotten_at TEXT,
+		deferred_until TEXT
 	)`,
 	`CREATE INDEX IF NOT EXISTS ${tableOf(`${table}_open`)} ON ${tableOf(table)} (requested_at) WHERE forgotten_at IS NULL`,
 ];
+
+/**
+ * Brings a ledger made before deferral up: `present` finds its definition,
+ * and when that names no `deferred_until`, `add` adds the column. `index`
+ * is what the sweeper reads deferred requests by.
+ */
+export const makeSqliteErasureLedgerUpgrade = (
+	table: string = DEFAULT_LEDGER_TABLE,
+) => ({
+	definition: `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '${table.replaceAll("'", "''")}'`,
+	add: `ALTER TABLE ${tableOf(table)} ADD COLUMN deferred_until TEXT`,
+	index: `CREATE INDEX IF NOT EXISTS ${tableOf(`${table}_deferred`)} ON ${tableOf(table)} (deferred_until, subject) WHERE forgotten_at IS NULL AND deferred_until IS NOT NULL`,
+});
+
+/** Whether a ledger's definition already holds `deferred_until`. */
+const hasDeferredColumn = (definition: unknown): boolean =>
+	typeof (definition as { readonly sql?: unknown } | null | undefined)?.sql ===
+		"string" &&
+	(definition as { readonly sql: string }).sql.includes("deferred_until");
 
 /** Where an events table records which sources its subject index covers. */
 export const sqliteSubjectsCoverageTableName = (eventsTable = "events") =>
@@ -179,6 +208,7 @@ const installStatements = (options: InstallOptions) => {
 			...makeSqliteErasureLedgerSql(options.ledgerTable),
 			makeSqliteSubjectRestrictionsTableSql(options.restrictionsTable),
 		],
+		ledger: makeSqliteErasureLedgerUpgrade(options.ledgerTable),
 		recorded: `SELECT aggregate_type, fingerprint, swept_through FROM ${coverageTable}`,
 		eventsPresent: `SELECT name FROM sqlite_master WHERE type = 'table' AND name = '${eventsTable.replaceAll("'", "''")}'`,
 		maxSeq: `SELECT coalesce(max(global_seq), 0) AS seq FROM ${eventsTable}`,
@@ -286,6 +316,12 @@ export const installSqliteErasure = (
 				try {
 					for (const ddl of statements.ddl) db.exec(ddl);
 
+					if (!hasDeferredColumn(db.get(statements.ledger.definition))) {
+						db.exec(statements.ledger.add);
+					}
+
+					db.exec(statements.ledger.index);
+
 					const present = db.get(statements.eventsPresent) != null;
 					const recorded = db.all(
 						statements.recorded,
@@ -345,6 +381,12 @@ export const installSqliteAsyncErasure = (
 				const expected = coverageOf(options.sources);
 
 				for (const ddl of statements.ddl) await db.exec(ddl);
+
+				if (!hasDeferredColumn(await db.get(statements.ledger.definition))) {
+					await db.exec(statements.ledger.add);
+				}
+
+				await db.exec(statements.ledger.index);
 
 				if ((await db.get(statements.eventsPresent)) == null) {
 					const at = new Date().toISOString();
@@ -430,6 +472,7 @@ interface LedgerRow {
 	readonly subject: string;
 	readonly requested_at: string;
 	readonly forgotten_at: string | null;
+	readonly deferred_until: string | null;
 }
 
 interface MarkerRow {
@@ -510,6 +553,20 @@ const retentionStatements = (eventsTable: string, subjectsTable: string) => {
 			sql: `SELECT DISTINCT s.aggregate_id, s.event_type, x.subject, x.paths FROM ${eventsTable} AS s JOIN ${subjectsTable} AS x ON x.event_id = s.event_id WHERE s.aggregate_type = ? AND s.aggregate_id IN ${inPage} AND NOT ${forgotten}`,
 			params: [plan.aggregateType, JSON.stringify(ids)],
 		}),
+		retentionOfSubject: (
+			plan: RetentionPlan,
+			subject: string,
+		): BatchStatement => ({
+			sql: `SELECT e.aggregate_id AS aggregate_id, min(e.occurred_at) AS first_at, max(e.occurred_at) AS last_at FROM ${eventsTable} AS e WHERE e.aggregate_type = ? AND e.aggregate_id IN (SELECT s.aggregate_id FROM ${eventsTable} AS s JOIN ${subjectsTable} AS x ON x.event_id = s.event_id WHERE x.subject = ? AND s.aggregate_type = ?) GROUP BY e.aggregate_id ORDER BY e.aggregate_id`,
+			params: [plan.aggregateType, subject, plan.aggregateType],
+		}),
+		retentionSubjectOf: (
+			plan: RetentionPlan,
+			subject: string,
+		): BatchStatement => ({
+			sql: `SELECT DISTINCT s.aggregate_id, s.event_type, x.subject, x.paths FROM ${eventsTable} AS s JOIN ${subjectsTable} AS x ON x.event_id = s.event_id WHERE s.aggregate_type = ? AND x.subject = ?`,
+			params: [plan.aggregateType, subject],
+		}),
 		retentionLive: (
 			plan: RetentionPlan,
 			ids: ReadonlyArray<string>,
@@ -529,18 +586,26 @@ const retentionStatements = (eventsTable: string, subjectsTable: string) => {
  * statement's rows, `change` how many rows it changed.
  */
 const retentionStoreOf = (
-	statements: ReturnType<typeof retentionStatements>,
+	statements: ReturnType<typeof retentionStatements> & {
+		readonly deferredPage: (
+			at: Date,
+			after: DeferredRequest | undefined,
+			limit: number,
+		) => BatchStatement;
+		readonly redefer: (subject: string, until: Date) => BatchStatement;
+	},
 	all: (
 		statement: BatchStatement,
 	) => Effect.Effect<ReadonlyArray<unknown>, DataError>,
 	change: (statement: BatchStatement) => Effect.Effect<number, DataError>,
-): Omit<RetentionStore<never>, "forget"> => ({
-	candidates: (plan, cutoff, afterId, limit) =>
+): Omit<RetentionStore<never>, "forget"> => {
+	/** A page's closing events, subjects and liveness, read over its ids. */
+	const enrich = (
+		plan: RetentionPlan,
+		page: ReadonlyArray<RetentionPageRow>,
+		subjectOnly: string | undefined,
+	) =>
 		Effect.gen(function* () {
-			const page = (yield* all(
-				statements.retentionPage(plan, cutoff, afterId, limit),
-			)) as ReadonlyArray<RetentionPageRow>;
-
 			if (page.length === 0) return [];
 
 			const ids = page.map((row) => row.aggregate_id);
@@ -556,7 +621,11 @@ const retentionStoreOf = (
 			}>;
 
 			const subjects = (
-				plan.forgets ? yield* all(statements.retentionSubjects(plan, ids)) : []
+				subjectOnly !== undefined
+					? yield* all(statements.retentionSubjectOf(plan, subjectOnly))
+					: plan.forgets
+						? yield* all(statements.retentionSubjects(plan, ids))
+						: []
 			) as ReadonlyArray<{
 				readonly aggregate_id: string;
 				readonly event_type: string;
@@ -566,7 +635,7 @@ const retentionStoreOf = (
 
 			const live = new Set(
 				(
-					(plan.archives
+					(plan.archives && subjectOnly === undefined
 						? yield* all(statements.retentionLive(plan, ids))
 						: []) as ReadonlyArray<{ readonly aggregate_id: string }>
 				).map((row) => row.aggregate_id),
@@ -590,13 +659,42 @@ const retentionStoreOf = (
 						paths: JSON.parse(entry.paths) as ReadonlyArray<string>,
 					})),
 			}));
-		}),
-	archive: (aggregateType, aggregateId) =>
-		Effect.map(
-			change(statements.archive(aggregateType, aggregateId)),
-			(changed) => changed > 0,
-		),
-});
+		});
+
+	return {
+		candidates: (plan, cutoff, afterId, limit) =>
+			Effect.flatMap(
+				all(statements.retentionPage(plan, cutoff, afterId, limit)),
+				(page) =>
+					enrich(plan, page as ReadonlyArray<RetentionPageRow>, undefined),
+			),
+		subjectCandidates: (plan, subject) =>
+			Effect.flatMap(
+				all(statements.retentionOfSubject(plan, subject)),
+				(page) =>
+					enrich(plan, page as ReadonlyArray<RetentionPageRow>, subject),
+			),
+		deferredRequests: (at, after, limit) =>
+			Effect.map(all(statements.deferredPage(at, after, limit)), (rows) =>
+				(
+					rows as ReadonlyArray<{
+						readonly subject: string;
+						readonly deferred_until: string;
+					}>
+				).map((row) => ({
+					subject: row.subject,
+					until: new Date(row.deferred_until),
+				})),
+			),
+		redefer: (subject, until) =>
+			Effect.asVoid(change(statements.redefer(subject, until))),
+		archive: (aggregateType, aggregateId) =>
+			Effect.map(
+				change(statements.archive(aggregateType, aggregateId)),
+				(changed) => changed > 0,
+			),
+	};
+};
 
 /**
  * Every statement of one `forget`, the same on either face: the key, the
@@ -724,14 +822,51 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 			sql: `INSERT INTO ${ledgerTable} (subject, requested_at) VALUES (?, ?) ON CONFLICT(subject) DO NOTHING`,
 			params: [subject, at],
 		}),
-		readRequest: `SELECT subject, requested_at, forgotten_at FROM ${ledgerTable} WHERE subject = ?`,
-		listRequests: (status: "open" | "met" | "all") =>
-			`SELECT subject, requested_at, forgotten_at FROM ${ledgerTable}${
+		// A request met already keeps its dates.
+		deferRequest: (
+			subject: string,
+			at: string,
+			until: Date,
+		): BatchStatement => ({
+			sql: `INSERT INTO ${ledgerTable} (subject, requested_at, deferred_until) VALUES (?, ?, ?) ON CONFLICT(subject) DO UPDATE SET deferred_until = CASE WHEN forgotten_at IS NULL THEN excluded.deferred_until ELSE deferred_until END`,
+			params: [subject, at, until.toISOString()],
+		}),
+		redefer: (subject: string, until: Date): BatchStatement => ({
+			sql: `UPDATE ${ledgerTable} SET deferred_until = ? WHERE subject = ? AND forgotten_at IS NULL`,
+			params: [until.toISOString(), subject],
+		}),
+		deferredPage: (
+			at: Date,
+			after: DeferredRequest | undefined,
+			limit: number,
+		): BatchStatement => ({
+			sql: `SELECT subject, deferred_until FROM ${ledgerTable} WHERE forgotten_at IS NULL AND deferred_until IS NOT NULL AND deferred_until <= ?${
+				after === undefined
+					? ""
+					: " AND (deferred_until > ? OR (deferred_until = ? AND subject > ?))"
+			} ORDER BY deferred_until, subject LIMIT ?`,
+			params: [
+				at.toISOString(),
+				...(after === undefined
+					? []
+					: [
+							after.until.toISOString(),
+							after.until.toISOString(),
+							after.subject,
+						]),
+				limit,
+			],
+		}),
+		readRequest: `SELECT subject, requested_at, forgotten_at, deferred_until FROM ${ledgerTable} WHERE subject = ?`,
+		listRequests: (status: ErasureStatus) =>
+			`SELECT subject, requested_at, forgotten_at, deferred_until FROM ${ledgerTable}${
 				status === "open"
-					? " WHERE forgotten_at IS NULL"
-					: status === "met"
-						? " WHERE forgotten_at IS NOT NULL"
-						: ""
+					? " WHERE forgotten_at IS NULL AND deferred_until IS NULL"
+					: status === "deferred"
+						? " WHERE forgotten_at IS NULL AND deferred_until IS NOT NULL"
+						: status === "met" || status === "done"
+							? " WHERE forgotten_at IS NOT NULL"
+							: ""
 			} ORDER BY requested_at, subject`,
 		indexedEvents: `SELECT e.event_id, e.aggregate_type, e.aggregate_id, e.event_type, e.schema_version, e.payload, x.paths FROM ${eventsTable} AS e JOIN ${subjectsTable} AS x ON x.event_id = e.event_id WHERE x.subject = ? ORDER BY e.global_seq`,
 		...retentionStatements(eventsTable, subjectsTable),
@@ -831,6 +966,8 @@ const requestOf = (row: LedgerRow, now: number): ErasureRequest =>
 			requestedAt: new Date(row.requested_at),
 			forgottenAt:
 				row.forgotten_at === null ? undefined : new Date(row.forgotten_at),
+			deferredUntil:
+				row.deferred_until == null ? undefined : new Date(row.deferred_until),
 		},
 		now,
 	);
@@ -1193,6 +1330,7 @@ export const makeSqliteErasure = <
 
 				return {
 					forgotten: {
+						status: "forgotten",
 						subject,
 						forgottenAt: request.forgottenAt ?? at,
 						appended: result.appended,
@@ -1220,6 +1358,12 @@ export const makeSqliteErasure = <
 			requestErasure: (subject, receivedAt) =>
 				attempt(`Failed to record the request of ${subject}`, () => {
 					run(statements.openRequest(subject, receivedAt));
+
+					return db.get(statements.readRequest, subject) as LedgerRow;
+				}),
+			deferRequest: (subject, at, until) =>
+				attempt(`Failed to defer the request of ${subject}`, () => {
+					run(statements.deferRequest(subject, at, until));
 
 					return db.get(statements.readRequest, subject) as LedgerRow;
 				}),
@@ -1605,6 +1749,25 @@ export const makeSqliteAsyncErasure = <
 				db.get<LedgerRow>(statements.readRequest, subject),
 			);
 
+		/** Writes one statement of the ledger, then reads the subject's entry. */
+		const writeRequest = (subject: string, statement: BatchStatement) =>
+			Effect.flatMap(
+				attempt(`Failed to record the request of ${subject}`, () =>
+					db.batch([statement]),
+				),
+				() =>
+					Effect.flatMap(readRequest(subject), (row) =>
+						row === undefined
+							? Effect.fail(
+									storageError(
+										`The request of ${subject} was not recorded`,
+										undefined,
+									),
+								)
+							: Effect.succeed(row),
+					),
+			);
+
 		const readSubjectStream = (subject: string) =>
 			Effect.flatMap(
 				attempt(`Failed to read the markers of ${subject}`, () =>
@@ -1748,6 +1911,7 @@ export const makeSqliteAsyncErasure = <
 
 				return {
 					forgotten: {
+						status: "forgotten",
 						subject,
 						forgottenAt: request.forgottenAt ?? result.at,
 						appended: result.appended,
@@ -1778,22 +1942,9 @@ export const makeSqliteAsyncErasure = <
 			forgetOnce,
 			onForgotten: options.onForgotten,
 			requestErasure: (subject, receivedAt) =>
-				Effect.flatMap(
-					attempt(`Failed to record the request of ${subject}`, () =>
-						db.batch([statements.openRequest(subject, receivedAt)]),
-					),
-					() =>
-						Effect.flatMap(readRequest(subject), (row) =>
-							row === undefined
-								? Effect.fail(
-										storageError(
-											`The request of ${subject} was not recorded`,
-											undefined,
-										),
-									)
-								: Effect.succeed(row),
-						),
-				),
+				writeRequest(subject, statements.openRequest(subject, receivedAt)),
+			deferRequest: (subject, at, until) =>
+				writeRequest(subject, statements.deferRequest(subject, at, until)),
 			listRequests: (status) =>
 				attempt("Failed to read the erasure requests", () =>
 					db.all<LedgerRow>(statements.listRequests(status)),
@@ -2074,8 +2225,14 @@ const makeErasure = <R>(parts: {
 		subject: string,
 		receivedAt: string,
 	) => Effect.Effect<LedgerRow, DataError>;
+	/** Records the request deferred until `until`, keeping its first date. */
+	readonly deferRequest: (
+		subject: string,
+		at: string,
+		until: Date,
+	) => Effect.Effect<LedgerRow, DataError>;
 	readonly listRequests: (
-		status: "open" | "met" | "all",
+		status: ErasureStatus,
 	) => Effect.Effect<ReadonlyArray<LedgerRow>, DataError>;
 	readonly verifyForgotten: (
 		subject: string,
@@ -2112,18 +2269,46 @@ const makeErasure = <R>(parts: {
 			return forgotten;
 		});
 
-	const sweeper = makeRetentionSweeper(parts.sources, parts.retention, {
+	const store: RetentionStore<R> = {
 		...parts.retentionStore,
 		forget: (subject, forgetOptions) =>
 			Effect.map(
 				forgetWith(subject, forgetOptions, {}),
 				(forgotten) => forgotten.appended,
 			),
+	};
+
+	const sweeper = makeRetentionSweeper(parts.sources, parts.retention, store);
+
+	const forget = forgetOrDefer<R>({
+		keptUntil: makeRetentionKeptUntil(
+			makeRetentionPlans(parts.sources, parts.retention),
+			store,
+		),
+		subjectStatus: parts.subjectStatus,
+		// A batch-only store has no transaction: the restriction goes first,
+		// and a rerun records the deferral a failure left out.
+		defer: (subject, until, forgetOptions) =>
+			Effect.gen(function* () {
+				yield* parts.restrict(subject, forgetOptions);
+
+				const now = yield* Clock.currentTimeMillis;
+
+				return requestOf(
+					yield* parts.deferRequest(
+						subject,
+						new Date(now).toISOString(),
+						until,
+					),
+					now,
+				);
+			}),
+		forget: (subject, forgetOptions) => forgetWith(subject, forgetOptions, {}),
 	});
 
 	return {
 		...sweeper,
-		forget: (subject, forgetOptions) => forgetWith(subject, forgetOptions, {}),
+		forget,
 		requestErasure: (subject, requestOptions) =>
 			Effect.gen(function* () {
 				const now = yield* Clock.currentTimeMillis;
