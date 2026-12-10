@@ -344,6 +344,103 @@ but not by itself anonymisation: clear identifiers and other copies can still
 identify a person. The EDPB discusses these limits for immutable records in
 [Guidelines 02/2025](https://www.edpb.europa.eu/documents/guideline/guidelines-022025-on-processing-of-personal-data-through-blockchain_en).
 
+### Keep declared fields out of the log
+
+`protect: keptApart()` from `@lemol/framework/privacy` keeps the same
+declarations out of the log altogether, as Verraes's "forgettable payload"
+does: the event holds a reference, and the value lives in a row of a values
+table beside the events, which can be deleted and updated. On Postgres the
+table is `personal_values`, created by `installPgKeptValues()` and reached
+through `layerPgKeptValues()`, on the client the events are written through:
+
+```ts
+import { keptApart } from "@lemol/framework/privacy";
+import {
+	installPgKeptValues,
+	layerPgKeptValues,
+} from "@lemol/framework/privacy-pg";
+
+// The same source as under encryption; only `protect` changes.
+const customerSource = { aggregateType: "Customer", events: CustomerEvents,
+  schemaVersion: 1, subject: "id", protect: keptApart() } as const;
+
+yield* installPgKeptValues();
+
+const CustomerRepositoryLive = Layer.effect(
+	CustomerRepository,
+	makePgRepository({ ...customerSource, evolve, initial }),
+).pipe(Layer.provide(layerPgKeptValues()));
+
+// events.payload: {"_tag": "CustomerRegistered", "id": "cus-1",
+//   "name": "pv1.KEPT.bmFtZQ.IiI", "email": "pv1.KEPT.ZW1haWw.ImVyYXNlZEBpbnZhbGlkLmV4YW1wbGUi"}
+```
+
+- **Writing.** After the event's codec, each declared value is taken out of
+  the payload and a reference, `pv1.KEPT.<label>.<erased>` in base64url, put in
+  its place. The values go to one row per event and subject, keyed by their
+  place in the payload, and the row is inserted in the append's transaction:
+  a failed append leaves no row, and a retry leaves no row without its event.
+  A snapshot's values go to the rows of its aggregate, which each snapshot
+  replaces. A string a caller wrote that reads as a reference is refused.
+- **Reading.** Before the upcasters, every reference is resolved, with one
+  query on the values table for a whole load or reader page, so upcasters see
+  the payload with its values put back. A reference resolves only at the place
+  and in the event it was written in; one whose row is gone reads as its
+  erased value, and its label is listed in `stored.erased`, as under
+  encryption.
+- **What the log keeps.** Each declared field's label and erased value, and
+  everything that is not declared: the aggregate's id, the event's type, its
+  metadata and tags, every undeclared field. No key is made, and no
+  `SubjectKeys` is needed.
+- **What the table is.** The values are in the clear, in the events'
+  database: the table's protection is the database's own — its access control
+  and a backup retention no longer than the erasure deadline. A source that
+  wants a cipher uses `encrypted()`; a value is not both.
+- **Forgetting** deletes the subject's rows, in the transaction that appends
+  the marker (see [Forgetting a subject](#forgetting-a-subject)), and
+  **correcting** updates them (see [Correcting a subject](#correcting-a-subject)).
+  The subject index and the export work unchanged.
+
+Kept-apart fields are written and read on Postgres, on both drivers.
+
+[`examples/pg-kept-apart`](examples/pg-kept-apart/main.ts) runs the customers
+of `examples/pg-forget` under this protection: the events table never holds a
+name or an email, one customer's name is corrected and the read models follow,
+and the other is forgotten.
+
+### Choosing a protection
+
+A source is under one protection or the other, chosen per source from the
+same declarations; a field that needs the other goes in a source of its own.
+Both read a forgotten subject's fields as their erased values, and both keep
+the subject's id, the labels and the erased values in the clear.
+
+| | `encrypted()` | `keptApart()` |
+| --- | --- | --- |
+| **A read** | One lookup of the subjects' keys per load or page, cached for `cacheFor`, and a decryption per value. | One query on the values table per load or page, never cached: it reads the values as they are now. |
+| **A backup of the events** | Ciphertext: readable with a backup of the keys table taken before the key was destroyed, and with nothing else. | References only: no values at all. Without a backup of the values table taken with it, every declared field restores as erased. |
+| **A backup of the second table** | Wrapped keys: of no use without the master key. | The values, in the clear, until the backup ages out. |
+| **A broken cipher or a leaked key** | Every copy of the log — backups, replicas, exports of the events — becomes readable, a forgotten subject's included: erasure lasts as long as the cipher does. | Nothing in the log to break: an erased value is gone from the database once its rows are deleted, and from backups once they age out. |
+| **Erasure** | `forget` destroys the key; the events are not touched. | `forget` deletes the rows: a `DELETE`. |
+| **Correction (GDPR Art. 16)** | Only by appending a new event; the old value stays in the history, sealed. | `correct` replaces the value in place, in every event that holds it or in one. |
+| **The log alone** | Stands alone: with its keys, it reads whole. | Does not: replaying, exporting or copying the events needs the values table too. |
+| **Stores** | Postgres, SQLite, D1, Durable Objects, libSQL. | Postgres. |
+
+How to choose:
+
+- **Choose `encrypted()`** when the log must stand alone — copied, archived or
+  shipped elsewhere and read there — when a read must cost no more than a
+  cached key lookup, and when a destroyed key is accepted as erasure where you
+  operate.
+- **Choose `keptApart()`** when a destroyed key is not accepted as erasure —
+  the EDPB's Guidelines 02/2025 hold that encrypted personal data is still
+  personal data, and that every cipher has a limited life — or when data must
+  be corrected rather than superseded. Then keep the values table with the
+  events, in every backup, and age those backups out within the erasure
+  deadline.
+- Moving a source from one protection to the other rewrites its stored
+  payloads, and is not offered.
+
 ### Payload transforms
 
 An event log is immutable, so personal data is erased by losing the key that
@@ -769,11 +866,13 @@ yield* erasure.verifyForgotten("cus-1");
 
 `forget` is one transaction on Postgres and SQLite, and one batch on D1,
 Durable Objects and libSQL (`makePgErasure`, `makeSqliteErasure`,
-`makeSqliteAsyncErasure`). In it, it destroys the subject's keys, appends the
-marker, runs the inline projections' `forget`, deletes the snapshot of every
-aggregate the subject index names, deletes the subject's personal tags
-(`tagsDeleted`; see [Pseudonyms and opaque ids](#pseudonyms-and-opaque-ids)),
-and closes the request in the ledger. On
+`makeSqliteAsyncErasure`). In it, it destroys the subject's keys — or, for a
+[kept-apart](#keep-declared-fields-out-of-the-log) source, deletes the
+subject's rows of the values table — appends the marker, runs the inline
+projections' `forget`, deletes the snapshot of every aggregate the subject
+index names, deletes the subject's personal tags (`tagsDeleted`; see
+[Pseudonyms and opaque ids](#pseudonyms-and-opaque-ids)), and closes the
+request in the ledger. On
 Postgres it takes the subject's key row before it writes anything: an append
 of a protected source reads that row in its own transaction, so it either
 commits before the marker or fails with `SubjectForgotten`, on every instance,
@@ -787,8 +886,9 @@ keeps it from arriving.
 What it asks of the application, and refuses otherwise:
 
 - **Every source with declared fields is protected.** An erasure made over
-  one without `protect: encrypted()` is refused: its events would stay
-  readable and nothing would hold off a write of them after the marker.
+  one with neither `protect: encrypted()` nor `protect: keptApart()` is
+  refused: its events would stay readable and nothing would hold off a write
+  of them after the marker.
 - **The index covers the log, source by source.** `installPgErasure({ sources })`
   (and the SQLite ones) indexes every event of each declared source by what
   it declares now, and records the source covered under a fingerprint of its
@@ -885,6 +985,70 @@ the same each time, since the ledger keeps its first dates: keep it keyed by
 subject, so a second telling changes nothing. A process that stops between
 the commit and the telling misses one; reconcile the copy against
 `erasureRequests({ status: "met" })` from time to time.
+
+### Correcting a subject
+
+A subject whose data is wrong can ask for it to be corrected (GDPR Art. 16).
+Under `encrypted()` that is a new event, and the old value stays in the
+history; under `keptApart()` it is `correct`, which replaces the value where
+it is kept:
+
+```ts
+const directory = defineProjection({
+	name: "customer_directory",
+	on: [on(customerSource, { CustomerRegistered: insertCustomer })],
+	// The marker holds no value: load the subject again and write what it reads.
+	correct: (subject, correction) =>
+		Effect.gen(function* () {
+			const loaded = yield* (yield* CustomerRepository).load(subject);
+			const sql = yield* SqlClient;
+
+			yield* sql`UPDATE customer_directory SET name = ${loaded.state.name} WHERE id = ${subject}`;
+		}),
+	forget: deleteCustomer,
+	reset,
+});
+
+const erasure = yield* makePgErasure({ sources, projections: [directory] });
+
+// Every `name` the subject has, in every event.
+yield* erasure.correct("cus-1", {
+	category: "name",
+	value: "Ada King",
+	reason: "rectification request 204",
+	actor: "dpo-2",
+});
+
+// Or the value at one declared path of one event.
+yield* erasure.correct("cus-1", { eventId, path: "email", value: "ada@example.com" });
+// { subject, target, correctedAt, fieldsUpdated, rowsUpdated, snapshotsDeleted }
+```
+
+- **What it does, in one transaction.** It updates the subject's rows of the
+  values table — by category, every value of that category in every event; by
+  event and path, the one value there — deletes the subject's snapshots, so
+  the next load rebuilds them from the corrected events, appends a
+  `SubjectCorrected` marker, and runs the inline projections' `correct`.
+  `value` is JSON as the field's codec writes it. The old value is left in no
+  table the framework writes.
+- **The marker holds no value.** `SubjectCorrected` names the subject, what
+  was addressed (`{ category }` or `{ eventId, path }`), a reason and an
+  actor, and goes to the subject's stream in the framework's own `$corrected`
+  aggregate type: the log still holds no personal data.
+- **Read models follow the marker.** `defineProjection({ correct })` runs in
+  the correcting transaction when the projection is inline, at the marker when
+  it is behind a checkpoint, and at the same place in a rebuild — where the
+  events before it already decode to the corrected value. A projection with
+  no `correct` keeps working, and keeps what it wrote until it is rebuilt. `correctedSource` is the
+  marker's stream as a source, so a process manager tells the systems the
+  value was sent to (GDPR Art. 19):
+  `react(correctedSource, { SubjectCorrected: (event) => [notifyPartner(event.subject)] })`.
+- **What it refuses.** A forgotten subject fails with `SubjectForgotten`; an
+  encrypted source — one the category or event belongs to — cannot be
+  corrected in place and is refused; a value that reads as a kept value's
+  reference is refused.
+
+`correct` is on Postgres (`makePgErasure`), on both drivers.
 
 ### Restricting processing
 

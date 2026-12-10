@@ -267,6 +267,36 @@ describe("examples", () => {
 				expect(result.exitCode).toBe(0);
 			}, 60_000);
 
+			it(`pg-kept-apart runs on the ${driver} driver`, async () => {
+				const result = await runOnPg(
+					"examples/pg-kept-apart/main.ts",
+					"example_pg_kept_apart",
+					driver,
+				);
+
+				expect(result.output).toContain(
+					"names or emails in the events table: none",
+				);
+				expect(result.output).toContain(
+					"directory, in the same transaction: cust-1 (Ada King, alice+2@example.com), cust-2 (Bob, bob+2@example.com)",
+				);
+				expect(result.output).toContain(
+					"mailing list, at the marker: cust-1 (Ada King), cust-2 (Bob)",
+				);
+				expect(result.output).toContain(
+					"cust-1 loads corrected: Ada King (alice+2@example.com)",
+				);
+				expect(result.output).toContain(
+					"cust-2 loads erased: (, erased@invalid.example) at v3",
+				);
+				expect(result.output).toContain("rows of cust-2 left: 0");
+				expect(result.output).toContain(
+					"rebuilt mailing list: cust-1 (Ada King)",
+				);
+				expect(result.output).toContain("old name in any table: false");
+				expect(result.exitCode).toBe(0);
+			}, 60_000);
+
 			it(`pg-access runs on the ${driver} driver`, async () => {
 				const result = await runOnPg(
 					"examples/pg-access/main.ts",
