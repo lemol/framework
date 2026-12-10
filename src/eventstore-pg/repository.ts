@@ -183,24 +183,35 @@ export const makePgRepository = <Id extends string, State, Event, R = never>(
 		refuseReservedAggregateType(config);
 
 		// The preset in force, if any: its protection where the config states
-		// none, and the check that holds the repository to it.
-		return Effect.flatMap(underPrivacy(config), (placed) => {
-			const protect: Protection<any> | undefined =
-				placed.config.protect ?? placed.protect;
+		// none, its retention, and the check that holds the repository to it.
+		return Effect.flatMap(Effect.service(SqlClient), (client) =>
+			Effect.flatMap(
+				underPrivacy(config, { store: client, face: "transform" }),
+				(placed) => {
+					const protect: Protection<any> | undefined = placed.config.protect;
 
-			if (protect === undefined) return makeRepository(placed.config);
+					if (protect === undefined) {
+						return makeRepository({
+							...placed.config,
+							...(placed.payload === undefined
+								? {}
+								: { payload: placed.payload as PayloadTransform }),
+						});
+					}
 
-			const bound = protect.bind({
-				aggregateType: config.aggregateType,
-				events: config.events,
-				subject: config.subject,
-				snapshots: config.snapshots?.codec,
-			});
+					const bound = protect.bind({
+						aggregateType: config.aggregateType,
+						events: config.events,
+						subject: config.subject,
+						snapshots: config.snapshots?.codec,
+					});
 
-			return Effect.flatMap(bound.transform, (payload) =>
-				makeRepository({ ...placed.config, protect: undefined, payload }),
-			);
-		});
+					return Effect.flatMap(bound.transform, (payload) =>
+						makeRepository({ ...placed.config, protect: undefined, payload }),
+					);
+				},
+			),
+		);
 	});
 
 const makeRepository = Effect.fnUntraced(function* <

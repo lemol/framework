@@ -6,7 +6,7 @@ application must assess which obligations apply and implement the remaining work
 <!-- capabilities -->
 | Obligation | Capability | Application responsibility |
 | --- | --- | --- |
-| GDPR Art. 5 | `personal`, `notPersonal`, `definePolicy`, `checkPolicy`, `policyFindings`, `describePersonalData` | Choose purposes, lawful basis, accuracy and retention; keep the inventory current. |
+| GDPR Art. 5 | `personal`, `notPersonal`, `definePolicy`, `checkPolicy`, `policyFindings`, `policyRuleFindings`, `describePersonalData` | Choose purposes, lawful basis, accuracy and retention; keep the inventory current. |
 | GDPR Art. 15, 20; CCPA know | `exportEventsOf`, `accesses` | Verify the requester, assemble all systems and supply a usable response. |
 | GDPR Art. 16; CCPA correct | `correct` | Decide and propagate corrections to every copy and recipient. |
 | GDPR Art. 17; CCPA delete | `forget`, `encrypted`, `keptApart` | Verify requests, decide exceptions and remove other copies and backups on their schedule. |
@@ -23,7 +23,7 @@ application must assess which obligations apply and implement the remaining work
 | HIPAA 164.528 | `accesses`, `recordAccess` | Identify and record actual reportable disclosures, including recipients and details, even when a protected read was logged. |
 | PCI DSS 3 | `definePolicy`, `checkPolicy`, `encrypted` | Forbid card-verification data after authorization under 3.3.1; encryption does not permit its retention. Control keys and retention. |
 | PCI DSS 10 | `withAccess`, `recordAccess` | Collect, protect, review and retain audit logs across systems. |
-| GDPR, HIPAA and PCI DSS: presets | `gdpr`, `hipaa`, `pciDss`, `definePreset`, `combine`, `PresetConflict`, `layerPrivacy`, `describePrivacy`, `PrivacySettings`, `unprotected`, `isAsStrict` | Choose the regimes that apply, decide where two disagree, and meet what each regime asks that no setting provides. A preset serves the clauses it names, and certifies nothing. |
+| GDPR, HIPAA and PCI DSS: presets | `gdpr`, `hipaa`, `pciDss`, `definePreset`, `combine`, `PresetConflict`, `layerPrivacy`, `describePrivacy`, `PrivacySettings`, `unprotected`, `isAsStrict`, `presetSettingValue`, `claimPrivacyStores`, `refuseOutsidePrivacy` | Choose the regimes that apply, decide where two disagree, and meet what each regime asks that no setting provides. A preset serves the clauses it names, and certifies nothing. |
 | Protection reference operations | `keptValuePrefix`, `KeptValues`, `SyncKeptValues`, `BatchKeptValues`, `snapshotOwner`, `messageOwnerPrefix`, `messageOwner`, `parseMessageOwner`, `slotOf`, `formatKeptReference`, `parseKeptReference`, `isKeptApartProtection`, `hasKeptReference` | Operate the value store and protect its references and copies, including queued message values. |
 | GDPR Art. 5 and 30: declaration and inventory | `PersonalDeclarationError`, `personalAnnotationKey`, `notPersonalAnnotationKey`, `knownPersonalCategories`, `specialPersonalCategories`, `aggregateSubject`, `isAggregateSubject`, `classifyPersonalCategory`, `isSpecialPersonalCategory`, `resolvePersonalLabel`, `personalFields`, `declaredPersonalFields`, `undeclaredFields`, `checkSourceSubject`, `warnUnretainedSources` | Declare fields accurately and maintain a complete inventory. |
 | HIPAA 164.312: read scope | `ReadScope`, `readingAs`, `readingFor`, `AccessCall`, `oneAccessCall`, `accessKey`, `accessNotDeclared`, `isAccessNotDeclared` | Authenticate callers and supply accurate purpose and identity. |
@@ -105,22 +105,40 @@ preset where its config states none, and is held to the preset when it is
 built.
 
 ```ts
-import { describePrivacy, gdpr, layerPrivacy, pciDss } from "@lemol/framework/privacy";
+import { combine } from "@lemol/framework/core";
+import { layerPg, makePgRepository } from "@lemol/framework/eventstore-pg";
+import {
+	describePrivacy,
+	gdpr,
+	keptApart,
+	layerPrivacy,
+	pciDss,
+} from "@lemol/framework/privacy";
+import { layerPgKeptValues, layerPgSubjectKeys } from "@lemol/framework/privacy-pg";
 
 const Privacy = layerPrivacy(combine(gdpr({ retention }), pciDss())).pipe(
-	Layer.provide(Keys),
+	Layer.provide(layerPgSubjectKeys().pipe(Layer.provideMerge(KeyWrapLive))),
+);
+
+// Customer keeps its values apart, which the preset allows: its own setting.
+const CustomerRepositoryLive = Layer.effect(
+	CustomerRepository,
+	makePgRepository({ ...customerSource, protect: keptApart() }),
 );
 
 const App = CustomerRepositoryLive.pipe(
 	// Everything above takes its settings from here.
 	Layer.provideMerge(Privacy),
+	Layer.provideMerge(layerPgKeptValues()),
 	Layer.provideMerge(layerPg({ url: databaseUrl })),
 );
 
 yield* describePrivacy();
 // [{ setting: "protection", value: ["encrypted", "kept-apart"], preset: "gdpr",
 //    from: "preset", clause: "GDPR Art. 32(1)(a)" }, …,
-//  { setting: "protection", value: "kept-apart", preset: "gdpr",
+//  { setting: "retention.rule", value: retention, preset: "gdpr",
+//    from: "option", clause: "GDPR Art. 5(1)(e)" }, …,
+//  { setting: "protection", value: "kept-apart", preset: "gdpr + pciDss",
 //    from: "override", place: "Customer", clause: "GDPR Art. 32(1)(a)" }]
 ```
 
@@ -131,13 +149,33 @@ and `layerSqliteAsyncSubjectKeys` provide beside it. A source that keeps its
 values apart says so with its own `protect: keptApart()`.
 
 A setting given at one place wins where it is as strict as the preset's, and
-`describePrivacy` lists it by its place. A place that weakens what the preset
+`describePrivacy` lists it by its place once the place is built; a place
+refused at start is listed nowhere. A place that weakens what the preset
 sets — `protect: unprotected()`, a protection the preset does not accept, a
-retention rule under its minimum — or that stores a forbidden category in any
-schema, fails at start with `PolicyViolation`: each finding names the source,
-the path and the clause. Only a consumer's failure text, aggregate ids in
-spans and export may be weakened, and only with a reason on record, which
-`describePrivacy` lists. With no `layerPrivacy`, nothing changes.
+retention rule other than the preset's or under its minimum — or that stores
+a forbidden category in any schema, fails at start with `PolicyViolation`:
+each finding names the source, the path and the clause. A source that states
+a retention rule for some categories keeps the preset's for the rest, and a
+source that declares no field takes no retention from the preset. Only a
+consumer's failure text, aggregate ids in spans and export may be weakened,
+and only with a reason on record, which `describePrivacy` lists; a value the
+setting does not take is refused, reason or not. With no `layerPrivacy`,
+nothing changes.
+
+A preset's own `rules` run over every source built under it so far, the one
+being built with them, so a rule over the whole application refuses the
+source that breaks it; a finding keeps the clause its rule gives. A rule
+that asks for a source to be present answers at the first source built, so
+write rules about what is there.
+
+A source built outside `layerPrivacy` takes nothing from it. Where it is
+built on a database handle the preset is in force for — one `layerPrivacy`
+is built with, or one a source under it is built on — and declares a field,
+it is refused at start with an `outside-preset` finding for each field,
+whichever is built first; a repository constructed directly with `new
+SQLiteRepository` or `new AsyncSQLiteRepository` is held the same way. A
+source on a handle the preset never sees, such as a second connection pool,
+is not caught: give `layerPrivacy` the database layer the stores use.
 
 A preset written outside the package combines settings the framework's parts
 already read, and checks what it likes at start with its own `rules`. A

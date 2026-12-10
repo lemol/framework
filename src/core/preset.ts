@@ -445,26 +445,38 @@ const specs: Readonly<Record<PresetSettingName, Spec>> = {
 };
 
 /**
+ * `value` as the setting takes it, normalized as a preset holds it. Throws a
+ * `RangeError` naming what is wrong where it is no value of the setting —
+ * `"SAFE"` for failure text, a malformed retention rule — or where the
+ * setting has no such name.
+ */
+export const presetSettingValue = (
+	setting: PresetSettingName,
+	value: unknown,
+): unknown => {
+	if (!Object.hasOwn(specs, setting)) {
+		refuse(`there is no setting named ${JSON.stringify(setting)}`);
+	}
+
+	return specs[setting].normalize(value, setting);
+};
+
+/**
  * Whether `given` asks for at least what `required` does, as `combine`
  * orders the two: a protection the preset accepts, `safe` over `full`,
  * the longer minimum. An unordered pair — two erasures, two rules — is
- * not as strict unless the two are equal.
+ * not as strict unless the two are equal. `required` is a value as a
+ * preset holds it; `given` is checked first, and one that is no value of
+ * the setting throws as `presetSettingValue` does: bad input is not a
+ * weaker value.
  */
 export const isAsStrict = (
 	setting: PresetSettingName,
 	required: unknown,
 	given: unknown,
 ): boolean => {
-	const spec = specs[setting];
-	let value: unknown;
-
-	try {
-		value = spec.normalize(given, setting);
-	} catch {
-		return false;
-	}
-
-	const merged = spec.merge(required, value);
+	const value = presetSettingValue(setting, given);
+	const merged = specs[setting].merge(required, value);
 
 	return merged.kind === "second" || merged.kind === "equal";
 };

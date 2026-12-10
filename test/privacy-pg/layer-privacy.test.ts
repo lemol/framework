@@ -18,7 +18,7 @@ import {
 	layerPgKeptValues,
 	layerPgSubjectKeys,
 } from "@lemol/framework/privacy-pg";
-import { Cause, Effect, Exit, Layer, Schema } from "effect";
+import { Cause, Context, Effect, Exit, Layer, Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import {
 	CustomerState,
@@ -80,6 +80,48 @@ const rawRows = Effect.flatMap(Effect.service(SqlClient), (sql) =>
 const defectOf = (exit: Exit.Exit<unknown, unknown>): unknown =>
 	Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
 
+interface Row {
+	readonly aggregate_type?: string;
+	readonly payload: string;
+}
+
+const rows = Effect.flatMap(Effect.service(SqlClient), (sql) =>
+	Effect.all({
+		events: sql<Row>`SELECT aggregate_type, payload::text AS payload FROM events`,
+		snapshots: sql<Row>`SELECT payload::text AS payload FROM snapshots`,
+	}),
+);
+
+const sealed = (value: unknown) =>
+	typeof value === "string" && value.startsWith("pd1.A256GCM.");
+
+/** One role's rows — an aggregate type's events, or the snapshots — counted, and whether each seals every field named. */
+const role = (
+	list: ReadonlyArray<Row>,
+	fields: ReadonlyArray<string>,
+	aggregateType?: string,
+) => {
+	const own = list.filter(
+		(row) =>
+			aggregateType === undefined || row.aggregate_type === aggregateType,
+	);
+
+	return {
+		count: own.length,
+		sealed:
+			own.length > 0 &&
+			own.every((row) => {
+				const payload = JSON.parse(row.payload) as Record<string, unknown>;
+
+				return fields.every((field) => sealed(payload[field]));
+			}),
+	};
+};
+
+const Repo = Context.Service<{ readonly built: true }>(
+	"test/layer-privacy-pg/Repo",
+);
+
 describe.skipIf(!pgAvailable).each([...pgDrivers])(
 	"layerPrivacy on Postgres through %s",
 	(driver) => {
@@ -127,7 +169,11 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 
 					const loaded = yield* repository.load("cus-1");
 
-					return { state: loaded.state, raw: yield* rawRows };
+					return {
+						state: loaded.state,
+						raw: yield* rawRows,
+						rows: yield* rows,
+					};
 				}),
 			);
 
@@ -135,7 +181,17 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 				expect(out.raw).not.toContain(secret);
 			}
 
-			expect(out.raw).toContain("pd1.A256GCM.");
+			expect(role(out.rows.events, ["name", "email"], "Customer")).toEqual({
+				count: 1,
+				sealed: true,
+			});
+			expect(
+				role(out.rows.events, ["name", "email"], "CustomerTagged"),
+			).toEqual({ count: 1, sealed: true });
+			expect(role(out.rows.snapshots, ["name", "email"])).toEqual({
+				count: 1,
+				sealed: true,
+			});
 			expect(out.state).toMatchObject({
 				name: "Secret Name",
 				email: "secret@example.com",
@@ -203,11 +259,15 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 						metadata,
 					);
 
-					return yield* rawRows;
+					return { raw: yield* rawRows, rows: yield* rows };
 				}),
 			);
 
-			expect(raw).not.toContain("4111111111111111");
+			expect(raw.raw).not.toContain("4111111111111111");
+			expect(role(raw.rows.events, ["pan"], "Payment")).toEqual({
+				count: 1,
+				sealed: true,
+			});
 		});
 
 		it("refuses at start a place that turns protection off under gdpr(), naming the source and the clause", async () => {
@@ -269,6 +329,55 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 					clause: "GDPR Art. 32(1)(a)",
 				},
 			]);
+		});
+
+		it("refuses at start a repository built beside the preset on the same client, before its first write", async () => {
+			const repository = Layer.effect(
+				Repo,
+				Effect.gen(function* () {
+					const built = yield* makePgRepository(customers);
+
+					yield* built.save(
+						"cus-1",
+						0,
+						[registered("cus-1", "Secret Name", "secret@example.com")],
+						metadata,
+					);
+
+					return { built: true as const };
+				}),
+			);
+
+			const node = await pg.node(
+				Layer.merge(
+					layerPrivacy(gdpr()).pipe(Layer.provideMerge(keys)),
+					repository,
+				).pipe(Layer.orDie),
+			);
+
+			const found = await node.run(Effect.service(Repo)).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+
+			expect(found).toBeInstanceOf(PolicyViolation);
+			expect(
+				(found as PolicyViolation).findings.map((each) => [
+					each.rule,
+					each.source,
+					each.path,
+					each.clause,
+				]),
+			).toContainEqual([
+				"outside-preset",
+				"Customer",
+				"email",
+				"GDPR Art. 32(1)(a)",
+			]);
+
+			const stored = await pg.run(rows);
+
+			expect(stored.events).toEqual([]);
 		});
 	},
 );

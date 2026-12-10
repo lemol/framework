@@ -978,6 +978,10 @@ const findingFault = (finding: unknown): string | undefined => {
 		return "a string category";
 	}
 
+	if (fields.clause !== undefined && typeof fields.clause !== "string") {
+		return "a string clause";
+	}
+
 	return undefined;
 };
 
@@ -1000,10 +1004,13 @@ const ruleFindings = (
 			const value =
 				typeof finding === "object" && finding !== null
 					? Object.fromEntries(
-							[...findingStrings, "schema", "category"].map((key) => [
-								key,
-								(finding as Record<string, unknown>)[key],
-							]),
+							[...findingStrings, "schema", "category", "clause"]
+								.filter(
+									(key) =>
+										key !== "clause" ||
+										(finding as Record<string, unknown>)[key] !== undefined,
+								)
+								.map((key) => [key, (finding as Record<string, unknown>)[key]]),
 						)
 					: finding;
 
@@ -1046,6 +1053,29 @@ export const policyFindings = (
 	if (policy.rules.length === 0) return findings;
 
 	return [...findings, ...ruleFindings(policy, Object.freeze(fields), wiring)];
+};
+
+/**
+ * What the policy's own rules alone answer of the wiring, in their order:
+ * the framework's checks are not run, though the fields every rule is given
+ * are read as `policyFindings` reads them. A finding keeps the clause its
+ * rule gave it.
+ */
+export const policyRuleFindings = (
+	policy: Policy,
+	wiring: PolicyWiring,
+): ReadonlyArray<PolicyFinding> => {
+	if (policy.rules.length === 0) return [];
+
+	const fields: Array<PolicyField> = [];
+
+	for (const source of wiring.sources ?? []) {
+		for (const place of placesOf(source)) {
+			schemaFindings(policy, place, fields);
+		}
+	}
+
+	return ruleFindings(policy, Object.freeze(fields), wiring);
 };
 
 /**

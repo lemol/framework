@@ -117,24 +117,38 @@ export const makePgTaggedEventStore = <Event, R = never>(
 		refuseProtectWithPayload(config);
 		refuseReservedAggregateType(config);
 
-		return Effect.flatMap(underPrivacy(config), (placed) => {
-			const protect: Protection<any> | undefined =
-				placed.config.protect ?? placed.protect;
+		return Effect.flatMap(Effect.service(SqlClient), (client) =>
+			Effect.flatMap(
+				underPrivacy(config, { store: client, face: "transform" }),
+				(placed) => {
+					const protect: Protection<any> | undefined = placed.config.protect;
 
-			if (protect === undefined) {
-				return makePgTaggedStore({ ...placed.config, protect: undefined });
-			}
+					if (protect === undefined) {
+						return makePgTaggedStore({
+							...placed.config,
+							protect: undefined,
+							...(placed.payload === undefined
+								? {}
+								: { payload: placed.payload as PayloadTransform }),
+						});
+					}
 
-			const bound = protect.bind({
-				aggregateType: config.aggregateType,
-				events: config.events,
-				subject: config.subject,
-			});
+					const bound = protect.bind({
+						aggregateType: config.aggregateType,
+						events: config.events,
+						subject: config.subject,
+					});
 
-			return Effect.flatMap(bound.transform, (payload) =>
-				makePgTaggedStore({ ...placed.config, protect: undefined, payload }),
-			);
-		});
+					return Effect.flatMap(bound.transform, (payload) =>
+						makePgTaggedStore({
+							...placed.config,
+							protect: undefined,
+							payload,
+						}),
+					);
+				},
+			),
+		);
 	});
 
 const makePgTaggedStore = Effect.fnUntraced(function* <Event>(

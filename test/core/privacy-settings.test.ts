@@ -8,7 +8,12 @@ import {
 	type PrivacyPlaceConfig,
 	PrivacySettings,
 	type Protection,
+	type PrivacyFace,
+	type PrivacyProtections,
 	type RetentionRule,
+	claimPrivacyStores,
+	combine,
+	refuseOutsidePrivacy,
 	underPrivacy,
 	unprotected,
 } from "@lemol/framework/core";
@@ -67,17 +72,27 @@ const source = (
 
 const encryptedStandIn = named("encrypted");
 
-const settingsOf = (preset = gdpr()) =>
-	makePrivacySettings(preset, {
+const settingsOf = (
+	preset = gdpr(),
+	protections: PrivacyProtections = {
 		apply: (name) => (name === "encrypted" ? encryptedStandIn : undefined),
-	});
+	},
+) => makePrivacySettings(preset, protections);
+
+const at = (
+	store: object = {},
+	face: PrivacyFace = "transform",
+): { readonly store: object; readonly face: PrivacyFace } => ({ store, face });
 
 const placed = <C extends Parameters<typeof underPrivacy>[0]>(
 	config: C,
 	settings = settingsOf(),
+	where = at(),
 ) =>
 	Effect.runSyncExit(
-		underPrivacy(config).pipe(Effect.provideService(PrivacySettings, settings)),
+		underPrivacy(config, where).pipe(
+			Effect.provideService(PrivacySettings, settings),
+		),
 	);
 
 const violation = (exit: Exit.Exit<unknown>): PolicyViolation => {
@@ -96,14 +111,16 @@ const rulesOf = (findings: ReadonlyArray<PolicyFinding>) =>
 describe("underPrivacy with no settings", () => {
 	test("hands the config back as it was given", () => {
 		const config = source("Customer", Registered);
-		const exit = Effect.runSyncExit(underPrivacy(config));
+		const exit = Effect.runSyncExit(underPrivacy(config, at()));
 
-		expect(exit).toEqual(Exit.succeed({ config, protect: undefined }));
+		expect(exit).toEqual(
+			Exit.succeed({ config, protect: undefined, payload: undefined }),
+		);
 	});
 
 	test("drops unprotected(), which stores nothing differently", () => {
 		const config = source("Customer", Registered, { protect: unprotected() });
-		const exit = Effect.runSyncExit(underPrivacy(config));
+		const exit = Effect.runSyncExit(underPrivacy(config, at()));
 
 		expect(Exit.isSuccess(exit) && exit.value.config.protect).toBeUndefined();
 	});
@@ -321,7 +338,7 @@ describe("an override at one place", () => {
 		});
 
 		expect(rulesOf(without)).toEqual([
-			["failure-text", "billing-queue", "", "GDPR Art. 5(1)(f)"],
+			["failure-text", "billing-queue", "failure-text", "GDPR Art. 5(1)(f)"],
 		]);
 
 		expect(
@@ -360,7 +377,7 @@ describe("an override at one place", () => {
 		});
 
 		expect(rulesOf(findings)).toEqual([
-			["forget.scrub", "Customer", "", "GDPR Art. 17(1)"],
+			["forget.scrub", "Customer", "forget.scrub", "GDPR Art. 17(1)"],
 		]);
 		expect(findings[0]?.message).toContain("may not be weakened");
 	});
@@ -382,4 +399,434 @@ test("describe lists an application's own preset by its own name", () => {
 			clause: "s. 12(1)",
 		},
 	]);
+});
+
+const Admitted = Schema.TaggedStruct("Admitted", {
+	id: Schema.String,
+	email: personal(Schema.String, { category: "contact", erased: "" }),
+	diagnosis: personal(Schema.String, { category: "health", erased: "" }),
+});
+
+const rule = (after: string, keepAtLeast?: string): RetentionRule => ({
+	after: after as RetentionRule["after"],
+	...(keepAtLeast === undefined
+		? {}
+		: { keepAtLeast: keepAtLeast as RetentionRule["after"] }),
+	from: "last-event",
+	then: "forget-subject",
+});
+
+const overridesOf = (settings: ReturnType<typeof settingsOf>) =>
+	settings.describe().filter((entry) => entry.from === "override");
+
+describe("the protection a preset turns on", () => {
+	test("is the first the preset allows that the layer can apply, in the preset's order", () => {
+		const own = definePreset({
+			name: "apart-first",
+			protection: { value: ["kept-apart", "encrypted"], clause: "s. 1" },
+		});
+
+		const exit = placed(source("Customer", Registered), settingsOf(own));
+
+		expect(Exit.isSuccess(exit) && exit.value.protect).toBe(encryptedStandIn);
+	});
+
+	test("is nothing where the layer can apply none the preset allows, and the check names each field", () => {
+		const own = definePreset({
+			name: "apart-only",
+			protection: { value: ["kept-apart"], clause: "s. 1" },
+		});
+
+		const error = violation(
+			placed(source("Customer", Registered), settingsOf(own)),
+		);
+
+		expect(rulesOf(error.findings)).toEqual([
+			["protection", "Customer", "email", "s. 1"],
+		]);
+	});
+
+	test("is bound for the place's face, and a face the layer lacks the keys for is refused naming the source and the preset", () => {
+		const settings = settingsOf(gdpr(), {
+			apply: (name) => (name === "encrypted" ? encryptedStandIn : undefined),
+			lacks: (_name, face) =>
+				face === "syncTransform" ? "SyncSubjectKeys" : undefined,
+		});
+
+		const bound = placed(source("Customer", Registered), settings);
+
+		expect(Exit.isSuccess(bound) && bound.value.payload).toEqual({
+			encode: Effect.succeed,
+			decode: Effect.succeed,
+		});
+
+		const error = violation(
+			placed(source("Ledger", Registered), settings, at({}, "syncTransform")),
+		);
+
+		expect(rulesOf(error.findings)).toEqual([
+			["protection", "Ledger", "", "GDPR Art. 32(1)(a)"],
+		]);
+		expect(error.message).toContain("SyncSubjectKeys");
+		expect(error.message).toContain("gdpr");
+		expect(settings.sources().map((each) => each.aggregateType)).toEqual([
+			"Customer",
+		]);
+	});
+});
+
+describe("the retention a place takes", () => {
+	test("is held to the preset's minimum when it is the preset's own rule", () => {
+		const own = definePreset({
+			name: "short-rule",
+			categories: {
+				contact: {
+					retention: { rule: rule("1 day"), minimum: "6 years" },
+					clause: "s. 9",
+				},
+			},
+		});
+
+		const error = violation(
+			placed(source("Customer", Registered), settingsOf(own)),
+		);
+
+		expect(rulesOf(error.findings)).toEqual([
+			["retention", "Customer", "email", "s. 9"],
+		]);
+	});
+
+	test("may not replace the preset's rule with another, and may state the same", () => {
+		const threeYears = rule("3 years");
+		const settings = settingsOf(gdpr({ retention: threeYears }));
+
+		const error = violation(
+			placed(
+				source("Customer", Registered, { retention: rule("1 day") }),
+				settings,
+			),
+		);
+
+		expect(rulesOf(error.findings)).toEqual([
+			["retention.rule", "Customer", "email", "GDPR Art. 5(1)(e)"],
+		]);
+
+		const same = placed(
+			source("Customer", Registered, { retention: rule("3 years") }),
+			settings,
+		);
+
+		expect(Exit.isSuccess(same) && same.value.config.retention).toEqual(
+			threeYears,
+		);
+	});
+
+	test("keeps the preset's rule for a category the place leaves unset", () => {
+		const healthRule = rule("10 years", "6 years");
+		const contactRule = rule("1 year");
+
+		const own = definePreset({
+			name: "ward",
+			categories: {
+				contact: { protection: "encrypted" },
+				health: {
+					protection: "encrypted",
+					retention: { rule: healthRule, minimum: "6 years" },
+					clause: "s. 12",
+				},
+			},
+		});
+
+		const settings = settingsOf(own);
+
+		const exit = placed(
+			source("Patient", Admitted, {
+				retention: { byCategory: { contact: contactRule } },
+			}),
+			settings,
+		);
+
+		expect(Exit.isSuccess(exit) && exit.value.config.retention).toEqual({
+			byCategory: { contact: contactRule, health: healthRule },
+		});
+		expect(settings.sources()[0]?.retention).toEqual({
+			byCategory: { contact: contactRule, health: healthRule },
+		});
+	});
+
+	test("from the preset reaches only a source that declares a field", () => {
+		const settings = settingsOf(gdpr({ retention: rule("1 day") }));
+		const catalog = placed(source("PublicCatalog", Counted), settings);
+
+		expect(Exit.isSuccess(catalog) && catalog.value.config.retention).toBe(
+			undefined,
+		);
+		expect(settings.sources()[0]?.retention).toBeUndefined();
+
+		const own = rule("2 days");
+		const kept = placed(
+			source("PublicLog", Counted, { retention: own }),
+			settings,
+		);
+
+		expect(Exit.isSuccess(kept) && kept.value.config.retention).toEqual(own);
+	});
+});
+
+describe("a preset's own rules", () => {
+	const twoAtMost = ({
+		wiring,
+	}: {
+		readonly wiring: {
+			readonly sources?: ReadonlyArray<{ aggregateType: string }> | undefined;
+		};
+	}) =>
+		(wiring.sources ?? []).length > 1
+			? [
+					{
+						rule: "one-source",
+						source: wiring.sources![1]!.aggregateType,
+						schema: "events" as const,
+						event: "",
+						path: "",
+						clause: "own clause",
+						message: "one source at most (one-source)",
+					},
+				]
+			: [];
+
+	test("see every source built under the preset, and keep their clause", () => {
+		const own = definePreset({ name: "single", rules: [twoAtMost] });
+		const settings = settingsOf(combine(gdpr(), own));
+
+		expect(
+			Exit.isSuccess(placed(source("Customer", Registered), settings)),
+		).toBe(true);
+
+		const error = violation(placed(source("Counter", Counted), settings));
+
+		expect(rulesOf(error.findings)).toEqual([
+			["one-source", "Counter", "", "own clause"],
+		]);
+		expect(settings.sources().map((each) => each.aggregateType)).toEqual([
+			"Customer",
+		]);
+	});
+
+	test("answer under a name of their own, even one a framework check defers", () => {
+		const own = definePreset({
+			name: "custom",
+			rules: [
+				({ fields }) =>
+					fields
+						.filter((field) => field.path === "email")
+						.map((field) => ({
+							rule: "reads",
+							source: field.source,
+							schema: field.schema,
+							event: field.event,
+							path: field.path,
+							message: "no email (reads)",
+						})),
+			],
+		});
+
+		const error = violation(
+			placed(source("Customer", Registered), settingsOf(own)),
+		);
+
+		expect(rulesOf(error.findings)).toEqual([
+			["reads", "Customer", "email", undefined],
+		]);
+	});
+});
+
+describe("what describePrivacy lists", () => {
+	test("leaves out a place that was refused, however often it is tried", () => {
+		const settings = settingsOf();
+
+		for (let attempt = 0; attempt < 2; attempt++) {
+			violation(
+				placed(
+					source("Customer", Registered, { protect: unprotected() }),
+					settings,
+				),
+			);
+		}
+
+		expect(settings.sources()).toEqual([]);
+		expect(overridesOf(settings)).toEqual([]);
+	});
+
+	test("lists an accepted override under a preset of categories by its place and its clause, once", () => {
+		const own = definePreset({
+			name: "provincial-health",
+			categories: {
+				contact: { protection: ["kept-apart", "encrypted"], clause: "s. 34" },
+			},
+		});
+
+		const settings = settingsOf(own);
+
+		for (let attempt = 0; attempt < 2; attempt++) {
+			placed(
+				source("Customer", Registered, { protect: named("kept-apart") }),
+				settings,
+			);
+		}
+
+		expect(settings.sources().length).toBe(1);
+		expect(overridesOf(settings)).toEqual([
+			{
+				setting: "protection",
+				value: "kept-apart",
+				preset: "provincial-health",
+				from: "override",
+				place: "Customer",
+				clause: "s. 34",
+			},
+		]);
+	});
+});
+
+describe("an override's value", () => {
+	test("is refused where the setting takes no such value, reason or not, and is not recorded", () => {
+		const settings = settingsOf();
+
+		for (const value of ["unsafe", "SAFE"]) {
+			const findings = settings.override({
+				setting: "failure-text",
+				place: "billing-queue",
+				schema: "queue",
+				value,
+				reason: "we read it",
+			});
+
+			expect(rulesOf(findings)).toEqual([
+				["failure-text", "billing-queue", "failure-text", "GDPR Art. 5(1)(f)"],
+			]);
+			expect(findings[0]?.message).toContain("no value of the setting");
+		}
+
+		expect(
+			rulesOf(
+				settings.override({
+					setting: "reads.keep",
+					place: "audit",
+					value: "forever",
+				}),
+			),
+		).toEqual([["reads.keep", "audit", "reads.keep", undefined]]);
+
+		expect(overridesOf(settings)).toEqual([]);
+	});
+
+	test("that weakens needs a reason with words in it", () => {
+		const settings = settingsOf();
+
+		for (const reason of ["", "   "]) {
+			expect(
+				settings.override({
+					setting: "failure-text",
+					place: "billing-queue",
+					schema: "queue",
+					value: "full",
+					reason,
+				}),
+			).toHaveLength(1);
+		}
+
+		expect(
+			settings.override({
+				setting: "export",
+				place: "Archive",
+				value: false,
+				reason: "archived records are exported elsewhere",
+			}),
+		).toEqual([]);
+	});
+});
+
+describe("a source built outside the preset", () => {
+	test("on a database the preset is in force for is refused, naming the source, the path and the clause", () => {
+		const store = {};
+		const settings = settingsOf();
+
+		expect(claimPrivacyStores(settings, [store])).toEqual([]);
+
+		let thrown: unknown;
+
+		try {
+			refuseOutsidePrivacy(
+				store,
+				source("Customer", Registered) as Parameters<
+					typeof refuseOutsidePrivacy
+				>[1],
+			);
+		} catch (error) {
+			thrown = error;
+		}
+
+		expect(thrown).toBeInstanceOf(PolicyViolation);
+		expect(rulesOf((thrown as PolicyViolation).findings)).toEqual([
+			["outside-preset", "Customer", "email", "GDPR Art. 32(1)(a)"],
+		]);
+	});
+
+	test("before the preset is put in force is refused when it is", () => {
+		const store = {};
+
+		refuseOutsidePrivacy(
+			store,
+			source("Customer", Registered) as Parameters<
+				typeof refuseOutsidePrivacy
+			>[1],
+		);
+
+		expect(rulesOf(claimPrivacyStores(settingsOf(), [store]))).toEqual([
+			["outside-preset", "Customer", "email", "GDPR Art. 32(1)(a)"],
+		]);
+	});
+
+	test("is refused when a source under the preset is built on the same database", () => {
+		const store = {};
+
+		refuseOutsidePrivacy(
+			store,
+			source("Customer", Registered) as Parameters<
+				typeof refuseOutsidePrivacy
+			>[1],
+		);
+
+		const error = violation(
+			placed(source("Order", Registered), settingsOf(), at(store)),
+		);
+
+		expect(rulesOf(error.findings)).toEqual([
+			["outside-preset", "Customer", "email", "GDPR Art. 32(1)(a)"],
+		]);
+	});
+
+	test("with no declared field, or on another database, is let be", () => {
+		const store = {};
+
+		claimPrivacyStores(settingsOf(), [store]);
+
+		expect(() =>
+			refuseOutsidePrivacy(
+				store,
+				source("Counter", Counted) as Parameters<
+					typeof refuseOutsidePrivacy
+				>[1],
+			),
+		).not.toThrow();
+		expect(() =>
+			refuseOutsidePrivacy(
+				{},
+				source("Customer", Registered) as Parameters<
+					typeof refuseOutsidePrivacy
+				>[1],
+			),
+		).not.toThrow();
+	});
 });

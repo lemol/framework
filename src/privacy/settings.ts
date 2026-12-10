@@ -6,14 +6,16 @@
  */
 import {
 	type BoundProtection,
+	claimPrivacyStores,
 	makePrivacySettings,
+	PolicyViolation,
 	type PresetSetting,
 	type Preset,
 	PrivacySettings,
 	type Protection,
 	type ProtectionTarget,
 } from "@lemol/framework/core";
-import { Context, Effect, Layer } from "effect";
+import { Context, Effect, Layer, Option } from "effect";
 import { encrypted } from "./encrypted";
 import { BatchSubjectKeys, SubjectKeys, SyncSubjectKeys } from "./keys";
 
@@ -57,15 +59,20 @@ const encryptedWith = (
  * layer is given: provide `SubjectKeys` under it, with `SyncSubjectKeys`
  * for synchronous SQLite and `BatchSubjectKeys` for D1, libSQL and the
  * other asynchronous SQLite stores — `layerSqliteSubjectKeys` and
- * `layerSqliteAsyncSubjectKeys` provide both. A place that keeps its
- * values apart says so with its own `protect: keptApart()`.
+ * `layerSqliteAsyncSubjectKeys` provide both. A store whose face needs a
+ * key service the layer was not given is refused when it is built, naming
+ * the source and the preset. A place that keeps its values apart says so
+ * with its own `protect: keptApart()`.
  *
  * A place that breaks the preset — a protection it does not accept,
  * `unprotected()`, a forbidden category in any schema, a retention rule
- * under its minimum, a rule of the preset's own — dies with
- * `PolicyViolation`, each finding naming the source, the path and the
- * clause, so the application fails at start. With no `layerPrivacy`,
- * nothing changes.
+ * under its minimum or other than the preset's, a rule of the preset's own
+ * over the sources built so far — dies with `PolicyViolation`, each finding
+ * naming the source, the path and the clause, so the application fails at
+ * start. So does a source with a declared field built outside this layer
+ * on a database handle it is in force for: one this layer is built with,
+ * or one a source under it is built on. With no `layerPrivacy`, nothing
+ * changes.
  *
  * A preset serves its regime's clauses; it does not make an application
  * compliant.
@@ -76,20 +83,48 @@ export const layerPrivacy = (
 	Layer.effect(
 		PrivacySettings,
 		Effect.gen(function* () {
-			const context = yield* Effect.context<SubjectKeys>();
+			const context =
+				(yield* Effect.context<SubjectKeys>()) as Context.Context<unknown>;
+
 			const keys = Context.pick(
 				SubjectKeys,
 				SyncSubjectKeys,
 				BatchSubjectKeys,
-			)(context as Context.Context<unknown>) as Context.Context<
+			)(context) as Context.Context<
 				SubjectKeys | SyncSubjectKeys | BatchSubjectKeys
 			>;
 
+			const has = (tag: typeof SyncSubjectKeys | typeof BatchSubjectKeys) =>
+				Option.isSome(Context.getOption(context, tag as never));
+
 			const protection = encryptedWith(keys);
 
-			return makePrivacySettings(preset, {
+			const settings = makePrivacySettings(preset, {
 				apply: (name) => (name === "encrypted" ? protection : undefined),
+				lacks: (name, face) => {
+					if (name !== "encrypted") return undefined;
+
+					if (face === "syncTransform" && !has(SyncSubjectKeys)) {
+						return "SyncSubjectKeys, which a synchronous SQLite store reads (layerSqliteSubjectKeys provides it)";
+					}
+
+					if (face === "batchTransform" && !has(BatchSubjectKeys)) {
+						return "BatchSubjectKeys, which an asynchronous SQLite store reads (layerSqliteAsyncSubjectKeys provides it)";
+					}
+
+					return undefined;
+				},
 			});
+
+			// Every handle this layer is built with is held to the preset: a
+			// source built on one outside the layer is refused.
+			const outside = claimPrivacyStores(settings, context.mapUnsafe.values());
+
+			if (outside.length > 0) {
+				return yield* Effect.die(new PolicyViolation(outside));
+			}
+
+			return settings;
 		}),
 	);
 

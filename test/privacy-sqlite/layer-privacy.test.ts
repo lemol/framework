@@ -1,11 +1,14 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import {
+	combine,
 	definePreset,
 	personal,
+	type PolicyCheck,
 	PolicyViolation,
 	unprotected,
 } from "@lemol/framework/core";
 import {
+	SQLiteRepository,
 	SqliteAsyncDatabase,
 	SqliteDatabase,
 	makeAsyncSQLiteRepository,
@@ -18,7 +21,9 @@ import {
 	makeSQLiteRepository,
 } from "@lemol/framework/eventstore-sqlite";
 import {
+	SubjectKeys,
 	describePrivacy,
+	encrypted,
 	gdpr,
 	layerPrivacy,
 	pciDss,
@@ -29,7 +34,7 @@ import {
 	layerSqliteAsyncSubjectKeys,
 	layerSqliteSubjectKeys,
 } from "@lemol/framework/privacy-sqlite";
-import { Cause, Effect, Exit, Layer, Result, Schema } from "effect";
+import { Cause, Context, Effect, Exit, Layer, Result, Schema } from "effect";
 import {
 	CustomerState,
 	customerSource,
@@ -101,6 +106,81 @@ const paymentConfig = {
 const defectOf = (exit: Exit.Exit<unknown, unknown>): unknown =>
 	Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
 
+const findingsOf = (exit: Exit.Exit<unknown, unknown>) => {
+	const defect = defectOf(exit);
+
+	if (!(defect instanceof PolicyViolation)) {
+		throw new Error(`expected a PolicyViolation, got ${String(defect)}`);
+	}
+
+	return defect.findings.map((each) => [
+		each.rule,
+		each.source,
+		each.path,
+		each.clause,
+	]);
+};
+
+interface Row {
+	readonly aggregate_type?: string;
+	readonly payload: string;
+}
+
+const sealed = (value: unknown) =>
+	typeof value === "string" && value.startsWith("pd1.A256GCM.");
+
+/**
+ * The rows of one role — one aggregate type's events, or the snapshots —
+ * counted, with whether each holds every field named sealed.
+ */
+const role = (
+	rows: ReadonlyArray<Row>,
+	fields: ReadonlyArray<string>,
+	aggregateType?: string,
+) => {
+	const own = rows.filter(
+		(row) =>
+			aggregateType === undefined || row.aggregate_type === aggregateType,
+	);
+
+	return {
+		count: own.length,
+		sealed:
+			own.length > 0 &&
+			own.every((row) => {
+				const payload = JSON.parse(row.payload) as Record<string, unknown>;
+
+				return fields.every((field) => sealed(payload[field]));
+			}),
+	};
+};
+
+const Repo = Context.Service<{ readonly built: true }>(
+	"test/layer-privacy/Repo",
+);
+
+/** An application's own rule: no source named Legacy. */
+const noLegacy: PolicyCheck = ({ wiring }) =>
+	(wiring.sources ?? [])
+		.filter((each) => each.aggregateType === "Legacy")
+		.map((each) => ({
+			rule: "no-legacy",
+			source: each.aggregateType,
+			schema: "events" as const,
+			event: "",
+			path: "",
+			clause: "s. 40",
+			message: `${each.aggregateType} is retired (no-legacy)`,
+		}));
+
+const provincialHealth = definePreset({
+	name: "provincial-health",
+	categories: {
+		contact: { protection: "encrypted", clause: "s. 12(1)" },
+	},
+	rules: [noLegacy],
+});
+
 describe.each([...sqliteDrivers])(
 	"layerPrivacy on synchronous SQLite through %s",
 	(_name, open) => {
@@ -129,11 +209,20 @@ describe.each([...sqliteDrivers])(
 					...handle.db.all("SELECT payload FROM snapshots"),
 				]);
 
-			return { handle, keys, under, raw };
+			const rows = () => ({
+				events: handle.db.all(
+					"SELECT aggregate_type, payload FROM events",
+				) as ReadonlyArray<Row>,
+				snapshots: handle.db.all(
+					"SELECT payload FROM snapshots",
+				) as ReadonlyArray<Row>,
+			});
+
+			return { handle, db, keys, under, raw, rows };
 		};
 
 		it("under gdpr() and nothing else, stores a declared field encrypted, its snapshot too", async () => {
-			const { handle, under, raw } = await setup();
+			const { handle, under, raw, rows } = await setup();
 
 			try {
 				const state = await Effect.runPromise(
@@ -166,10 +255,22 @@ describe.each([...sqliteDrivers])(
 				);
 
 				const stored = raw();
+				const { events, snapshots } = rows();
 
 				for (const secret of secrets) expect(stored).not.toContain(secret);
 
-				expect(stored).toContain("pd1.A256GCM.");
+				expect(role(events, ["name", "email"], "Customer")).toEqual({
+					count: 1,
+					sealed: true,
+				});
+				expect(role(events, ["name", "email"], "CustomerTagged")).toEqual({
+					count: 1,
+					sealed: true,
+				});
+				expect(role(snapshots, ["name", "email"])).toEqual({
+					count: 1,
+					sealed: true,
+				});
 				expect(state).toMatchObject({
 					name: "Secret Name",
 					email: "secret@example.com",
@@ -205,7 +306,7 @@ describe.each([...sqliteDrivers])(
 		});
 
 		it("under pciDss(), refuses a security code at start and keeps the card number unreadable", async () => {
-			const { handle, under, raw } = await setup();
+			const { handle, under, raw, rows } = await setup();
 
 			try {
 				const refused = await Effect.runPromiseExit(
@@ -249,6 +350,10 @@ describe.each([...sqliteDrivers])(
 				);
 
 				expect(raw()).not.toContain("4111111111111111");
+				expect(role(rows().events, ["pan"], "Payment")).toEqual({
+					count: 1,
+					sealed: true,
+				});
 			} finally {
 				handle.close();
 			}
@@ -278,46 +383,182 @@ describe.each([...sqliteDrivers])(
 			}
 		});
 
-		it("describePrivacy lists an application's own preset by its own name, and an override by its place", async () => {
+		it("describePrivacy lists an application's own preset, combined with gdpr(), by its own name, and an accepted override by its place; its own rule refuses a bad model at start", async () => {
 			const { handle, under } = await setup();
 
-			const own = definePreset({
-				name: "provincial-health",
-				categories: {
-					contact: { protection: "encrypted", clause: "s. 12(1)" },
-				},
-			});
-
 			try {
-				const described = await Effect.runPromise(
+				const out = await Effect.runPromise(
 					Effect.gen(function* () {
 						yield* makeSqliteTaggedEventStore({
 							...customerSource,
 							aggregateType: "CustomerTagged",
-							protect: unprotected(),
+							protect: encrypted(),
+						});
+
+						const legacy = yield* makeSQLiteRepository({
+							...repositoryConfig,
+							aggregateType: "Legacy",
 						}).pipe(Effect.exit);
 
-						return yield* describePrivacy();
-					}).pipe(Effect.provide(under(own))),
+						return { legacy, described: yield* describePrivacy() };
+					}).pipe(Effect.provide(under(combine(gdpr(), provincialHealth)))),
 				);
 
-				expect(described).toEqual([
+				expect(findingsOf(out.legacy)).toEqual([
+					["no-legacy", "Legacy", "", "s. 40"],
+				]);
+				expect(
+					out.described.filter(
+						(entry) =>
+							entry.category === "contact" && entry.setting === "protection",
+					),
+				).toMatchObject([
 					{
-						setting: "protection",
-						category: "contact",
-						value: ["encrypted"],
 						preset: "provincial-health",
 						from: "preset",
-						clause: "s. 12(1)",
-					},
-					{
-						setting: "protection",
-						value: "none",
-						preset: "provincial-health",
-						from: "override",
-						place: "CustomerTagged",
+						clause: "GDPR Art. 32(1)(a); s. 12(1)",
 					},
 				]);
+				expect(
+					out.described.filter((entry) => entry.from === "override"),
+				).toEqual([
+					{
+						setting: "protection",
+						value: "encrypted",
+						preset: "gdpr + provincial-health",
+						from: "override",
+						place: "CustomerTagged",
+						clause: expect.stringContaining("s. 12(1)"),
+					},
+				]);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("describePrivacy leaves out a place refused at start", async () => {
+			const { handle, under } = await setup();
+
+			try {
+				const described = await Effect.runPromise(
+					Effect.gen(function* () {
+						for (let attempt = 0; attempt < 2; attempt++) {
+							const exit = yield* makeSqliteTaggedEventStore({
+								...customerSource,
+								aggregateType: "CustomerTagged",
+								protect: unprotected(),
+							}).pipe(Effect.exit);
+
+							expect(Exit.isFailure(exit)).toBe(true);
+						}
+
+						return yield* describePrivacy();
+					}).pipe(Effect.provide(under(provincialHealth))),
+				);
+
+				expect(described.filter((entry) => entry.from === "override")).toEqual(
+					[],
+				);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("refuses at start a repository built beside the preset on the same database, before its first write", async () => {
+			const { handle, db, under, rows } = await setup();
+
+			try {
+				const exit = await Effect.runPromiseExit(
+					Effect.gen(function* () {
+						yield* Repo;
+					}).pipe(
+						Effect.provide(
+							Layer.merge(
+								under(gdpr()),
+								Layer.effect(
+									Repo,
+									Effect.gen(function* () {
+										const customers =
+											yield* makeSQLiteRepository(repositoryConfig);
+
+										Result.getOrThrow(
+											customers.save(
+												"cus-1",
+												0,
+												[
+													registered(
+														"cus-1",
+														"Secret Name",
+														"secret@example.com",
+													),
+												],
+												metadata,
+											),
+										);
+
+										return { built: true as const };
+									}),
+								).pipe(Layer.provide(db)),
+							),
+						),
+					),
+				);
+
+				expect(findingsOf(exit)).toContainEqual([
+					"outside-preset",
+					"Customer",
+					"email",
+					"GDPR Art. 32(1)(a)",
+				]);
+				expect(rows().events).toEqual([]);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("refuses a repository constructed directly on a database the preset is in force for", async () => {
+			const { handle, under } = await setup();
+
+			try {
+				await Effect.runPromise(
+					makeSQLiteRepository(repositoryConfig).pipe(
+						Effect.provide(under(gdpr())),
+					),
+				);
+
+				expect(() => new SQLiteRepository(handle.db, repositoryConfig)).toThrow(
+					PolicyViolation,
+				);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("refuses at start a store whose keys the layer was not given, naming the source and the preset", async () => {
+			const { handle, db, keys } = await setup();
+
+			const onlySubjectKeys = Layer.effect(
+				SubjectKeys,
+				Effect.service(SubjectKeys),
+			).pipe(Layer.provide(keys));
+
+			try {
+				const exit = await Effect.runPromiseExit(
+					makeSQLiteRepository(repositoryConfig).pipe(
+						Effect.provide(
+							layerPrivacy(gdpr()).pipe(
+								Layer.provide(onlySubjectKeys),
+								Layer.provideMerge(db),
+							),
+						),
+					),
+				);
+
+				expect(findingsOf(exit)).toEqual([
+					["protection", "Customer", "", "GDPR Art. 32(1)(a)"],
+				]);
+				expect(String(defectOf(exit))).toContain("SyncSubjectKeys");
+				expect(String(defectOf(exit))).toContain("gdpr");
 			} finally {
 				handle.close();
 			}
@@ -355,11 +596,31 @@ describe.each([...asyncSqliteDrivers])(
 					...(await handle.db.all("SELECT payload FROM snapshots")),
 				]);
 
-			return { handle, under, raw };
+			const rows = async () => ({
+				events: (await handle.db.all(
+					"SELECT aggregate_type, payload FROM events",
+				)) as ReadonlyArray<Row>,
+				snapshots: (await handle.db.all(
+					"SELECT payload FROM snapshots",
+				)) as ReadonlyArray<Row>,
+			});
+
+			const subjectKeysOnly = Layer.effect(
+				SubjectKeys,
+				Effect.service(SubjectKeys),
+			).pipe(
+				Layer.provide(
+					layerSqliteAsyncSubjectKeys().pipe(
+						Layer.provideMerge(Layer.merge(db, wrapLayer)),
+					),
+				),
+			);
+
+			return { handle, db, under, raw, rows, subjectKeysOnly };
 		};
 
 		it("under gdpr() and nothing else, stores a declared field encrypted", async () => {
-			const { handle, under, raw } = await setup();
+			const { handle, under, raw, rows } = await setup();
 
 			try {
 				const state = await Effect.runPromise(
@@ -391,10 +652,22 @@ describe.each([...asyncSqliteDrivers])(
 				);
 
 				const stored = await raw();
+				const { events, snapshots } = await rows();
 
 				for (const secret of secrets) expect(stored).not.toContain(secret);
 
-				expect(stored).toContain("pd1.A256GCM.");
+				expect(role(events, ["name", "email"], "Customer")).toEqual({
+					count: 1,
+					sealed: true,
+				});
+				expect(role(events, ["name", "email"], "CustomerTagged")).toEqual({
+					count: 1,
+					sealed: true,
+				});
+				expect(role(snapshots, ["name", "email"])).toEqual({
+					count: 1,
+					sealed: true,
+				});
 				expect(state).toMatchObject({ email: "secret@example.com" });
 			} finally {
 				handle.close();
@@ -402,7 +675,7 @@ describe.each([...asyncSqliteDrivers])(
 		});
 
 		it("under pciDss(), refuses a security code at start and keeps the card number unreadable", async () => {
-			const { handle, under, raw } = await setup();
+			const { handle, under, raw, rows } = await setup();
 
 			try {
 				const refused = await Effect.runPromiseExit(
@@ -411,7 +684,9 @@ describe.each([...asyncSqliteDrivers])(
 					),
 				);
 
-				expect(defectOf(refused)).toBeInstanceOf(PolicyViolation);
+				expect(findingsOf(refused)).toEqual([
+					["forbidden-category", "Payment", "cvv", "PCI DSS 3.3.1.2"],
+				]);
 
 				await Effect.runPromise(
 					Effect.gen(function* () {
@@ -434,6 +709,10 @@ describe.each([...asyncSqliteDrivers])(
 				);
 
 				expect(await raw()).not.toContain("4111111111111111");
+				expect(role((await rows()).events, ["pan"], "Payment")).toEqual({
+					count: 1,
+					sealed: true,
+				});
 			} finally {
 				handle.close();
 			}
@@ -454,6 +733,30 @@ describe.each([...asyncSqliteDrivers])(
 
 				expect(error).toBeInstanceOf(PolicyViolation);
 				expect(error.message).toContain("GDPR Art. 32(1)(a)");
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("refuses at start a store whose batch keys the layer was not given, naming the source and the preset", async () => {
+			const { handle, db, subjectKeysOnly } = await setup();
+
+			try {
+				const exit = await Effect.runPromiseExit(
+					makeAsyncSQLiteRepository(repositoryConfig).pipe(
+						Effect.provide(
+							layerPrivacy(gdpr()).pipe(
+								Layer.provide(subjectKeysOnly),
+								Layer.provideMerge(db),
+							),
+						),
+					),
+				);
+
+				expect(findingsOf(exit)).toEqual([
+					["protection", "Customer", "", "GDPR Art. 32(1)(a)"],
+				]);
+				expect(String(defectOf(exit))).toContain("BatchSubjectKeys");
 			} finally {
 				handle.close();
 			}

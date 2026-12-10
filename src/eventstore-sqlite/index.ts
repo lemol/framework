@@ -26,9 +26,9 @@ import {
 	refuseProtectWithPayload,
 	refuseReservedAggregateType,
 	isUnprotected,
-	type Protection,
-	type ProtectionTarget,
 	underPrivacy,
+	refuseOutsidePrivacy,
+	type PolicySource,
 	type EventSubject,
 	type PayloadContext,
 	isForgotten,
@@ -235,30 +235,16 @@ export interface SQLiteRepositoryConfig<
 }
 
 /**
- * The face of the protection the preset in force turns on, for a store
- * whose config states none: nothing with no preset, or where the preset
- * protects nothing the source declares.
+ * The configs the makers built under `underPrivacy`: a repository
+ * constructed with one has been held to the preset in force, if any. One
+ * constructed directly is held to the database it is built on.
  */
-const presetFace = <T>(
-	protect: Protection<never> | undefined,
-	target: ProtectionTarget,
-	face: "syncTransform" | "batchTransform",
-): Effect.Effect<T | undefined> => {
-	if (protect === undefined) return Effect.succeed(undefined);
+const placedConfigs = new WeakSet<object>();
 
-	const effect = (protect.bind(target) as unknown as Record<string, unknown>)[
-		face
-	];
+const placedConfig = <C extends object>(config: C): C => {
+	placedConfigs.add(config);
 
-	if (effect === undefined) {
-		return Effect.die(
-			new Error(
-				`${target.aggregateType} takes its protection from the preset in force, which has no ${face === "syncTransform" ? "synchronous" : "batch"} face for this store`,
-			),
-		);
-	}
-
-	return effect as Effect.Effect<T>;
+	return config;
 };
 
 export function makeSQLiteRepository<
@@ -294,14 +280,15 @@ export function makeSQLiteRepository<
 
 	return Effect.gen(function* () {
 		const db = yield* SqliteDatabase;
-		const placed = yield* underPrivacy(config);
+		const placed = yield* underPrivacy(config, {
+			store: db,
+			face: "syncTransform",
+		});
+
 		const payload =
 			bound === undefined
-				? ((yield* presetFace<SyncPayloadTransform>(
-						placed.protect,
-						target,
-						"syncTransform",
-					)) ?? config.payload)
+				? ((placed.payload as SyncPayloadTransform | undefined) ??
+					config.payload)
 				: yield* (
 						bound as {
 							readonly syncTransform: Effect.Effect<
@@ -312,11 +299,10 @@ export function makeSQLiteRepository<
 						}
 					).syncTransform;
 
-		return new SQLiteRepository(db, {
-			...placed.config,
-			protect: undefined,
-			payload,
-		});
+		return new SQLiteRepository(
+			db,
+			placedConfig({ ...placed.config, protect: undefined, payload }),
+		);
 	});
 }
 
@@ -557,6 +543,12 @@ export class SQLiteRepository<
 			throw new Error(
 				`${config.aggregateType} states protect: bind it with makeSQLiteRepository before constructing a repository, so declared fields are never stored in the clear`,
 			);
+		}
+
+		// Built directly, it is held to the database it is built on: one a
+		// preset is in force for refuses a source with a declared field.
+		if (!placedConfigs.has(config)) {
+			refuseOutsidePrivacy(db, config as unknown as PolicySource);
 		}
 
 		this.upcasters = config.upcasters ?? {};
@@ -1417,6 +1409,12 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 			throw new Error(
 				`${config.aggregateType} states protect: bind it with makeAsyncSQLiteRepository before constructing a repository, so declared fields are never stored in the clear`,
 			);
+		}
+
+		// Built directly, it is held to the database it is built on: one a
+		// preset is in force for refuses a source with a declared field.
+		if (!placedConfigs.has(config)) {
+			refuseOutsidePrivacy(db, config as unknown as PolicySource);
 		}
 
 		this.upcasters = config.upcasters ?? {};
@@ -2365,14 +2363,15 @@ export function makeAsyncSQLiteRepository<
 
 	return Effect.gen(function* () {
 		const db = yield* SqliteAsyncDatabase;
-		const placed = yield* underPrivacy(config);
+		const placed = yield* underPrivacy(config, {
+			store: db,
+			face: "batchTransform",
+		});
+
 		const payload =
 			bound === undefined
-				? ((yield* presetFace<SqliteBatchPayloadTransform>(
-						placed.protect,
-						target,
-						"batchTransform",
-					)) ?? config.payload)
+				? ((placed.payload as SqliteBatchPayloadTransform | undefined) ??
+					config.payload)
 				: yield* (
 						bound as {
 							readonly batchTransform: Effect.Effect<
@@ -2383,11 +2382,10 @@ export function makeAsyncSQLiteRepository<
 						}
 					).batchTransform;
 
-		return new AsyncSQLiteRepository(db, {
-			...placed.config,
-			protect: undefined,
-			payload,
-		});
+		return new AsyncSQLiteRepository(
+			db,
+			placedConfig({ ...placed.config, protect: undefined, payload }),
+		);
 	});
 }
 
@@ -3180,14 +3178,15 @@ export function makeSqliteTaggedEventStore<Event, R = never>(
 	}
 
 	return Effect.gen(function* () {
-		const placed = yield* underPrivacy(config);
+		const placed = yield* underPrivacy(config, {
+			store: yield* SqliteDatabase,
+			face: "syncTransform",
+		});
+
 		const payload =
 			bound === undefined
-				? ((yield* presetFace<SyncPayloadTransform>(
-						placed.protect,
-						target,
-						"syncTransform",
-					)) ?? config.payload)
+				? ((placed.payload as SyncPayloadTransform | undefined) ??
+					config.payload)
 				: yield* bound.syncTransform;
 
 		return yield* makeSqliteTaggedStore({
@@ -3804,14 +3803,15 @@ export function makeSqliteAsyncTaggedEventStore<Event, R = never>(
 	}
 
 	return Effect.gen(function* () {
-		const placed = yield* underPrivacy(config);
+		const placed = yield* underPrivacy(config, {
+			store: yield* SqliteAsyncDatabase,
+			face: "batchTransform",
+		});
+
 		const payload =
 			bound === undefined
-				? ((yield* presetFace<SqliteBatchPayloadTransform>(
-						placed.protect,
-						target,
-						"batchTransform",
-					)) ?? config.payload)
+				? ((placed.payload as SqliteBatchPayloadTransform | undefined) ??
+					config.payload)
 				: yield* bound.batchTransform;
 
 		return yield* makeSqliteAsyncTaggedStore({
