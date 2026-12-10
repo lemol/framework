@@ -51,3 +51,4 @@ export * from "./subjects";
 export * from "./access";
 export * from "./pseudonym";
 export * from "./erasure";
+export * from "./rewrite";

@@ -52,6 +52,30 @@ export type SqliteRewriteEventsOptions<
 	R = never,
 > = RewriteEventsOptions<E, R> & SqliteRewriteTables;
 
+/**
+ * What the lower face of a rewrite answers for one event: the payload to
+ * store, and statements to commit in the same batch, after the event's update
+ * and its record, so they commit with the change or not at all: an index
+ * row, a key a protection made.
+ */
+export interface SqliteRewriteAnswer {
+	readonly payload: Schema.Json;
+	readonly statements?: ReadonlyArray<BatchStatement> | undefined;
+}
+
+/**
+ * `SqliteRewriteEventsOptions` whose transform also answers statements: what
+ * a rewrite built on this one, such as adopting a protection, needs.
+ */
+export type SqliteRewriteWithOptions<E = never, R = never> = Omit<
+	SqliteRewriteEventsOptions<E, R>,
+	"transform"
+> & {
+	readonly transform: (
+		event: StoredEvent,
+	) => Effect.Effect<SqliteRewriteAnswer | undefined, E, R>;
+};
+
 /** Where each run of a rewrite keeps its place, beside its records. */
 export const eventRewriteRunsTableName = (
 	rewritesTable = DEFAULT_EVENT_REWRITES_TABLE,
@@ -165,6 +189,7 @@ interface Change {
 	readonly next: string;
 	readonly before: string;
 	readonly after: string;
+	readonly statements: ReadonlyArray<BatchStatement>;
 }
 
 /** One read, the same whether the database answers at once or later. */
@@ -232,7 +257,7 @@ class Conflict {
 const rewriteWith = <E, R>(
 	query: Query,
 	commit: Commit,
-	options: SqliteRewriteEventsOptions<E, R>,
+	options: SqliteRewriteWithOptions<E, R>,
 ): Effect.Effect<RewriteResult, E | DataError, R> => {
 	const events = options.eventsTable ?? "events";
 	const rewrites = options.rewritesTable ?? DEFAULT_EVENT_REWRITES_TABLE;
@@ -337,18 +362,25 @@ const rewriteWith = <E, R>(
 					storageError(`Failed to read event ${row.event_id}`, error),
 			}),
 			(event) =>
-				Effect.flatMap(answerOf(options.transform, event), (answer) =>
+				Effect.flatMap(options.transform(event), (answer) =>
 					Effect.try({
 						try: (): Change | undefined => {
 							if (answer === undefined) return undefined;
 
-							const next = JSON.stringify(answer);
+							const next = JSON.stringify(answer.payload);
 							const before = hashPayload(event.payload);
 							const after = hashPayload(JSON.parse(next) as Schema.Json);
 
 							return before === after
 								? undefined
-								: { event, stored: row.payload, next, before, after };
+								: {
+										event,
+										stored: row.payload,
+										next,
+										before,
+										after,
+										statements: answer.statements ?? [],
+									};
 						},
 						catch: (error) =>
 							storageError(
@@ -398,6 +430,7 @@ const rewriteWith = <E, R>(
 						change.after,
 					],
 				},
+				...change.statements,
 			);
 		}
 
@@ -557,6 +590,26 @@ const rewriteWith = <E, R>(
 export const rewriteSqliteEvents = <E = never, R = never>(
 	options: SqliteRewriteEventsOptions<E, R>,
 ): Effect.Effect<RewriteResult, E | DataError, R | SqliteDatabase> =>
+	rewriteSqliteEventsWith(withPayloads(options));
+
+/** The transform of the upper face, answering a payload alone. */
+const withPayloads = <E, R>(
+	options: SqliteRewriteEventsOptions<E, R>,
+): SqliteRewriteWithOptions<E, R> => ({
+	...options,
+	transform: (event) =>
+		Effect.map(answerOf(options.transform, event), (payload) =>
+			payload === undefined ? undefined : { payload },
+		),
+});
+
+/**
+ * `rewriteSqliteEvents`, whose transform answers statements to commit with
+ * each change as well as its payload.
+ */
+export const rewriteSqliteEventsWith = <E = never, R = never>(
+	options: SqliteRewriteWithOptions<E, R>,
+): Effect.Effect<RewriteResult, E | DataError, R | SqliteDatabase> =>
 	Effect.flatMap(Effect.service(SqliteDatabaseService), (db) =>
 		rewriteWith(
 			<T>(message: string, sql: string, ...params: ReadonlyArray<unknown>) =>
@@ -589,6 +642,15 @@ export const rewriteSqliteEvents = <E = never, R = never>(
  */
 export const rewriteSqliteAsyncEvents = <E = never, R = never>(
 	options: SqliteRewriteEventsOptions<E, R>,
+): Effect.Effect<RewriteResult, E | DataError, R | SqliteAsyncDatabase> =>
+	rewriteSqliteAsyncEventsWith(withPayloads(options));
+
+/**
+ * `rewriteSqliteAsyncEvents`, whose transform answers statements to commit
+ * in each batch as well as each payload.
+ */
+export const rewriteSqliteAsyncEventsWith = <E = never, R = never>(
+	options: SqliteRewriteWithOptions<E, R>,
 ): Effect.Effect<RewriteResult, E | DataError, R | SqliteAsyncDatabase> =>
 	Effect.flatMap(Effect.service(SqliteAsyncDatabaseService), (db) =>
 		rewriteWith(

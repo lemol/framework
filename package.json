@@ -24,6 +24,7 @@
 		"./privacy": "./src/privacy/index.ts",
 		"./privacy-pg": "./src/privacy-pg/index.ts",
 		"./privacy-sqlite": "./src/privacy-sqlite/index.ts",
+		"./privacy-sqlite/rewrite": "./src/privacy-sqlite/rewrite.ts",
 		"./eventstore-libsql": "./src/eventstore-libsql/index.ts",
 		"./integrity": "./src/integrity/index.ts",
 		"./integrity-pg": "./src/integrity-pg/index.ts",
