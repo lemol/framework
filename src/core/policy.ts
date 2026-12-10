@@ -107,7 +107,11 @@ export interface PolicyFinding {
 	readonly schema: PolicyFindingSchema;
 	/** The event's tag; empty when the schema is not an event's. */
 	readonly event: string;
-	/** The field's path, as `personalFields` writes it. */
+	/**
+	 * The field's path, as `personalFields` writes it — except that an
+	 * `undeclared-field` path escapes a literal `[` in a property name, so
+	 * it cannot read as an array step.
+	 */
 	readonly path: string;
 	readonly category?: string | undefined;
 	/** A sentence naming the source, the event, the path and the rule. */
@@ -171,15 +175,25 @@ const categoryKeys: ReadonlySet<string> = new Set([
 
 const retentionKeys: ReadonlySet<string> = new Set(["required", "minimum"]);
 
-const isObject = (value: unknown): boolean =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
+/**
+ * A plain object: a literal, or one made with a null prototype. A class
+ * instance, an array or an `Object.create(proto)` value is not, so every
+ * setting it holds is an own property the checks below can see.
+ */
+const isPlainObject = (value: unknown): value is object => {
+	if (typeof value !== "object" || value === null) return false;
+
+	const prototype = Object.getPrototypeOf(value);
+
+	return prototype === Object.prototype || prototype === null;
+};
 
 const refuseUnknownKeys = (
 	where: string,
 	value: object,
 	known: ReadonlySet<string>,
 ): void => {
-	for (const key of Object.keys(value)) {
+	for (const key of Object.getOwnPropertyNames(value)) {
 		if (!known.has(key)) {
 			refuse(
 				`${where} states "${key}", which is not a setting; it takes ${[...known].join(", ")}`,
@@ -195,8 +209,8 @@ const refuseNonBoolean = (where: string, value: unknown): void => {
 };
 
 /**
- * Read each known setting once, own or inherited, into a plain object that
- * holds only the settings stated. What is validated is this copy, and it is
+ * Read each known own setting once, enumerable or not, into a plain object
+ * that holds only the settings stated. What is validated is this copy, and it is
  * what is stored, so an accessor cannot answer one way to the check and
  * another to the policy.
  */
@@ -207,6 +221,8 @@ const settingsOf = (
 	const settings: Record<string, unknown> = {};
 
 	for (const key of known) {
+		if (!Object.hasOwn(value, key)) continue;
+
 		const setting = (value as Record<string, unknown>)[key];
 
 		if (setting !== undefined) settings[key] = setting;
@@ -220,7 +236,7 @@ const normalizeCategory = (name: string, input: unknown): CategoryPolicy => {
 
 	const at = `category "${name}"`;
 
-	if (!isObject(input)) refuse(`${at} must be an object of settings`);
+	if (!isPlainObject(input)) refuse(`${at} must be a plain object of settings`);
 
 	refuseUnknownKeys(at, input as object, categoryKeys);
 
@@ -230,8 +246,8 @@ const normalizeCategory = (name: string, input: unknown): CategoryPolicy => {
 	refuseNonBoolean(`${at} special`, entry.special);
 
 	if (entry.retention !== undefined) {
-		if (!isObject(entry.retention)) {
-			refuse(`${at} retention must be an object of settings`);
+		if (!isPlainObject(entry.retention)) {
+			refuse(`${at} retention must be a plain object of settings`);
 		}
 
 		refuseUnknownKeys(
@@ -295,12 +311,16 @@ const normalizeCategory = (name: string, input: unknown): CategoryPolicy => {
  * whether its consumers keep only safe failure text, whether reads are
  * recorded, a retention rule and its minimum, whether erasure is allowed,
  * deferred or never, whether it is special — or that it may not be stored at
- * all. Refuses a setting it does not know, naming the category. Each setting
- * is read once, an inherited one included, and the policy keeps what was
+ * all. Takes plain objects — literals, or null-prototype objects — at every
+ * level, and refuses a class instance or an inherited setting; refuses a
+ * setting it does not know, a non-enumerable one included, naming the
+ * category. Each setting is read once, and the policy keeps what was
  * checked; any category name is kept as one, `__proto__` included.
  */
 export const definePolicy = (definition: PolicyDefinition): Policy => {
-	if (!isObject(definition)) refuse("a policy must be an object of settings");
+	if (!isPlainObject(definition)) {
+		refuse("a policy must be a plain object of settings");
+	}
 
 	refuseUnknownKeys("policy", definition, policyKeys);
 
@@ -312,8 +332,12 @@ export const definePolicy = (definition: PolicyDefinition): Policy => {
 
 	refuseNonBoolean("strict", strict);
 
-	if (!isObject(given)) {
+	if (given === undefined) {
 		refuse("a policy states its categories, as an object keyed by name");
+	}
+
+	if (!isPlainObject(given)) {
+		refuse("a policy's categories must be a plain object keyed by name");
 	}
 
 	if (erasure !== undefined && !erasures.has(erasure as string)) {
@@ -321,9 +345,9 @@ export const definePolicy = (definition: PolicyDefinition): Policy => {
 	}
 
 	const categories = Object.fromEntries(
-		Object.entries(given as object).map(([name, entry]) => [
+		Object.getOwnPropertyNames(given).map((name) => [
 			name,
-			normalizeCategory(name, entry),
+			normalizeCategory(name, (given as Record<string, unknown>)[name]),
 		]),
 	) as Record<string, CategoryPolicy>;
 

@@ -875,9 +875,11 @@ const walkUndeclared = (
  * identifier — a string, a record, unknown JSON — and is declared neither
  * `personal(…)` nor `notPersonal(…)`. A declaration on a node covers
  * everything beneath it. The walk passes through what `personalFields`
- * passes through and names paths as it does; a field is reported once, at
- * the first path that reaches it, and a recursive schema is not followed
- * back into itself.
+ * passes through and names paths as it does, except that a literal `[` in a
+ * property name is escaped so it cannot read as an array step (`"tags[]"`
+ * is `tags\[]`, the elements of `tags` are `tags[]`); a field is reported
+ * once, at the first path that reaches it, and a recursive schema is not
+ * followed back into itself.
  */
 export const undeclaredFields = (
 	codec: Schema.Top,

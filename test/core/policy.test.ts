@@ -253,7 +253,7 @@ describe("definePolicy", () => {
 		});
 	});
 
-	describe("reads each setting once and stores what it validated", () => {
+	describe("takes plain objects, and reads each setting once", () => {
 		const cvc = personal(Schema.String, {
 			category: "health",
 			erased: "",
@@ -265,40 +265,6 @@ describe("definePolicy", () => {
 			policyFindings(own, { sources: [sourceOf(Paid)] }).map(
 				(finding) => finding.rule,
 			);
-
-		test("an inherited forbidden accessor is kept, and fails the field", () => {
-			class Forbidden {
-				get forbidden(): true {
-					return true;
-				}
-			}
-
-			const own = definePolicy({ categories: { health: new Forbidden() } });
-
-			expect(own.categories.health?.forbidden).toBe(true);
-			expect(rulesOf(own)).toEqual(["forbidden-category"]);
-			expect(
-				Exit.isFailure(
-					Effect.runSyncExit(checkPolicy(own, { sources: [sourceOf(Paid)] })),
-				),
-			).toBe(true);
-		});
-
-		test("an inherited forbidden accessor that states more is refused", () => {
-			class Forbidden {
-				get forbidden(): true {
-					return true;
-				}
-
-				get protection(): string {
-					return "none";
-				}
-			}
-
-			expect(() =>
-				definePolicy({ categories: { health: new Forbidden() } }),
-			).toThrow(/category "health" is forbidden and states protection/);
-		});
 
 		test("a getter that changes between reads is read once", () => {
 			let reads = 0;
@@ -318,28 +284,147 @@ describe("definePolicy", () => {
 			expect(rulesOf(own)).toEqual(["forbidden-category"]);
 		});
 
-		test("an inherited retention is kept", () => {
+		test("a null-prototype object is plain", () => {
+			const entry = Object.assign(Object.create(null) as object, {
+				forbidden: true,
+			});
+
+			const own = definePolicy({ categories: { health: entry } });
+
+			expect(rulesOf(own)).toEqual(["forbidden-category"]);
+		});
+
+		test("a class instance as a category is refused, naming the category", () => {
+			class Forbidden {
+				get forbidden(): true {
+					return true;
+				}
+			}
+
+			expect(() =>
+				definePolicy({ categories: { health: new Forbidden() } }),
+			).toThrow(/category "health" must be a plain object of settings/);
+		});
+
+		test("a class getter misspelled on the policy is refused", () => {
+			class Strict {
+				get strcit(): boolean {
+					return true;
+				}
+
+				get categories(): object {
+					return {};
+				}
+			}
+
+			expect(() => definePolicy(new Strict() as never)).toThrow(
+				/policy must be a plain object of settings/,
+			);
+		});
+
+		test("a class getter misspelled on a category is refused", () => {
+			class Typo {
+				get protecton(): string {
+					return "encrypted";
+				}
+			}
+
+			expect(() =>
+				definePolicy({ categories: { health: new Typo() as never } }),
+			).toThrow(/category "health" must be a plain object of settings/);
+		});
+
+		test("an inherited setting on a category is refused", () => {
+			expect(() =>
+				definePolicy({
+					categories: {
+						health: Object.create({ protecton: "encrypted" }) as never,
+					},
+				}),
+			).toThrow(/category "health" must be a plain object of settings/);
+			expect(() =>
+				definePolicy({
+					categories: {
+						health: Object.create({ forbidden: true }) as never,
+					},
+				}),
+			).toThrow(/category "health" must be a plain object of settings/);
+		});
+
+		test("a non-enumerable misspelled setting on a category is refused", () => {
+			const entry = Object.defineProperty({}, "protecton", {
+				value: "encrypted",
+				enumerable: false,
+			});
+
+			expect(() => definePolicy({ categories: { health: entry } })).toThrow(
+				/category "health" states "protecton", which is not a setting/,
+			);
+		});
+
+		test("a non-enumerable known setting is read", () => {
+			const entry = Object.defineProperty({}, "forbidden", {
+				value: true,
+				enumerable: false,
+			});
+
+			const own = definePolicy({ categories: { health: entry } });
+
+			expect(rulesOf(own)).toEqual(["forbidden-category"]);
+		});
+
+		test("a class getter misspelled on a retention is refused", () => {
+			class Retention {
+				get minimun(): string {
+					return "6 years";
+				}
+			}
+
+			expect(() =>
+				definePolicy({
+					categories: {
+						health: { retention: new Retention() as PolicyRetention },
+					},
+				}),
+			).toThrow(
+				/category "health" retention must be a plain object of settings/,
+			);
+		});
+
+		test("an inherited retention is refused", () => {
 			const retention = Object.create({
 				required: true,
 				minimum: "6 years",
 			}) as PolicyRetention;
 
-			const own = definePolicy({ categories: { health: { retention } } });
-
-			expect(own.categories.health?.retention).toEqual({
-				required: true,
-				minimum: "6 years",
-			});
+			expect(() =>
+				definePolicy({ categories: { health: { retention } } }),
+			).toThrow(
+				/category "health" retention must be a plain object of settings/,
+			);
 		});
 
-		test("an inherited setting is validated like an own one", () => {
+		test("a non-enumerable category is kept", () => {
+			const categories = Object.defineProperty({}, "health", {
+				value: { forbidden: true },
+				enumerable: false,
+			});
+
+			const own = definePolicy({ categories });
+
+			expect(rulesOf(own)).toEqual(["forbidden-category"]);
+		});
+
+		test("categories that are not a plain object are refused", () => {
+			class Categories {
+				get health(): object {
+					return { forbidden: true };
+				}
+			}
+
 			expect(() =>
-				definePolicy({
-					categories: {
-						health: Object.create({ forbidden: "yes" }) as never,
-					},
-				}),
-			).toThrow(/category "health" forbidden must be true or false/);
+				definePolicy({ categories: new Categories() as never }),
+			).toThrow(/categories must be a plain object keyed by name/);
 		});
 	});
 });
