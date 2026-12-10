@@ -5,3 +5,4 @@ coverage/
 *.sqlite-shm
 *.sqlite-wal
 .claude/worktrees/
+.wrangler/
