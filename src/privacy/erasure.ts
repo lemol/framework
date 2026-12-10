@@ -227,12 +227,14 @@ export type ErasureRemainder =
 	| {
 			/**
 			 * A queued command or outbox message of the subject not yet
-			 * delivered: waiting, failed, or scheduled for later.
+			 * delivered: waiting, failed, or scheduled for later. `kept` is
+			 * a row the message's values were kept apart in, still in the
+			 * values table, whether the message is still queued or not.
 			 */
 			readonly kind: "message";
 			readonly queue: string;
 			readonly id: string;
-			readonly state: "pending" | "failed" | "scheduled";
+			readonly state: "pending" | "failed" | "scheduled" | "kept";
 			readonly reason: RemainderReason;
 	  };
 

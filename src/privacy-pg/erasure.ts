@@ -82,6 +82,8 @@ import {
 	makeRetentionKeptUntil,
 	makeRetentionPlans,
 	makeRetentionSweeper,
+	messageOwnerPrefix,
+	parseMessageOwner,
 	reapplyReason,
 	refuseUnprotectedSources,
 	restrictedMarker,
@@ -135,7 +137,11 @@ export interface PgErasureOptions<P> extends ErasureOptions<P> {
 	 * subject's messages not yet delivered, found by the queues' subject
 	 * index, whenever that index is there. `encrypted` says a queue is
 	 * protected by `encrypted()`: `forget` then destroys the subject's key
-	 * even when no source is encrypted.
+	 * even when no source is encrypted. Given at all, `forget` deletes the
+	 * subject's rows in the values table, when it is there, and
+	 * `verifyForgotten` reports each one a message owns (`messageOwner`) as
+	 * a message, with the state `kept`, even when no source keeps values
+	 * apart.
 	 */
 	readonly queues?:
 		| {
@@ -471,6 +477,11 @@ export const makePgErasure = <
 			isKeptApartProtection(source.protect),
 		);
 
+		// A queue may keep a message's values apart, under the message's
+		// owner: forget and verifyForgotten read the values table, when it is
+		// there, whenever queues are configured.
+		const readsValues = needsValues || options.queues !== undefined;
+
 		const client = yield* SqlClient;
 		const sql = client.withoutTransforms();
 		const keysOption = yield* Effect.serviceOption(SubjectKeys);
@@ -750,6 +761,39 @@ export const makePgErasure = <
 			},
 		);
 
+		// The values table: a kept-apart source needs it, and a queue's values
+		// are only there if it is. A positive answer is cached.
+		let keptValuesPresentCached = false;
+
+		const keptValuesPresent: Effect.Effect<boolean, DataError> = Effect.gen(
+			function* () {
+				if (!readsValues) return false;
+
+				if (keptValuesPresentCached) return true;
+
+				const [found] = yield* sql<{ readonly present: boolean }>`
+					SELECT to_regclass(${literal(keptValuesTableName)}) IS NOT NULL AS present
+				`.pipe(asDataError("Failed to look for the kept values"));
+
+				if (found?.present === true) {
+					keptValuesPresentCached = true;
+
+					return true;
+				}
+
+				if (needsValues) {
+					return yield* Effect.fail(
+						storageError(
+							`The kept values table ${keptValuesTableName} is missing: create it with installPgKeptValues()`,
+							undefined,
+						),
+					);
+				}
+
+				return false;
+			},
+		);
+
 		const findSubjectHold = (subject: string) =>
 			sql<HoldRow>`
 				SELECT subject, aggregate_type, aggregate_id, reason, actor, placed_at
@@ -974,20 +1018,9 @@ export const makePgErasure = <
 						// waits for this transaction, or this one for it.
 						const applying = yield* admitted;
 
-						if (needsValues) {
-							const [valuesPresent] = yield* sql<{ readonly present: boolean }>`
-								SELECT to_regclass(${literal(keptValuesTableName)}) IS NOT NULL AS present
-							`.pipe(asDataError("Failed to look for the kept values"));
+						const valuesPresent = yield* keptValuesPresent;
 
-							if (valuesPresent?.present !== true) {
-								return yield* Effect.fail(
-									storageError(
-										`The kept values table ${keptValuesTableName} is missing: create it with installPgKeptValues()`,
-										undefined,
-									),
-								);
-							}
-
+						if (valuesPresent) {
 							// The subject's turn, exclusively: an append holds
 							// it shared and commits before the marker, and one
 							// after reads the marker and is refused. The rows
@@ -1014,7 +1047,9 @@ export const makePgErasure = <
 							return yield* Effect.fail(onHold({ subject, reason: held }));
 						}
 
-						if (needsValues) {
+						// Every row of the subject: an event's, a snapshot's, or
+						// a message's.
+						if (valuesPresent) {
 							yield* sql`
 								DELETE FROM ${keptValues} WHERE subject = ${subject}
 							`.pipe(
@@ -1376,8 +1411,8 @@ export const makePgErasure = <
 
 				// A kept-apart event whose subject still has rows, and a values
 				// row left for a forgotten subject: each row is a remainder,
-				// by owner — an event's, or a snapshot's.
-				if (needsValues) {
+				// by owner — an event's, a snapshot's, or a message's.
+				if (yield* keptValuesPresent) {
 					const valueRows = yield* sql<{
 						readonly owner: string;
 						readonly aggregate_type: string;
@@ -1389,7 +1424,17 @@ export const makePgErasure = <
 					`.pipe(asDataError(`Failed to read the kept values of ${subject}`));
 
 					for (const row of valueRows) {
-						if (row.owner.startsWith("snapshot:")) {
+						const message = parseMessageOwner(row.owner);
+
+						if (message !== undefined) {
+							remaining.push({
+								kind: "message",
+								queue: message.queue,
+								id: message.id,
+								state: "kept",
+								reason: "readable",
+							});
+						} else if (row.owner.startsWith("snapshot:")) {
 							remaining.push({
 								kind: "snapshot",
 								table: keptValuesTableName,
@@ -1841,6 +1886,7 @@ export const makePgErasure = <
 										FROM ${keptValues}
 										WHERE subject = ${subject}
 											AND NOT starts_with(owner, 'snapshot:')
+											AND NOT starts_with(owner, ${messageOwnerPrefix})
 										ORDER BY owner
 									`
 								: sql<{ readonly owner: string; readonly fields: string }>`
@@ -1849,6 +1895,7 @@ export const makePgErasure = <
 										WHERE subject = ${subject}
 											AND owner = ${correctOptions.eventId}
 											AND NOT starts_with(owner, 'snapshot:')
+											AND NOT starts_with(owner, ${messageOwnerPrefix})
 									`
 						).pipe(asDataError(`Failed to read the kept values of ${subject}`));
 

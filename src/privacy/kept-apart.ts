@@ -63,7 +63,10 @@ export interface KeptField {
  * or in one aggregate's snapshot, keyed by their place in the payload.
  */
 export interface KeptRow {
-	/** The event's id, or `snapshotOwner(...)` for a snapshot. */
+	/**
+	 * The event's id, `snapshotOwner(...)` for a snapshot, or
+	 * `messageOwner(...)` for a queued message.
+	 */
 	readonly owner: string;
 	readonly subject: string;
 	readonly aggregateType: string;
@@ -147,6 +150,41 @@ export const snapshotOwner = (
 	aggregateType: string,
 	aggregateId: string,
 ): string => `snapshot:${aggregateType}:${aggregateId}`;
+
+/**
+ * Where a message's owner starts. An event's owner is its id, a uuid, and a
+ * snapshot's starts `snapshot:`: neither starts so.
+ */
+export const messageOwnerPrefix = "message:";
+
+// The queue's colons, and the percent signs that escape them, are escaped:
+// the first colon after the prefix ends the queue, whatever the id holds.
+const escapeQueue = (queue: string): string =>
+	queue.replaceAll("%", "%25").replaceAll(":", "%3A");
+
+const unescapeQueue = (queue: string): string =>
+	queue.replaceAll("%3A", ":").replaceAll("%25", "%");
+
+/**
+ * The owner a queued message's rows are kept under: `message:<queue>:<id>`,
+ * the queue's colons escaped, so that `parseMessageOwner` reads it back.
+ */
+export const messageOwner = (queue: string, id: string): string =>
+	`${messageOwnerPrefix}${escapeQueue(queue)}:${id}`;
+
+/** The queue and the id a message's owner names; `undefined` for any other owner. */
+export const parseMessageOwner = (
+	owner: string,
+): { readonly queue: string; readonly id: string } | undefined => {
+	if (!owner.startsWith(messageOwnerPrefix)) return undefined;
+
+	const rest = owner.slice(messageOwnerPrefix.length);
+	const end = rest.indexOf(":");
+
+	if (end < 0) return undefined;
+
+	return { queue: unescapeQueue(rest.slice(0, end)), id: rest.slice(end + 1) };
+};
 
 const ownerOf = (context: PayloadContext): string =>
 	context.kind === "event"

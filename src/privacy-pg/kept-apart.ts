@@ -31,7 +31,8 @@ export interface PgKeptValuesOptions {
 }
 
 /**
- * One row per owner — an event, or an aggregate's snapshot — and subject:
+ * One row per owner — an event, an aggregate's snapshot, or a queued
+ * message — and subject:
  * that subject's declared values in it, keyed by their place. Indexed by
  * subject, which is how a subject's rows are deleted or corrected.
  */
