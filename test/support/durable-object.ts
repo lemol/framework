@@ -226,12 +226,17 @@ export const makeDurableObjectSingleCall = (
  * A fresh SQLite-backed Durable Object in Miniflare. One Miniflare instance
  * serves the test run; each call gets a distinct object id and empty storage.
  */
-export const openDurableObject = async (): Promise<DurableObjectTestHandle> => {
-	const mf = await start();
-	const id = `do-${++nextId}`;
+/** The shared Miniflare's dispatch, for a test that calls an object with no retry. */
+export const durableObjectDispatcher =
+	async (): Promise<DurableObjectDispatcher> => {
+		const mf = await start();
 
-	const dispatch: DurableObjectDispatcher = (url, init) =>
-		mf.dispatchFetch(url, init);
+		return (url, init) => mf.dispatchFetch(url, init);
+	};
+
+export const openDurableObject = async (): Promise<DurableObjectTestHandle> => {
+	const dispatch = await durableObjectDispatcher();
+	const id = `do-${++nextId}`;
 
 	const call = makeDurableObjectCaller(dispatch, id, () => `do-${++nextId}`);
 

@@ -130,35 +130,33 @@ export class TestSqlDO extends DurableObject {
 		const { pathname } = new URL(request.url);
 
 		try {
+			// Read the body before routing, whatever the path: workerd closes a
+			// keep-alive connection whose request body was never read, and the
+			// harness's next call on it fails with ECONNRESET (framework:49).
+			const text = await request.text();
+			const body = (text === "" ? {} : JSON.parse(text)) as RpcBody;
 			const db = makeDurableObjectDatabase(this.storage);
 			const asyncDb = makeDurableObjectAsyncDatabase(this.storage);
 
 			if (pathname === "/all") {
-				const body = (await request.json()) as RpcBody;
-
 				return Response.json({
 					result: await asyncDb.all(body.sql ?? "", ...(body.params ?? [])),
 				});
 			}
 
 			if (pathname === "/get") {
-				const body = (await request.json()) as RpcBody;
 				const row = await asyncDb.get(body.sql ?? "", ...(body.params ?? []));
 
 				return Response.json({ found: row !== undefined, result: row ?? null });
 			}
 
 			if (pathname === "/exec") {
-				const body = (await request.json()) as RpcBody;
-
 				await asyncDb.exec(body.sql ?? "");
 
 				return Response.json({ ok: true });
 			}
 
 			if (pathname === "/batch") {
-				const body = (await request.json()) as RpcBody;
-
 				return Response.json({
 					result: await asyncDb.batch(body.statements ?? []),
 				});

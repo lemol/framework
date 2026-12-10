@@ -3,6 +3,8 @@ import { makeDurableObjectEventStoreSchemaSql } from "@lemol/framework/eventstor
 import { runEventStoreContractSuite } from "@lemol/framework/eventstore-sqlite/contract";
 import {
 	closeDurableObject,
+	durableObjectDispatcher,
+	makeDurableObjectSingleCall,
 	openDurableObject,
 } from "../support/durable-object";
 
@@ -80,6 +82,19 @@ describe("the event store on Cloudflare Durable Object", () => {
 			pos: "9007199254740993",
 			neg: "-9007199254740993",
 		});
+	});
+
+	// framework:49: workerd closed the keep-alive connection of a check that
+	// never read its request body, and the next call failed with ECONNRESET
+	// about once in twelve. With no retry, two hundred calls in a row hold.
+	it("keeps the connection across checks that do not use the request body", async () => {
+		const dispatch = await durableObjectDispatcher();
+
+		for (let i = 0; i < 200; i++) {
+			const call = makeDurableObjectSingleCall(dispatch, `keep-alive-${i}`);
+
+			await call("/check/integers", { unused: i });
+		}
 	});
 
 	it("runs immediate transactions and refuses nesting them across wrappers on the same storage", async () => {
