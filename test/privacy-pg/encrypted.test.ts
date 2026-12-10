@@ -198,6 +198,10 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 			);
 
 			const raw = JSON.stringify([...out.events, ...out.snapshots]);
+			// A sealed value's nonce and ciphertext are random base64url, which
+			// spells a short name now and then ("…TCBobmBB8…"): look for the
+			// secrets outside the sealed values.
+			const unsealed = raw.replace(/pd1\.A256GCM\.[\w.-]+/g, "<sealed>");
 
 			expect(out.events).toHaveLength(4);
 			expect(out.snapshots).toHaveLength(2);
@@ -209,7 +213,7 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 				"met at the fair",
 				"2026-01-02",
 			]) {
-				expect(raw).not.toContain(secret);
+				expect(unsealed).not.toContain(secret);
 			}
 
 			expect(raw).toContain("plain");
