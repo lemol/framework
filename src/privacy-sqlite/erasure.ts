@@ -35,6 +35,11 @@ import {
 	uniqueConstraintOf,
 } from "@lemol/framework/eventstore-sqlite";
 import {
+	makeSqliteEventRewritesSql,
+	rewriteSqliteAsyncEvents,
+	rewriteSqliteEvents,
+} from "@lemol/framework/eventstore-sqlite/rewrite";
+import {
 	DEFAULT_LEDGER_TABLE,
 	type CorrectOptions,
 	type Corrected,
@@ -78,6 +83,9 @@ import {
 	refuseUnprotectedSources,
 	restrictedMarker,
 	restrictionLiftedMarker,
+	scrubCoverage,
+	scrubPayload,
+	scrubRunName,
 	snapshotCodecs,
 	snapshotRemainder,
 	storedEventRemainder,
@@ -175,9 +183,10 @@ export const makeSqliteRetentionHoldsTableSql = (
 ];
 
 /**
- * The ledger of erasure requests: a subject's id and its dates. A ledger
- * made before deferral lacks `deferred_until`: the install adds it (see
- * `makeSqliteErasureLedgerUpgrade`), and this index then.
+ * The ledger of erasure requests: a subject's id and its dates, and whether
+ * a scrub was asked for. A ledger made before deferral lacks
+ * `deferred_until`, and one made before scrubbing lacks `scrub`: the install
+ * adds them (see `makeSqliteErasureLedgerUpgrade`), and this index then.
  */
 export const makeSqliteErasureLedgerSql = (
 	table: string = DEFAULT_LEDGER_TABLE,
@@ -186,21 +195,24 @@ export const makeSqliteErasureLedgerSql = (
 		subject TEXT PRIMARY KEY,
 		requested_at TEXT NOT NULL,
 		forgotten_at TEXT,
-		deferred_until TEXT
+		deferred_until TEXT,
+		scrub INTEGER NOT NULL DEFAULT 0
 	)`,
 	`CREATE INDEX IF NOT EXISTS ${tableOf(`${table}_open`)} ON ${tableOf(table)} (requested_at) WHERE forgotten_at IS NULL`,
 ];
 
 /**
- * Brings a ledger made before deferral up: `present` finds its definition,
- * and when that names no `deferred_until`, `add` adds the column. `index`
- * is what the sweeper reads deferred requests by.
+ * Brings a ledger made before deferral, or before scrubbing, up: `present`
+ * finds its definition, and when that names no `deferred_until`, `add` adds
+ * the column, as `addScrub` adds `scrub`. `index` is what the sweeper reads
+ * deferred requests by.
  */
 export const makeSqliteErasureLedgerUpgrade = (
 	table: string = DEFAULT_LEDGER_TABLE,
 ) => ({
 	definition: `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '${table.replaceAll("'", "''")}'`,
 	add: `ALTER TABLE ${tableOf(table)} ADD COLUMN deferred_until TEXT`,
+	addScrub: `ALTER TABLE ${tableOf(table)} ADD COLUMN scrub INTEGER NOT NULL DEFAULT 0`,
 	index: `CREATE INDEX IF NOT EXISTS ${tableOf(`${table}_deferred`)} ON ${tableOf(table)} (deferred_until, subject) WHERE forgotten_at IS NULL AND deferred_until IS NOT NULL`,
 });
 
@@ -209,6 +221,12 @@ const hasDeferredColumn = (definition: unknown): boolean =>
 	typeof (definition as { readonly sql?: unknown } | null | undefined)?.sql ===
 		"string" &&
 	(definition as { readonly sql: string }).sql.includes("deferred_until");
+
+/** Whether a ledger's definition already holds `scrub`. */
+const hasScrubColumn = (definition: unknown): boolean =>
+	typeof (definition as { readonly sql?: unknown } | null | undefined)?.sql ===
+		"string" &&
+	/\bscrub\s+INTEGER\b/i.test((definition as { readonly sql: string }).sql);
 
 /** Where an events table records which sources its subject index covers. */
 export const sqliteSubjectsCoverageTableName = (eventsTable = "events") =>
@@ -235,6 +253,8 @@ interface InstallOptions {
 	readonly ledgerTable?: string | undefined;
 	readonly restrictionsTable?: string | undefined;
 	readonly holdsTable?: string | undefined;
+	/** Where a scrub records each change; `event_rewrites` by default. */
+	readonly rewritesTable?: string | undefined;
 }
 
 /** One row of the holds table. */
@@ -284,6 +304,7 @@ const installStatements = (options: InstallOptions) => {
 			...makeSqliteErasureLedgerSql(options.ledgerTable),
 			makeSqliteSubjectRestrictionsTableSql(options.restrictionsTable),
 			...makeSqliteRetentionHoldsTableSql(options.holdsTable),
+			...makeSqliteEventRewritesSql(options.rewritesTable),
 		],
 		ledger: makeSqliteErasureLedgerUpgrade(options.ledgerTable),
 		recorded: `SELECT aggregate_type, fingerprint, swept_through FROM ${coverageTable}`,
@@ -397,6 +418,10 @@ export const installSqliteErasure = (
 						db.exec(statements.ledger.add);
 					}
 
+					if (!hasScrubColumn(db.get(statements.ledger.definition))) {
+						db.exec(statements.ledger.addScrub);
+					}
+
 					db.exec(statements.ledger.index);
 
 					const present = db.get(statements.eventsPresent) != null;
@@ -461,6 +486,10 @@ export const installSqliteAsyncErasure = (
 
 				if (!hasDeferredColumn(await db.get(statements.ledger.definition))) {
 					await db.exec(statements.ledger.add);
+				}
+
+				if (!hasScrubColumn(await db.get(statements.ledger.definition))) {
+					await db.exec(statements.ledger.addScrub);
 				}
 
 				await db.exec(statements.ledger.index);
@@ -550,6 +579,8 @@ interface LedgerRow {
 	readonly requested_at: string;
 	readonly forgotten_at: string | null;
 	readonly deferred_until: string | null;
+	/** 1 once a scrub was asked for; absent from a ledger not brought up. */
+	readonly scrub?: number | bigint | null | undefined;
 }
 
 interface MarkerRow {
@@ -567,6 +598,8 @@ export type SqliteInlineProjectionServices<P> =
 interface LedgerDates {
 	readonly requestedAt?: string | undefined;
 	readonly forgottenAt?: string | undefined;
+	/** Whether this forget, or the entry a replay is given, asks for a scrub. */
+	readonly scrub?: boolean | undefined;
 }
 
 /** One page of what the sweeper reads, as either face reads it. */
@@ -1015,11 +1048,12 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 			at: string,
 			dates: LedgerDates,
 		): BatchStatement => ({
-			sql: `INSERT INTO ${ledgerTable} (subject, requested_at, forgotten_at) VALUES (?, ?, ?) ON CONFLICT(subject) DO UPDATE SET requested_at = min(requested_at, excluded.requested_at), forgotten_at = CASE WHEN forgotten_at IS NULL THEN excluded.forgotten_at ELSE min(forgotten_at, excluded.forgotten_at) END`,
+			sql: `INSERT INTO ${ledgerTable} (subject, requested_at, forgotten_at, scrub) VALUES (?, ?, ?, ?) ON CONFLICT(subject) DO UPDATE SET requested_at = min(requested_at, excluded.requested_at), forgotten_at = CASE WHEN forgotten_at IS NULL THEN excluded.forgotten_at ELSE min(forgotten_at, excluded.forgotten_at) END, scrub = max(scrub, excluded.scrub)`,
 			params: [
 				subject,
 				dates.requestedAt ?? dates.forgottenAt ?? at,
 				dates.forgottenAt ?? at,
+				dates.scrub === true ? 1 : 0,
 			],
 		}),
 		openRequest: (subject: string, at: string): BatchStatement => ({
@@ -1031,9 +1065,10 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 			subject: string,
 			at: string,
 			until: Date,
+			scrub: boolean,
 		): BatchStatement => ({
-			sql: `INSERT INTO ${ledgerTable} (subject, requested_at, deferred_until) VALUES (?, ?, ?) ON CONFLICT(subject) DO UPDATE SET deferred_until = CASE WHEN forgotten_at IS NULL THEN excluded.deferred_until ELSE deferred_until END`,
-			params: [subject, at, until.toISOString()],
+			sql: `INSERT INTO ${ledgerTable} (subject, requested_at, deferred_until, scrub) VALUES (?, ?, ?, ?) ON CONFLICT(subject) DO UPDATE SET deferred_until = CASE WHEN forgotten_at IS NULL THEN excluded.deferred_until ELSE deferred_until END, scrub = max(scrub, excluded.scrub)`,
+			params: [subject, at, until.toISOString(), scrub ? 1 : 0],
 		}),
 		redefer: (subject: string, until: Date): BatchStatement => ({
 			sql: `UPDATE ${ledgerTable} SET deferred_until = ? WHERE subject = ? AND forgotten_at IS NULL`,
@@ -1061,9 +1096,9 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 				limit,
 			],
 		}),
-		readRequest: `SELECT subject, requested_at, forgotten_at, deferred_until FROM ${ledgerTable} WHERE subject = ?`,
+		readRequest: `SELECT subject, requested_at, forgotten_at, deferred_until, scrub FROM ${ledgerTable} WHERE subject = ?`,
 		listRequests: (status: ErasureStatus) =>
-			`SELECT subject, requested_at, forgotten_at, deferred_until FROM ${ledgerTable}${
+			`SELECT subject, requested_at, forgotten_at, deferred_until, scrub FROM ${ledgerTable}${
 				status === "open"
 					? " WHERE forgotten_at IS NULL AND deferred_until IS NULL"
 					: status === "deferred"
@@ -1072,6 +1107,7 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 							? " WHERE forgotten_at IS NOT NULL"
 							: ""
 			} ORDER BY requested_at, subject`,
+		namedEvents: `SELECT event_id FROM ${subjectsTable} WHERE subject = ?`,
 		indexedEvents: `SELECT e.event_id, e.aggregate_type, e.aggregate_id, e.event_type, e.schema_version, e.payload, x.paths FROM ${eventsTable} AS e JOIN ${subjectsTable} AS x ON x.event_id = e.event_id WHERE x.subject = ? ORDER BY e.global_seq`,
 		...retentionStatements(eventsTable, subjectsTable),
 		snapshotRows: (snapshot: SqliteSnapshotTable) =>
@@ -1209,6 +1245,7 @@ const requestOf = (
 			deferredUntil:
 				row.deferred_until == null ? undefined : new Date(row.deferred_until),
 			heldReason,
+			scrub: Number(row.scrub ?? 0) === 1,
 		},
 		now,
 	);
@@ -1228,11 +1265,17 @@ interface IndexedRow {
 interface Reading {
 	readonly sources: ReadonlyMap<string, ErasureSource>;
 	readonly codecs: ReadonlyMap<string, Schema.Top>;
+	/** Whether a scrub covers the events of an aggregate type. */
+	readonly scrubs: (aggregateType: string) => boolean;
 }
 
-const readingOf = (sources: ReadonlyArray<ErasureSource>): Reading => ({
+const readingOf = (
+	sources: ReadonlyArray<ErasureSource>,
+	rules: CategoryRetentionRules | undefined,
+): Reading => ({
 	sources: new Map(sources.map((source) => [source.aggregateType, source])),
 	codecs: snapshotCodecs(sources),
+	scrubs: scrubCoverage(sources, rules),
 });
 
 /** What `verifyForgotten` reads, the same on either face. */
@@ -1256,6 +1299,7 @@ const verification = (
 	now: number,
 ): ErasureVerification => {
 	const remaining: Array<ErasureRemainder> = [];
+	const scrubbed = Number(read.request?.scrub ?? 0) === 1;
 
 	for (const row of read.indexed) {
 		const source = reading.sources.get(row.aggregate_type);
@@ -1274,7 +1318,10 @@ const verification = (
 				payload: JSON.parse(row.payload) as Schema.Json,
 			},
 			JSON.parse(row.paths) as ReadonlyArray<string>,
-			read.keys,
+			{
+				...read.keys,
+				scrubbed: scrubbed && reading.scrubs(row.aggregate_type),
+			},
 		);
 
 		if (reason !== undefined) {
@@ -1401,7 +1448,7 @@ export const makeSqliteErasure = <
 		const keyStore = yield* SubjectKeyStore;
 		const statements = makeStatements(options);
 		const inline = options.projections ?? [];
-		const reading = readingOf(options.sources);
+		const reading = readingOf(options.sources, options.retention);
 		const expected = coverageOf(options.sources);
 		const keptTable = statements.keptValuesTableName;
 
@@ -1981,11 +2028,41 @@ export const makeSqliteErasure = <
 
 					return db.get(statements.readRequest, subject) as LedgerRow;
 				}),
-			deferRequest: (subject, at, until) =>
+			deferRequest: (subject, at, until, scrub) =>
 				attempt(`Failed to defer the request of ${subject}`, () => {
-					run(statements.deferRequest(subject, at, until));
+					run(statements.deferRequest(subject, at, until, scrub));
 
 					return db.get(statements.readRequest, subject) as LedgerRow;
+				}),
+			scrub: (subject, forgetOptions) =>
+				Effect.gen(function* () {
+					const keyIds = new Set(
+						(yield* keyStore.versions(subject)).map((row) => row.keyId),
+					);
+
+					const named = yield* attempt(
+						`Failed to read the events of ${subject}`,
+						() =>
+							db.all(statements.namedEvents, subject) as ReadonlyArray<{
+								readonly event_id: string;
+							}>,
+					);
+
+					const result = yield* rewriteSqliteEvents({
+						eventsTable: options.eventsTable,
+						rewritesTable: options.rewritesTable,
+						select: { eventIds: named.map((row) => row.event_id) },
+						run: scrubRunName(subject),
+						reason: forgetOptions.reason,
+						actor: forgetOptions.actor,
+						batchSize: options.scrubBatchSize,
+						transform: (event) =>
+							reading.scrubs(event.aggregateType)
+								? scrubPayload(event.payload, keyIds)
+								: undefined,
+					}).pipe(Effect.provideService(SqliteDatabase, db));
+
+					return result.rewritten;
 				}),
 			listRequests: (status) =>
 				attempt(
@@ -2562,7 +2639,7 @@ export const makeSqliteAsyncErasure = <
 		const keyStore = yield* SubjectKeyStore;
 		const statements = makeStatements(options);
 		const inline = options.projections ?? [];
-		const reading = readingOf(options.sources);
+		const reading = readingOf(options.sources, options.retention);
 		const expected = coverageOf(options.sources);
 		const keptTable = statements.keptValuesTableName;
 
@@ -3220,8 +3297,42 @@ export const makeSqliteAsyncErasure = <
 			onForgotten: options.onForgotten,
 			requestErasure: (subject, receivedAt) =>
 				writeRequest(subject, statements.openRequest(subject, receivedAt)),
-			deferRequest: (subject, at, until) =>
-				writeRequest(subject, statements.deferRequest(subject, at, until)),
+			deferRequest: (subject, at, until, scrub) =>
+				writeRequest(
+					subject,
+					statements.deferRequest(subject, at, until, scrub),
+				),
+			scrub: (subject, forgetOptions) =>
+				Effect.gen(function* () {
+					const keyIds = new Set(
+						(yield* keyStore.versions(subject)).map((row) => row.keyId),
+					);
+
+					const named = yield* attempt(
+						`Failed to read the events of ${subject}`,
+						() =>
+							db.all<{ readonly event_id: string }>(
+								statements.namedEvents,
+								subject,
+							),
+					);
+
+					const result = yield* rewriteSqliteAsyncEvents({
+						eventsTable: options.eventsTable,
+						rewritesTable: options.rewritesTable,
+						select: { eventIds: named.map((row) => row.event_id) },
+						run: scrubRunName(subject),
+						reason: forgetOptions.reason,
+						actor: forgetOptions.actor,
+						batchSize: options.scrubBatchSize,
+						transform: (event) =>
+							reading.scrubs(event.aggregateType)
+								? scrubPayload(event.payload, keyIds)
+								: undefined,
+					}).pipe(Effect.provideService(SqliteAsyncDatabase, db));
+
+					return result.rewritten;
+				}),
 			listRequests: (status) =>
 				attempt("Failed to read the erasure requests", () =>
 					db.all<LedgerRow>(statements.listRequests(status)),
@@ -3748,12 +3859,25 @@ const makeErasure = <R>(parts: {
 		subject: string,
 		receivedAt: string,
 	) => Effect.Effect<LedgerRow, DataError>;
-	/** Records the request deferred until `until`, keeping its first date. */
+	/**
+	 * Records the request deferred until `until`, keeping its first date, and
+	 * a scrub asked for.
+	 */
 	readonly deferRequest: (
 		subject: string,
 		at: string,
 		until: Date,
+		scrub: boolean,
 	) => Effect.Effect<LedgerRow, DataError>;
+	/**
+	 * Overwrites the values sealed under the subject's keys in the events
+	 * the index names, after the forget committed: see `ForgetOptions.scrub`.
+	 * Answers how many events the scrub has overwritten.
+	 */
+	readonly scrub: (
+		subject: string,
+		options: ForgetOptions,
+	) => Effect.Effect<number, DataError>;
 	/** The standing hold's reason over the subject, if any. */
 	readonly heldReasonOf: (
 		subject: string,
@@ -3805,12 +3929,20 @@ const makeErasure = <R>(parts: {
 			const { forgotten, request } = yield* parts.forgetOnce(
 				subject,
 				forgetOptions,
-				dates,
+				{
+					...dates,
+					scrub: dates.scrub === true || forgetOptions.scrub === true,
+				},
 			);
 
 			if (parts.onForgotten !== undefined) yield* parts.onForgotten(request);
 
-			return forgotten;
+			if (request.scrub !== true) return forgotten;
+
+			return {
+				...forgotten,
+				scrubbed: yield* parts.scrub(subject, forgetOptions),
+			} satisfies Forgotten;
 		});
 
 	const isSubjectHeld = (subject: string) =>
@@ -3859,7 +3991,7 @@ const makeErasure = <R>(parts: {
 		),
 		subjectStatus: parts.subjectStatus,
 		heldReasonOf: parts.heldReasonOf,
-		recordHeld: (subject, until) =>
+		recordHeld: (subject, until, forgetOptions) =>
 			Effect.gen(function* () {
 				const now = yield* Clock.currentTimeMillis;
 
@@ -3867,6 +3999,7 @@ const makeErasure = <R>(parts: {
 					subject,
 					new Date(now).toISOString(),
 					until,
+					forgetOptions.scrub === true,
 				);
 
 				return requestOf(row, now, yield* parts.heldReasonOf(subject));
@@ -3884,6 +4017,7 @@ const makeErasure = <R>(parts: {
 						subject,
 						new Date(now).toISOString(),
 						until,
+						forgetOptions.scrub === true,
 					),
 					now,
 				);
@@ -3956,6 +4090,7 @@ const makeErasure = <R>(parts: {
 						{
 							requestedAt: entry.requestedAt,
 							forgottenAt: entry.forgottenAt,
+							scrub: entry.scrub,
 						},
 					);
 

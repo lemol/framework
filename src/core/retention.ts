@@ -54,6 +54,13 @@ export interface RetentionRule {
 	readonly from: RetentionFrom;
 	/** What to do when the rule falls due. */
 	readonly then: RetentionThen;
+	/**
+	 * Whether `forget(subject, { scrub: true })` may overwrite the stored
+	 * values this rule covers. `false` keeps the records whole, sealed under
+	 * a key already destroyed, for as long as they are kept: the source's
+	 * events are left out of the scrub. True when absent.
+	 */
+	readonly scrub?: boolean | undefined;
 }
 
 /** Retention rules keyed by personal data category name. */
@@ -246,6 +253,12 @@ export const validateRetentionRule = (rule: RetentionRule): RetentionRule => {
 		);
 	}
 
+	if (rule.scrub !== undefined && typeof rule.scrub !== "boolean") {
+		throw new RetentionRuleError(
+			`scrub must be true or false, not ${String(rule.scrub)}`,
+		);
+	}
+
 	const from: RetentionFrom =
 		typeof rule.from === "string" ? rule.from : { event: rule.from.event };
 
@@ -256,6 +269,7 @@ export const validateRetentionRule = (rule: RetentionRule): RetentionRule => {
 		after: rule.after,
 		from,
 		then: rule.then,
+		...(rule.scrub !== undefined ? { scrub: rule.scrub } : {}),
 	};
 };
 

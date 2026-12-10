@@ -1168,6 +1168,34 @@ subject, so a second telling changes nothing. A process that stops between
 the commit and the telling misses one; reconcile the copy against
 `erasureRequests({ status: "met" })` from time to time.
 
+**Scrubbing the ciphertext.** A destroyed key leaves the subject's values
+sealed in the events table, unreadable but there. Where a database can
+delete, no ciphertext needs to outlive its key:
+
+```ts
+yield* erasure.forget("cus-1", { reason: "erasure request 118", actor: "dpo-2", scrub: true });
+// { status: "forgotten", …, scrubbed: 4 }
+```
+
+Once the forgetting transaction has committed, every event the subject index
+names has each value sealed under one of the subject's keys replaced by the
+erased value the sealed value carries — what reading it gave once the key was
+gone — through [`rewriteEvents`](#rewriting-stored-payloads), in batches
+(`scrubBatchSize` on the erasure, 100 by default), each change on the record
+in the rewrites table under the request's `reason` and `actor`. A load, a
+rebuild and a projector read what they read after a plain `forget`; no
+projection goes stale. The ledger keeps the ask (`request.scrub: true`), so a
+scrub stopped halfway goes on where it stopped the next time `forget` runs
+for the subject, with or without the option, and a `forget` deferred by a
+minimum or a hold scrubs when the sweeper completes it. `reapplyErasures`
+scrubs an entry whose `scrub` is set. `installPgErasure` and the SQLite ones
+create the rewrite tables. A source whose records must stay whole while they
+are kept — a ledger whose hashes are evidence — is left out by its retention
+rule: `scrub: false` on a rule that covers any of its declared fields. Once a
+scrub was asked, `verifyForgotten` names an event still holding a value
+sealed under the subject's keys with `reason: "sealed"`, except in a source
+left out; at a declared field, its erased value counts as gone.
+
 ### Correcting a subject
 
 A subject whose data is wrong can ask for it to be corrected (GDPR Art. 16).

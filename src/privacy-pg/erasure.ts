@@ -41,6 +41,10 @@ import {
 	withSchemaLock,
 } from "@lemol/framework/eventstore-pg";
 import {
+	makePgEventRewritesSql,
+	rewritePgEvents,
+} from "@lemol/framework/eventstore-pg/rewrite";
+import {
 	DEFAULT_LEDGER_TABLE,
 	type CorrectOptions,
 	type Corrected,
@@ -82,6 +86,9 @@ import {
 	refuseUnprotectedSources,
 	restrictedMarker,
 	restrictionLiftedMarker,
+	scrubCoverage,
+	scrubPayload,
+	scrubRunName,
 	snapshotCodecs,
 	snapshotRemainder,
 	storedEventRemainder,
@@ -141,8 +148,8 @@ export interface PgErasureOptions<P> extends ErasureOptions<P> {
 
 /**
  * The ledger of erasure requests: a subject's id and its dates. A request a
- * minimum deferred holds the date it waits for in `deferred_until`, added
- * to a ledger made before.
+ * minimum deferred holds the date it waits for in `deferred_until`, and one
+ * that asked for a scrub holds `scrub`, both added to a ledger made before.
  */
 export const makePgErasureLedgerSql = (
 	table: string = DEFAULT_LEDGER_TABLE,
@@ -154,10 +161,13 @@ export const makePgErasureLedgerSql = (
 			subject text PRIMARY KEY,
 			requested_at timestamptz NOT NULL,
 			forgotten_at timestamptz,
-			deferred_until timestamptz
+			deferred_until timestamptz,
+			scrub boolean NOT NULL DEFAULT false
 		)`,
 		`ALTER TABLE ${quoteIdentifier(table)}
 			ADD COLUMN IF NOT EXISTS deferred_until timestamptz`,
+		`ALTER TABLE ${quoteIdentifier(table)}
+			ADD COLUMN IF NOT EXISTS scrub boolean NOT NULL DEFAULT false`,
 		`CREATE INDEX IF NOT EXISTS ${quoteIdentifier(`${bare}_open`)}
 			ON ${quoteIdentifier(table)} (requested_at)
 			WHERE forgotten_at IS NULL`,
@@ -218,6 +228,8 @@ export const installPgErasure = (options: {
 	readonly ledgerTable?: string | undefined;
 	readonly restrictionsTable?: string | undefined;
 	readonly holdsTable?: string | undefined;
+	/** Where a scrub records each change; `event_rewrites` by default. */
+	readonly rewritesTable?: string | undefined;
 }): Effect.Effect<void, DataError, SqlClient> =>
 	Effect.gen(function* () {
 		const sql = (yield* SqlClient).withoutTransforms();
@@ -238,6 +250,7 @@ export const installPgErasure = (options: {
 			...makePgErasureLedgerSql(options.ledgerTable),
 			...makePgSubjectRestrictionsTableSql(options.restrictionsTable),
 			...makePgRetentionHoldsTableSql(options.holdsTable),
+			...makePgEventRewritesSql(options.rewritesTable),
 		];
 
 		const sweep = (
@@ -376,6 +389,7 @@ interface LedgerRow {
 	readonly requested_at: Date | string;
 	readonly forgotten_at: Date | string | null;
 	readonly deferred_until: Date | string | null;
+	readonly scrub: boolean;
 }
 
 /** What the inline projections need, beside the client this service has. */
@@ -401,6 +415,8 @@ export interface PgErasure<R = never> extends Erasure<R> {
 interface LedgerDates {
 	readonly requestedAt?: string | undefined;
 	readonly forgottenAt?: string | undefined;
+	/** A scrub asked for by the entry a replay is given. */
+	readonly scrub?: boolean | undefined;
 }
 
 /**
@@ -690,6 +706,7 @@ export const makePgErasure = <
 							? undefined
 							: new Date(row.deferred_until),
 					heldReason,
+					scrub: row.scrub,
 				},
 				now,
 			);
@@ -1089,13 +1106,15 @@ export const makePgErasure = <
 						// The earlier date wins: a second forget keeps the
 						// first, and a replay brings back the entry's own.
 						const rows = yield* sql<LedgerRow>`
-							INSERT INTO ${ledger} AS l (subject, requested_at, forgotten_at)
+							INSERT INTO ${ledger} AS l (subject, requested_at, forgotten_at, scrub)
 							VALUES (${subject}, ${dates.requestedAt ?? dates.forgottenAt ?? now}::timestamptz,
-								${dates.forgottenAt ?? now}::timestamptz)
+								${dates.forgottenAt ?? now}::timestamptz,
+								${forgetOptions.scrub === true || dates.scrub === true})
 							ON CONFLICT (subject) DO UPDATE
 							SET requested_at = least(l.requested_at, excluded.requested_at),
-								forgotten_at = coalesce(least(l.forgotten_at, excluded.forgotten_at), excluded.forgotten_at)
-							RETURNING subject, requested_at, forgotten_at, deferred_until
+								forgotten_at = coalesce(least(l.forgotten_at, excluded.forgotten_at), excluded.forgotten_at),
+								scrub = l.scrub OR excluded.scrub
+							RETURNING subject, requested_at, forgotten_at, deferred_until, scrub
 						`.pipe(asDataError(`Failed to close the request of ${subject}`));
 
 						const request = toRequest(rows[0]!, nowMillis);
@@ -1115,6 +1134,45 @@ export const makePgErasure = <
 				);
 			});
 
+		const scrubs = scrubCoverage(options.sources, options.retention);
+
+		/**
+		 * Overwrites, in batches of their own after the forget committed,
+		 * every value sealed under the subject's keys in the events the index
+		 * names: see `ForgetOptions.scrub`. Started again, it resumes where it
+		 * stopped. Answers how many events it has overwritten.
+		 */
+		const scrub = (subject: string, forgetOptions: ForgetOptions) =>
+			Effect.gen(function* () {
+				// Nothing is sealed under a subject key without keys.
+				if (!needsKeys) return 0;
+
+				const keyIds = new Set(
+					(yield* keyStore.versions(subject)).map((row) => row.keyId),
+				);
+
+				const named = yield* sql<{ readonly event_id: string }>`
+					SELECT event_id::text AS event_id FROM ${index}
+					WHERE subject = ${subject}
+				`.pipe(asDataError(`Failed to read the events of ${subject}`));
+
+				const result = yield* rewritePgEvents({
+					eventsTable: eventsTableName,
+					rewritesTable: options.rewritesTable,
+					select: { eventIds: named.map((row) => row.event_id) },
+					run: scrubRunName(subject),
+					reason: forgetOptions.reason,
+					actor: forgetOptions.actor,
+					batchSize: options.scrubBatchSize,
+					transform: (event) =>
+						scrubs(event.aggregateType)
+							? scrubPayload(event.payload, keyIds)
+							: undefined,
+				}).pipe(Effect.provideService(SqlClient, client));
+
+				return result.rewritten;
+			});
+
 		const forgetWith = (
 			subject: string,
 			forgetOptions: ForgetOptions,
@@ -1132,7 +1190,12 @@ export const makePgErasure = <
 					yield* options.onForgotten(request);
 				}
 
-				return forgotten;
+				if (request.scrub !== true) return forgotten;
+
+				return {
+					...forgotten,
+					scrubbed: yield* scrub(subject, forgetOptions),
+				} satisfies Forgotten;
 			}) as Effect.Effect<Forgotten, DataError, InlineProjectionServices<P>>;
 
 		const requestErasure: Erasure["requestErasure"] = (
@@ -1149,7 +1212,7 @@ export const makePgErasure = <
 					INSERT INTO ${ledger} AS l (subject, requested_at)
 					VALUES (${subject}, ${receivedAt}::timestamptz)
 					ON CONFLICT (subject) DO UPDATE SET subject = l.subject
-					RETURNING subject, requested_at, forgotten_at, deferred_until
+					RETURNING subject, requested_at, forgotten_at, deferred_until, scrub
 				`.pipe(asDataError(`Failed to record the request of ${subject}`));
 
 				return toRequest(rows[0]!, now, yield* heldReasonOf(subject));
@@ -1170,7 +1233,7 @@ export const makePgErasure = <
 							: sql`WHERE forgotten_at IS NULL`;
 
 				const rows = yield* sql<LedgerRow>`
-					SELECT subject, requested_at, forgotten_at, deferred_until FROM ${ledger}
+					SELECT subject, requested_at, forgotten_at, deferred_until, scrub FROM ${ledger}
 					${where}
 					ORDER BY requested_at, subject
 				`.pipe(asDataError("Failed to read the erasure requests"));
@@ -1230,6 +1293,12 @@ export const makePgErasure = <
 						}
 					: { keyIds: new Set<string>(), destroyed: true };
 
+				const entry = yield* sql<LedgerRow>`
+					SELECT subject, requested_at, forgotten_at, deferred_until, scrub FROM ${ledger}
+					WHERE subject = ${subject}
+				`.pipe(asDataError(`Failed to read the request of ${subject}`));
+
+				const scrubbed = entry[0]?.scrub === true;
 				const remaining: Array<ErasureRemainder> = [];
 
 				for (const row of indexed) {
@@ -1249,7 +1318,10 @@ export const makePgErasure = <
 							payload: JSON.parse(row.payload) as Schema.Json,
 						},
 						JSON.parse(row.paths) as ReadonlyArray<string>,
-						evidence,
+						{
+							...evidence,
+							scrubbed: scrubbed && scrubs(row.aggregate_type),
+						},
 					);
 
 					if (reason !== undefined) {
@@ -1352,11 +1424,6 @@ export const makePgErasure = <
 					});
 				}
 
-				const entry = yield* sql<LedgerRow>`
-					SELECT subject, requested_at, forgotten_at, deferred_until FROM ${ledger}
-					WHERE subject = ${subject}
-				`.pipe(asDataError(`Failed to read the request of ${subject}`));
-
 				const held =
 					entry[0] === undefined || entry[0].forgotten_at !== null
 						? undefined
@@ -1383,6 +1450,7 @@ export const makePgErasure = <
 						{
 							requestedAt: entry.requestedAt,
 							forgottenAt: entry.forgottenAt,
+							scrub: entry.scrub,
 						},
 					);
 
@@ -2142,11 +2210,12 @@ export const makePgErasure = <
 		const recordHeld: (
 			subject: string,
 			until: Date,
+			forgetOptions: ForgetOptions,
 		) => Effect.Effect<
 			ErasureRequest,
 			DataError,
 			InlineProjectionServices<P>
-		> = (subject, until) =>
+		> = (subject, until, forgetOptions) =>
 			transactional(
 				sql,
 				`Failed to record the held request of ${subject}`,
@@ -2161,13 +2230,15 @@ export const makePgErasure = <
 
 					// A request met already keeps its dates.
 					const rows = yield* sql<LedgerRow>`
-						INSERT INTO ${ledger} AS l (subject, requested_at, deferred_until)
-						VALUES (${subject}, ${now}::timestamptz, ${until.toISOString()}::timestamptz)
+						INSERT INTO ${ledger} AS l (subject, requested_at, deferred_until, scrub)
+						VALUES (${subject}, ${now}::timestamptz, ${until.toISOString()}::timestamptz,
+							${forgetOptions.scrub === true})
 						ON CONFLICT (subject) DO UPDATE SET deferred_until = CASE
 							WHEN l.forgotten_at IS NULL THEN excluded.deferred_until
 							ELSE l.deferred_until
-						END
-						RETURNING subject, requested_at, forgotten_at, deferred_until
+						END,
+						scrub = l.scrub OR excluded.scrub
+						RETURNING subject, requested_at, forgotten_at, deferred_until, scrub
 					`.pipe(
 						asDataError(`Failed to record the held request of ${subject}`),
 					);
@@ -2199,12 +2270,14 @@ export const makePgErasure = <
 
 							// A request met already keeps its dates.
 							const rows = yield* sql<LedgerRow>`
-								INSERT INTO ${ledger} AS l (subject, requested_at, deferred_until)
-								VALUES (${subject}, ${now}::timestamptz, ${until.toISOString()}::timestamptz)
+								INSERT INTO ${ledger} AS l (subject, requested_at, deferred_until, scrub)
+								VALUES (${subject}, ${now}::timestamptz, ${until.toISOString()}::timestamptz,
+									${forgetOptions.scrub === true})
 								ON CONFLICT (subject) DO UPDATE
 								SET deferred_until = CASE WHEN l.forgotten_at IS NULL
-									THEN excluded.deferred_until ELSE l.deferred_until END
-								RETURNING subject, requested_at, forgotten_at, deferred_until
+									THEN excluded.deferred_until ELSE l.deferred_until END,
+									scrub = l.scrub OR excluded.scrub
+								RETURNING subject, requested_at, forgotten_at, deferred_until, scrub
 							`.pipe(asDataError(`Failed to defer the request of ${subject}`));
 
 							return toRequest(rows[0]!, nowMillis);

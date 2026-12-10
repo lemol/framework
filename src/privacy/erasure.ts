@@ -17,12 +17,14 @@ import {
 	aggregateSubject,
 	declaredPersonalFields,
 	isAggregateSubject,
+	resolveRetentionRule,
 	storageError,
 	subjectsOfEvent,
 	upcast,
 	valuesAtSubjectPath,
 } from "@lemol/framework/core";
 import { Duration, Effect, Predicate, Result, Schema } from "effect";
+import { prefixedStrings, setAt } from "./plan";
 import { parseProtectedValue, protectedValuePrefix } from "./protected-value";
 import type { RetentionSweeper } from "./retention";
 
@@ -39,6 +41,14 @@ export interface ForgetOptions {
 	/** Names the request, never the person: it is stored for good. */
 	readonly reason: string;
 	readonly actor: string;
+	/**
+	 * Once the forgetting transaction has committed, overwrite every value
+	 * sealed under the subject's keys in the events the subject index names
+	 * with the erased value it carries, through `rewriteEvents`: no
+	 * ciphertext outlives its key. The ledger keeps the ask, so a `forget`
+	 * run again, or the sweeper completing a deferred one, goes on with it.
+	 */
+	readonly scrub?: boolean | undefined;
 }
 
 /** Why a subject's processing is restricted or lifted, and who asked. */
@@ -81,6 +91,11 @@ export interface Forgotten {
 	 * `personalTag`): the events stay, no longer found by them.
 	 */
 	readonly tagsDeleted: number;
+	/**
+	 * Where a scrub was asked: how many stored events the scrub has
+	 * overwritten, every start of it counted.
+	 */
+	readonly scrubbed?: number | undefined;
 }
 
 /**
@@ -101,7 +116,8 @@ export interface ForgetDeferred {
 	readonly forgottenAt: undefined;
 	readonly appended: false;
 	readonly snapshotsDeleted: 0;
-	readonly tagsDeleted: 0;
+	readonly tagsDeleted: 0 /** A deferred request scrubs nothing yet. */;
+	readonly scrubbed?: undefined;
 }
 
 /** What one `forget` answers: erased now, or deferred by a duty to keep. */
@@ -178,6 +194,8 @@ export interface ErasureRequest {
 	 * hold stands over the subject, and gone on release.
 	 */
 	readonly heldReason?: string | undefined;
+	/** Present once a scrub of the stored values was asked for. */
+	readonly scrub?: true | undefined;
 	readonly age: Duration.Duration;
 }
 
@@ -240,6 +258,12 @@ export interface Erasure<R = never> extends RetentionSweeper<R> {
 	 * index names, runs the inline projections' `forget`, and closes the
 	 * ledger's entry. Run again, it appends nothing and changes nothing; a
 	 * subject never seen is recorded all the same, and fenced.
+	 *
+	 * With `scrub`, once that transaction has committed, it overwrites every
+	 * value sealed under the subject's keys in the events the index names
+	 * with its erased value, through `rewriteEvents`: see
+	 * `ForgetOptions.scrub`. A source a retention rule keeps whole
+	 * (`scrub: false`) is left out.
 	 *
 	 * Inside a retention rule's `keepAtLeast` for any of the subject's data,
 	 * it erases nothing and does not fail: it restricts the subject, records
@@ -332,6 +356,8 @@ export interface ErasureLedgerEntry {
 	readonly subject: string;
 	readonly requestedAt?: string | undefined;
 	readonly forgottenAt?: string | undefined;
+	/** Whether a scrub was asked for: the replay scrubs again. */
+	readonly scrub?: boolean | undefined;
 }
 
 /**
@@ -374,6 +400,13 @@ export interface ErasureOptions<P> {
 	readonly onForgotten?:
 		| ((request: ErasureRequest) => Effect.Effect<void>)
 		| undefined;
+	/**
+	 * How many events a scrub reads, and overwrites in one commit, at a
+	 * time: see `RewriteEventsOptions.batchSize`.
+	 */
+	readonly scrubBatchSize?: number | undefined;
+	/** Where a scrub records each change: see `rewriteEvents`. */
+	readonly rewritesTable?: string | undefined;
 }
 
 export const DEFAULT_LEDGER_TABLE = "erasure_requests";
@@ -489,6 +522,7 @@ export const erasureRequestOf = (
 		readonly forgottenAt: Date | undefined;
 		readonly deferredUntil?: Date | undefined;
 		readonly heldReason?: string | undefined;
+		readonly scrub?: boolean | undefined;
 	},
 	now: number,
 ): ErasureRequest => ({
@@ -506,6 +540,7 @@ export const erasureRequestOf = (
 	forgottenAt: row.forgottenAt?.toISOString(),
 	// Only while held: an entry otherwise holds its id and dates alone.
 	...(row.heldReason === undefined ? {} : { heldReason: row.heldReason }),
+	...(row.scrub === true ? { scrub: true } : {}),
 	age: Duration.millis(
 		Math.max(
 			0,
@@ -550,6 +585,11 @@ export interface SubjectKeyEvidence {
 	/** Every key id the subject ever had, destroyed ones among them. */
 	readonly keyIds: ReadonlySet<string>;
 	readonly destroyed: boolean;
+	/**
+	 * A scrub was asked for, and covers the event: a value sealed under a
+	 * destroyed key of the subject is left over, not gone.
+	 */
+	readonly scrubbed?: boolean | undefined;
 }
 
 const sealedKeyId = (value: Schema.Json): string | undefined => {
@@ -565,29 +605,99 @@ const sealedKeyId = (value: Schema.Json): string | undefined => {
 /**
  * What an event still holds of the subject, read off its stored payload at
  * the paths the index names as the subject's: a value sealed under one of
- * the subject's destroyed keys is gone, as is an absent or null one; a value
- * sealed under a key still alive, or under a key that is not the subject's,
- * or in the clear, is not. The source's protection today says nothing of an
- * event written before it.
+ * the subject's destroyed keys is gone — unless a scrub was asked for — as
+ * is an absent or null one, and one equal to the field's declared erased
+ * value, by `erased` (path to erased value, as the codec writes it); a
+ * value sealed under a key still alive, or under a key that is not the
+ * subject's, or otherwise in the clear, is not. The source's protection
+ * today says nothing of an event written before it.
  */
 export const eventRemainder = (
 	payload: Schema.Json,
 	paths: ReadonlyArray<string>,
 	keys: SubjectKeyEvidence,
+	erased?: ReadonlyMap<string, Schema.Json | undefined> | undefined,
 ): RemainderReason | undefined => {
 	for (const path of paths) {
+		const erasedValue = erased?.get(path);
+
 		for (const value of valuesAtSubjectPath(payload, path)) {
 			if (value === null) continue;
+
+			if (erasedValue !== undefined && jsonEqual(value, erasedValue)) {
+				continue;
+			}
 
 			const keyId = sealedKeyId(value);
 
 			if (keyId === undefined || !keys.keyIds.has(keyId)) return "readable";
 
 			if (!keys.destroyed) return "key-alive";
+
+			if (keys.scrubbed === true) return "sealed";
 		}
 	}
 
 	return undefined;
+};
+
+/** The name a scrub of one subject keeps its place under. */
+export const scrubRunName = (subject: string): string =>
+	JSON.stringify({ scrub: subject });
+
+/**
+ * The stored payload with every value sealed under one of `keyIds`, wherever
+ * it is, replaced by the erased value it carries: what reading it gives once
+ * the key is gone, so a load reads the same before and after. `undefined`
+ * when it holds none.
+ */
+export const scrubPayload = (
+	payload: Schema.Json,
+	keyIds: ReadonlySet<string>,
+): Schema.Json | undefined => {
+	let out: Schema.Json | undefined;
+
+	for (const { at, text } of prefixedStrings(payload, protectedValuePrefix)) {
+		const value = parseProtectedValue(text);
+
+		if (typeof value === "string" || !keyIds.has(value.keyId)) continue;
+
+		out = setAt(out ?? structuredClone(payload), at, value.erased);
+	}
+
+	return out;
+};
+
+/**
+ * Whether a retention rule over one of the source's declared fields keeps
+ * its records whole (`scrub: false`): its events are left out of a scrub,
+ * and the verification does not ask it.
+ */
+export const keepsRecordsWhole = (
+	source: EventSource<any, any>,
+	rules: CategoryRetentionRules | undefined,
+): boolean =>
+	declaredPersonalFields(source.events, { subject: source.subject }).some(
+		(field) =>
+			resolveRetentionRule(source.retention, field.category, rules)?.scrub ===
+			false,
+	);
+
+/**
+ * The aggregate types a scrub leaves out, and whether it covers one: an
+ * aggregate type no source names is covered.
+ */
+export const scrubCoverage = (
+	sources: ReadonlyArray<ErasureSource>,
+	rules: CategoryRetentionRules | undefined,
+): ((aggregateType: string) => boolean) => {
+	const left = new Set(
+		sources
+			.filter((source) => keepsRecordsWhole(source, rules))
+			.map((source) => source.aggregateType),
+	);
+
+	return (aggregateType) => !left.has(aggregateType);
 };
 
 const jsonEqual = (a: Schema.Json, b: Schema.Json): boolean => {
@@ -633,6 +743,61 @@ interface SnapshotField {
 
 const snapshotPlans = new WeakMap<object, ReadonlyArray<SnapshotField>>();
 
+/** A declared field's erased value as its codec writes it, if it can be told. */
+const encodedErased = (field: {
+	readonly transformedAt: string | undefined;
+	readonly schema: Schema.Top;
+	readonly erased: unknown;
+}): Schema.Json | undefined => {
+	if (field.transformedAt !== undefined) return undefined;
+
+	try {
+		return Schema.encodeUnknownSync(
+			Schema.toCodecJson(field.schema as Schema.Codec<unknown, unknown>),
+		)(field.erased) as Schema.Json;
+	} catch {
+		return undefined;
+	}
+};
+
+const eventErasedPlans = new WeakMap<
+	object,
+	ReadonlyMap<string, ReadonlyMap<string, Schema.Json | undefined>>
+>();
+
+/**
+ * Each declared field's erased value, by event type and path, as the
+ * source's codec writes it: what a scrub, or a redaction, leaves in place.
+ */
+const eventErasedValues = (
+	source: EventSource<any, any>,
+	eventType: string,
+): ReadonlyMap<string, Schema.Json | undefined> | undefined => {
+	let plan = eventErasedPlans.get(source.events);
+
+	if (plan === undefined) {
+		const byEvent = new Map<string, Map<string, Schema.Json | undefined>>();
+
+		try {
+			for (const field of declaredPersonalFields(source.events, {
+				subject: source.subject,
+			})) {
+				const paths = byEvent.get(field.event) ?? new Map();
+
+				paths.set(field.path, encodedErased(field));
+				byEvent.set(field.event, paths);
+			}
+		} catch {
+			// A declaration the walk refuses tells no erased value.
+		}
+
+		plan = byEvent;
+		eventErasedPlans.set(source.events, plan);
+	}
+
+	return plan.get(eventType);
+};
+
 const snapshotFieldsOf = (codec: Schema.Top): ReadonlyArray<SnapshotField> => {
 	const cached = snapshotPlans.get(codec);
 
@@ -640,21 +805,11 @@ const snapshotFieldsOf = (codec: Schema.Top): ReadonlyArray<SnapshotField> => {
 
 	const fields = declaredPersonalFields(codec, {
 		subject: aggregateSubject,
-	}).map((field): SnapshotField => {
-		const erased = (() => {
-			if (field.transformedAt !== undefined) return undefined;
-
-			try {
-				return Schema.encodeUnknownSync(
-					Schema.toCodecJson(field.schema as Schema.Codec<unknown, unknown>),
-				)(field.erased) as Schema.Json;
-			} catch {
-				return undefined;
-			}
-		})();
-
-		return { path: field.path, subject: field.subject, erased };
-	});
+	}).map((field): SnapshotField => ({
+		path: field.path,
+		subject: field.subject,
+		erased: encodedErased(field),
+	}));
 
 	snapshotPlans.set(codec, fields);
 
@@ -963,5 +1118,10 @@ export const storedEventRemainder = (
 
 	return Result.isFailure(payload)
 		? "unverifiable"
-		: eventRemainder(payload.success, paths, keys);
+		: eventRemainder(
+				payload.success,
+				paths,
+				keys,
+				eventErasedValues(source, row.eventType),
+			);
 };

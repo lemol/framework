@@ -158,6 +158,24 @@ describe("retention rule durations and validation", () => {
 			}),
 		).toThrow(RetentionRuleError);
 	});
+
+	test("keeps a rule's scrub, and refuses one that is not true or false", () => {
+		const rule: RetentionRule = {
+			after: "10 years",
+			from: "event",
+			then: "forget-subject",
+			scrub: false,
+		};
+
+		expect(validateRetentionRule(rule)).toEqual(rule);
+		expect(
+			validateRetentionRule({ ...rule, scrub: undefined }),
+		).not.toHaveProperty("scrub");
+
+		expect(() =>
+			validateRetentionRule({ ...rule, scrub: "no" as never }),
+		).toThrow(RetentionRuleError);
+	});
 });
 
 describe("resolveRetentionRule", () => {
