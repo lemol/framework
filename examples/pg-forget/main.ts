@@ -56,6 +56,8 @@ import {
 	makePgRepository,
 	makePgTaggedEventStore,
 } from "@lemol/framework/eventstore-pg";
+import { describeSystem, recordedEvents } from "@lemol/framework/inspect";
+import { exportRecording } from "@lemol/framework/inspect-pg";
 import {
 	PgCommandBus,
 	installPgCommandBus,
@@ -93,6 +95,7 @@ import {
 import { SqlClient } from "effect/sql/SqlClient";
 import { say } from "../bank/domain";
 import { layerExampleDatabase } from "../bank/pg";
+import { expectMasked, publishBundle } from "../inspect";
 
 // Commands and events for a small customer directory.
 const RegisterCustomer = Schema.TaggedStruct("RegisterCustomer", {
@@ -824,7 +827,49 @@ const phaseAfterRotation = Effect.gen(function* () {
 	const erased = (customer: Customer) =>
 		customer.name === "" && customer.email === "erased@invalid.example";
 
+	// The run as a recording, read from the tables: the requests and what met
+	// them, the keys destroyed, the restriction placed and lifted, and every
+	// declared value by its standing — erased where the key is gone, sealed
+	// where it is kept.
+	const recording = yield* exportRecording({
+		system: "customers-pg",
+		title: "Forgotten, restricted and corrected on Postgres",
+		sources: [customerWithSnapshots, emailClaims],
+		consumers: { customer_directory: "projection", mailing_list: "projection" },
+	});
+
+	const description = describeSystem({
+		name: "customers-pg",
+		sources: [customerWithSnapshots, emailClaims],
+		projections: [
+			{ projection: directory, runs: "inline" },
+			{ projection: mailingList, runs: "checkpoint" },
+		],
+	});
+
+	expectMasked(recording, [
+		"Alice Liddell",
+		"Bob Marley",
+		"bob+2@example.com",
+		"dave@example.org",
+	]);
+	publishBundle("customers-pg", description, [recording]);
+
+	const told = (op: string) =>
+		recording.entries.filter(
+			(entry) => entry.kind === "privacy" && entry.op === op,
+		).length;
+
 	return {
+		inspected: {
+			keysDestroyed: told("key-destroyed"),
+			erasedEvents: recordedEvents(recording).filter((event) =>
+				JSON.stringify(event.payload).includes('"state":"erased"'),
+			).length,
+			sealedEvents: recordedEvents(recording).filter((event) =>
+				JSON.stringify(event.payload).includes('"state":"sealed"'),
+			).length,
+		},
 		requestOpened: open.some((entry) => entry.subject === "cust-1"),
 		appended: forgotten.appended,
 		snapshotsDeleted: forgotten.snapshotsDeleted,
@@ -901,6 +946,14 @@ const result = await Effect.runPromise(
 		Effect.provide(layerExampleDatabase("example_pg_forget")),
 	),
 );
+
+if (
+	result.inspected.keysDestroyed !== 2 ||
+	result.inspected.erasedEvents === 0 ||
+	result.inspected.sealedEvents === 0
+) {
+	throw new Error(`Unexpected recording: ${JSON.stringify(result.inspected)}`);
+}
 
 if (
 	result.plaintextInStore ||

@@ -24,6 +24,8 @@ import {
 	makePgRepository,
 	startPosition,
 } from "@lemol/framework/eventstore-pg";
+import { recordedEvents, recordingDecisions } from "@lemol/framework/inspect";
+import { exportRecording } from "@lemol/framework/inspect-pg";
 import {
 	PgCommandBus,
 	installPgCommandBus,
@@ -63,7 +65,9 @@ import {
 	accountWorkflows,
 	say,
 } from "../bank/domain";
+import { accountModel, describeBank } from "../bank/inspect";
 import { layerExampleDatabase } from "../bank/pg";
+import { expectMasked, publishBundle } from "../inspect";
 
 type AccountRepository = PgRepository<string, Account, AccountEvent>;
 
@@ -591,7 +595,52 @@ const program = Effect.gen(function* () {
 		`    parked ${parkedCustomer.aggregateId}: ${parkedCustomer.error}`,
 	);
 
+	// The run as a recording, read from the tables: the log with its archived
+	// events, the tombstone, and each consumer's place — the one that parked a
+	// customer among them. The customers' events are of a source this export
+	// was not given, so it tells that they happened and nothing they hold.
+	const recording = yield* exportRecording({
+		system: "bank-pg",
+		title: "One process on Postgres",
+		sources: [accountSource],
+		models: { Account: accountModel },
+		consumers: {
+			account_balances: "projection",
+			account_turnover: "projection",
+			customer_emails: "projection",
+		},
+	});
+
+	const description = describeBank({
+		name: "bank-pg",
+		projections: [
+			{ projection: balances, runs: "inline" },
+			{ projection: balancesV2, runs: "inline" },
+			{ projection: turnover, runs: "checkpoint" },
+		],
+		decisions: recordingDecisions(recording),
+	});
+
+	expectMasked(recording, ['"Alice"', '"Dave"', '"Erin"', email]);
+	publishBundle("bank-pg", description, [recording]);
+
+	const emailsConsumer = recording.entries.find(
+		(entry) => entry.kind === "consumer" && entry.name === "customer_emails",
+	);
+
 	return {
+		inspected: {
+			parked:
+				emailsConsumer?.kind === "consumer"
+					? (emailsConsumer.parked ?? []).join()
+					: "",
+			tombstoned: recording.entries.some(
+				(entry) => entry.kind === "lifecycle" && entry.op === "tombstone",
+			),
+			withheld: recordedEvents(recording).filter(
+				(event) => event.aggregateType === "Customer",
+			).length,
+		},
 		balances: live,
 		events: batch.events.length,
 		reads,
@@ -650,6 +699,14 @@ if (
 	!result.lifecycle.remembered
 ) {
 	throw new Error(`Unexpected lifecycle: ${JSON.stringify(result.lifecycle)}`);
+}
+
+if (
+	result.inspected.parked !== "Customer/cus-2" ||
+	!result.inspected.tombstoned ||
+	result.inspected.withheld !== 2
+) {
+	throw new Error(`Unexpected recording: ${JSON.stringify(result.inspected)}`);
 }
 
 if (

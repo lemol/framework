@@ -33,6 +33,8 @@ import {
 	installPgEventStore,
 	makePgRepository,
 } from "@lemol/framework/eventstore-pg";
+import { describeSystem } from "@lemol/framework/inspect";
+import { exportRecording } from "@lemol/framework/inspect-pg";
 import { encrypted, layerLocalKeyWrap } from "@lemol/framework/privacy";
 import {
 	installPgErasure,
@@ -45,6 +47,7 @@ import { Config, Effect, Layer, Redacted, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { say } from "../bank/domain";
 import { layerExampleDatabase } from "../bank/pg";
+import { expectMasked, publishBundle } from "../inspect";
 
 const CustomerRegistered = Schema.TaggedStruct("CustomerRegistered", {
 	id: Schema.String,
@@ -256,7 +259,35 @@ const program = Effect.gen(function* () {
 
 	yield* say(`forgotten: ${statuses.join(", ")}; done: ${done}`);
 
+	// The run as a recording, read from the tables: three years on a test
+	// clock, with each request, deferral, hold and sweep where it happened.
+	const recording = yield* exportRecording({
+		system: "retention",
+		title: "Swept by rule, deferred, held",
+		sources,
+	});
+
+	const description = describeSystem({ name: "retention", sources });
+
+	expectMasked(
+		recording,
+		people.flatMap(([, name, address]) => [name, address]),
+	);
+	publishBundle("retention", description, [recording]);
+
 	return {
+		inspected: {
+			operations: [
+				...new Set(
+					recording.entries.flatMap((entry) =>
+						entry.kind === "privacy" ? [entry.op] : [],
+					),
+				),
+			]
+				.toSorted()
+				.join(),
+			rule: description.aggregates[0]?.retention?.[0]?.then ?? "",
+		},
 		bob: bob.status === "deferred" ? bob.until : bob.status,
 		cy: cy._tag,
 		ledger,
@@ -291,6 +322,14 @@ const result = await Effect.runPromise(
 		Effect.provide(layerExampleDatabase("example_pg_retention")),
 	),
 );
+
+if (
+	result.inspected.operations !==
+		"erasure-requested,forget,forget-deferred,key-destroyed,place-hold,release-hold,restrict" ||
+	result.inspected.rule !== "forget-subject"
+) {
+	throw new Error(`Unexpected recording: ${JSON.stringify(result.inspected)}`);
+}
 
 if (
 	result.bob !== "2027-01-01T00:00:00.000Z" ||

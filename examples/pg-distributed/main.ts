@@ -45,6 +45,8 @@ import {
 	makePgEventStoreReader,
 	makePgRepository,
 } from "@lemol/framework/eventstore-pg";
+import { recordedEvents, recordingDecisions } from "@lemol/framework/inspect";
+import { exportRecording } from "@lemol/framework/inspect-pg";
 import {
 	PgCommandBus,
 	installPgCommandBus,
@@ -92,7 +94,9 @@ import {
 	accountWorkflows,
 	say,
 } from "../bank/domain";
+import { accountModel, describeBank } from "../bank/inspect";
 import { layerSchema, resetSchema } from "../bank/pg";
+import { expectMasked, publishBundle } from "../inspect";
 import {
 	type Order,
 	OrderCommand,
@@ -749,6 +753,15 @@ const result = await api.runPromise(
 
 		const waiting = yield* signupRows;
 
+		// Recorded now, while both wait: a queued message is told by its
+		// queue, its id and how it stands, and its sealed body is not read.
+		const whileWaiting = yield* exportRecording({
+			system: "bank-distributed",
+			title: "While two signups wait",
+			sources: [accountSource, orderSource],
+			models: { Account: accountModel },
+		});
+
 		// In no table of the schema: the queue holds them sealed.
 		const inClear =
 			(yield* findPgValues(["Heidi Hargreaves", "Ivan Ivanovich"])).length > 0;
@@ -787,7 +800,61 @@ const result = await api.runPromise(
 			heidiFound,
 		};
 
-		return { resumed, first, repeat, rows, timedOut, bonus, signup };
+		// The run as a recording, read from the tables by the node that took
+		// the requests: the log every node wrote, where each consumer stands,
+		// and whatever the queues still hold, told by how it stands and never
+		// by what it carries.
+		const recording = yield* exportRecording({
+			system: "bank-distributed",
+			title: "An API and three workers",
+			sources: [accountSource, orderSource],
+			models: { Account: accountModel },
+		});
+
+		for (const each of [whileWaiting, recording]) {
+			expectMasked(each, [
+				...owners.map((owner) => `"${owner}"`),
+				"Heidi Hargreaves",
+				"Ivan Ivanovich",
+			]);
+		}
+
+		publishBundle(
+			"bank-distributed",
+			describeBank({
+				name: "bank-distributed",
+				decisions: recordingDecisions(recording),
+			}),
+			[whileWaiting, recording],
+		);
+
+		const inspected = {
+			consumers: recording.entries
+				.flatMap((entry) => (entry.kind === "consumer" ? [entry.name] : []))
+				.toSorted(),
+			orders: recordedEvents(recording).filter(
+				(event) => event.aggregateType === "Order",
+			).length,
+			scheduled: whileWaiting.entries
+				.flatMap((entry) =>
+					entry.kind === "message" && entry.state === "scheduled"
+						? [entry.id]
+						: [],
+				)
+				.toSorted()
+				.join(),
+		};
+
+		return {
+			resumed,
+			first,
+			repeat,
+			rows,
+			timedOut,
+			bonus,
+			signup,
+			inspected,
+		};
 	}),
 );
 
@@ -799,6 +866,14 @@ const dispatches = dispatchCount();
 // 6 opened + 6 bonuses + 12 deposits + 1 transfer, each exactly once, the
 // two keyed deposits of housekeeping, the repeat not counted, and the last
 // opening with its bonus.
+if (
+	result.inspected.consumers.length !== 6 ||
+	result.inspected.orders !== 4 ||
+	result.inspected.scheduled !== "signup:heidi,signup:ivan"
+) {
+	throw new Error(`Unexpected recording: ${JSON.stringify(result.inspected)}`);
+}
+
 if (
 	dispatches !== 29 ||
 	result.resumed.map((row) => row.balance).join() !== "6,26,16,16,16,16" ||

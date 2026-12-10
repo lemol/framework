@@ -1,0 +1,25 @@
+import { get, post, route } from "remix/routes";
+
+export const routes = route({
+	home: get("/"),
+	open: post("/open"),
+	styles: get("/inspector.css"),
+	fonts: get("/fonts/*file"),
+	model: get("/s/:system"),
+	lanes: get("/s/:system/lanes"),
+	catalog: get("/s/:system/catalog"),
+	privacy: get("/s/:system/privacy"),
+	lifecycles: get("/s/:system/lifecycles"),
+	following: get("/s/:system/following"),
+	act: get("/s/:system/act"),
+	actRun: post("/s/:system/act/:action"),
+	aggregate: get("/s/:system/aggregates/:aggregate"),
+	log: get("/s/:system/r/:recording"),
+	conversation: get("/s/:system/r/:recording/conversations/:conversation"),
+	stream: get("/s/:system/r/:recording/streams/:type/:id"),
+	subjects: get("/s/:system/r/:recording/subjects"),
+	subject: get("/s/:system/r/:recording/subjects/:subject"),
+	integrity: get("/s/:system/r/:recording/integrity"),
+	operations: get("/s/:system/r/:recording/operations"),
+	assets: get("/assets/*path"),
+});

@@ -1,0 +1,1198 @@
+{
+	"schemaVersion": 2,
+	"generatedAt": "2026-12-10T20:43:03.549Z",
+	"title": "Design System: Inspector",
+	"extensions": {
+		"colorMeta": {
+			"canvas": {
+				"role": "neutral",
+				"displayName": "Pale Ground",
+				"canonical": "oklch(0.962 0.008 205)",
+				"dark": "oklch(0.2 0.018 232)",
+				"tonalRamp": [
+					"oklch(0.15 0.006 205)",
+					"oklch(0.27 0.01 205)",
+					"oklch(0.39 0.012 205)",
+					"oklch(0.51 0.012 205)",
+					"oklch(0.63 0.012 205)",
+					"oklch(0.75 0.01 205)",
+					"oklch(0.87 0.007 205)",
+					"oklch(0.95 0.004 205)"
+				]
+			},
+			"surface": {
+				"role": "neutral",
+				"displayName": "Sheet",
+				"canonical": "oklch(0.985 0.005 205)",
+				"dark": "oklch(0.232 0.02 232)",
+				"tonalRamp": [
+					"oklch(0.15 0.006 205)",
+					"oklch(0.27 0.01 205)",
+					"oklch(0.39 0.012 205)",
+					"oklch(0.51 0.012 205)",
+					"oklch(0.63 0.012 205)",
+					"oklch(0.75 0.01 205)",
+					"oklch(0.87 0.007 205)",
+					"oklch(0.95 0.004 205)"
+				]
+			},
+			"surface-raised": {
+				"role": "neutral",
+				"displayName": "Raised Sheet",
+				"canonical": "oklch(0.995 0.003 205)",
+				"dark": "oklch(0.265 0.022 232)",
+				"tonalRamp": [
+					"oklch(0.15 0.006 205)",
+					"oklch(0.27 0.01 205)",
+					"oklch(0.39 0.012 205)",
+					"oklch(0.51 0.012 205)",
+					"oklch(0.63 0.012 205)",
+					"oklch(0.75 0.01 205)",
+					"oklch(0.87 0.007 205)",
+					"oklch(0.95 0.004 205)"
+				]
+			},
+			"surface-hover": {
+				"role": "neutral",
+				"displayName": "Sheet, hovered",
+				"canonical": "oklch(0.936 0.013 205)",
+				"dark": "oklch(0.285 0.024 232)",
+				"tonalRamp": [
+					"oklch(0.15 0.007 205)",
+					"oklch(0.27 0.011 205)",
+					"oklch(0.39 0.014 205)",
+					"oklch(0.51 0.014 205)",
+					"oklch(0.63 0.014 205)",
+					"oklch(0.75 0.012 205)",
+					"oklch(0.87 0.008 205)",
+					"oklch(0.95 0.004 205)"
+				]
+			},
+			"surface-active": {
+				"role": "neutral",
+				"displayName": "Sheet, pressed",
+				"canonical": "oklch(0.905 0.018 205)",
+				"dark": "oklch(0.32 0.026 232)",
+				"tonalRamp": [
+					"oklch(0.15 0.009 205)",
+					"oklch(0.27 0.014 205)",
+					"oklch(0.39 0.018 205)",
+					"oklch(0.51 0.018 205)",
+					"oklch(0.63 0.018 205)",
+					"oklch(0.75 0.015 205)",
+					"oklch(0.87 0.01 205)",
+					"oklch(0.95 0.005 205)"
+				]
+			},
+			"hairline": {
+				"role": "neutral",
+				"displayName": "Hairline",
+				"canonical": "oklch(0.875 0.015 210)",
+				"dark": "oklch(0.315 0.024 230)",
+				"tonalRamp": [
+					"oklch(0.15 0.009 210)",
+					"oklch(0.27 0.014 210)",
+					"oklch(0.39 0.018 210)",
+					"oklch(0.51 0.018 210)",
+					"oklch(0.63 0.018 210)",
+					"oklch(0.75 0.015 210)",
+					"oklch(0.87 0.01 210)",
+					"oklch(0.95 0.005 210)"
+				]
+			},
+			"hairline-strong": {
+				"role": "neutral",
+				"displayName": "Strong Hairline",
+				"canonical": "oklch(0.74 0.022 215)",
+				"dark": "oklch(0.43 0.028 228)",
+				"tonalRamp": [
+					"oklch(0.15 0.012 215)",
+					"oklch(0.27 0.019 215)",
+					"oklch(0.39 0.024 215)",
+					"oklch(0.51 0.024 215)",
+					"oklch(0.63 0.024 215)",
+					"oklch(0.75 0.02 215)",
+					"oklch(0.87 0.013 215)",
+					"oklch(0.95 0.007 215)"
+				]
+			},
+			"ink": {
+				"role": "primary",
+				"displayName": "Survey Ink",
+				"canonical": "oklch(0.235 0.032 238)",
+				"dark": "oklch(0.935 0.012 212)",
+				"tonalRamp": [
+					"oklch(0.15 0.016 238)",
+					"oklch(0.27 0.026 238)",
+					"oklch(0.39 0.032 238)",
+					"oklch(0.51 0.032 238)",
+					"oklch(0.63 0.032 238)",
+					"oklch(0.75 0.027 238)",
+					"oklch(0.87 0.018 238)",
+					"oklch(0.95 0.01 238)"
+				]
+			},
+			"ink-muted": {
+				"role": "neutral",
+				"displayName": "Muted Ink",
+				"canonical": "oklch(0.4 0.032 232)",
+				"dark": "oklch(0.78 0.02 218)",
+				"tonalRamp": [
+					"oklch(0.15 0.016 232)",
+					"oklch(0.27 0.026 232)",
+					"oklch(0.39 0.032 232)",
+					"oklch(0.51 0.032 232)",
+					"oklch(0.63 0.032 232)",
+					"oklch(0.75 0.027 232)",
+					"oklch(0.87 0.018 232)",
+					"oklch(0.95 0.01 232)"
+				]
+			},
+			"ink-subtle": {
+				"role": "neutral",
+				"displayName": "Subtle Ink",
+				"canonical": "oklch(0.5 0.028 228)",
+				"dark": "oklch(0.66 0.022 222)",
+				"tonalRamp": [
+					"oklch(0.15 0.014 228)",
+					"oklch(0.27 0.022 228)",
+					"oklch(0.39 0.028 228)",
+					"oklch(0.51 0.028 228)",
+					"oklch(0.63 0.028 228)",
+					"oklch(0.75 0.024 228)",
+					"oklch(0.87 0.015 228)",
+					"oklch(0.95 0.008 228)"
+				]
+			},
+			"rail": {
+				"role": "primary",
+				"displayName": "Bottle Slate",
+				"canonical": "oklch(0.275 0.046 216)",
+				"dark": "oklch(0.245 0.042 216)",
+				"tonalRamp": [
+					"oklch(0.15 0.023 216)",
+					"oklch(0.27 0.037 216)",
+					"oklch(0.39 0.046 216)",
+					"oklch(0.51 0.046 216)",
+					"oklch(0.63 0.046 216)",
+					"oklch(0.75 0.039 216)",
+					"oklch(0.87 0.025 216)",
+					"oklch(0.95 0.014 216)"
+				]
+			},
+			"rail-ink": {
+				"role": "neutral",
+				"displayName": "Rail Ink",
+				"canonical": "oklch(0.945 0.014 205)",
+				"dark": "oklch(0.945 0.014 205)",
+				"tonalRamp": [
+					"oklch(0.15 0.01 205)",
+					"oklch(0.27 0.016 205)",
+					"oklch(0.39 0.02 205)",
+					"oklch(0.51 0.02 205)",
+					"oklch(0.63 0.02 205)",
+					"oklch(0.75 0.017 205)",
+					"oklch(0.87 0.011 205)",
+					"oklch(0.95 0.006 205)"
+				]
+			},
+			"rail-muted": {
+				"role": "neutral",
+				"displayName": "Rail Muted Ink",
+				"canonical": "oklch(0.78 0.03 210)",
+				"dark": "oklch(0.78 0.03 210)",
+				"tonalRamp": [
+					"oklch(0.15 0.015 210)",
+					"oklch(0.27 0.024 210)",
+					"oklch(0.39 0.03 210)",
+					"oklch(0.51 0.03 210)",
+					"oklch(0.63 0.03 210)",
+					"oklch(0.75 0.026 210)",
+					"oklch(0.87 0.017 210)",
+					"oklch(0.95 0.009 210)"
+				]
+			},
+			"accent": {
+				"role": "primary",
+				"displayName": "Slate Teal",
+				"canonical": "oklch(0.4 0.085 222)",
+				"dark": "oklch(0.72 0.09 215)",
+				"tonalRamp": [
+					"oklch(0.15 0.043 222)",
+					"oklch(0.27 0.068 222)",
+					"oklch(0.39 0.085 222)",
+					"oklch(0.51 0.085 222)",
+					"oklch(0.63 0.085 222)",
+					"oklch(0.75 0.072 222)",
+					"oklch(0.87 0.047 222)",
+					"oklch(0.95 0.026 222)"
+				]
+			},
+			"link": {
+				"role": "primary",
+				"displayName": "Chart Blue",
+				"canonical": "oklch(0.4 0.12 250)",
+				"dark": "oklch(0.76 0.1 245)",
+				"tonalRamp": [
+					"oklch(0.15 0.06 250)",
+					"oklch(0.27 0.096 250)",
+					"oklch(0.39 0.12 250)",
+					"oklch(0.51 0.12 250)",
+					"oklch(0.63 0.12 250)",
+					"oklch(0.75 0.102 250)",
+					"oklch(0.87 0.066 250)",
+					"oklch(0.95 0.036 250)"
+				]
+			},
+			"link-hover": {
+				"role": "primary",
+				"displayName": "Chart Blue, hovered",
+				"canonical": "oklch(0.31 0.12 250)",
+				"dark": "oklch(0.84 0.09 245)",
+				"tonalRamp": [
+					"oklch(0.15 0.06 250)",
+					"oklch(0.27 0.096 250)",
+					"oklch(0.39 0.12 250)",
+					"oklch(0.51 0.12 250)",
+					"oklch(0.63 0.12 250)",
+					"oklch(0.75 0.102 250)",
+					"oklch(0.87 0.066 250)",
+					"oklch(0.95 0.036 250)"
+				]
+			},
+			"focus": {
+				"role": "primary",
+				"displayName": "Signal Violet",
+				"canonical": "oklch(0.52 0.23 292)",
+				"dark": "oklch(0.74 0.16 292)",
+				"tonalRamp": [
+					"oklch(0.15 0.1 292)",
+					"oklch(0.27 0.16 292)",
+					"oklch(0.39 0.2 292)",
+					"oklch(0.51 0.2 292)",
+					"oklch(0.63 0.2 292)",
+					"oklch(0.75 0.17 292)",
+					"oklch(0.87 0.11 292)",
+					"oklch(0.95 0.06 292)"
+				]
+			},
+			"command-fill": {
+				"role": "secondary",
+				"displayName": "Command Blue, fill",
+				"canonical": "oklch(0.905 0.085 250)",
+				"dark": "oklch(0.34 0.085 250)",
+				"cssVariable": "--k-command-fill",
+				"tonalRamp": [
+					"oklch(0.15 0.065 250)",
+					"oklch(0.27 0.104 250)",
+					"oklch(0.39 0.13 250)",
+					"oklch(0.51 0.13 250)",
+					"oklch(0.63 0.13 250)",
+					"oklch(0.75 0.111 250)",
+					"oklch(0.87 0.072 250)",
+					"oklch(0.95 0.039 250)"
+				]
+			},
+			"command-line": {
+				"role": "secondary",
+				"displayName": "Command Blue, line",
+				"canonical": "oklch(0.53 0.13 250)",
+				"dark": "oklch(0.7 0.125 250)",
+				"cssVariable": "--k-command-line",
+				"tonalRamp": [
+					"oklch(0.15 0.065 250)",
+					"oklch(0.27 0.104 250)",
+					"oklch(0.39 0.13 250)",
+					"oklch(0.51 0.13 250)",
+					"oklch(0.63 0.13 250)",
+					"oklch(0.75 0.111 250)",
+					"oklch(0.87 0.072 250)",
+					"oklch(0.95 0.039 250)"
+				]
+			},
+			"command-ink": {
+				"role": "secondary",
+				"displayName": "Command Blue, ink",
+				"canonical": "oklch(0.33 0.1 250)",
+				"dark": "oklch(0.89 0.085 250)",
+				"cssVariable": "--k-command-ink",
+				"tonalRamp": [
+					"oklch(0.15 0.065 250)",
+					"oklch(0.27 0.104 250)",
+					"oklch(0.39 0.13 250)",
+					"oklch(0.51 0.13 250)",
+					"oklch(0.63 0.13 250)",
+					"oklch(0.75 0.111 250)",
+					"oklch(0.87 0.072 250)",
+					"oklch(0.95 0.039 250)"
+				]
+			},
+			"event-fill": {
+				"role": "secondary",
+				"displayName": "Event Ochre, fill",
+				"canonical": "oklch(0.905 0.085 68)",
+				"dark": "oklch(0.34 0.085 68)",
+				"cssVariable": "--k-event-fill",
+				"tonalRamp": [
+					"oklch(0.15 0.065 68)",
+					"oklch(0.27 0.104 68)",
+					"oklch(0.39 0.13 68)",
+					"oklch(0.51 0.13 68)",
+					"oklch(0.63 0.13 68)",
+					"oklch(0.75 0.111 68)",
+					"oklch(0.87 0.072 68)",
+					"oklch(0.95 0.039 68)"
+				]
+			},
+			"event-line": {
+				"role": "secondary",
+				"displayName": "Event Ochre, line",
+				"canonical": "oklch(0.53 0.13 68)",
+				"dark": "oklch(0.7 0.125 68)",
+				"cssVariable": "--k-event-line",
+				"tonalRamp": [
+					"oklch(0.15 0.065 68)",
+					"oklch(0.27 0.104 68)",
+					"oklch(0.39 0.13 68)",
+					"oklch(0.51 0.13 68)",
+					"oklch(0.63 0.13 68)",
+					"oklch(0.75 0.111 68)",
+					"oklch(0.87 0.072 68)",
+					"oklch(0.95 0.039 68)"
+				]
+			},
+			"event-ink": {
+				"role": "secondary",
+				"displayName": "Event Ochre, ink",
+				"canonical": "oklch(0.33 0.1 68)",
+				"dark": "oklch(0.89 0.085 68)",
+				"cssVariable": "--k-event-ink",
+				"tonalRamp": [
+					"oklch(0.15 0.065 68)",
+					"oklch(0.27 0.104 68)",
+					"oklch(0.39 0.13 68)",
+					"oklch(0.51 0.13 68)",
+					"oklch(0.63 0.13 68)",
+					"oklch(0.75 0.111 68)",
+					"oklch(0.87 0.072 68)",
+					"oklch(0.95 0.039 68)"
+				]
+			},
+			"phase-fill": {
+				"role": "secondary",
+				"displayName": "Phase Yellow, fill",
+				"canonical": "oklch(0.905 0.085 98)",
+				"dark": "oklch(0.34 0.085 98)",
+				"cssVariable": "--k-aggregate-fill",
+				"tonalRamp": [
+					"oklch(0.15 0.065 98)",
+					"oklch(0.27 0.104 98)",
+					"oklch(0.39 0.13 98)",
+					"oklch(0.51 0.13 98)",
+					"oklch(0.63 0.13 98)",
+					"oklch(0.75 0.111 98)",
+					"oklch(0.87 0.072 98)",
+					"oklch(0.95 0.039 98)"
+				]
+			},
+			"phase-line": {
+				"role": "secondary",
+				"displayName": "Phase Yellow, line",
+				"canonical": "oklch(0.53 0.13 98)",
+				"dark": "oklch(0.7 0.125 98)",
+				"cssVariable": "--k-aggregate-line",
+				"tonalRamp": [
+					"oklch(0.15 0.065 98)",
+					"oklch(0.27 0.104 98)",
+					"oklch(0.39 0.13 98)",
+					"oklch(0.51 0.13 98)",
+					"oklch(0.63 0.13 98)",
+					"oklch(0.75 0.111 98)",
+					"oklch(0.87 0.072 98)",
+					"oklch(0.95 0.039 98)"
+				]
+			},
+			"phase-ink": {
+				"role": "secondary",
+				"displayName": "Phase Yellow, ink",
+				"canonical": "oklch(0.33 0.1 98)",
+				"dark": "oklch(0.89 0.085 98)",
+				"cssVariable": "--k-aggregate-ink",
+				"tonalRamp": [
+					"oklch(0.15 0.065 98)",
+					"oklch(0.27 0.104 98)",
+					"oklch(0.39 0.13 98)",
+					"oklch(0.51 0.13 98)",
+					"oklch(0.63 0.13 98)",
+					"oklch(0.75 0.111 98)",
+					"oklch(0.87 0.072 98)",
+					"oklch(0.95 0.039 98)"
+				]
+			},
+			"readmodel-fill": {
+				"role": "secondary",
+				"displayName": "Read Model Green, fill",
+				"canonical": "oklch(0.905 0.085 152)",
+				"dark": "oklch(0.34 0.085 152)",
+				"cssVariable": "--k-readmodel-fill",
+				"tonalRamp": [
+					"oklch(0.15 0.065 152)",
+					"oklch(0.27 0.104 152)",
+					"oklch(0.39 0.13 152)",
+					"oklch(0.51 0.13 152)",
+					"oklch(0.63 0.13 152)",
+					"oklch(0.75 0.111 152)",
+					"oklch(0.87 0.072 152)",
+					"oklch(0.95 0.039 152)"
+				]
+			},
+			"readmodel-line": {
+				"role": "secondary",
+				"displayName": "Read Model Green, line",
+				"canonical": "oklch(0.53 0.13 152)",
+				"dark": "oklch(0.7 0.125 152)",
+				"cssVariable": "--k-readmodel-line",
+				"tonalRamp": [
+					"oklch(0.15 0.065 152)",
+					"oklch(0.27 0.104 152)",
+					"oklch(0.39 0.13 152)",
+					"oklch(0.51 0.13 152)",
+					"oklch(0.63 0.13 152)",
+					"oklch(0.75 0.111 152)",
+					"oklch(0.87 0.072 152)",
+					"oklch(0.95 0.039 152)"
+				]
+			},
+			"readmodel-ink": {
+				"role": "secondary",
+				"displayName": "Read Model Green, ink",
+				"canonical": "oklch(0.33 0.1 152)",
+				"dark": "oklch(0.89 0.085 152)",
+				"cssVariable": "--k-readmodel-ink",
+				"tonalRamp": [
+					"oklch(0.15 0.065 152)",
+					"oklch(0.27 0.104 152)",
+					"oklch(0.39 0.13 152)",
+					"oklch(0.51 0.13 152)",
+					"oklch(0.63 0.13 152)",
+					"oklch(0.75 0.111 152)",
+					"oklch(0.87 0.072 152)",
+					"oklch(0.95 0.039 152)"
+				]
+			},
+			"process-fill": {
+				"role": "secondary",
+				"displayName": "Process Violet, fill",
+				"canonical": "oklch(0.905 0.085 305)",
+				"dark": "oklch(0.34 0.085 305)",
+				"cssVariable": "--k-process-fill",
+				"tonalRamp": [
+					"oklch(0.15 0.065 305)",
+					"oklch(0.27 0.104 305)",
+					"oklch(0.39 0.13 305)",
+					"oklch(0.51 0.13 305)",
+					"oklch(0.63 0.13 305)",
+					"oklch(0.75 0.111 305)",
+					"oklch(0.87 0.072 305)",
+					"oklch(0.95 0.039 305)"
+				]
+			},
+			"process-line": {
+				"role": "secondary",
+				"displayName": "Process Violet, line",
+				"canonical": "oklch(0.53 0.13 305)",
+				"dark": "oklch(0.7 0.125 305)",
+				"cssVariable": "--k-process-line",
+				"tonalRamp": [
+					"oklch(0.15 0.065 305)",
+					"oklch(0.27 0.104 305)",
+					"oklch(0.39 0.13 305)",
+					"oklch(0.51 0.13 305)",
+					"oklch(0.63 0.13 305)",
+					"oklch(0.75 0.111 305)",
+					"oklch(0.87 0.072 305)",
+					"oklch(0.95 0.039 305)"
+				]
+			},
+			"process-ink": {
+				"role": "secondary",
+				"displayName": "Process Violet, ink",
+				"canonical": "oklch(0.33 0.1 305)",
+				"dark": "oklch(0.89 0.085 305)",
+				"cssVariable": "--k-process-ink",
+				"tonalRamp": [
+					"oklch(0.15 0.065 305)",
+					"oklch(0.27 0.104 305)",
+					"oklch(0.39 0.13 305)",
+					"oklch(0.51 0.13 305)",
+					"oklch(0.63 0.13 305)",
+					"oklch(0.75 0.111 305)",
+					"oklch(0.87 0.072 305)",
+					"oklch(0.95 0.039 305)"
+				]
+			},
+			"personal-fill": {
+				"role": "secondary",
+				"displayName": "Personal Magenta, fill",
+				"canonical": "oklch(0.905 0.085 352)",
+				"dark": "oklch(0.34 0.085 352)",
+				"cssVariable": "--k-personal-fill",
+				"tonalRamp": [
+					"oklch(0.15 0.065 352)",
+					"oklch(0.27 0.104 352)",
+					"oklch(0.39 0.13 352)",
+					"oklch(0.51 0.13 352)",
+					"oklch(0.63 0.13 352)",
+					"oklch(0.75 0.111 352)",
+					"oklch(0.87 0.072 352)",
+					"oklch(0.95 0.039 352)"
+				]
+			},
+			"personal-line": {
+				"role": "secondary",
+				"displayName": "Personal Magenta, line",
+				"canonical": "oklch(0.53 0.13 352)",
+				"dark": "oklch(0.7 0.125 352)",
+				"cssVariable": "--k-personal-line",
+				"tonalRamp": [
+					"oklch(0.15 0.065 352)",
+					"oklch(0.27 0.104 352)",
+					"oklch(0.39 0.13 352)",
+					"oklch(0.51 0.13 352)",
+					"oklch(0.63 0.13 352)",
+					"oklch(0.75 0.111 352)",
+					"oklch(0.87 0.072 352)",
+					"oklch(0.95 0.039 352)"
+				]
+			},
+			"personal-ink": {
+				"role": "secondary",
+				"displayName": "Personal Magenta, ink",
+				"canonical": "oklch(0.33 0.1 352)",
+				"dark": "oklch(0.89 0.085 352)",
+				"cssVariable": "--k-personal-ink",
+				"tonalRamp": [
+					"oklch(0.15 0.065 352)",
+					"oklch(0.27 0.104 352)",
+					"oklch(0.39 0.13 352)",
+					"oklch(0.51 0.13 352)",
+					"oklch(0.63 0.13 352)",
+					"oklch(0.75 0.111 352)",
+					"oklch(0.87 0.072 352)",
+					"oklch(0.95 0.039 352)"
+				]
+			},
+			"refusal-fill": {
+				"role": "secondary",
+				"displayName": "Refusal Brick, fill",
+				"canonical": "oklch(0.905 0.085 30)",
+				"dark": "oklch(0.34 0.085 30)",
+				"cssVariable": "--k-refusal-fill",
+				"tonalRamp": [
+					"oklch(0.15 0.065 30)",
+					"oklch(0.27 0.104 30)",
+					"oklch(0.39 0.13 30)",
+					"oklch(0.51 0.13 30)",
+					"oklch(0.63 0.13 30)",
+					"oklch(0.75 0.111 30)",
+					"oklch(0.87 0.072 30)",
+					"oklch(0.95 0.039 30)"
+				]
+			},
+			"refusal-line": {
+				"role": "secondary",
+				"displayName": "Refusal Brick, line",
+				"canonical": "oklch(0.53 0.13 30)",
+				"dark": "oklch(0.7 0.125 30)",
+				"cssVariable": "--k-refusal-line",
+				"tonalRamp": [
+					"oklch(0.15 0.065 30)",
+					"oklch(0.27 0.104 30)",
+					"oklch(0.39 0.13 30)",
+					"oklch(0.51 0.13 30)",
+					"oklch(0.63 0.13 30)",
+					"oklch(0.75 0.111 30)",
+					"oklch(0.87 0.072 30)",
+					"oklch(0.95 0.039 30)"
+				]
+			},
+			"refusal-ink": {
+				"role": "secondary",
+				"displayName": "Refusal Brick, ink",
+				"canonical": "oklch(0.33 0.1 30)",
+				"dark": "oklch(0.89 0.085 30)",
+				"cssVariable": "--k-refusal-ink",
+				"tonalRamp": [
+					"oklch(0.15 0.065 30)",
+					"oklch(0.27 0.104 30)",
+					"oklch(0.39 0.13 30)",
+					"oklch(0.51 0.13 30)",
+					"oklch(0.63 0.13 30)",
+					"oklch(0.75 0.111 30)",
+					"oklch(0.87 0.072 30)",
+					"oklch(0.95 0.039 30)"
+				]
+			},
+			"marker-fill": {
+				"role": "secondary",
+				"displayName": "Marker Slate, fill",
+				"canonical": "oklch(0.905 0.03 228)",
+				"dark": "oklch(0.34 0.03 228)",
+				"cssVariable": "--k-marker-fill",
+				"tonalRamp": [
+					"oklch(0.15 0.038 228)",
+					"oklch(0.27 0.06 228)",
+					"oklch(0.39 0.075 228)",
+					"oklch(0.51 0.075 228)",
+					"oklch(0.63 0.075 228)",
+					"oklch(0.75 0.064 228)",
+					"oklch(0.87 0.041 228)",
+					"oklch(0.95 0.023 228)"
+				]
+			},
+			"marker-line": {
+				"role": "secondary",
+				"displayName": "Marker Slate, line",
+				"canonical": "oklch(0.53 0.075 228)",
+				"dark": "oklch(0.7 0.07 228)",
+				"cssVariable": "--k-marker-line",
+				"tonalRamp": [
+					"oklch(0.15 0.038 228)",
+					"oklch(0.27 0.06 228)",
+					"oklch(0.39 0.075 228)",
+					"oklch(0.51 0.075 228)",
+					"oklch(0.63 0.075 228)",
+					"oklch(0.75 0.064 228)",
+					"oklch(0.87 0.041 228)",
+					"oklch(0.95 0.023 228)"
+				]
+			},
+			"marker-ink": {
+				"role": "secondary",
+				"displayName": "Marker Slate, ink",
+				"canonical": "oklch(0.33 0.045 228)",
+				"dark": "oklch(0.89 0.03 228)",
+				"cssVariable": "--k-marker-ink",
+				"tonalRamp": [
+					"oklch(0.15 0.038 228)",
+					"oklch(0.27 0.06 228)",
+					"oklch(0.39 0.075 228)",
+					"oklch(0.51 0.075 228)",
+					"oklch(0.63 0.075 228)",
+					"oklch(0.75 0.064 228)",
+					"oklch(0.87 0.041 228)",
+					"oklch(0.95 0.023 228)"
+				]
+			},
+			"series-1": {
+				"role": "tertiary",
+				"displayName": "Core Ochre 1",
+				"canonical": "oklch(0.82 0.1 68)",
+				"dark": "oklch(0.48 0.09 68)",
+				"cssVariable": "--series-1",
+				"tonalRamp": [
+					"oklch(0.15 0.05 68)",
+					"oklch(0.27 0.08 68)",
+					"oklch(0.39 0.1 68)",
+					"oklch(0.51 0.1 68)",
+					"oklch(0.63 0.1 68)",
+					"oklch(0.75 0.085 68)",
+					"oklch(0.87 0.055 68)",
+					"oklch(0.95 0.03 68)"
+				]
+			},
+			"series-2": {
+				"role": "tertiary",
+				"displayName": "Core Ochre 2",
+				"canonical": "oklch(0.68 0.1 68)",
+				"dark": "oklch(0.38 0.09 68)",
+				"cssVariable": "--series-2",
+				"tonalRamp": [
+					"oklch(0.15 0.05 68)",
+					"oklch(0.27 0.08 68)",
+					"oklch(0.39 0.1 68)",
+					"oklch(0.51 0.1 68)",
+					"oklch(0.63 0.1 68)",
+					"oklch(0.75 0.085 68)",
+					"oklch(0.87 0.055 68)",
+					"oklch(0.95 0.03 68)"
+				]
+			},
+			"series-3": {
+				"role": "tertiary",
+				"displayName": "Core Ochre 3",
+				"canonical": "oklch(0.9 0.1 68)",
+				"dark": "oklch(0.56 0.09 68)",
+				"cssVariable": "--series-3",
+				"tonalRamp": [
+					"oklch(0.15 0.05 68)",
+					"oklch(0.27 0.08 68)",
+					"oklch(0.39 0.1 68)",
+					"oklch(0.51 0.1 68)",
+					"oklch(0.63 0.1 68)",
+					"oklch(0.75 0.085 68)",
+					"oklch(0.87 0.055 68)",
+					"oklch(0.95 0.03 68)"
+				]
+			},
+			"series-4": {
+				"role": "tertiary",
+				"displayName": "Core Ochre 4",
+				"canonical": "oklch(0.6 0.1 68)",
+				"dark": "oklch(0.32 0.09 68)",
+				"cssVariable": "--series-4",
+				"tonalRamp": [
+					"oklch(0.15 0.05 68)",
+					"oklch(0.27 0.08 68)",
+					"oklch(0.39 0.1 68)",
+					"oklch(0.51 0.1 68)",
+					"oklch(0.63 0.1 68)",
+					"oklch(0.75 0.085 68)",
+					"oklch(0.87 0.055 68)",
+					"oklch(0.95 0.03 68)"
+				]
+			},
+			"series-5": {
+				"role": "tertiary",
+				"displayName": "Core Ochre 5",
+				"canonical": "oklch(0.75 0.1 68)",
+				"dark": "oklch(0.43 0.09 68)",
+				"cssVariable": "--series-5",
+				"tonalRamp": [
+					"oklch(0.15 0.05 68)",
+					"oklch(0.27 0.08 68)",
+					"oklch(0.39 0.1 68)",
+					"oklch(0.51 0.1 68)",
+					"oklch(0.63 0.1 68)",
+					"oklch(0.75 0.085 68)",
+					"oklch(0.87 0.055 68)",
+					"oklch(0.95 0.03 68)"
+				]
+			},
+			"series-6": {
+				"role": "tertiary",
+				"displayName": "Core Ochre 6",
+				"canonical": "oklch(0.94 0.1 68)",
+				"dark": "oklch(0.62 0.09 68)",
+				"cssVariable": "--series-6",
+				"tonalRamp": [
+					"oklch(0.15 0.05 68)",
+					"oklch(0.27 0.08 68)",
+					"oklch(0.39 0.1 68)",
+					"oklch(0.51 0.1 68)",
+					"oklch(0.63 0.1 68)",
+					"oklch(0.75 0.085 68)",
+					"oklch(0.87 0.055 68)",
+					"oklch(0.95 0.03 68)"
+				]
+			},
+			"success": {
+				"role": "status",
+				"displayName": "Status, good",
+				"canonical": "oklch(0.44 0.11 152)",
+				"dark": "oklch(0.72 0.12 152)",
+				"tonalRamp": [
+					"oklch(0.15 0.055 152)",
+					"oklch(0.27 0.088 152)",
+					"oklch(0.39 0.11 152)",
+					"oklch(0.51 0.11 152)",
+					"oklch(0.63 0.11 152)",
+					"oklch(0.75 0.094 152)",
+					"oklch(0.87 0.061 152)",
+					"oklch(0.95 0.033 152)"
+				]
+			},
+			"success-subtle": {
+				"role": "status",
+				"displayName": "Status, good ground",
+				"canonical": "oklch(0.94 0.035 152)",
+				"dark": "oklch(0.27 0.04 152)",
+				"tonalRamp": [
+					"oklch(0.15 0.055 152)",
+					"oklch(0.27 0.088 152)",
+					"oklch(0.39 0.11 152)",
+					"oklch(0.51 0.11 152)",
+					"oklch(0.63 0.11 152)",
+					"oklch(0.75 0.094 152)",
+					"oklch(0.87 0.061 152)",
+					"oklch(0.95 0.033 152)"
+				]
+			},
+			"success-border": {
+				"role": "status",
+				"displayName": "Status, good border",
+				"canonical": "oklch(0.8 0.07 152)",
+				"dark": "oklch(0.42 0.07 152)",
+				"tonalRamp": [
+					"oklch(0.15 0.055 152)",
+					"oklch(0.27 0.088 152)",
+					"oklch(0.39 0.11 152)",
+					"oklch(0.51 0.11 152)",
+					"oklch(0.63 0.11 152)",
+					"oklch(0.75 0.094 152)",
+					"oklch(0.87 0.061 152)",
+					"oklch(0.95 0.033 152)"
+				]
+			},
+			"warning": {
+				"role": "status",
+				"displayName": "Status, caution",
+				"canonical": "oklch(0.47 0.105 72)",
+				"dark": "oklch(0.78 0.12 80)",
+				"tonalRamp": [
+					"oklch(0.15 0.053 76)",
+					"oklch(0.27 0.084 76)",
+					"oklch(0.39 0.105 76)",
+					"oklch(0.51 0.105 76)",
+					"oklch(0.63 0.105 76)",
+					"oklch(0.75 0.089 76)",
+					"oklch(0.87 0.058 76)",
+					"oklch(0.95 0.032 76)"
+				]
+			},
+			"warning-subtle": {
+				"role": "status",
+				"displayName": "Status, caution ground",
+				"canonical": "oklch(0.945 0.045 82)",
+				"dark": "oklch(0.28 0.04 78)",
+				"tonalRamp": [
+					"oklch(0.15 0.053 76)",
+					"oklch(0.27 0.084 76)",
+					"oklch(0.39 0.105 76)",
+					"oklch(0.51 0.105 76)",
+					"oklch(0.63 0.105 76)",
+					"oklch(0.75 0.089 76)",
+					"oklch(0.87 0.058 76)",
+					"oklch(0.95 0.032 76)"
+				]
+			},
+			"warning-border": {
+				"role": "status",
+				"displayName": "Status, caution border",
+				"canonical": "oklch(0.82 0.09 78)",
+				"dark": "oklch(0.44 0.07 78)",
+				"tonalRamp": [
+					"oklch(0.15 0.053 76)",
+					"oklch(0.27 0.084 76)",
+					"oklch(0.39 0.105 76)",
+					"oklch(0.51 0.105 76)",
+					"oklch(0.63 0.105 76)",
+					"oklch(0.75 0.089 76)",
+					"oklch(0.87 0.058 76)",
+					"oklch(0.95 0.032 76)"
+				]
+			},
+			"danger": {
+				"role": "status",
+				"displayName": "Status, wrong",
+				"canonical": "oklch(0.46 0.155 30)",
+				"dark": "oklch(0.7 0.14 32)",
+				"tonalRamp": [
+					"oklch(0.15 0.075 30)",
+					"oklch(0.27 0.12 30)",
+					"oklch(0.39 0.15 30)",
+					"oklch(0.51 0.15 30)",
+					"oklch(0.63 0.15 30)",
+					"oklch(0.75 0.128 30)",
+					"oklch(0.87 0.083 30)",
+					"oklch(0.95 0.045 30)"
+				]
+			},
+			"danger-subtle": {
+				"role": "status",
+				"displayName": "Status, wrong ground",
+				"canonical": "oklch(0.94 0.03 30)",
+				"dark": "oklch(0.27 0.045 30)",
+				"tonalRamp": [
+					"oklch(0.15 0.075 30)",
+					"oklch(0.27 0.12 30)",
+					"oklch(0.39 0.15 30)",
+					"oklch(0.51 0.15 30)",
+					"oklch(0.63 0.15 30)",
+					"oklch(0.75 0.128 30)",
+					"oklch(0.87 0.083 30)",
+					"oklch(0.95 0.045 30)"
+				]
+			},
+			"danger-border": {
+				"role": "status",
+				"displayName": "Status, wrong border",
+				"canonical": "oklch(0.8 0.075 30)",
+				"dark": "oklch(0.43 0.085 30)",
+				"tonalRamp": [
+					"oklch(0.15 0.075 30)",
+					"oklch(0.27 0.12 30)",
+					"oklch(0.39 0.15 30)",
+					"oklch(0.51 0.15 30)",
+					"oklch(0.63 0.15 30)",
+					"oklch(0.75 0.128 30)",
+					"oklch(0.87 0.083 30)",
+					"oklch(0.95 0.045 30)"
+				]
+			}
+		},
+		"typographyMeta": {
+			"headline": {
+				"displayName": "Headline",
+				"purpose": "The page name, one per page; 1.4375rem below 52rem."
+			},
+			"title": {
+				"displayName": "Title",
+				"purpose": "A section head, always on a 2px ink rule."
+			},
+			"subtitle": {
+				"displayName": "Subtitle",
+				"purpose": "A panel or card head."
+			},
+			"body": {
+				"displayName": "Body",
+				"purpose": "Running text, ledes and title-block values; tabular numerals."
+			},
+			"dense": {
+				"displayName": "Dense",
+				"purpose": "Table cells, rail links and notes."
+			},
+			"label": {
+				"displayName": "Label",
+				"purpose": "Uppercase Archivo Narrow for terms, rail group titles and field labels."
+			},
+			"column-head": {
+				"displayName": "Column Head",
+				"purpose": "Uppercase Archivo Narrow 600 for table column heads."
+			},
+			"legend": {
+				"displayName": "Legend",
+				"purpose": "Mixed-case Archivo Narrow for chips, keys, captions and breadcrumbs."
+			},
+			"mono": {
+				"displayName": "Mono",
+				"purpose": "Ids, timestamps, durations and payloads only."
+			}
+		},
+		"shadows": [],
+		"hatches": [
+			{
+				"name": "clear",
+				"meaning": "personal, in the clear",
+				"pattern": "stipple: 0.75px dots on a 4px grid"
+			},
+			{
+				"name": "sealed",
+				"meaning": "sealed",
+				"pattern": "cross-hatch: 1px lines every 4px on both diagonals"
+			},
+			{
+				"name": "kept-apart",
+				"meaning": "kept apart",
+				"pattern": "one diagonal: 1px lines every 4px at 45deg"
+			},
+			{
+				"name": "erased",
+				"meaning": "erased",
+				"pattern": "dashed void: no fill, dashed outline"
+			},
+			{
+				"name": "archived",
+				"meaning": "archived",
+				"pattern": "ruled: 1px horizontal lines every 3px"
+			}
+		],
+		"motion": [
+			{
+				"name": "dur-fast",
+				"value": "140ms",
+				"purpose": "Hover colour on rail links, hover brightness on strata, opacity when tracing a diagram node."
+			},
+			{
+				"name": "ease-out-quad",
+				"value": "cubic-bezier(0.25, 0.46, 0.45, 0.94)",
+				"purpose": "The easing of every state change the app's own stylesheet declares."
+			},
+			{
+				"name": "page-cross-fade",
+				"value": "160ms",
+				"purpose": "Cross-document view transition between pages; the rail is named apart and holds still. Only under prefers-reduced-motion: no-preference."
+			}
+		],
+		"breakpoints": [
+			{
+				"name": "table-stacks (container)",
+				"value": "34rem"
+			},
+			{
+				"name": "rail-lies-down",
+				"value": "52rem"
+			},
+			{
+				"name": "core-lies-down",
+				"value": "60rem"
+			},
+			{
+				"name": "picture-and-table-stack",
+				"value": "76rem"
+			}
+		]
+	},
+	"components": [
+		{
+			"name": "Kind Chip",
+			"kind": "chip",
+			"refersTo": "chip",
+			"description": "Says what kind of thing a name is: plain, one variant per kind of the legend, and quiet (dashed) for what is archived or not applicable.",
+			"html": "<div class=\"ds-chips\"><span class=\"ds-chip\">recorded 2026-12-10 20:07</span><span class=\"ds-chip ds-chip-command\">OpenAccount</span><span class=\"ds-chip ds-chip-event\">AccountOpened</span><span class=\"ds-chip ds-chip-aggregate\">open, empty</span><span class=\"ds-chip ds-chip-readmodel\">account_balances</span><span class=\"ds-chip ds-chip-process\">transfer</span><span class=\"ds-chip ds-chip-personal\">personal values masked</span><span class=\"ds-chip ds-chip-refusal\">InsufficientFunds</span><span class=\"ds-chip ds-chip-marker\">seal</span><span class=\"ds-chip ds-chip-quiet\">archived</span><a class=\"ds-chip\" href=\"#\">Account/alice</a></div>",
+			"css": ".ds-chips { display: flex; flex-wrap: wrap; gap: 8px; } .ds-chip { display: inline-flex; align-items: center; gap: 6px; min-block-size: 20px; padding: 0 7px; border: 1px solid var(--hairline-strong); border-radius: var(--r-sm); font-family: var(--narrow, \"Archivo Narrow\", \"Archivo\", sans-serif); font-weight: 500; font-size: 0.75rem; line-height: 1; letter-spacing: 0.02em; white-space: nowrap; color: var(--ink-muted); background: var(--surface); text-decoration: none; } a.ds-chip:hover { border-color: var(--ink); color: var(--ink); } a.ds-chip:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; } .ds-chip-command { background: var(--k-command-fill); border-color: var(--k-command-line); color: var(--k-command-ink); } .ds-chip-event { background: var(--k-event-fill); border-color: var(--k-event-line); color: var(--k-event-ink); } .ds-chip-aggregate { background: var(--k-aggregate-fill); border-color: var(--k-aggregate-line); color: var(--k-aggregate-ink); } .ds-chip-readmodel { background: var(--k-readmodel-fill); border-color: var(--k-readmodel-line); color: var(--k-readmodel-ink); } .ds-chip-process { background: var(--k-process-fill); border-color: var(--k-process-line); color: var(--k-process-ink); } .ds-chip-personal { background: var(--k-personal-fill); border-color: var(--k-personal-line); color: var(--k-personal-ink); } .ds-chip-refusal { background: var(--k-refusal-fill); border-color: var(--k-refusal-line); color: var(--k-refusal-ink); } .ds-chip-marker { background: var(--k-marker-fill); border-color: var(--k-marker-line); color: var(--k-marker-ink); } .ds-chip-quiet { border-style: dashed; }"
+		},
+		{
+			"name": "Evidence Marks",
+			"kind": "chip",
+			"refersTo": "evidence-recording",
+			"description": "How a decision is known, by weight of mark: filled for seen in a recording, ruled for stated by a spec, dashed for only explored.",
+			"html": "<div class=\"ds-evs\"><span class=\"ds-ev ds-ev-recording\">seen ×3</span><span class=\"ds-ev ds-ev-spec\">spec ×1</span><span class=\"ds-ev ds-ev-explored\">explored</span></div>",
+			"css": ".ds-evs { display: flex; gap: 8px; } .ds-ev { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: var(--r-sm); font-family: var(--narrow, \"Archivo Narrow\", \"Archivo\", sans-serif); font-weight: 500; font-size: 0.6875rem; line-height: 1.4; letter-spacing: 0.02em; white-space: nowrap; } .ds-ev-explored { border: 1px dashed var(--hairline-strong); color: var(--ink-subtle); } .ds-ev-spec { border: 1px solid var(--ink-muted); color: var(--ink-muted); } .ds-ev-recording { border: 1px solid var(--ink); background: var(--ink); color: var(--canvas); }"
+		},
+		{
+			"name": "Hatch Key",
+			"kind": "custom",
+			"description": "The five hatches that say what state a value is in, each an 11px swatch beside its word. One key decodes every hatch on the page.",
+			"html": "<ul class=\"ds-keys\"><li class=\"ds-key\"><i class=\"ds-sw ds-h-clear\"></i>personal, in the clear</li><li class=\"ds-key\"><i class=\"ds-sw ds-h-sealed\"></i>sealed</li><li class=\"ds-key\"><i class=\"ds-sw ds-h-kept-apart\"></i>kept apart</li><li class=\"ds-key\"><i class=\"ds-sw ds-h-erased\"></i>erased</li><li class=\"ds-key\"><i class=\"ds-sw ds-h-archived\"></i>archived</li></ul>",
+			"css": ".ds-keys { --ds-hatch: color-mix(in oklch, var(--ink) 62%, transparent); display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 0; padding: 0; list-style: none; color: var(--ink); } .ds-key { display: inline-flex; align-items: center; gap: 6px; font-family: var(--narrow, \"Archivo Narrow\", \"Archivo\", sans-serif); font-weight: 500; font-size: 0.75rem; line-height: 1.2; letter-spacing: 0.02em; } .ds-sw { flex: none; display: inline-block; inline-size: 11px; block-size: 11px; border: 1px solid var(--ds-hatch); background-color: var(--surface); } .ds-h-clear { background-image: radial-gradient(circle at 1.5px 1.5px, var(--ds-hatch) 0.75px, transparent 0.95px); background-size: 4px 4px; } .ds-h-sealed { background-image: repeating-linear-gradient(45deg, var(--ds-hatch) 0 1px, transparent 1px 4px), repeating-linear-gradient(-45deg, var(--ds-hatch) 0 1px, transparent 1px 4px); } .ds-h-kept-apart { background-image: repeating-linear-gradient(45deg, var(--ds-hatch) 0 1px, transparent 1px 4px); } .ds-h-erased { background-color: transparent; border-style: dashed; } .ds-h-archived { background-image: repeating-linear-gradient(0deg, var(--ds-hatch) 0 1px, transparent 1px 3px); }"
+		},
+		{
+			"name": "Masked Value",
+			"kind": "chip",
+			"refersTo": "masked-value",
+			"description": "A personal value that is not shown: its category and its state, with the state's hatch. An erased value is the same chip emptied.",
+			"html": "<div class=\"ds-maskeds\"><span class=\"ds-masked\"><i class=\"ds-msw ds-m-clear\"></i>name · in the clear</span><span class=\"ds-masked\"><i class=\"ds-msw ds-m-sealed\"></i>email · sealed</span><span class=\"ds-masked ds-masked-erased\"><i class=\"ds-msw ds-m-erased\"></i>name · erased</span></div>",
+			"css": ".ds-maskeds { --ds-hatch: color-mix(in oklch, var(--ink) 62%, transparent); display: flex; flex-wrap: wrap; gap: 8px; } .ds-masked { display: inline-flex; align-items: center; gap: 5px; padding: 0 5px; border: 1px solid var(--k-personal-line); border-radius: var(--r-sm); background: var(--k-personal-fill); color: var(--k-personal-ink); font-family: var(--narrow, \"Archivo Narrow\", \"Archivo\", sans-serif); font-weight: 500; font-size: 0.75rem; line-height: 1.5; letter-spacing: 0.02em; white-space: nowrap; } .ds-masked-erased { background: transparent; border-style: dashed; color: var(--ink-subtle); } .ds-msw { flex: none; display: inline-block; inline-size: 9px; block-size: 9px; } .ds-m-clear { background-image: radial-gradient(circle at 1.5px 1.5px, var(--ds-hatch) 0.75px, transparent 0.95px); background-size: 4px 4px; } .ds-m-sealed { background-image: repeating-linear-gradient(45deg, var(--ds-hatch) 0 1px, transparent 1px 4px), repeating-linear-gradient(-45deg, var(--ds-hatch) 0 1px, transparent 1px 4px); } .ds-m-kept-apart { background-image: repeating-linear-gradient(45deg, var(--ds-hatch) 0 1px, transparent 1px 4px); } .ds-m-erased { background-color: transparent; border-style: dashed; } .ds-m-archived { background-image: repeating-linear-gradient(0deg, var(--ds-hatch) 0 1px, transparent 1px 3px); }"
+		},
+		{
+			"name": "Rail",
+			"kind": "nav",
+			"refersTo": "rail-link",
+			"description": "The dark navigation rail: a group title in narrow capitals over the name it belongs to, then links. The current page is the rail inverted.",
+			"html": "<nav class=\"ds-rail\" aria-label=\"Example\"><p class=\"ds-rail-title\">Recorded<b>One process, one SQLite file</b></p><ul class=\"ds-rail-list\"><li><a href=\"#\" aria-current=\"page\">Log<span class=\"ds-count\">21</span></a></li><li><a href=\"#\">Subjects<span class=\"ds-count\">3</span></a></li><li><a href=\"#\">Integrity</a></li><li><a href=\"#\">Operations</a></li></ul></nav>",
+			"css": ".ds-rail { inline-size: 15.5rem; padding: 12px 12px 8px; background: var(--rail); color: var(--rail-ink); font-family: var(--font-sans, \"Archivo\", sans-serif); } .ds-rail-title { margin: 0; padding: 4px 8px 8px; font-family: var(--narrow, \"Archivo Narrow\", \"Archivo\", sans-serif); font-weight: 500; font-size: 0.6875rem; line-height: 1.2; letter-spacing: 0.07em; text-transform: uppercase; color: var(--rail-muted); } .ds-rail-title b { display: block; margin-block-start: 3px; font-family: var(--font-sans, \"Archivo\", sans-serif); font-weight: 600; font-size: 0.875rem; line-height: 1.25; letter-spacing: 0; text-transform: none; color: var(--rail-ink); } .ds-rail-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 1px; } .ds-rail-list a { display: flex; align-items: center; gap: 8px; min-block-size: 30px; padding: 0 8px; border-radius: var(--r-md); font-size: 0.8125rem; color: var(--rail-muted); text-decoration: none; transition: background-color 140ms cubic-bezier(0.25, 0.46, 0.45, 0.94), color 140ms cubic-bezier(0.25, 0.46, 0.45, 0.94); } .ds-rail-list a:hover { background: var(--rail-current); color: var(--rail-ink); } .ds-rail-list a:focus-visible { outline: 2px solid var(--rail-ink); outline-offset: 2px; } .ds-rail-list a[aria-current=\"page\"] { background: var(--rail-ink); color: var(--rail); font-weight: 600; } .ds-count { margin-inline-start: auto; font-size: 0.6875rem; }"
+		},
+		{
+			"name": "Title Block",
+			"kind": "custom",
+			"refersTo": "title-block",
+			"description": "What the page holds, in one ruled line under its head: a narrow-capitals term, a semibold value, a small qualifier.",
+			"html": "<dl class=\"ds-facts\"><div><dt>Events</dt><dd>21 <small>the log ran to 23</small></dd></div><div><dt>Streams</dt><dd>4 <small>2 archived or deleted</small></dd></div><div><dt>Dispatches</dt><dd>25 <small>3 refused</small></dd></div><div><dt>Subjects</dt><dd>3 <small>0 forgotten</small></dd></div></dl>",
+			"css": ".ds-facts { display: flex; flex-wrap: wrap; margin: 0; padding: 0 32px; border-block-start: 2px solid var(--ink); border-block-end: 1px solid var(--hairline); background: var(--surface); color: var(--ink); font-family: var(--font-sans, \"Archivo\", sans-serif); font-variant-numeric: tabular-nums; } .ds-facts > div { display: flex; align-items: baseline; gap: 8px; padding: 8px 20px 8px 0; margin-inline-end: 20px; border-inline-end: 1px solid var(--hairline); min-block-size: 36px; box-sizing: border-box; } .ds-facts > div:last-child { border-inline-end: 0; } .ds-facts dt { font-family: var(--narrow, \"Archivo Narrow\", \"Archivo\", sans-serif); font-weight: 500; font-size: 0.6875rem; line-height: 1.2; letter-spacing: 0.07em; text-transform: uppercase; color: var(--ink-subtle); } .ds-facts dd { display: flex; align-items: baseline; gap: 8px; margin: 0; font-size: 0.875rem; font-weight: 600; } .ds-facts dd small { font-size: 0.75rem; font-weight: 400; color: var(--ink-muted); }"
+		},
+		{
+			"name": "Table",
+			"kind": "custom",
+			"refersTo": "table-head",
+			"description": "A hairline panel with its caption inside, narrow-capitals column heads on an ink rule, and washed rows for what is not an event.",
+			"html": "<div class=\"ds-tbl-wrap\" tabindex=\"0\"><table class=\"ds-tbl\"><caption>Every event by position</caption><thead><tr><th>#</th><th>At</th><th>Event</th><th>Holds</th></tr></thead><tbody><tr><td class=\"ds-num\">3</td><td class=\"ds-num\">20:07:16.866</td><td><span class=\"ds-tchip ds-tchip-event\">Deposited</span></td><td class=\"ds-mono\">amount: \"100\"</td></tr><tr class=\"ds-refused\"><td class=\"ds-num\">–</td><td class=\"ds-num\">20:07:16.866</td><td><span class=\"ds-tchip ds-tchip-command\">Withdraw</span> <span class=\"ds-tchip ds-tchip-refusal\">InsufficientFunds</span></td><td>Refused by the rules.</td></tr><tr><td class=\"ds-num\">4</td><td class=\"ds-num\">20:07:16.867</td><td><span class=\"ds-tchip ds-tchip-event\">Deposited</span></td><td class=\"ds-mono\">amount: \"30\"</td></tr></tbody></table></div>",
+			"css": ".ds-tbl-wrap { overflow: auto; border: 1px solid var(--hairline); background: var(--surface); color: var(--ink); font-family: var(--font-sans, \"Archivo\", sans-serif); font-variant-numeric: tabular-nums; } .ds-tbl-wrap:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; } .ds-tbl { inline-size: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.8125rem; } .ds-tbl caption { text-align: start; padding: 8px 12px; font-family: var(--narrow, \"Archivo Narrow\", \"Archivo\", sans-serif); font-weight: 500; font-size: 0.75rem; line-height: 1.3; letter-spacing: 0.02em; color: var(--ink-subtle); border-block-end: 1px solid var(--hairline); } .ds-tbl th, .ds-tbl td { padding: 7px 12px; text-align: start; vertical-align: top; border-block-end: 1px solid var(--hairline); } .ds-tbl thead th { font-family: var(--narrow, \"Archivo Narrow\", \"Archivo\", sans-serif); font-weight: 600; font-size: 0.6875rem; line-height: 1.3; letter-spacing: 0.07em; text-transform: uppercase; color: var(--ink-muted); white-space: nowrap; border-block-end: 1px solid var(--ink); } .ds-tbl tbody tr:last-child > * { border-block-end: 0; } .ds-tbl tbody tr:hover > * { background: var(--surface-hover); } .ds-tbl .ds-refused > * { background: color-mix(in oklch, var(--k-refusal-fill) 45%, transparent); } .ds-num, .ds-mono { font-family: var(--font-mono, ui-monospace, monospace); font-size: 0.75rem; } .ds-num { color: var(--ink-muted); white-space: nowrap; } .ds-tchip { display: inline-flex; align-items: center; min-block-size: 20px; padding: 0 7px; border: 1px solid; border-radius: var(--r-sm); font-family: var(--narrow, \"Archivo Narrow\", \"Archivo\", sans-serif); font-weight: 500; font-size: 0.75rem; line-height: 1; letter-spacing: 0.02em; } .ds-tchip-event { background: var(--k-event-fill); border-color: var(--k-event-line); color: var(--k-event-ink); } .ds-tchip-command { background: var(--k-command-fill); border-color: var(--k-command-line); color: var(--k-command-ink); } .ds-tchip-refusal { background: var(--k-refusal-fill); border-color: var(--k-refusal-line); color: var(--k-refusal-ink); }"
+		},
+		{
+			"name": "The Core",
+			"kind": "custom",
+			"refersTo": "core-stratum",
+			"description": "The whole log as strata on a depth scale: tinted by aggregate type in ochres, hatched by state, with a bed for a refusal, a void for a deleted event and a bracket for a seal. Every stratum links to its row.",
+			"html": "<ol class=\"ds-strata\"><li data-tick=\"1\"><a href=\"#\" class=\"ds-s1 ds-c-clear\" title=\"1 · Account/alice · AccountOpened\"></a></li><li><a href=\"#\" class=\"ds-s1\" title=\"2\"></a></li><li><a href=\"#\" class=\"ds-s2\" title=\"3\"></a></li><li class=\"ds-bed\"></li><li><a href=\"#\" class=\"ds-s1\" title=\"4\"></a></li><li data-tick=\"5\" class=\"ds-sealed\"><a href=\"#\" class=\"ds-s2 ds-c-sealed\" title=\"5\"></a></li><li class=\"ds-sealed\"><a href=\"#\" class=\"ds-s1 ds-c-archived\" title=\"6\"></a></li><li><span class=\"ds-gap\" title=\"7 · the event here was deleted\"></span></li><li data-tick=\"8\"><a href=\"#\" class=\"ds-s2 ds-c-kept-apart\" title=\"8\"></a></li></ol>",
+			"css": ".ds-strata { --ds-hatch: color-mix(in oklch, var(--ink) 62%, transparent); inline-size: 46px; block-size: 220px; display: flex; flex-direction: column; margin: 0 0 0 28px; padding: 0; list-style: none; border: 1px solid var(--ink); background: var(--surface); } .ds-strata li { position: relative; flex: 0 1 26px; min-block-size: 2px; display: flex; } .ds-strata li + li { border-block-start: 1px solid color-mix(in oklch, var(--ink) 35%, transparent); } .ds-strata a, .ds-gap { flex: 1; display: block; } .ds-strata a { transition: filter 140ms cubic-bezier(0.25, 0.46, 0.45, 0.94); } .ds-strata a:hover { filter: brightness(1.08); } .ds-strata a:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; position: relative; z-index: 1; } .ds-s1 { background-color: var(--series-1); } .ds-s2 { background-color: var(--series-2); } .ds-gap { background: var(--canvas); outline: 1px dashed var(--ds-hatch); outline-offset: -3px; } .ds-strata .ds-bed { flex: 0 0 4px; min-block-size: 4px; border: 0; background: var(--k-refusal-line); } .ds-strata .ds-sealed > * { border-inline-end: 4px solid var(--k-marker-line); } .ds-strata li[data-tick]::before { content: attr(data-tick); position: absolute; inset-inline-end: calc(100% + 7px); inset-block-start: 50%; translate: 0 -50%; font-family: var(--narrow, \"Archivo Narrow\", \"Archivo\", sans-serif); font-weight: 500; font-size: 0.625rem; line-height: 1; color: var(--ink-subtle); } .ds-strata li[data-tick]::after { content: \"\"; position: absolute; inset-inline-end: 100%; inset-block-start: 50%; inline-size: 5px; border-block-start: 1px solid var(--ink-subtle); } .ds-c-clear { background-image: radial-gradient(circle at 1.5px 1.5px, var(--ds-hatch) 0.75px, transparent 0.95px); background-size: 4px 4px; } .ds-c-sealed { background-image: repeating-linear-gradient(45deg, var(--ds-hatch) 0 1px, transparent 1px 4px), repeating-linear-gradient(-45deg, var(--ds-hatch) 0 1px, transparent 1px 4px); } .ds-c-kept-apart { background-image: repeating-linear-gradient(45deg, var(--ds-hatch) 0 1px, transparent 1px 4px); } .ds-c-archived { background-image: repeating-linear-gradient(0deg, var(--ds-hatch) 0 1px, transparent 1px 3px); } .ds-c-archived { opacity: 0.55; }"
+		},
+		{
+			"name": "Waterfall",
+			"kind": "custom",
+			"refersTo": "waterfall-bar",
+			"description": "One span per row. Nesting is depth of ink, never hue; only a failed span leaves ink, for refusal brick.",
+			"html": "<ol class=\"ds-fall\"><li><span class=\"ds-name\">dispatch Transfer</span><span class=\"ds-track\"><span class=\"ds-bar\" style=\"inset-inline:0 8%\"></span></span><span class=\"ds-dur\">4.2ms</span></li><li><span class=\"ds-name\">load Account/alice</span><span class=\"ds-track\"><span class=\"ds-bar ds-d1\" style=\"inset-inline:4% 62%\"></span></span><span class=\"ds-dur\">1.1ms</span></li><li><span class=\"ds-name\">decide</span><span class=\"ds-track\"><span class=\"ds-bar ds-d2\" style=\"inset-inline:40% 48%\"></span></span><span class=\"ds-dur\">0.3ms</span></li><li><span class=\"ds-name\">append</span><span class=\"ds-track\"><span class=\"ds-bar ds-d3 ds-error\" style=\"inset-inline:54% 14%\"></span></span><span class=\"ds-dur\">1.6ms</span></li></ol>",
+			"css": ".ds-fall { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; color: var(--ink); font-family: var(--font-sans, \"Archivo\", sans-serif); } .ds-fall li { display: grid; grid-template-columns: minmax(8rem, 12rem) minmax(0, 1fr) 4.5rem; align-items: center; gap: 12px; font-size: 0.75rem; } .ds-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .ds-track { position: relative; block-size: 14px; background: var(--canvas); border-inline: 1px solid var(--hairline); } .ds-bar { position: absolute; inset-block: 2px; min-inline-size: 2px; background: var(--ink); } .ds-d1 { background: color-mix(in oklch, var(--ink) 68%, var(--canvas)); } .ds-d2 { background: color-mix(in oklch, var(--ink) 46%, var(--canvas)); } .ds-d3 { background: color-mix(in oklch, var(--ink) 30%, var(--canvas)); } .ds-bar.ds-error { background: var(--k-refusal-line); } .ds-dur { text-align: end; font-family: var(--font-mono, ui-monospace, monospace); color: var(--ink-muted); }"
+		}
+	],
+	"narrative": {
+		"northStar": "The Survey Sheet",
+		"overview": "The Inspector reads a system the way a geological survey reads the ground. A log is laid down in order and never dug up, so a recording is drawn as a core: strata by position on a depth scale. Around it sits a printed sheet: a cool pale ground, blue-black ink, a dark bottle-slate rail down the left, and a legend that says what each colour is and what each hatch means. Nothing on the sheet is decorative. A colour names a kind of thing, a hatch names the state of a value, and a rule under a head says where a section starts.\n\nIt is dense and flat. One tight type scale carries everything from a column head (0.6875rem) to a page name (1.75rem); rank comes from weight, the narrow width, and a 2px ink rule before it comes from size. Panels are square, bordered with a hairline, and never lifted off the ground. The light and dark sheets are the same hues at other lightnesses.\n\nEvery page is a finished document as served: tables, drawn diagrams, the core with a link on every stratum. A script only adds zoom, tracing, a scrubber, and the core following the reader.",
+		"keyCharacteristics": [
+			"A legend, not a palette: eight kind hues and five hatches, each with one meaning, decoded in the rail.",
+			"Flat printed sheet: hairlines and ink rules for structure, no shadows, corners at 0 to 3px.",
+			"One scale, three voices: Archivo for text, Archivo Narrow for legends and column heads, monospace for ids and payloads only.",
+			"A table beside every picture, telling the same facts.",
+			"Complete without script; one dark rail and one stacked column on narrow screens."
+		],
+		"rules": [
+			{
+				"name": "The One Hue Rule",
+				"body": "One hue per kind of thing: command, event, phase, read model, process, personal data, refusal, marker. A kind hue is never used for anything that is not that kind. If a new thing needs colour, it is either one of the eight or it is drawn in ink.",
+				"section": "colors"
+			},
+			{
+				"name": "The Same Hue, Deeper Rule",
+				"body": "Members of one kind are told apart by depth of tint, never by borrowing another kind's hue. The core's aggregate types are six ochres.",
+				"section": "colors"
+			},
+			{
+				"name": "The Ink Depth Rule",
+				"body": "Nesting is shown by depth of ink, not hue: waterfall bars step from full ink to 68%, 46% and 30% ink mixed into the ground. Only an error leaves ink, for refusal brick.",
+				"section": "colors"
+			},
+			{
+				"name": "The Turned Sheet Rule",
+				"body": "Dark is the same sheet at night: every hue holds and only lightness turns over. Colours are declared in pairs with `light-dark()`; never design a dark-only colour.",
+				"section": "colors"
+			},
+			{
+				"name": "The Rank Without Size Rule",
+				"body": "The scale runs only from 0.6875rem to 1.75rem. Raise rank with weight (600), with the narrow width in capitals, or with a rule underneath, before reaching for a larger size.",
+				"section": "typography"
+			},
+			{
+				"name": "The Narrow Labels Rule",
+				"body": "Archivo Narrow capitals label data: a column, a term, a key, a group in the rail. They do not sit above a heading as a kicker, and they are never used for a sentence.",
+				"section": "typography"
+			},
+			{
+				"name": "The Mono For Machine Text Rule",
+				"body": "Monospace is for what a machine wrote: ids, timestamps, durations, payload fields. Names of kinds, counts and prose stay in Archivo.",
+				"section": "typography"
+			},
+			{
+				"name": "The Never Smaller Than Its Type Rule",
+				"body": "A diagram is drawn at the size its type was set for (node labels 13.5px) and scrolls inside its frame when it is wider. It is never scaled down to fit. Zoom is the reader's choice, in fixed steps from 0.5 to 3.",
+				"section": "layout"
+			},
+			{
+				"name": "The Complete Without Script Rule",
+				"body": "Every page is whole as served. Anything a script adds (zoom tools, the scrubber, tracing a node, the core's \"you are here\") is hidden or inert until the script marks the document, and the unscripted page shows all the facts: every version listed, every stratum a link to its row.",
+				"section": "layout"
+			},
+			{
+				"name": "The Table Beside It Rule",
+				"body": "Every diagram has the same facts in a table next to it. Picking a node marks its row.",
+				"section": "layout"
+			},
+			{
+				"name": "The Printed Sheet Rule",
+				"body": "Nothing floats. Depth is a hairline, a rule or a step of ground tone; a shadow is never used to separate one panel from another.",
+				"section": "elevation"
+			}
+		],
+		"dos": [
+			"Do give a new element a kind hue only if it is that kind; otherwise draw it in ink or neutrals.",
+			"Do show state with a hatch over the tint, and make sure the key that decodes it is on the page: in the rail, or above the content when the rail lies down.",
+			"Do pair every kind colour with its word. Chips, keys and captions always carry text; colour and hatch are never the only signal.",
+			"Do open a section with its head on a 2px ink rule, and summarise a page in the title block's one ruled line.",
+			"Do put a table of the same facts beside every diagram.",
+			"Do render the whole page on the server and let a script only add to it.",
+			"Do declare colours in OKLCH pairs so the dark sheet keeps the hue.",
+			"Do keep panels square with a 1px hairline, and inline marks at 2 to 3px corners."
+		],
+		"donts": [
+			"Don't use a kind hue for emphasis, selection, status or decoration.",
+			"Don't tell two members of one kind apart with another kind's hue; use depth of tint.",
+			"Don't colour nesting; lighten the ink.",
+			"Don't scale a diagram down to fit its frame; let it scroll.",
+			"Don't add shadows, gradients or lifted cards to separate content.",
+			"Don't draw a masked or erased value as if it were the value.",
+			"Don't draw an edge, a count or a state without its source.",
+			"Don't set prose or names in monospace, or sentences in Narrow capitals.",
+			"Don't reach past 1.75rem for a heading; rank comes from weight, width and rule."
+		]
+	}
+}

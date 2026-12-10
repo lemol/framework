@@ -1,0 +1,1188 @@
+{
+	"description": {
+		"version": 1,
+		"name": "customers-pg",
+		"aggregates": [
+			{
+				"type": "Customer",
+				"schemaVersion": 1,
+				"protection": "encrypted",
+				"subject": "id",
+				"snapshots": true,
+				"events": [
+					{
+						"type": "CustomerRegistered",
+						"fields": [
+							{
+								"path": "id",
+								"type": "string",
+								"optional": false
+							},
+							{
+								"path": "name",
+								"type": "string",
+								"optional": false,
+								"personal": {
+									"category": "name",
+									"special": false,
+									"subject": "id"
+								}
+							},
+							{
+								"path": "email",
+								"type": "string",
+								"optional": false,
+								"personal": {
+									"category": "contact",
+									"special": false,
+									"subject": "id"
+								}
+							}
+						],
+						"upcastsFrom": []
+					},
+					{
+						"type": "EmailChanged",
+						"fields": [
+							{
+								"path": "id",
+								"type": "string",
+								"optional": false
+							},
+							{
+								"path": "email",
+								"type": "string",
+								"optional": false,
+								"personal": {
+									"category": "contact",
+									"special": false,
+									"subject": "id"
+								}
+							}
+						],
+						"upcastsFrom": []
+					},
+					{
+						"type": "OfferSent",
+						"fields": [
+							{
+								"path": "id",
+								"type": "string",
+								"optional": false
+							},
+							{
+								"path": "email",
+								"type": "string",
+								"optional": false,
+								"personal": {
+									"category": "contact",
+									"special": false,
+									"subject": "id"
+								}
+							},
+							{
+								"path": "offer",
+								"type": "string",
+								"optional": false
+							}
+						],
+						"upcastsFrom": []
+					}
+				],
+				"retention": [],
+				"phases": [],
+				"hasModel": false
+			},
+			{
+				"type": "EmailClaim",
+				"schemaVersion": 1,
+				"protection": "encrypted",
+				"subject": "id",
+				"snapshots": false,
+				"events": [
+					{
+						"type": "EmailClaimed",
+						"fields": [
+							{
+								"path": "id",
+								"type": "string",
+								"optional": false
+							},
+							{
+								"path": "email",
+								"type": "string",
+								"optional": false,
+								"personal": {
+									"category": "contact",
+									"special": false,
+									"subject": "id"
+								}
+							}
+						],
+						"upcastsFrom": []
+					}
+				],
+				"retention": [],
+				"phases": [],
+				"hasModel": false
+			}
+		],
+		"commands": [],
+		"projections": [
+			{
+				"name": "customer_directory",
+				"version": 1,
+				"runs": "inline",
+				"reads": [
+					{
+						"aggregate": "Customer",
+						"events": [
+							"CustomerRegistered",
+							"EmailChanged"
+						]
+					},
+					{
+						"aggregate": "$subject",
+						"events": [
+							"SubjectForgotten",
+							"SubjectRestricted",
+							"SubjectRestrictionLifted"
+						]
+					}
+				],
+				"hooks": {
+					"forget": "function",
+					"restrict": true,
+					"liftRestriction": true,
+					"correct": false,
+					"export": false,
+					"reset": true
+				}
+			},
+			{
+				"name": "mailing_list",
+				"version": 1,
+				"runs": "checkpoint",
+				"reads": [
+					{
+						"aggregate": "Customer",
+						"events": [
+							"CustomerRegistered",
+							"EmailChanged"
+						]
+					},
+					{
+						"aggregate": "$subject",
+						"events": [
+							"SubjectForgotten",
+							"SubjectRestricted",
+							"SubjectRestrictionLifted"
+						]
+					}
+				],
+				"hooks": {
+					"forget": "function",
+					"restrict": true,
+					"liftRestriction": true,
+					"correct": false,
+					"export": false,
+					"reset": true
+				}
+			}
+		],
+		"processes": [],
+		"personalData": [
+			{
+				"schema": "events",
+				"source": "Customer",
+				"event": "CustomerRegistered",
+				"path": "name",
+				"category": "name",
+				"special": false,
+				"subject": "id",
+				"protection": "encrypted"
+			},
+			{
+				"schema": "events",
+				"source": "Customer",
+				"event": "CustomerRegistered",
+				"path": "email",
+				"category": "contact",
+				"special": false,
+				"subject": "id",
+				"protection": "encrypted"
+			},
+			{
+				"schema": "events",
+				"source": "Customer",
+				"event": "EmailChanged",
+				"path": "email",
+				"category": "contact",
+				"special": false,
+				"subject": "id",
+				"protection": "encrypted"
+			},
+			{
+				"schema": "events",
+				"source": "Customer",
+				"event": "OfferSent",
+				"path": "email",
+				"category": "contact",
+				"special": false,
+				"subject": "id",
+				"protection": "encrypted"
+			},
+			{
+				"schema": "events",
+				"source": "EmailClaim",
+				"event": "EmailClaimed",
+				"path": "email",
+				"category": "contact",
+				"special": false,
+				"subject": "id",
+				"protection": "encrypted"
+			}
+		],
+		"findings": [
+			{
+				"rule": "personal-data-without-retention",
+				"origin": "description",
+				"source": "Customer",
+				"event": "",
+				"path": "",
+				"message": "Customer declares personal fields with no retention rule for: contact, name"
+			},
+			{
+				"rule": "personal-data-without-retention",
+				"origin": "description",
+				"source": "EmailClaim",
+				"event": "",
+				"path": "",
+				"message": "EmailClaim declares personal fields with no retention rule for: contact"
+			}
+		],
+		"lifecycles": [
+			{
+				"id": "subject",
+				"title": "A data subject",
+				"summary": "Whose data an event holds. Every change of status is a marker on the subject's own stream, so a read model hears it in log order.",
+				"states": [
+					{
+						"id": "active",
+						"label": "Active",
+						"note": "Declared fields are stored, read and written as wired.",
+						"initial": true
+					},
+					{
+						"id": "restricted",
+						"label": "Restricted",
+						"note": "The data stays. A dispatch that would append the subject's declared data is refused, unless its command is allowed under restriction."
+					},
+					{
+						"id": "forgotten",
+						"label": "Forgotten",
+						"note": "Keys destroyed or kept-apart rows deleted, snapshots gone. Loads read erased values and new writes are refused.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "active",
+						"to": "restricted",
+						"operation": "restrict",
+						"note": "GDPR Art. 18. Run again, it appends nothing.",
+						"marker": "SubjectRestricted"
+					},
+					{
+						"from": "restricted",
+						"to": "active",
+						"operation": "liftRestriction",
+						"note": "Restores dispatch.",
+						"marker": "SubjectRestrictionLifted"
+					},
+					{
+						"from": "active",
+						"to": "forgotten",
+						"operation": "forget",
+						"note": "One transaction: the marker, the keys, the snapshots, the inline read models' forget.",
+						"marker": "SubjectForgotten"
+					},
+					{
+						"from": "restricted",
+						"to": "forgotten",
+						"operation": "forget",
+						"note": "A restricted subject is forgotten the same way.",
+						"marker": "SubjectForgotten"
+					},
+					{
+						"from": "active",
+						"to": "restricted",
+						"operation": "forget (inside keepAtLeast)",
+						"note": "A duty to keep still runs: nothing is erased, the subject is restricted and the request deferred until the minimum ends.",
+						"marker": "SubjectRestricted"
+					}
+				]
+			},
+			{
+				"id": "erasure-request",
+				"title": "An erasure request",
+				"summary": "The ledger of who asked to be forgotten and when it was met: a subject's id and dates, nothing else.",
+				"states": [
+					{
+						"id": "open",
+						"label": "Open",
+						"note": "Received, waiting on nobody but the controller.",
+						"initial": true
+					},
+					{
+						"id": "deferred",
+						"label": "Deferred",
+						"note": "A retention rule's minimum still runs. The sweeper completes it on that date."
+					},
+					{
+						"id": "held",
+						"label": "Held",
+						"note": "A hold stands over the subject. Nothing is erased until it is released."
+					},
+					{
+						"id": "done",
+						"label": "Done",
+						"note": "Erased, with the date it was first met kept as evidence.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "open",
+						"to": "done",
+						"operation": "forget",
+						"note": "Closes the ledger's entry in the forgetting transaction."
+					},
+					{
+						"from": "open",
+						"to": "deferred",
+						"operation": "forget (inside keepAtLeast)",
+						"note": "Answers deferred, with the date the latest minimum ends."
+					},
+					{
+						"from": "deferred",
+						"to": "done",
+						"operation": "sweep",
+						"note": "The retention sweeper forgets once the date has passed."
+					},
+					{
+						"from": "open",
+						"to": "held",
+						"operation": "placeHold",
+						"note": "GDPR Art. 17(3)(e). forget, the sweeper, tombstone and redact fail with OnHold.",
+						"marker": "SubjectHoldPlaced"
+					},
+					{
+						"from": "deferred",
+						"to": "held",
+						"operation": "placeHold",
+						"note": "A hold outranks a date.",
+						"marker": "SubjectHoldPlaced"
+					},
+					{
+						"from": "held",
+						"to": "open",
+						"operation": "releaseHold",
+						"note": "What was waiting runs on the next forget or sweep.",
+						"marker": "SubjectHoldReleased"
+					}
+				]
+			},
+			{
+				"id": "stream",
+				"title": "An aggregate's stream",
+				"summary": "How an aggregate's events end. The domain says goodbye with an event of its own first; the store cannot know its closing shape.",
+				"states": [
+					{
+						"id": "live",
+						"label": "Live",
+						"note": "Loaded, appended to, read by every consumer and rebuild.",
+						"initial": true
+					},
+					{
+						"id": "archived",
+						"label": "Archived",
+						"note": "Its events stay in the log, flagged, and a rebuild leaves them out."
+					},
+					{
+						"id": "tombstoned",
+						"label": "Tombstoned",
+						"note": "Events and snapshot gone for good. The id is reserved: load and save fail with StreamDeleted.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "live",
+						"to": "archived",
+						"operation": "archive",
+						"note": "By hand, or by a retention rule whose end is archive."
+					},
+					{
+						"from": "live",
+						"to": "tombstoned",
+						"operation": "tombstone",
+						"note": "Refused while a hold stands over the aggregate."
+					},
+					{
+						"from": "archived",
+						"to": "tombstoned",
+						"operation": "tombstone",
+						"note": "An archived stream can still be removed."
+					}
+				]
+			},
+			{
+				"id": "value",
+				"title": "A declared value",
+				"summary": "What happens to one field declared personal, from the moment it is stored. The log keeps its place and its order whatever becomes of the value.",
+				"states": [
+					{
+						"id": "stored",
+						"label": "Stored",
+						"note": "In the clear, sealed under its subject's key, or kept apart from the log, as the source is wired.",
+						"initial": true
+					},
+					{
+						"id": "corrected",
+						"label": "Corrected",
+						"note": "The kept-apart row holds the new value; the old one is in no table."
+					},
+					{
+						"id": "erased",
+						"label": "Erased",
+						"note": "Unreadable: its key is destroyed or its row deleted. A load reads the declared erased value in its place."
+					},
+					{
+						"id": "scrubbed",
+						"label": "Scrubbed",
+						"note": "The sealed bytes themselves are overwritten in the stored payload.",
+						"terminal": true
+					},
+					{
+						"id": "redacted",
+						"label": "Redacted",
+						"note": "One event's payload rewritten in place, recorded in event_rewrites by hash, never by value.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "stored",
+						"to": "corrected",
+						"operation": "correct",
+						"note": "GDPR Art. 16. The marker names what was addressed, never the value.",
+						"marker": "SubjectCorrected"
+					},
+					{
+						"from": "corrected",
+						"to": "erased",
+						"operation": "forget",
+						"note": "A corrected value is forgotten like any other.",
+						"marker": "SubjectForgotten"
+					},
+					{
+						"from": "stored",
+						"to": "erased",
+						"operation": "forget",
+						"note": "Or a retention rule whose end is forget-subject, through the sweeper.",
+						"marker": "SubjectForgotten"
+					},
+					{
+						"from": "erased",
+						"to": "scrubbed",
+						"operation": "forget({ scrub: true })",
+						"note": "For a regime that wants the ciphertext gone as well as the key."
+					},
+					{
+						"from": "stored",
+						"to": "redacted",
+						"operation": "redact",
+						"note": "For a value that should never have been stored: a card number in a note."
+					}
+				]
+			},
+			{
+				"id": "consumer",
+				"title": "A consumer behind a checkpoint",
+				"summary": "A projector, a process manager or a subscription: it reads the log in order and keeps its place. One failing aggregate does not stop the others.",
+				"states": [
+					{
+						"id": "catching-up",
+						"label": "Catching up",
+						"note": "Behind the tip. Lag is the age of the oldest event it has not handled.",
+						"initial": true
+					},
+					{
+						"id": "current",
+						"label": "Current",
+						"note": "At the tip, waiting for the next event."
+					},
+					{
+						"id": "parked",
+						"label": "Parked aggregate",
+						"note": "An event of one aggregate kept failing: that aggregate's events wait, in order, while the rest move on."
+					}
+				],
+				"transitions": [
+					{
+						"from": "catching-up",
+						"to": "current",
+						"operation": "step",
+						"note": "Each batch commits its work and its checkpoint together."
+					},
+					{
+						"from": "current",
+						"to": "catching-up",
+						"operation": "append",
+						"note": "A dispatch stored events it has not seen."
+					},
+					{
+						"from": "catching-up",
+						"to": "parked",
+						"operation": "step (handler fails)",
+						"note": "After its retries, the event is a dead letter and its aggregate is parked."
+					},
+					{
+						"from": "parked",
+						"to": "catching-up",
+						"operation": "retryParked",
+						"note": "Once the handler is fixed, the waiting events are applied in order."
+					},
+					{
+						"from": "current",
+						"to": "catching-up",
+						"operation": "rebuild",
+						"note": "Resets the read model and replays the log into it."
+					}
+				]
+			},
+			{
+				"id": "projection-version",
+				"title": "A read model's version",
+				"summary": "A read model changes shape beside the live one: a new version builds from the start of the log into tables of its own.",
+				"states": [
+					{
+						"id": "building",
+						"label": "Building",
+						"note": "Reads from the beginning, behind a checkpoint of its own.",
+						"initial": true
+					},
+					{
+						"id": "live",
+						"label": "Live",
+						"note": "Updated inline, in the transaction of the dispatch that wrote its events."
+					},
+					{
+						"id": "retired",
+						"label": "Retired",
+						"note": "No longer written. Its tables are the application's to drop.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "building",
+						"to": "live",
+						"operation": "markInline",
+						"note": "Once it has caught up, the new version goes live inline."
+					},
+					{
+						"from": "live",
+						"to": "retired",
+						"operation": "remove",
+						"note": "The old version's checkpoint is removed when the new one is live."
+					}
+				]
+			},
+			{
+				"id": "message",
+				"title": "A queued message",
+				"summary": "A command for a worker, a delayed command, or an outbox message: stored in the transaction that decided it, delivered at least once.",
+				"states": [
+					{
+						"id": "scheduled",
+						"label": "Scheduled",
+						"note": "Waits until its time: a delay measured from the event that caused it."
+					},
+					{
+						"id": "waiting",
+						"label": "Waiting",
+						"note": "Due, and not yet taken by a worker.",
+						"initial": true
+					},
+					{
+						"id": "delivering",
+						"label": "Delivering",
+						"note": "Leased by one worker; another takes it if the lease runs out."
+					},
+					{
+						"id": "done",
+						"label": "Done",
+						"note": "Handled. The cleanup removes it later.",
+						"terminal": true
+					},
+					{
+						"id": "cancelled",
+						"label": "Cancelled",
+						"note": "Withdrawn before it ran.",
+						"terminal": true
+					},
+					{
+						"id": "dead",
+						"label": "Dead",
+						"note": "Out of attempts, kept for a person to look at.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "scheduled",
+						"to": "waiting",
+						"operation": "due",
+						"note": "Its time has come."
+					},
+					{
+						"from": "scheduled",
+						"to": "cancelled",
+						"operation": "cancel",
+						"note": "A payment withdraws the timeout that would have cancelled its order."
+					},
+					{
+						"from": "waiting",
+						"to": "delivering",
+						"operation": "deliver",
+						"note": "Any node's worker takes it."
+					},
+					{
+						"from": "delivering",
+						"to": "done",
+						"operation": "handled",
+						"note": "The handler's work and the message's end commit together."
+					},
+					{
+						"from": "delivering",
+						"to": "waiting",
+						"operation": "retry",
+						"note": "The handler failed with attempts left."
+					},
+					{
+						"from": "delivering",
+						"to": "dead",
+						"operation": "give up",
+						"note": "The handler failed on its last attempt."
+					}
+				]
+			},
+			{
+				"id": "integrity",
+				"title": "An event's evidence",
+				"summary": "Tamper evidence over the log: each event hashed, the log sealed every few events, the seal signed and kept outside the database.",
+				"states": [
+					{
+						"id": "appended",
+						"label": "Appended",
+						"note": "Stored, hashed, past the last seal: a change here goes unseen.",
+						"initial": true
+					},
+					{
+						"id": "sealed",
+						"label": "Sealed",
+						"note": "Covered by a signed seal that chains to the one before."
+					},
+					{
+						"id": "sound",
+						"label": "Verified",
+						"note": "Its hash and its seal agree with the stored row."
+					},
+					{
+						"id": "broken",
+						"label": "Broken",
+						"note": "Altered or missing: the report names the position.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "appended",
+						"to": "sealed",
+						"operation": "seal",
+						"note": "The sealer follows the log like any consumer."
+					},
+					{
+						"from": "sealed",
+						"to": "sound",
+						"operation": "verifyLog",
+						"note": "A recorded rewrite or tombstone is accounted for, not a break."
+					},
+					{
+						"from": "sealed",
+						"to": "broken",
+						"operation": "verifyLog",
+						"note": "A row changed or deleted by SQL after its seal."
+					}
+				]
+			}
+		],
+		"decisions": []
+	},
+	"recordings": [
+		{
+			"version": 1,
+			"system": "customers-pg",
+			"title": "Forgotten, restricted and corrected on Postgres",
+			"recordedAt": "2026-12-10T21:32:32.679Z",
+			"values": "masked",
+			"entries": [
+				{
+					"kind": "event",
+					"position": 1,
+					"id": "2c01ce2c-eade-4756-a655-e58cf427a495",
+					"aggregateType": "Customer",
+					"aggregateId": "cust-1",
+					"version": 1,
+					"type": "CustomerRegistered",
+					"schemaVersion": 1,
+					"at": "2026-12-10T21:32:32.544Z",
+					"payload": {
+						"id": "cust-1",
+						"_tag": "CustomerRegistered",
+						"name": {
+							"masked": "name",
+							"state": "erased"
+						},
+						"email": {
+							"masked": "contact",
+							"state": "erased"
+						}
+					},
+					"correlationId": "f508a523-7d82-493e-8288-528e60f94ffa",
+					"causationId": "RegisterCustomer",
+					"actor": null,
+					"context": {},
+					"erased": [
+						"name",
+						"email"
+					],
+					"subjects": [
+						"cust-1"
+					]
+				},
+				{
+					"kind": "event",
+					"position": 2,
+					"id": "26ca218e-435b-49c2-8960-d23bd524d50f",
+					"aggregateType": "Customer",
+					"aggregateId": "cust-1",
+					"version": 2,
+					"type": "EmailChanged",
+					"schemaVersion": 1,
+					"at": "2026-12-10T21:32:32.552Z",
+					"payload": {
+						"id": "cust-1",
+						"_tag": "EmailChanged",
+						"email": {
+							"masked": "contact",
+							"state": "erased"
+						}
+					},
+					"correlationId": "11b1a4ac-24ed-4093-8d75-fe65648eb31a",
+					"causationId": "ChangeEmail",
+					"actor": null,
+					"context": {},
+					"erased": [
+						"email"
+					],
+					"subjects": [
+						"cust-1"
+					]
+				},
+				{
+					"kind": "event",
+					"position": 3,
+					"id": "c82eb067-e085-4eb9-b077-04dbf93263de",
+					"aggregateType": "Customer",
+					"aggregateId": "cust-2",
+					"version": 1,
+					"type": "CustomerRegistered",
+					"schemaVersion": 1,
+					"at": "2026-12-10T21:32:32.554Z",
+					"payload": {
+						"id": "cust-2",
+						"_tag": "CustomerRegistered",
+						"name": {
+							"masked": "name",
+							"state": "sealed"
+						},
+						"email": {
+							"masked": "contact",
+							"state": "sealed"
+						}
+					},
+					"correlationId": "14d84ca9-bff4-435a-b80a-d88cacea9ba8",
+					"causationId": "RegisterCustomer",
+					"actor": null,
+					"context": {},
+					"subjects": [
+						"cust-2"
+					]
+				},
+				{
+					"kind": "event",
+					"position": 4,
+					"id": "79423ac8-2b63-4db1-9b0c-178be720b7d2",
+					"aggregateType": "Customer",
+					"aggregateId": "cust-2",
+					"version": 2,
+					"type": "EmailChanged",
+					"schemaVersion": 1,
+					"at": "2026-12-10T21:32:32.559Z",
+					"payload": {
+						"id": "cust-2",
+						"_tag": "EmailChanged",
+						"email": {
+							"masked": "contact",
+							"state": "sealed"
+						}
+					},
+					"correlationId": "da0acded-2f68-4966-a3ea-370d23d2bba4",
+					"causationId": "ChangeEmail",
+					"actor": null,
+					"context": {},
+					"subjects": [
+						"cust-2"
+					]
+				},
+				{
+					"kind": "privacy",
+					"at": "2026-12-10T21:32:32.586Z",
+					"op": "erasure-requested",
+					"subject": "cust-1"
+				},
+				{
+					"kind": "event",
+					"position": 5,
+					"id": "f3e78dca-cf21-4cdf-b419-730b0661a0b6",
+					"aggregateType": "Customer",
+					"aggregateId": "cust-1",
+					"version": 3,
+					"type": "EmailChanged",
+					"schemaVersion": 1,
+					"at": "2026-12-10T21:32:32.589Z",
+					"payload": {
+						"id": "cust-1",
+						"_tag": "EmailChanged",
+						"email": {
+							"masked": "contact",
+							"state": "erased"
+						}
+					},
+					"correlationId": "a5f929af-c525-4fb6-95e0-e561e2595f5b",
+					"causationId": "ChangeEmail",
+					"actor": null,
+					"context": {},
+					"erased": [
+						"email"
+					],
+					"subjects": [
+						"cust-1"
+					]
+				},
+				{
+					"kind": "privacy",
+					"at": "2026-12-10T21:32:32.596Z",
+					"op": "key-destroyed",
+					"subject": "cust-1",
+					"detail": {
+						"version": 1
+					}
+				},
+				{
+					"kind": "event",
+					"position": 6,
+					"id": "a27e0ac3-1458-4172-bcf2-040c17bb44ea",
+					"aggregateType": "$subject",
+					"aggregateId": "cust-1",
+					"version": 1,
+					"type": "SubjectForgotten",
+					"schemaVersion": 1,
+					"at": "2026-12-10T21:32:32.599Z",
+					"payload": {
+						"_tag": "SubjectForgotten",
+						"actor": "dpo-2",
+						"reason": "erasure request 2026-118",
+						"subject": "cust-1"
+					},
+					"correlationId": "95426a37-3770-429e-85c1-185ae51f861c",
+					"causationId": null,
+					"actor": "dpo-2",
+					"context": {}
+				},
+				{
+					"kind": "privacy",
+					"at": "2026-12-10T21:32:32.599Z",
+					"op": "forget",
+					"subject": "cust-1",
+					"actor": "dpo-2",
+					"reason": "erasure request 2026-118",
+					"position": 6
+				},
+				{
+					"kind": "event",
+					"position": 7,
+					"id": "439b4f2e-e773-4e9d-b795-8cfbb054a4cf",
+					"aggregateType": "Customer",
+					"aggregateId": "cust-3",
+					"version": 1,
+					"type": "CustomerRegistered",
+					"schemaVersion": 1,
+					"at": "2026-12-10T21:32:32.630Z",
+					"payload": {
+						"id": "cust-3",
+						"_tag": "CustomerRegistered",
+						"name": {
+							"masked": "name",
+							"state": "sealed"
+						},
+						"email": {
+							"masked": "contact",
+							"state": "sealed"
+						}
+					},
+					"correlationId": "64ab6016-0e9d-4b29-a30b-a4a8b8e6c6b7",
+					"causationId": "RegisterCustomer",
+					"actor": null,
+					"context": {},
+					"subjects": [
+						"cust-3"
+					]
+				},
+				{
+					"kind": "event",
+					"position": 8,
+					"id": "ae471a93-ce5d-4412-9202-668e2e740f02",
+					"aggregateType": "$subject",
+					"aggregateId": "cust-3",
+					"version": 1,
+					"type": "SubjectRestricted",
+					"schemaVersion": 1,
+					"at": "2026-12-10T21:32:32.634Z",
+					"payload": {
+						"_tag": "SubjectRestricted",
+						"actor": "dpo-2",
+						"reason": "accuracy contested",
+						"subject": "cust-3"
+					},
+					"correlationId": "fe2f47c8-7363-4576-a249-564389511caf",
+					"causationId": null,
+					"actor": "dpo-2",
+					"context": {}
+				},
+				{
+					"kind": "privacy",
+					"at": "2026-12-10T21:32:32.634Z",
+					"op": "restrict",
+					"subject": "cust-3",
+					"actor": "dpo-2",
+					"reason": "accuracy contested",
+					"position": 8
+				},
+				{
+					"kind": "event",
+					"position": 9,
+					"id": "65d419db-8a9b-4296-9a1d-1ea85769f806",
+					"aggregateType": "Customer",
+					"aggregateId": "cust-3",
+					"version": 2,
+					"type": "EmailChanged",
+					"schemaVersion": 1,
+					"at": "2026-12-10T21:32:32.636Z",
+					"payload": {
+						"id": "cust-3",
+						"_tag": "EmailChanged",
+						"email": {
+							"masked": "contact",
+							"state": "sealed"
+						}
+					},
+					"correlationId": "9d4aec73-bf63-419f-8b31-bc1151c8c5d8",
+					"causationId": "ChangeEmail",
+					"actor": null,
+					"context": {},
+					"subjects": [
+						"cust-3"
+					]
+				},
+				{
+					"kind": "event",
+					"position": 10,
+					"id": "5cba05ac-82fb-495e-bd0d-4272411dcbbe",
+					"aggregateType": "$subject",
+					"aggregateId": "cust-3",
+					"version": 2,
+					"type": "SubjectRestrictionLifted",
+					"schemaVersion": 1,
+					"at": "2026-12-10T21:32:32.641Z",
+					"payload": {
+						"_tag": "SubjectRestrictionLifted",
+						"actor": "dpo-2",
+						"reason": "corrected",
+						"subject": "cust-3"
+					},
+					"correlationId": "735c193e-8c90-41bb-8ae9-6e370b55b0ef",
+					"causationId": null,
+					"actor": "dpo-2",
+					"context": {}
+				},
+				{
+					"kind": "privacy",
+					"at": "2026-12-10T21:32:32.641Z",
+					"op": "lift-restriction",
+					"subject": "cust-3",
+					"actor": "dpo-2",
+					"reason": "corrected",
+					"position": 10
+				},
+				{
+					"kind": "event",
+					"position": 11,
+					"id": "21195808-eefc-4ede-a69e-4b85ac622e3a",
+					"aggregateType": "Customer",
+					"aggregateId": "cust-3",
+					"version": 3,
+					"type": "OfferSent",
+					"schemaVersion": 1,
+					"at": "2026-12-10T21:32:32.642Z",
+					"payload": {
+						"id": "cust-3",
+						"_tag": "OfferSent",
+						"email": {
+							"masked": "contact",
+							"state": "sealed"
+						},
+						"offer": "SPRING20"
+					},
+					"correlationId": "13e9d0c5-cfe3-4752-8a24-e09e2da2f2b0",
+					"causationId": "SendOffer",
+					"actor": null,
+					"context": {},
+					"subjects": [
+						"cust-3"
+					]
+				},
+				{
+					"kind": "event",
+					"position": 12,
+					"id": "7f599182-16ae-4340-934e-741fcdd0223f",
+					"aggregateType": "EmailClaim",
+					"aggregateId": "7f599182-16ae-4340-934e-741fcdd0223f",
+					"version": 1,
+					"type": "EmailClaimed",
+					"schemaVersion": 1,
+					"at": "2026-12-10T21:32:32.651Z",
+					"payload": {
+						"id": "cust-4",
+						"_tag": "EmailClaimed",
+						"email": {
+							"masked": "contact",
+							"state": "erased"
+						}
+					},
+					"correlationId": "",
+					"causationId": null,
+					"actor": null,
+					"context": {},
+					"erased": [
+						"email"
+					],
+					"subjects": [
+						"cust-4"
+					]
+				},
+				{
+					"kind": "privacy",
+					"at": "2026-12-10T21:32:32.663Z",
+					"op": "key-destroyed",
+					"subject": "cust-4",
+					"detail": {
+						"version": 1
+					}
+				},
+				{
+					"kind": "event",
+					"position": 13,
+					"id": "66373f7e-cf9d-434a-9f44-170e766a6fed",
+					"aggregateType": "$subject",
+					"aggregateId": "cust-4",
+					"version": 1,
+					"type": "SubjectForgotten",
+					"schemaVersion": 1,
+					"at": "2026-12-10T21:32:32.664Z",
+					"payload": {
+						"_tag": "SubjectForgotten",
+						"actor": "dpo-2",
+						"reason": "erasure request 2026-131",
+						"subject": "cust-4"
+					},
+					"correlationId": "b3794a39-13b9-4d21-8318-0ab52e117470",
+					"causationId": null,
+					"actor": "dpo-2",
+					"context": {}
+				},
+				{
+					"kind": "privacy",
+					"at": "2026-12-10T21:32:32.664Z",
+					"op": "forget",
+					"subject": "cust-4",
+					"actor": "dpo-2",
+					"reason": "erasure request 2026-131",
+					"position": 13
+				},
+				{
+					"kind": "privacy",
+					"at": "2026-12-10T21:32:32.664Z",
+					"op": "erasure-requested",
+					"subject": "cust-4"
+				},
+				{
+					"kind": "event",
+					"position": 14,
+					"id": "8f02bda9-7b05-477e-935d-c21ae8713b32",
+					"aggregateType": "EmailClaim",
+					"aggregateId": "8f02bda9-7b05-477e-935d-c21ae8713b32",
+					"version": 1,
+					"type": "EmailClaimed",
+					"schemaVersion": 1,
+					"at": "2026-12-10T21:32:32.671Z",
+					"payload": {
+						"id": "cust-5",
+						"_tag": "EmailClaimed",
+						"email": {
+							"masked": "contact",
+							"state": "sealed"
+						}
+					},
+					"correlationId": "",
+					"causationId": null,
+					"actor": null,
+					"context": {},
+					"subjects": [
+						"cust-5"
+					]
+				},
+				{
+					"kind": "consumer",
+					"at": "2026-12-10T21:32:32.679Z",
+					"name": "mailing_list",
+					"role": "projection",
+					"position": 11
+				}
+			]
+		}
+	]
+}

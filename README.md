@@ -37,6 +37,9 @@ one small bank running each way.
 | `@lemol/framework/integrity` | Tamper evidence with no store: canonical JSON (RFC 8785), event and seal hashes, HMAC and Ed25519 seal signing, and the verification every store shares. |
 | `@lemol/framework/integrity-pg` | The log sealer and `verifyLog` on Postgres, and the grant that takes `UPDATE` and `DELETE` on events away from a role. |
 | `@lemol/framework/integrity-sqlite` | The log sealer and `verifyLog` on SQLite and D1. |
+| `@lemol/framework/inspect` | A system as data: `describeSystem` (what the code declares), `buildRecording` (what a run did, personal values masked), the decisions a model was seen to make, both as Mermaid text, and `inspectHandler`, an HTTP endpoint over a running system: read-only, unless the application passes it actions. No store. |
+| `@lemol/framework/inspect-sqlite` | `exportRecording`: a recording read from a SQLite store and the tables beside it. |
+| `@lemol/framework/inspect-pg` | `exportRecording`: the same from Postgres, with queued messages, parked aggregates and dead letters. |
 
 ## From basic to scale
 
@@ -116,6 +119,139 @@ const balances = defineProjection({
 `AggregateModel` — `decide`, `evolve`, schemas and a repository tag — into the
 workflow a command bus runs. It works with a synchronous repository and with an
 Effect one, so the model does not change between SQLite and Postgres.
+
+## Seeing a system
+
+A system built from these parts can be read back as data. `describeSystem`
+takes the definitions the application already has — sources, workflows,
+projections, the policy — and returns what they declare: commands and their
+fields, events, which fields are personal and whose, what reads what, and
+what is left open, such as a read model over personal data with no `forget`.
+It runs nothing and needs no store.
+
+```ts
+import { describeSystem, toMermaid } from "@lemol/framework/inspect";
+
+const description = describeSystem({
+	name: "bank",
+	sources: [accountSource],
+	workflows: accountWorkflows(AccountRepository),
+	projections: [{ projection: balances, runs: "inline" }],
+});
+
+console.log(toMermaid(description));
+```
+
+This is the bank of the examples, as that text. A command is drawn to an
+event only where something saw it store one, and the edge says what: a
+`specify` spec, a recording, or `exploreDecisions`, which tries commands
+against the pure rules. `Transfer` goes through a workflow of its own, so
+nothing here saw what it stores and it is drawn to its aggregate, which is
+all the code declares.
+
+<!-- bank-model:start -->
+```mermaid
+flowchart LR
+  subgraph commands["Commands"]
+    c_OpenAccount(["OpenAccount"])
+    c_Deposit(["Deposit"])
+    c_Withdraw(["Withdraw"])
+    c_CloseAccount(["CloseAccount"])
+    c_Transfer(["Transfer"])
+  end
+  subgraph a_Account["Account"]
+    e_Account_AccountOpened["AccountOpened<br><i>name</i>"]
+    e_Account_Deposited["Deposited"]
+    e_Account_Withdrawn["Withdrawn"]
+    e_Account_AccountClosed["AccountClosed"]
+  end
+  c_OpenAccount -- "explored" --> e_Account_AccountOpened
+  c_Deposit -- "explored" --> e_Account_Deposited
+  c_Withdraw -- "explored" --> e_Account_Withdrawn
+  c_CloseAccount -- "explored" --> e_Account_AccountClosed
+  c_Transfer --> a_Account
+  class e_Account_AccountOpened personal
+```
+<!-- bank-model:end -->
+
+A run is read back the same way. `exportRecording`, from
+`@lemol/framework/inspect-sqlite` or `@lemol/framework/inspect-pg`, reads
+the log and the tables beside it into one journal: events with the state
+and phase each left, refusals, privacy operations, tombstones, seals and
+each consumer's position. Values at declared personal paths are replaced by
+their category and their state — in the clear, sealed, kept apart, erased —
+unless the export names a reader, which leaves a row in the access record.
+An event of a source the export was not given is told with all of its
+payload withheld.
+
+Both are plain JSON, with a schema (`decodeBundle`). `apps/inspector` draws
+them: the model, a catalog, a privacy map, each aggregate's decisions by
+phase, the log beside a core of its strata, conversations, streams version
+by version, subjects, integrity and operations. See its README; the
+examples write the bundles it ships with.
+
+A running system answers the same two things over HTTP. `inspectHandler`
+takes the description and an effect that exports the recording, and returns
+a `fetch` handler to mount beside the application's own routes:
+
+```ts
+import { inspectHandler } from "@lemol/framework/inspect";
+import { exportRecording } from "@lemol/framework/inspect-sqlite";
+
+const inspect = inspectHandler(
+	{
+		description,
+		recording: exportRecording({ system: "bank", sources: [accountSource] }),
+	},
+	runtime, // a ManagedRuntime over the application's layers
+	{ basePath: "/_inspect" },
+);
+```
+
+It answers `GET /description`, `GET /recording` (with `?after=N`, only what
+a reader who holds the log through position `N` has yet to see),
+`GET /bundle`, and `GET /stream`, server-sent events that say when the
+recording has moved. It only reads: every other method is refused, a failure
+of the store answers 500 with no detail, and no other origin may read unless
+`allowOrigin` names one. It applies no authentication of its own — mount it
+where only those who may read the system's data can reach it. The inspector
+follows such an address with `INSPECT_LIVE`;
+[`examples/sqlite-live`](examples/sqlite-live/main.ts) runs one.
+
+Given `actions`, the same handler lets a caller act. An action is a name
+and an effect the application wrote, so a dispatch goes through the
+application's bus and an erasure through its erasure service; the handler
+has no way into the store of its own.
+
+```ts
+import { defineAction, dispatchAction } from "@lemol/framework/inspect";
+
+const inspect = inspectHandler(system, runtime, {
+	actions: {
+		dispatch: dispatchAction({
+			commands: AccountCommand,
+			dispatch: (command) => bus.dispatch(command),
+			// Asked with `dryRun`: what it would decide, storing nothing.
+			tryCommand: (command) => decideOverLoaded(command),
+		}),
+		forget: defineAction({
+			label: "Forget a subject",
+			input: Schema.Struct({ subject: Schema.String, reason: Schema.String }),
+			run: ({ subject, reason }) => erasure.forget(subject, { reason }),
+		}),
+	},
+});
+```
+
+`GET /actions` lists them with the fields each asks for, read from its
+schema; `POST /actions/<name>` with `{ input, dryRun }` answers `done` with
+a result, `refused` with the failure's tag, or `invalid`. A `POST` must be
+JSON and, from a browser, come from the handler's own origin or the one
+`allowOrigin` names. There are none unless they are passed, and whoever can
+reach the handler can ask for every one: pass them for a playground, a store
+in memory, not for one that matters.
+[`examples/sqlite-playground`](examples/sqlite-playground/main.ts) is one,
+and `toSpecText` writes a path taken through it as a `specify` spec.
 
 ## Testing a domain
 

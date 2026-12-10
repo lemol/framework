@@ -2,6 +2,9 @@
 	"name": "@lemol/framework",
 	"version": "0.3.0",
 	"private": true,
+	"workspaces": [
+		"apps/*"
+	],
 	"type": "module",
 	"exports": {
 		"./core": "./src/core/index.ts",
@@ -32,14 +35,18 @@
 		"./eventstore-libsql": "./src/eventstore-libsql/index.ts",
 		"./integrity": "./src/integrity/index.ts",
 		"./integrity-pg": "./src/integrity-pg/index.ts",
-		"./integrity-sqlite": "./src/integrity-sqlite/index.ts"
+		"./integrity-sqlite": "./src/integrity-sqlite/index.ts",
+		"./inspect": "./src/inspect/index.ts",
+		"./inspect-pg": "./src/inspect-pg/index.ts",
+		"./inspect-sqlite": "./src/inspect-sqlite/index.ts"
 	},
 	"scripts": {
-		"check": "bun run lint && bun run typecheck && bun run test && bun run test:boundaries",
+		"check": "bun run lint && bun run typecheck && bun run test && bun run test:boundaries && bun run check:inspector",
+		"check:inspector": "bun run --cwd apps/inspector check",
 		"lint": "bun fmt --check && oxlint --disable-nested-config",
 		"fix": "oxlint --disable-nested-config --fix && bun fmt",
 		"typecheck": "tsc -p tsconfig.json --noEmit",
-		"test": "bun test test",
+		"test": "bun test ./test",
 		"test:boundaries": "bun test test/boundaries.test.ts",
 		"test:pg": "bun test test/eventstore-pg test/monolith-pg test/utils-pg test/distributed-pg test/privacy-pg test/integrity-pg",
 		"test:pg:bun": "FRAMEWORK_PG_DRIVER=bun bun run test:pg",

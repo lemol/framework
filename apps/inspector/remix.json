@@ -1,0 +1,13 @@
+{
+	"$schema": "./node_modules/remix/schema/remix.json",
+
+	// Browser-reachable source lives in `app/public/`. Everything else under
+	// `app/` is server-only: the pages are finished before a script runs, and
+	// what the browser loads only enhances them.
+	"assets": {
+		"basePath": "/assets",
+		"allowFiles": ["app/public/**"],
+		"allowPackages": ["remix", "@lemol/ui"],
+		"denyFiles": ["app/**/*.test.*"]
+	}
+}

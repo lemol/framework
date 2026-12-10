@@ -1,0 +1,775 @@
+{
+	"description": {
+		"version": 1,
+		"name": "customers",
+		"aggregates": [
+			{
+				"type": "Customer",
+				"schemaVersion": 1,
+				"protection": "encrypted",
+				"subject": "id",
+				"snapshots": true,
+				"events": [
+					{
+						"type": "Registered",
+						"fields": [
+							{
+								"path": "id",
+								"type": "string",
+								"optional": false
+							},
+							{
+								"path": "name",
+								"type": "string",
+								"optional": false,
+								"personal": {
+									"category": "name",
+									"special": false,
+									"subject": "id"
+								}
+							}
+						],
+						"upcastsFrom": []
+					},
+					{
+						"type": "Referral",
+						"fields": [
+							{
+								"path": "id",
+								"type": "string",
+								"optional": false
+							},
+							{
+								"path": "friendId",
+								"type": "string",
+								"optional": false
+							},
+							{
+								"path": "friendName",
+								"type": "string",
+								"optional": false,
+								"personal": {
+									"category": "name",
+									"special": false,
+									"subject": "friendId"
+								}
+							},
+							{
+								"path": "note",
+								"type": "string",
+								"optional": false,
+								"personal": {
+									"category": "free-text",
+									"special": false,
+									"subject": "id"
+								}
+							}
+						],
+						"upcastsFrom": []
+					}
+				],
+				"retention": [],
+				"phases": [],
+				"hasModel": false
+			}
+		],
+		"commands": [],
+		"projections": [
+			{
+				"name": "directory",
+				"version": 1,
+				"runs": "checkpoint",
+				"reads": [
+					{
+						"aggregate": "Customer",
+						"events": [
+							"Registered"
+						]
+					},
+					{
+						"aggregate": "$subject",
+						"events": [
+							"SubjectForgotten"
+						]
+					}
+				],
+				"hooks": {
+					"forget": "function",
+					"restrict": false,
+					"liftRestriction": false,
+					"correct": false,
+					"export": true,
+					"reset": true
+				}
+			}
+		],
+		"processes": [],
+		"personalData": [
+			{
+				"schema": "events",
+				"source": "Customer",
+				"event": "Registered",
+				"path": "name",
+				"category": "name",
+				"special": false,
+				"subject": "id",
+				"protection": "encrypted"
+			},
+			{
+				"schema": "events",
+				"source": "Customer",
+				"event": "Referral",
+				"path": "friendName",
+				"category": "name",
+				"special": false,
+				"subject": "friendId",
+				"protection": "encrypted"
+			},
+			{
+				"schema": "events",
+				"source": "Customer",
+				"event": "Referral",
+				"path": "note",
+				"category": "free-text",
+				"special": false,
+				"subject": "id",
+				"protection": "encrypted"
+			},
+			{
+				"schema": "snapshot",
+				"source": "Customer",
+				"event": "",
+				"path": "name",
+				"category": "name",
+				"special": false,
+				"subject": "aggregate",
+				"protection": "encrypted"
+			}
+		],
+		"findings": [
+			{
+				"rule": "personal-data-without-retention",
+				"origin": "description",
+				"source": "Customer",
+				"event": "",
+				"path": "",
+				"message": "Customer declares personal fields with no retention rule for: free-text, name"
+			}
+		],
+		"lifecycles": [
+			{
+				"id": "subject",
+				"title": "A data subject",
+				"summary": "Whose data an event holds. Every change of status is a marker on the subject's own stream, so a read model hears it in log order.",
+				"states": [
+					{
+						"id": "active",
+						"label": "Active",
+						"note": "Declared fields are stored, read and written as wired.",
+						"initial": true
+					},
+					{
+						"id": "restricted",
+						"label": "Restricted",
+						"note": "The data stays. A dispatch that would append the subject's declared data is refused, unless its command is allowed under restriction."
+					},
+					{
+						"id": "forgotten",
+						"label": "Forgotten",
+						"note": "Keys destroyed or kept-apart rows deleted, snapshots gone. Loads read erased values and new writes are refused.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "active",
+						"to": "restricted",
+						"operation": "restrict",
+						"note": "GDPR Art. 18. Run again, it appends nothing.",
+						"marker": "SubjectRestricted"
+					},
+					{
+						"from": "restricted",
+						"to": "active",
+						"operation": "liftRestriction",
+						"note": "Restores dispatch.",
+						"marker": "SubjectRestrictionLifted"
+					},
+					{
+						"from": "active",
+						"to": "forgotten",
+						"operation": "forget",
+						"note": "One transaction: the marker, the keys, the snapshots, the inline read models' forget.",
+						"marker": "SubjectForgotten"
+					},
+					{
+						"from": "restricted",
+						"to": "forgotten",
+						"operation": "forget",
+						"note": "A restricted subject is forgotten the same way.",
+						"marker": "SubjectForgotten"
+					},
+					{
+						"from": "active",
+						"to": "restricted",
+						"operation": "forget (inside keepAtLeast)",
+						"note": "A duty to keep still runs: nothing is erased, the subject is restricted and the request deferred until the minimum ends.",
+						"marker": "SubjectRestricted"
+					}
+				]
+			},
+			{
+				"id": "erasure-request",
+				"title": "An erasure request",
+				"summary": "The ledger of who asked to be forgotten and when it was met: a subject's id and dates, nothing else.",
+				"states": [
+					{
+						"id": "open",
+						"label": "Open",
+						"note": "Received, waiting on nobody but the controller.",
+						"initial": true
+					},
+					{
+						"id": "deferred",
+						"label": "Deferred",
+						"note": "A retention rule's minimum still runs. The sweeper completes it on that date."
+					},
+					{
+						"id": "held",
+						"label": "Held",
+						"note": "A hold stands over the subject. Nothing is erased until it is released."
+					},
+					{
+						"id": "done",
+						"label": "Done",
+						"note": "Erased, with the date it was first met kept as evidence.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "open",
+						"to": "done",
+						"operation": "forget",
+						"note": "Closes the ledger's entry in the forgetting transaction."
+					},
+					{
+						"from": "open",
+						"to": "deferred",
+						"operation": "forget (inside keepAtLeast)",
+						"note": "Answers deferred, with the date the latest minimum ends."
+					},
+					{
+						"from": "deferred",
+						"to": "done",
+						"operation": "sweep",
+						"note": "The retention sweeper forgets once the date has passed."
+					},
+					{
+						"from": "open",
+						"to": "held",
+						"operation": "placeHold",
+						"note": "GDPR Art. 17(3)(e). forget, the sweeper, tombstone and redact fail with OnHold.",
+						"marker": "SubjectHoldPlaced"
+					},
+					{
+						"from": "deferred",
+						"to": "held",
+						"operation": "placeHold",
+						"note": "A hold outranks a date.",
+						"marker": "SubjectHoldPlaced"
+					},
+					{
+						"from": "held",
+						"to": "open",
+						"operation": "releaseHold",
+						"note": "What was waiting runs on the next forget or sweep.",
+						"marker": "SubjectHoldReleased"
+					}
+				]
+			},
+			{
+				"id": "stream",
+				"title": "An aggregate's stream",
+				"summary": "How an aggregate's events end. The domain says goodbye with an event of its own first; the store cannot know its closing shape.",
+				"states": [
+					{
+						"id": "live",
+						"label": "Live",
+						"note": "Loaded, appended to, read by every consumer and rebuild.",
+						"initial": true
+					},
+					{
+						"id": "archived",
+						"label": "Archived",
+						"note": "Its events stay in the log, flagged, and a rebuild leaves them out."
+					},
+					{
+						"id": "tombstoned",
+						"label": "Tombstoned",
+						"note": "Events and snapshot gone for good. The id is reserved: load and save fail with StreamDeleted.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "live",
+						"to": "archived",
+						"operation": "archive",
+						"note": "By hand, or by a retention rule whose end is archive."
+					},
+					{
+						"from": "live",
+						"to": "tombstoned",
+						"operation": "tombstone",
+						"note": "Refused while a hold stands over the aggregate."
+					},
+					{
+						"from": "archived",
+						"to": "tombstoned",
+						"operation": "tombstone",
+						"note": "An archived stream can still be removed."
+					}
+				]
+			},
+			{
+				"id": "value",
+				"title": "A declared value",
+				"summary": "What happens to one field declared personal, from the moment it is stored. The log keeps its place and its order whatever becomes of the value.",
+				"states": [
+					{
+						"id": "stored",
+						"label": "Stored",
+						"note": "In the clear, sealed under its subject's key, or kept apart from the log, as the source is wired.",
+						"initial": true
+					},
+					{
+						"id": "corrected",
+						"label": "Corrected",
+						"note": "The kept-apart row holds the new value; the old one is in no table."
+					},
+					{
+						"id": "erased",
+						"label": "Erased",
+						"note": "Unreadable: its key is destroyed or its row deleted. A load reads the declared erased value in its place."
+					},
+					{
+						"id": "scrubbed",
+						"label": "Scrubbed",
+						"note": "The sealed bytes themselves are overwritten in the stored payload.",
+						"terminal": true
+					},
+					{
+						"id": "redacted",
+						"label": "Redacted",
+						"note": "One event's payload rewritten in place, recorded in event_rewrites by hash, never by value.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "stored",
+						"to": "corrected",
+						"operation": "correct",
+						"note": "GDPR Art. 16. The marker names what was addressed, never the value.",
+						"marker": "SubjectCorrected"
+					},
+					{
+						"from": "corrected",
+						"to": "erased",
+						"operation": "forget",
+						"note": "A corrected value is forgotten like any other.",
+						"marker": "SubjectForgotten"
+					},
+					{
+						"from": "stored",
+						"to": "erased",
+						"operation": "forget",
+						"note": "Or a retention rule whose end is forget-subject, through the sweeper.",
+						"marker": "SubjectForgotten"
+					},
+					{
+						"from": "erased",
+						"to": "scrubbed",
+						"operation": "forget({ scrub: true })",
+						"note": "For a regime that wants the ciphertext gone as well as the key."
+					},
+					{
+						"from": "stored",
+						"to": "redacted",
+						"operation": "redact",
+						"note": "For a value that should never have been stored: a card number in a note."
+					}
+				]
+			},
+			{
+				"id": "consumer",
+				"title": "A consumer behind a checkpoint",
+				"summary": "A projector, a process manager or a subscription: it reads the log in order and keeps its place. One failing aggregate does not stop the others.",
+				"states": [
+					{
+						"id": "catching-up",
+						"label": "Catching up",
+						"note": "Behind the tip. Lag is the age of the oldest event it has not handled.",
+						"initial": true
+					},
+					{
+						"id": "current",
+						"label": "Current",
+						"note": "At the tip, waiting for the next event."
+					},
+					{
+						"id": "parked",
+						"label": "Parked aggregate",
+						"note": "An event of one aggregate kept failing: that aggregate's events wait, in order, while the rest move on."
+					}
+				],
+				"transitions": [
+					{
+						"from": "catching-up",
+						"to": "current",
+						"operation": "step",
+						"note": "Each batch commits its work and its checkpoint together."
+					},
+					{
+						"from": "current",
+						"to": "catching-up",
+						"operation": "append",
+						"note": "A dispatch stored events it has not seen."
+					},
+					{
+						"from": "catching-up",
+						"to": "parked",
+						"operation": "step (handler fails)",
+						"note": "After its retries, the event is a dead letter and its aggregate is parked."
+					},
+					{
+						"from": "parked",
+						"to": "catching-up",
+						"operation": "retryParked",
+						"note": "Once the handler is fixed, the waiting events are applied in order."
+					},
+					{
+						"from": "current",
+						"to": "catching-up",
+						"operation": "rebuild",
+						"note": "Resets the read model and replays the log into it."
+					}
+				]
+			},
+			{
+				"id": "projection-version",
+				"title": "A read model's version",
+				"summary": "A read model changes shape beside the live one: a new version builds from the start of the log into tables of its own.",
+				"states": [
+					{
+						"id": "building",
+						"label": "Building",
+						"note": "Reads from the beginning, behind a checkpoint of its own.",
+						"initial": true
+					},
+					{
+						"id": "live",
+						"label": "Live",
+						"note": "Updated inline, in the transaction of the dispatch that wrote its events."
+					},
+					{
+						"id": "retired",
+						"label": "Retired",
+						"note": "No longer written. Its tables are the application's to drop.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "building",
+						"to": "live",
+						"operation": "markInline",
+						"note": "Once it has caught up, the new version goes live inline."
+					},
+					{
+						"from": "live",
+						"to": "retired",
+						"operation": "remove",
+						"note": "The old version's checkpoint is removed when the new one is live."
+					}
+				]
+			},
+			{
+				"id": "message",
+				"title": "A queued message",
+				"summary": "A command for a worker, a delayed command, or an outbox message: stored in the transaction that decided it, delivered at least once.",
+				"states": [
+					{
+						"id": "scheduled",
+						"label": "Scheduled",
+						"note": "Waits until its time: a delay measured from the event that caused it."
+					},
+					{
+						"id": "waiting",
+						"label": "Waiting",
+						"note": "Due, and not yet taken by a worker.",
+						"initial": true
+					},
+					{
+						"id": "delivering",
+						"label": "Delivering",
+						"note": "Leased by one worker; another takes it if the lease runs out."
+					},
+					{
+						"id": "done",
+						"label": "Done",
+						"note": "Handled. The cleanup removes it later.",
+						"terminal": true
+					},
+					{
+						"id": "cancelled",
+						"label": "Cancelled",
+						"note": "Withdrawn before it ran.",
+						"terminal": true
+					},
+					{
+						"id": "dead",
+						"label": "Dead",
+						"note": "Out of attempts, kept for a person to look at.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "scheduled",
+						"to": "waiting",
+						"operation": "due",
+						"note": "Its time has come."
+					},
+					{
+						"from": "scheduled",
+						"to": "cancelled",
+						"operation": "cancel",
+						"note": "A payment withdraws the timeout that would have cancelled its order."
+					},
+					{
+						"from": "waiting",
+						"to": "delivering",
+						"operation": "deliver",
+						"note": "Any node's worker takes it."
+					},
+					{
+						"from": "delivering",
+						"to": "done",
+						"operation": "handled",
+						"note": "The handler's work and the message's end commit together."
+					},
+					{
+						"from": "delivering",
+						"to": "waiting",
+						"operation": "retry",
+						"note": "The handler failed with attempts left."
+					},
+					{
+						"from": "delivering",
+						"to": "dead",
+						"operation": "give up",
+						"note": "The handler failed on its last attempt."
+					}
+				]
+			},
+			{
+				"id": "integrity",
+				"title": "An event's evidence",
+				"summary": "Tamper evidence over the log: each event hashed, the log sealed every few events, the seal signed and kept outside the database.",
+				"states": [
+					{
+						"id": "appended",
+						"label": "Appended",
+						"note": "Stored, hashed, past the last seal: a change here goes unseen.",
+						"initial": true
+					},
+					{
+						"id": "sealed",
+						"label": "Sealed",
+						"note": "Covered by a signed seal that chains to the one before."
+					},
+					{
+						"id": "sound",
+						"label": "Verified",
+						"note": "Its hash and its seal agree with the stored row."
+					},
+					{
+						"id": "broken",
+						"label": "Broken",
+						"note": "Altered or missing: the report names the position.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "appended",
+						"to": "sealed",
+						"operation": "seal",
+						"note": "The sealer follows the log like any consumer."
+					},
+					{
+						"from": "sealed",
+						"to": "sound",
+						"operation": "verifyLog",
+						"note": "A recorded rewrite or tombstone is accounted for, not a break."
+					},
+					{
+						"from": "sealed",
+						"to": "broken",
+						"operation": "verifyLog",
+						"note": "A row changed or deleted by SQL after its seal."
+					}
+				]
+			}
+		],
+		"decisions": []
+	},
+	"recordings": [
+		{
+			"version": 1,
+			"system": "customers",
+			"title": "Erased by destroying one key",
+			"recordedAt": "2026-12-10T20:38:32.162Z",
+			"values": "masked",
+			"entries": [
+				{
+					"kind": "event",
+					"position": 1,
+					"id": "9f0f6f0d-78e3-44f5-8aed-456508e52d18",
+					"aggregateType": "Customer",
+					"aggregateId": "a",
+					"version": 1,
+					"type": "Registered",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:32.152Z",
+					"payload": {
+						"_tag": "Registered",
+						"id": "a",
+						"name": {
+							"masked": "name",
+							"state": "erased"
+						}
+					},
+					"correlationId": "",
+					"causationId": null,
+					"actor": null,
+					"context": {},
+					"erased": [
+						"name"
+					],
+					"subjects": [
+						"a"
+					]
+				},
+				{
+					"kind": "event",
+					"position": 2,
+					"id": "b05b2edc-6810-4e3b-adc8-243072b6d06e",
+					"aggregateType": "Customer",
+					"aggregateId": "b",
+					"version": 1,
+					"type": "Registered",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:32.152Z",
+					"payload": {
+						"_tag": "Registered",
+						"id": "b",
+						"name": {
+							"masked": "name",
+							"state": "sealed"
+						}
+					},
+					"correlationId": "",
+					"causationId": null,
+					"actor": null,
+					"context": {},
+					"subjects": [
+						"b"
+					]
+				},
+				{
+					"kind": "event",
+					"position": 3,
+					"id": "03c5b7de-c3b5-4ee9-9280-9c4255043d6b",
+					"aggregateType": "Customer",
+					"aggregateId": "b",
+					"version": 2,
+					"type": "Referral",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:32.153Z",
+					"payload": {
+						"_tag": "Referral",
+						"id": "b",
+						"friendId": "a",
+						"friendName": {
+							"masked": "name",
+							"state": "erased"
+						},
+						"note": {
+							"masked": "free-text",
+							"state": "sealed"
+						}
+					},
+					"correlationId": "",
+					"causationId": null,
+					"actor": null,
+					"context": {},
+					"erased": [
+						"friendName"
+					],
+					"subjects": [
+						"a",
+						"b"
+					]
+				},
+				{
+					"kind": "event",
+					"position": 4,
+					"id": "dedc76ec-9f5a-46ab-8d01-ef02e18f3287",
+					"aggregateType": "TaggedCustomer",
+					"aggregateId": "dedc76ec-9f5a-46ab-8d01-ef02e18f3287",
+					"version": 1,
+					"type": "Registered",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:32.156Z",
+					"payload": {
+						"_tag": "Registered",
+						"id": "a",
+						"name": {
+							"masked": "name",
+							"state": "erased"
+						}
+					},
+					"correlationId": "",
+					"causationId": null,
+					"actor": null,
+					"context": {},
+					"erased": [
+						"name"
+					],
+					"subjects": [
+						"a"
+					]
+				},
+				{
+					"kind": "privacy",
+					"at": "2026-12-10T20:38:32.157Z",
+					"op": "key-destroyed",
+					"subject": "a",
+					"detail": {
+						"version": 1
+					}
+				},
+				{
+					"kind": "consumer",
+					"at": "2026-12-10T20:38:32.162Z",
+					"name": "directory",
+					"role": "projection",
+					"position": 4
+				}
+			]
+		}
+	]
+}

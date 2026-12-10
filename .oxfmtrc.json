@@ -14,6 +14,9 @@
 		".agents",
 		".claude",
 		"todo",
+		"apps/*/data",
+		"apps/*/dist",
+		"apps/*/.impeccable",
 		"**/*.md",
 		"**/*.yaml",
 		"**/*.yml"

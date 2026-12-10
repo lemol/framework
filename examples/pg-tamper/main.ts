@@ -23,6 +23,8 @@ import {
 	installPgEventStore,
 	makePgRepository,
 } from "@lemol/framework/eventstore-pg";
+import { type Recording, recordVerification } from "@lemol/framework/inspect";
+import { exportRecording } from "@lemol/framework/inspect-pg";
 import {
 	type SealSigner,
 	type SealVerifier,
@@ -53,10 +55,13 @@ import {
 	type AccountError,
 	type AccountEvent,
 	accountRepositoryConfig,
+	accountSource,
 	accountWorkflows,
 	say,
 } from "../bank/domain";
+import { accountModel, describeBank } from "../bank/inspect";
 import { layerExampleDatabase } from "../bank/pg";
+import { expectMasked, publishBundle } from "../inspect";
 
 type AccountRepository = PgRepository<string, Account, AccountEvent>;
 
@@ -198,7 +203,29 @@ const scenario = ({ name, sign, verifier, tamper }: Scenario) =>
 		yield* say(`    ${describeReport(after, names)}`);
 		yield* say(`    ${detail}`);
 
-		return { seals: seals.length, kept: kept.length, before, after, tampered };
+		// The run as a recording: the log as it now stands, its seals, and what
+		// each verification found — the second one names where it broke.
+		const recording = yield* exportRecording({
+			system: "sealed-bank",
+			title:
+				name === "altered"
+					? "A balance changed behind the log"
+					: "An event deleted",
+			sources: [accountSource],
+			models: { Account: accountModel },
+			integrity: [recordVerification(before), recordVerification(after)],
+		});
+
+		expectMasked(recording, ['"Alice"', '"Bob"', '"Carol"']);
+
+		return {
+			seals: seals.length,
+			kept: kept.length,
+			before,
+			after,
+			tampered,
+			recording,
+		};
 	}).pipe(
 		Effect.provide(
 			App.pipe(Layer.provideMerge(layerExampleDatabase("example_pg_tamper"))),
@@ -276,6 +303,19 @@ const missing = scenario({
 const first = await Effect.runPromise(Effect.scoped(altered));
 const second = await Effect.runPromise(Effect.scoped(missing));
 
+const description = describeBank({ name: "sealed-bank" });
+
+publishBundle("sealed-bank", description, [first.recording, second.recording]);
+
+const recorded = (recording: Recording) =>
+	recording.entries
+		.flatMap((entry) =>
+			entry.kind === "integrity"
+				? [entry.op === "seal" ? "seal" : (entry.result ?? "")]
+				: [],
+		)
+		.join();
+
 const soundBefore = (report: VerifyLogReport) =>
 	report.status === "sound" &&
 	report.sealCount === 2 &&
@@ -293,6 +333,8 @@ if (
 	!soundBefore(first.before) ||
 	!brokenAt(first.after, "altered", first.tampered.eventId) ||
 	first.tampered.balance !== 50_030n ||
+	recorded(first.recording) !== "seal,seal,sound,altered" ||
+	recorded(second.recording) !== "seal,seal,sound,missing" ||
 	second.seals !== 2 ||
 	second.kept !== 2 ||
 	!soundBefore(second.before) ||

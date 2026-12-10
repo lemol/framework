@@ -180,6 +180,93 @@ test("integrity-sqlite imports only core, integrity and eventstore-sqlite", () =
 	}
 });
 
+// A description is made from definitions, and a recording from what a store
+// hands over: `inspect` reads schemas and stored events, and knows no store.
+test("inspect imports nothing but core", () => {
+	const files = [
+		...new Glob("src/inspect/**/*.ts").scanSync({ onlyFiles: true }),
+	];
+
+	expect(files.length).toBeGreaterThan(0);
+
+	for (const file of files) {
+		const text = readFileSync(file, "utf8");
+
+		for (const [, specifier = ""] of text.matchAll(/from "([^"]+)"/g)) {
+			expect(
+				specifier === "@lemol/framework/core" ||
+					specifier === "effect" ||
+					specifier.startsWith("./"),
+				`${file}: inspect imports nothing but core, not ${specifier}`,
+			).toBe(true);
+		}
+	}
+});
+
+// Reading a SQLite store into a recording needs its tables, and the access
+// log a clear recording answers to.
+test("inspect-sqlite imports only core, inspect, privacy and eventstore-sqlite", () => {
+	const files = [
+		...new Glob("src/inspect-sqlite/**/*.ts").scanSync({ onlyFiles: true }),
+	];
+
+	expect(files.length).toBeGreaterThan(0);
+
+	for (const file of files) {
+		const text = readFileSync(file, "utf8");
+
+		for (const [, specifier = ""] of text.matchAll(/from "([^"]+)"/g)) {
+			expect(
+				specifier === "@lemol/framework/core" ||
+					specifier === "@lemol/framework/inspect" ||
+					specifier === "@lemol/framework/privacy" ||
+					specifier === "@lemol/framework/eventstore-sqlite" ||
+					specifier === "effect" ||
+					specifier.startsWith("./"),
+				`${file}: inspect-sqlite imports only core, inspect, privacy and eventstore-sqlite, not ${specifier}`,
+			).toBe(true);
+		}
+	}
+});
+
+test("inspect-pg imports only core, inspect, privacy and eventstore-pg", () => {
+	const files = [
+		...new Glob("src/inspect-pg/**/*.ts").scanSync({ onlyFiles: true }),
+	];
+
+	expect(files.length).toBeGreaterThan(0);
+
+	for (const file of files) {
+		const text = readFileSync(file, "utf8");
+
+		for (const [, specifier = ""] of text.matchAll(/from "([^"]+)"/g)) {
+			expect(
+				specifier === "@lemol/framework/core" ||
+					specifier === "@lemol/framework/inspect" ||
+					specifier === "@lemol/framework/privacy" ||
+					specifier === "@lemol/framework/eventstore-pg" ||
+					specifier === "effect" ||
+					specifier === "effect/sql/SqlClient" ||
+					specifier.startsWith("./"),
+				`${file}: inspect-pg imports only core, inspect, privacy and eventstore-pg, not ${specifier}`,
+			).toBe(true);
+		}
+	}
+});
+
+// The viewer is an application beside the package: it reads what `inspect`
+// writes, and nothing the package ships depends on it.
+test("no module reaches into an application", () => {
+	for (const file of new Glob("src/**/*.ts").scanSync({ onlyFiles: true })) {
+		for (const specifier of moduleSpecifiers(readFileSync(file, "utf8"))) {
+			expect(
+				/(^|\/)apps\//.test(specifier),
+				`${file} must not import from apps/, not ${specifier}`,
+			).toBe(false);
+		}
+	}
+});
+
 // Privacy for one store never reaches into the other's: D1 builds on SQLite.
 test("privacy for one store does not reach into the other's", () => {
 	for (const file of new Glob("src/privacy-pg/**/*.ts").scanSync({

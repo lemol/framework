@@ -1,7 +1,7 @@
 {
 	"$schema": "./node_modules/oxlint/configuration_schema.json",
 	"jsPlugins": ["@stylistic/eslint-plugin", "./lint/style.js"],
-	"ignorePatterns": [".agents/**", ".claude/**", "todo/**"],
+	"ignorePatterns": [".agents/**", ".claude/**", "todo/**", "apps/*/dist/**"],
 	"categories": {
 		"correctness": "error",
 		"suspicious": "error"

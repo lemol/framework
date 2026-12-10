@@ -106,6 +106,40 @@ describe("examples", () => {
 	);
 
 	it.each(["bun", "node"])(
+		"sqlite-live runs on the %s driver",
+		async (driver) => {
+			const result = await run("examples/sqlite-live/main.ts", {
+				SQLITE_DRIVER: driver,
+				INSPECT_SERVE: "",
+			});
+
+			expect(result.output).toContain("tip 3, then tip 5");
+			expect(result.output).toContain(
+				"read while running; nothing written through the endpoint",
+			);
+			expect(result.exitCode).toBe(0);
+		},
+		30_000,
+	);
+
+	it.each(["bun", "node"])(
+		"sqlite-playground runs on the %s driver",
+		async (driver) => {
+			const result = await run("examples/sqlite-playground/main.ts", {
+				SQLITE_DRIVER: driver,
+				INSPECT_SERVE: "",
+			});
+
+			expect(result.output).toContain("verified sound, then broken: altered");
+			expect(result.output).toContain(
+				"played with: every action through the application's own services",
+			);
+			expect(result.exitCode).toBe(0);
+		},
+		30_000,
+	);
+
+	it.each(["bun", "node"])(
 		"sqlite-tracing runs on the %s driver",
 		async (driver) => {
 			const result = await run("examples/sqlite-tracing/main.ts", {

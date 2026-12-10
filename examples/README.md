@@ -23,6 +23,8 @@ more domain, `campus/domain.ts`, keeps rules that no aggregate owns, and
 | [`libsql`](libsql/main.ts) | libSQL, a local file | The bank with the D1 worker's wiring: a dispatch as one batch, a read model caught up exactly once by concurrent callers, and a rebuild. |
 | [`do-worker`](do-worker/worker.ts) | Cloudflare Durable Objects | One Durable Object per branch of the bank: synchronous transactional dispatch, an inline read model whose handler reads before it writes, rollback on failed transfers, and rebuild. |
 | [`sqlite-tracing`](sqlite-tracing/main.ts) | SQLite, in memory | Accounts keyed by an email address, traced without it: one store hashes `aggregate.id` on its spans and another omits it, side by side in one runtime. |
+| [`sqlite-live`](sqlite-live/main.ts) | SQLite, in memory | A running bank read while it runs: `inspectHandler` beside the application's routes, the description and the masked recording over HTTP, only the rest of the log for a reader who holds some, a stream that says when it moved, a refusal told from its span. With `INSPECT_SERVE=4700` it stays up for the inspector to follow. |
+| [`sqlite-playground`](sqlite-playground/main.ts) | SQLite, in memory | A system an inspector may act on: `inspectHandler` given actions — dispatch a command or ask what it would decide, catch a lagging read model up, archive and tombstone, seal the log, change an event behind it and have the verifier find it, export an account's path as a given/when/then spec, restrict, hold and forget a customer whose name is sealed, and send the clock ahead until the retention sweep finds one due. Every action is the application's own effect. With `INSPECT_SERVE=4701` it stays up for the inspector. |
 | [`specs`](specs/main.ts) | None; SQLite in memory for the read model | The bank's rules as given/when/then specs, the message a broken spec gives, and a read model fed stored events with no log. |
 
 Each one prints what it does, checks its own outcome, and exits non-zero if it
@@ -31,6 +33,8 @@ is not what it promises. `bun test test/examples.test.ts` runs them all.
 ```sh
 bun examples/sqlite-monolith/main.ts
 bun examples/sqlite-tracing/main.ts
+bun examples/sqlite-live/main.ts
+bun examples/sqlite-playground/main.ts
 bun examples/pg-monolith/main.ts
 bun examples/pg-distributed/main.ts
 bun examples/pg-parking/main.ts

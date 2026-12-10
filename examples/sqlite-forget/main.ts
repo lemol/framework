@@ -15,6 +15,8 @@ import {
 } from "@lemol/framework/eventstore-sqlite";
 import { layerSqlite as bunSqlite } from "@lemol/framework/eventstore-sqlite/bun-sqlite";
 import { layerSqlite as nodeSqlite } from "@lemol/framework/eventstore-sqlite/node-sqlite";
+import { describeSystem, recordedEvents } from "@lemol/framework/inspect";
+import { exportRecording } from "@lemol/framework/inspect-sqlite";
 import {
 	SubjectKeys,
 	SyncSubjectKeys,
@@ -39,6 +41,7 @@ import {
 	query,
 } from "@lemol/framework/utils-sqlite";
 import { Config, Effect, Layer, Redacted, Result, Schema } from "effect";
+import { expectMasked, publishBundle } from "../inspect";
 
 const name = personal(Schema.String, { category: "name", erased: "" });
 const Registered = Schema.TaggedStruct("Registered", {
@@ -505,6 +508,43 @@ const program = Effect.gen(function* () {
 				`Unexpected export after the forget: ${JSON.stringify(after)}`,
 			);
 		}
+
+		// The run as the inspector shows it. Every declared value is masked
+		// by its category; a's read as erased, since her key is destroyed,
+		// and b's as sealed.
+		const recording = yield* exportRecording({
+			system: "customers",
+			title: "Erased by destroying one key",
+			sources: [source, { ...source, aggregateType: "TaggedCustomer" }],
+			consumers: { directory: "projection" },
+		});
+
+		const description = describeSystem({
+			name: "customers",
+			sources: [{ ...source, snapshots: { codec: State } }],
+			projections: [{ projection: directory, runs: "checkpoint" }],
+			policy,
+		});
+
+		const standing = recordedEvents(recording).map((event) =>
+			JSON.stringify(event.payload).includes('"state":"erased"')
+				? `${event.type}:${event.erased?.join("+") ?? ""}`
+				: event.type,
+		);
+
+		if (
+			standing.join() !==
+				"Registered:name,Registered,Referral:friendName,Registered:name" ||
+			!recording.entries.some(
+				(entry) => entry.kind === "privacy" && entry.op === "key-destroyed",
+			) ||
+			description.personalData.length !== 4
+		) {
+			throw new Error(`Unexpected recording: ${standing.join()}`);
+		}
+
+		expectMasked(recording, ["Alice Liddell", "Bob Marley", "conference"]);
+		publishBundle("customers", description, [recording]);
 
 		console.log("forgotten customer erased; other customer intact");
 	}).pipe(Effect.provide(keysLayer));

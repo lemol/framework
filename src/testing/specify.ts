@@ -12,6 +12,25 @@ export interface SpecifiableModel<Id, State, Command, Event, Error> {
 	readonly decide: Decide<State, Command, Event, Error>;
 }
 
+/** One `given(...).when(...)` as a spec ran it: what `decide` was asked and answered. */
+export interface SpecObservation<Id, Command, Event, Error> {
+	readonly id: Id | undefined;
+	readonly given: ReadonlyArray<Event>;
+	readonly command: Command;
+	readonly outcome: Result.Result<ReadonlyArray<Event>, Error>;
+}
+
+export interface SpecifyOptions<Id, Command, Event, Error> {
+	/**
+	 * Told every decision the specs ask for, before it is held to what the
+	 * spec states: `specEvidence(...).observe` in `inspect` collects them, so
+	 * a model's specs double as its documentation.
+	 */
+	readonly observe?:
+		| ((observation: SpecObservation<Id, Command, Event, Error>) => void)
+		| undefined;
+}
+
 export interface Specification<Command, Event, Error> {
 	/** The aggregate's history: folded with `evolve` from its initial state. */
 	readonly given: (
@@ -84,20 +103,26 @@ const listEvents = (
  */
 export function specify<State, Command, Event, Error>(
 	model: SpecifiableModel<void, State, Command, Event, Error>,
+	id?: undefined,
+	options?: SpecifyOptions<void, Command, Event, Error>,
 ): Specification<Command, Event, Error>;
 export function specify<Id, State, Command, Event, Error>(
 	model: SpecifiableModel<Id, State, Command, Event, Error>,
 	id: Id,
+	options?: SpecifyOptions<Id, Command, Event, Error>,
 ): Specification<Command, Event, Error>;
 export function specify<Id, State, Command, Event, Error>(
 	model: SpecifiableModel<Id, State, Command, Event, Error>,
 	id?: Id,
+	options?: SpecifyOptions<Id, Command, Event, Error>,
 ): Specification<Command, Event, Error> {
 	return {
 		given: (given) => ({
 			when: (command) => {
 				const state = given.reduce(model.evolve, model.initial(id as Id));
 				const outcome = model.decide(state, command);
+
+				options?.observe?.({ id, given, command, outcome });
 
 				const context = `Given ${given.length === 0 ? "no events" : count(given.length)}, when ${nameOf(command)}, decide`;
 

@@ -20,6 +20,12 @@ import {
 } from "@lemol/framework/eventstore-sqlite";
 import { layerSqlite as layerBunSqlite } from "@lemol/framework/eventstore-sqlite/bun-sqlite";
 import { layerSqlite as layerNodeSqlite } from "@lemol/framework/eventstore-sqlite/node-sqlite";
+import {
+	makeSpanRecorder,
+	recordedEvents,
+	recordingDecisions,
+} from "@lemol/framework/inspect";
+import { exportRecording } from "@lemol/framework/inspect-sqlite";
 import { makeCommandBusLayer } from "@lemol/framework/monolith-sqlite";
 import {
 	execute,
@@ -45,6 +51,8 @@ import {
 	accountWorkflows,
 	say,
 } from "../bank/domain";
+import { accountModel, describeBank } from "../bank/inspect";
+import { expectMasked, publishBundle } from "../inspect";
 
 // Changing drivers is changing which module `layerSqlite` comes from.
 const layerSqlite =
@@ -389,7 +397,50 @@ const program = Effect.gen(function* () {
 	// application's to drop.
 	yield* nextBalances.retire(1);
 
+	// The run as the inspector shows it: the log with its archived events,
+	// each dispatch and what it stored or why it was refused, and where every
+	// read model stands. The holders' names are declared personal, so the
+	// recording holds their category and not their value.
+	const recording = yield* exportRecording({
+		system: "bank",
+		title: "One process, one SQLite file",
+		sources: [accountSource],
+		models: { Account: accountModel },
+		dispatches: recorder.dispatches(),
+		spans: recorder.spans(),
+		consumers: { account_balances: "projection" },
+	});
+
+	const description = describeBank({
+		name: "bank",
+		projections: [
+			{ projection: balances, runs: "inline" },
+			{ projection: balancesV2, runs: "inline" },
+		],
+		decisions: recordingDecisions(recording),
+	});
+
+	expectMasked(recording, ['"Alice"', '"Dave"', '"Erin"']);
+	publishBundle("bank", description, [recording]);
+
 	return {
+		inspected: {
+			commands: description.commands.map((command) => command.type).join(),
+			findings: description.findings.map((finding) => finding.rule).join(),
+			refused: recording.entries
+				.flatMap((entry) =>
+					entry.kind === "dispatch" && entry.outcome.status === "refused"
+						? [entry.outcome.error]
+						: [],
+				)
+				.join(),
+			archived: recordedEvents(recording).filter(
+				(event) => event.archived === true,
+			).length,
+			tombstoned: recording.entries.some(
+				(entry) => entry.kind === "lifecycle" && entry.op === "tombstone",
+			),
+		},
 		rebuilt,
 		live,
 		switched,
@@ -406,7 +457,12 @@ const program = Effect.gen(function* () {
 
 const DEPOSITS = 12;
 
-const result = await Effect.runPromise(Effect.provide(program, App));
+/** Keeps the spans of the run, which is where a refusal is told. */
+const recorder = makeSpanRecorder();
+
+const result = await Effect.runPromise(
+	program.pipe(Effect.provide(App), Effect.provide(recorder.layer)),
+);
 
 if (result.rebuilt.map((row) => Number(row.balance)).join() !== "70,30") {
 	throw new Error(`Unexpected balances: ${formatBalances(result.rebuilt)}`);
@@ -445,4 +501,17 @@ if (
 	!result.lifecycle.remembered
 ) {
 	throw new Error(`Unexpected lifecycle: ${JSON.stringify(result.lifecycle)}`);
+}
+
+// The example describes itself, and its recording tells the same story the
+// output did: what was refused, what was archived, what was deleted.
+if (
+	result.inspected.commands !==
+		"OpenAccount,Deposit,Withdraw,CloseAccount,Transfer" ||
+	result.inspected.refused !==
+		"InsufficientFunds,AccountNotOpen,StreamDeleted" ||
+	result.inspected.archived !== 4 ||
+	!result.inspected.tombstoned
+) {
+	throw new Error(`Unexpected inspection: ${JSON.stringify(result.inspected)}`);
 }

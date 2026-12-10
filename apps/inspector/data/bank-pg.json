@@ -1,0 +1,2885 @@
+{
+	"description": {
+		"version": 1,
+		"name": "bank-pg",
+		"aggregates": [
+			{
+				"type": "Account",
+				"schemaVersion": 1,
+				"protection": "none",
+				"subject": "id",
+				"snapshots": true,
+				"events": [
+					{
+						"type": "AccountOpened",
+						"fields": [
+							{
+								"path": "id",
+								"type": "string",
+								"optional": false
+							},
+							{
+								"path": "owner",
+								"type": "string",
+								"optional": false,
+								"personal": {
+									"category": "name",
+									"special": false,
+									"subject": "id"
+								}
+							}
+						],
+						"upcastsFrom": []
+					},
+					{
+						"type": "Deposited",
+						"fields": [
+							{
+								"path": "id",
+								"type": "string",
+								"optional": false
+							},
+							{
+								"path": "amount",
+								"type": "bigint",
+								"optional": false
+							}
+						],
+						"upcastsFrom": []
+					},
+					{
+						"type": "Withdrawn",
+						"fields": [
+							{
+								"path": "id",
+								"type": "string",
+								"optional": false
+							},
+							{
+								"path": "amount",
+								"type": "bigint",
+								"optional": false
+							}
+						],
+						"upcastsFrom": []
+					},
+					{
+						"type": "AccountClosed",
+						"fields": [
+							{
+								"path": "id",
+								"type": "string",
+								"optional": false
+							}
+						],
+						"upcastsFrom": []
+					}
+				],
+				"retention": [],
+				"phases": [
+					"new",
+					"open, empty",
+					"open, funded",
+					"closed"
+				],
+				"hasModel": true
+			}
+		],
+		"commands": [
+			{
+				"type": "OpenAccount",
+				"fields": [
+					{
+						"path": "id",
+						"type": "string",
+						"optional": false
+					},
+					{
+						"path": "owner",
+						"type": "string",
+						"optional": false
+					}
+				],
+				"workflow": "aggregate",
+				"aggregate": "Account",
+				"allowedWhenRestricted": false
+			},
+			{
+				"type": "Deposit",
+				"fields": [
+					{
+						"path": "id",
+						"type": "string",
+						"optional": false
+					},
+					{
+						"path": "amount",
+						"type": "bigint",
+						"optional": false
+					}
+				],
+				"workflow": "aggregate",
+				"aggregate": "Account",
+				"allowedWhenRestricted": false
+			},
+			{
+				"type": "Withdraw",
+				"fields": [
+					{
+						"path": "id",
+						"type": "string",
+						"optional": false
+					},
+					{
+						"path": "amount",
+						"type": "bigint",
+						"optional": false
+					}
+				],
+				"workflow": "aggregate",
+				"aggregate": "Account",
+				"allowedWhenRestricted": false
+			},
+			{
+				"type": "CloseAccount",
+				"fields": [
+					{
+						"path": "id",
+						"type": "string",
+						"optional": false
+					}
+				],
+				"workflow": "aggregate",
+				"aggregate": "Account",
+				"allowedWhenRestricted": false
+			},
+			{
+				"type": "Transfer",
+				"fields": [
+					{
+						"path": "from",
+						"type": "string",
+						"optional": false
+					},
+					{
+						"path": "to",
+						"type": "string",
+						"optional": false
+					},
+					{
+						"path": "amount",
+						"type": "bigint",
+						"optional": false
+					}
+				],
+				"workflow": "aggregate",
+				"aggregate": "Account",
+				"allowedWhenRestricted": false
+			}
+		],
+		"projections": [
+			{
+				"name": "account_balances",
+				"version": 1,
+				"runs": "inline",
+				"reads": [
+					{
+						"aggregate": "Account",
+						"events": [
+							"AccountOpened",
+							"Deposited",
+							"Withdrawn"
+						]
+					},
+					{
+						"aggregate": "$subject",
+						"events": [
+							"SubjectForgotten"
+						]
+					}
+				],
+				"hooks": {
+					"forget": "function",
+					"restrict": false,
+					"liftRestriction": false,
+					"correct": false,
+					"export": false,
+					"reset": true
+				}
+			},
+			{
+				"name": "account_balances",
+				"version": 2,
+				"runs": "inline",
+				"reads": [
+					{
+						"aggregate": "Account",
+						"events": [
+							"AccountOpened",
+							"Deposited",
+							"Withdrawn"
+						]
+					},
+					{
+						"aggregate": "$subject",
+						"events": [
+							"SubjectForgotten"
+						]
+					}
+				],
+				"hooks": {
+					"forget": "function",
+					"restrict": false,
+					"liftRestriction": false,
+					"correct": false,
+					"export": false,
+					"reset": true
+				}
+			},
+			{
+				"name": "account_turnover",
+				"version": 1,
+				"runs": "checkpoint",
+				"reads": [
+					{
+						"aggregate": "Account",
+						"events": [
+							"Deposited",
+							"Withdrawn"
+						]
+					}
+				],
+				"hooks": {
+					"forget": "nothing to do",
+					"restrict": false,
+					"liftRestriction": false,
+					"correct": false,
+					"export": false,
+					"reset": true
+				}
+			}
+		],
+		"processes": [],
+		"personalData": [
+			{
+				"schema": "events",
+				"source": "Account",
+				"event": "AccountOpened",
+				"path": "owner",
+				"category": "name",
+				"special": false,
+				"subject": "id",
+				"protection": "none"
+			}
+		],
+		"findings": [
+			{
+				"rule": "personal-data-without-retention",
+				"origin": "description",
+				"source": "Account",
+				"event": "",
+				"path": "",
+				"message": "Account declares personal fields with no retention rule for: name"
+			},
+			{
+				"rule": "personal-data-in-the-clear",
+				"origin": "description",
+				"source": "Account",
+				"event": "",
+				"path": "",
+				"message": "Account stores declared personal fields in the clear (name): forgetting a subject cannot erase them from its events"
+			}
+		],
+		"lifecycles": [
+			{
+				"id": "subject",
+				"title": "A data subject",
+				"summary": "Whose data an event holds. Every change of status is a marker on the subject's own stream, so a read model hears it in log order.",
+				"states": [
+					{
+						"id": "active",
+						"label": "Active",
+						"note": "Declared fields are stored, read and written as wired.",
+						"initial": true
+					},
+					{
+						"id": "restricted",
+						"label": "Restricted",
+						"note": "The data stays. A dispatch that would append the subject's declared data is refused, unless its command is allowed under restriction."
+					},
+					{
+						"id": "forgotten",
+						"label": "Forgotten",
+						"note": "Keys destroyed or kept-apart rows deleted, snapshots gone. Loads read erased values and new writes are refused.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "active",
+						"to": "restricted",
+						"operation": "restrict",
+						"note": "GDPR Art. 18. Run again, it appends nothing.",
+						"marker": "SubjectRestricted"
+					},
+					{
+						"from": "restricted",
+						"to": "active",
+						"operation": "liftRestriction",
+						"note": "Restores dispatch.",
+						"marker": "SubjectRestrictionLifted"
+					},
+					{
+						"from": "active",
+						"to": "forgotten",
+						"operation": "forget",
+						"note": "One transaction: the marker, the keys, the snapshots, the inline read models' forget.",
+						"marker": "SubjectForgotten"
+					},
+					{
+						"from": "restricted",
+						"to": "forgotten",
+						"operation": "forget",
+						"note": "A restricted subject is forgotten the same way.",
+						"marker": "SubjectForgotten"
+					},
+					{
+						"from": "active",
+						"to": "restricted",
+						"operation": "forget (inside keepAtLeast)",
+						"note": "A duty to keep still runs: nothing is erased, the subject is restricted and the request deferred until the minimum ends.",
+						"marker": "SubjectRestricted"
+					}
+				]
+			},
+			{
+				"id": "erasure-request",
+				"title": "An erasure request",
+				"summary": "The ledger of who asked to be forgotten and when it was met: a subject's id and dates, nothing else.",
+				"states": [
+					{
+						"id": "open",
+						"label": "Open",
+						"note": "Received, waiting on nobody but the controller.",
+						"initial": true
+					},
+					{
+						"id": "deferred",
+						"label": "Deferred",
+						"note": "A retention rule's minimum still runs. The sweeper completes it on that date."
+					},
+					{
+						"id": "held",
+						"label": "Held",
+						"note": "A hold stands over the subject. Nothing is erased until it is released."
+					},
+					{
+						"id": "done",
+						"label": "Done",
+						"note": "Erased, with the date it was first met kept as evidence.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "open",
+						"to": "done",
+						"operation": "forget",
+						"note": "Closes the ledger's entry in the forgetting transaction."
+					},
+					{
+						"from": "open",
+						"to": "deferred",
+						"operation": "forget (inside keepAtLeast)",
+						"note": "Answers deferred, with the date the latest minimum ends."
+					},
+					{
+						"from": "deferred",
+						"to": "done",
+						"operation": "sweep",
+						"note": "The retention sweeper forgets once the date has passed."
+					},
+					{
+						"from": "open",
+						"to": "held",
+						"operation": "placeHold",
+						"note": "GDPR Art. 17(3)(e). forget, the sweeper, tombstone and redact fail with OnHold.",
+						"marker": "SubjectHoldPlaced"
+					},
+					{
+						"from": "deferred",
+						"to": "held",
+						"operation": "placeHold",
+						"note": "A hold outranks a date.",
+						"marker": "SubjectHoldPlaced"
+					},
+					{
+						"from": "held",
+						"to": "open",
+						"operation": "releaseHold",
+						"note": "What was waiting runs on the next forget or sweep.",
+						"marker": "SubjectHoldReleased"
+					}
+				]
+			},
+			{
+				"id": "stream",
+				"title": "An aggregate's stream",
+				"summary": "How an aggregate's events end. The domain says goodbye with an event of its own first; the store cannot know its closing shape.",
+				"states": [
+					{
+						"id": "live",
+						"label": "Live",
+						"note": "Loaded, appended to, read by every consumer and rebuild.",
+						"initial": true
+					},
+					{
+						"id": "archived",
+						"label": "Archived",
+						"note": "Its events stay in the log, flagged, and a rebuild leaves them out."
+					},
+					{
+						"id": "tombstoned",
+						"label": "Tombstoned",
+						"note": "Events and snapshot gone for good. The id is reserved: load and save fail with StreamDeleted.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "live",
+						"to": "archived",
+						"operation": "archive",
+						"note": "By hand, or by a retention rule whose end is archive."
+					},
+					{
+						"from": "live",
+						"to": "tombstoned",
+						"operation": "tombstone",
+						"note": "Refused while a hold stands over the aggregate."
+					},
+					{
+						"from": "archived",
+						"to": "tombstoned",
+						"operation": "tombstone",
+						"note": "An archived stream can still be removed."
+					}
+				]
+			},
+			{
+				"id": "value",
+				"title": "A declared value",
+				"summary": "What happens to one field declared personal, from the moment it is stored. The log keeps its place and its order whatever becomes of the value.",
+				"states": [
+					{
+						"id": "stored",
+						"label": "Stored",
+						"note": "In the clear, sealed under its subject's key, or kept apart from the log, as the source is wired.",
+						"initial": true
+					},
+					{
+						"id": "corrected",
+						"label": "Corrected",
+						"note": "The kept-apart row holds the new value; the old one is in no table."
+					},
+					{
+						"id": "erased",
+						"label": "Erased",
+						"note": "Unreadable: its key is destroyed or its row deleted. A load reads the declared erased value in its place."
+					},
+					{
+						"id": "scrubbed",
+						"label": "Scrubbed",
+						"note": "The sealed bytes themselves are overwritten in the stored payload.",
+						"terminal": true
+					},
+					{
+						"id": "redacted",
+						"label": "Redacted",
+						"note": "One event's payload rewritten in place, recorded in event_rewrites by hash, never by value.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "stored",
+						"to": "corrected",
+						"operation": "correct",
+						"note": "GDPR Art. 16. The marker names what was addressed, never the value.",
+						"marker": "SubjectCorrected"
+					},
+					{
+						"from": "corrected",
+						"to": "erased",
+						"operation": "forget",
+						"note": "A corrected value is forgotten like any other.",
+						"marker": "SubjectForgotten"
+					},
+					{
+						"from": "stored",
+						"to": "erased",
+						"operation": "forget",
+						"note": "Or a retention rule whose end is forget-subject, through the sweeper.",
+						"marker": "SubjectForgotten"
+					},
+					{
+						"from": "erased",
+						"to": "scrubbed",
+						"operation": "forget({ scrub: true })",
+						"note": "For a regime that wants the ciphertext gone as well as the key."
+					},
+					{
+						"from": "stored",
+						"to": "redacted",
+						"operation": "redact",
+						"note": "For a value that should never have been stored: a card number in a note."
+					}
+				]
+			},
+			{
+				"id": "consumer",
+				"title": "A consumer behind a checkpoint",
+				"summary": "A projector, a process manager or a subscription: it reads the log in order and keeps its place. One failing aggregate does not stop the others.",
+				"states": [
+					{
+						"id": "catching-up",
+						"label": "Catching up",
+						"note": "Behind the tip. Lag is the age of the oldest event it has not handled.",
+						"initial": true
+					},
+					{
+						"id": "current",
+						"label": "Current",
+						"note": "At the tip, waiting for the next event."
+					},
+					{
+						"id": "parked",
+						"label": "Parked aggregate",
+						"note": "An event of one aggregate kept failing: that aggregate's events wait, in order, while the rest move on."
+					}
+				],
+				"transitions": [
+					{
+						"from": "catching-up",
+						"to": "current",
+						"operation": "step",
+						"note": "Each batch commits its work and its checkpoint together."
+					},
+					{
+						"from": "current",
+						"to": "catching-up",
+						"operation": "append",
+						"note": "A dispatch stored events it has not seen."
+					},
+					{
+						"from": "catching-up",
+						"to": "parked",
+						"operation": "step (handler fails)",
+						"note": "After its retries, the event is a dead letter and its aggregate is parked."
+					},
+					{
+						"from": "parked",
+						"to": "catching-up",
+						"operation": "retryParked",
+						"note": "Once the handler is fixed, the waiting events are applied in order."
+					},
+					{
+						"from": "current",
+						"to": "catching-up",
+						"operation": "rebuild",
+						"note": "Resets the read model and replays the log into it."
+					}
+				]
+			},
+			{
+				"id": "projection-version",
+				"title": "A read model's version",
+				"summary": "A read model changes shape beside the live one: a new version builds from the start of the log into tables of its own.",
+				"states": [
+					{
+						"id": "building",
+						"label": "Building",
+						"note": "Reads from the beginning, behind a checkpoint of its own.",
+						"initial": true
+					},
+					{
+						"id": "live",
+						"label": "Live",
+						"note": "Updated inline, in the transaction of the dispatch that wrote its events."
+					},
+					{
+						"id": "retired",
+						"label": "Retired",
+						"note": "No longer written. Its tables are the application's to drop.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "building",
+						"to": "live",
+						"operation": "markInline",
+						"note": "Once it has caught up, the new version goes live inline."
+					},
+					{
+						"from": "live",
+						"to": "retired",
+						"operation": "remove",
+						"note": "The old version's checkpoint is removed when the new one is live."
+					}
+				]
+			},
+			{
+				"id": "message",
+				"title": "A queued message",
+				"summary": "A command for a worker, a delayed command, or an outbox message: stored in the transaction that decided it, delivered at least once.",
+				"states": [
+					{
+						"id": "scheduled",
+						"label": "Scheduled",
+						"note": "Waits until its time: a delay measured from the event that caused it."
+					},
+					{
+						"id": "waiting",
+						"label": "Waiting",
+						"note": "Due, and not yet taken by a worker.",
+						"initial": true
+					},
+					{
+						"id": "delivering",
+						"label": "Delivering",
+						"note": "Leased by one worker; another takes it if the lease runs out."
+					},
+					{
+						"id": "done",
+						"label": "Done",
+						"note": "Handled. The cleanup removes it later.",
+						"terminal": true
+					},
+					{
+						"id": "cancelled",
+						"label": "Cancelled",
+						"note": "Withdrawn before it ran.",
+						"terminal": true
+					},
+					{
+						"id": "dead",
+						"label": "Dead",
+						"note": "Out of attempts, kept for a person to look at.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "scheduled",
+						"to": "waiting",
+						"operation": "due",
+						"note": "Its time has come."
+					},
+					{
+						"from": "scheduled",
+						"to": "cancelled",
+						"operation": "cancel",
+						"note": "A payment withdraws the timeout that would have cancelled its order."
+					},
+					{
+						"from": "waiting",
+						"to": "delivering",
+						"operation": "deliver",
+						"note": "Any node's worker takes it."
+					},
+					{
+						"from": "delivering",
+						"to": "done",
+						"operation": "handled",
+						"note": "The handler's work and the message's end commit together."
+					},
+					{
+						"from": "delivering",
+						"to": "waiting",
+						"operation": "retry",
+						"note": "The handler failed with attempts left."
+					},
+					{
+						"from": "delivering",
+						"to": "dead",
+						"operation": "give up",
+						"note": "The handler failed on its last attempt."
+					}
+				]
+			},
+			{
+				"id": "integrity",
+				"title": "An event's evidence",
+				"summary": "Tamper evidence over the log: each event hashed, the log sealed every few events, the seal signed and kept outside the database.",
+				"states": [
+					{
+						"id": "appended",
+						"label": "Appended",
+						"note": "Stored, hashed, past the last seal: a change here goes unseen.",
+						"initial": true
+					},
+					{
+						"id": "sealed",
+						"label": "Sealed",
+						"note": "Covered by a signed seal that chains to the one before."
+					},
+					{
+						"id": "sound",
+						"label": "Verified",
+						"note": "Its hash and its seal agree with the stored row."
+					},
+					{
+						"id": "broken",
+						"label": "Broken",
+						"note": "Altered or missing: the report names the position.",
+						"terminal": true
+					}
+				],
+				"transitions": [
+					{
+						"from": "appended",
+						"to": "sealed",
+						"operation": "seal",
+						"note": "The sealer follows the log like any consumer."
+					},
+					{
+						"from": "sealed",
+						"to": "sound",
+						"operation": "verifyLog",
+						"note": "A recorded rewrite or tombstone is accounted for, not a break."
+					},
+					{
+						"from": "sealed",
+						"to": "broken",
+						"operation": "verifyLog",
+						"note": "A row changed or deleted by SQL after its seal."
+					}
+				]
+			}
+		],
+		"decisions": [
+			{
+				"aggregate": "Account",
+				"command": "OpenAccount",
+				"phase": "new",
+				"outcome": {
+					"kind": "events",
+					"events": [
+						"AccountOpened"
+					],
+					"phase": "open, empty"
+				},
+				"evidence": "explored",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "Deposit",
+				"phase": "new",
+				"outcome": {
+					"kind": "refused",
+					"error": "AccountNotOpen"
+				},
+				"evidence": "explored",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "Withdraw",
+				"phase": "new",
+				"outcome": {
+					"kind": "refused",
+					"error": "AccountNotOpen"
+				},
+				"evidence": "explored",
+				"count": 2
+			},
+			{
+				"aggregate": "Account",
+				"command": "CloseAccount",
+				"phase": "new",
+				"outcome": {
+					"kind": "refused",
+					"error": "AccountNotOpen"
+				},
+				"evidence": "explored",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "OpenAccount",
+				"phase": "open, empty",
+				"after": "AccountOpened",
+				"outcome": {
+					"kind": "refused",
+					"error": "AccountAlreadyOpen"
+				},
+				"evidence": "explored",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "Deposit",
+				"phase": "open, empty",
+				"after": "AccountOpened",
+				"outcome": {
+					"kind": "events",
+					"events": [
+						"Deposited"
+					],
+					"phase": "open, funded"
+				},
+				"evidence": "explored",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "Withdraw",
+				"phase": "open, empty",
+				"after": "AccountOpened",
+				"outcome": {
+					"kind": "refused",
+					"error": "InsufficientFunds"
+				},
+				"evidence": "explored",
+				"count": 2
+			},
+			{
+				"aggregate": "Account",
+				"command": "CloseAccount",
+				"phase": "open, empty",
+				"after": "AccountOpened",
+				"outcome": {
+					"kind": "events",
+					"events": [
+						"AccountClosed"
+					],
+					"phase": "closed"
+				},
+				"evidence": "explored",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "OpenAccount",
+				"phase": "open, funded",
+				"after": "Deposited",
+				"outcome": {
+					"kind": "refused",
+					"error": "AccountAlreadyOpen"
+				},
+				"evidence": "explored",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "Deposit",
+				"phase": "open, funded",
+				"after": "Deposited",
+				"outcome": {
+					"kind": "events",
+					"events": [
+						"Deposited"
+					],
+					"phase": "open, funded"
+				},
+				"evidence": "explored",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "Withdraw",
+				"phase": "open, funded",
+				"after": "Deposited",
+				"outcome": {
+					"kind": "events",
+					"events": [
+						"Withdrawn"
+					],
+					"phase": "open, empty"
+				},
+				"evidence": "explored",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "Withdraw",
+				"phase": "open, funded",
+				"after": "Deposited",
+				"outcome": {
+					"kind": "refused",
+					"error": "InsufficientFunds"
+				},
+				"evidence": "explored",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "CloseAccount",
+				"phase": "open, funded",
+				"after": "Deposited",
+				"outcome": {
+					"kind": "refused",
+					"error": "AccountNotEmpty"
+				},
+				"evidence": "explored",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "OpenAccount",
+				"phase": "closed",
+				"after": "AccountClosed",
+				"outcome": {
+					"kind": "refused",
+					"error": "AccountAlreadyClosed"
+				},
+				"evidence": "explored",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "Deposit",
+				"phase": "closed",
+				"after": "AccountClosed",
+				"outcome": {
+					"kind": "refused",
+					"error": "AccountNotOpen"
+				},
+				"evidence": "explored",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "Withdraw",
+				"phase": "closed",
+				"after": "AccountClosed",
+				"outcome": {
+					"kind": "refused",
+					"error": "AccountNotOpen"
+				},
+				"evidence": "explored",
+				"count": 2
+			},
+			{
+				"aggregate": "Account",
+				"command": "CloseAccount",
+				"phase": "closed",
+				"after": "AccountClosed",
+				"outcome": {
+					"kind": "refused",
+					"error": "AccountNotOpen"
+				},
+				"evidence": "explored",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "OpenAccount",
+				"phase": "new",
+				"outcome": {
+					"kind": "events",
+					"events": [
+						"AccountOpened"
+					],
+					"phase": "open, empty"
+				},
+				"evidence": "recording",
+				"count": 3
+			},
+			{
+				"aggregate": "Account",
+				"command": "Deposit",
+				"phase": "open, empty",
+				"after": "AccountOpened",
+				"outcome": {
+					"kind": "events",
+					"events": [
+						"Deposited"
+					],
+					"phase": "open, funded"
+				},
+				"evidence": "recording",
+				"count": 2
+			},
+			{
+				"aggregate": "Account",
+				"command": "Transfer",
+				"phase": "open, funded",
+				"after": "Deposited",
+				"outcome": {
+					"kind": "events",
+					"events": [
+						"Withdrawn"
+					],
+					"phase": "open, funded"
+				},
+				"evidence": "recording",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "Transfer",
+				"phase": "open, empty",
+				"after": "AccountOpened",
+				"outcome": {
+					"kind": "events",
+					"events": [
+						"Deposited"
+					],
+					"phase": "open, funded"
+				},
+				"evidence": "recording",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "Deposit",
+				"phase": "open, funded",
+				"after": "Deposited",
+				"outcome": {
+					"kind": "events",
+					"events": [
+						"Deposited"
+					],
+					"phase": "open, funded"
+				},
+				"evidence": "recording",
+				"count": 52
+			},
+			{
+				"aggregate": "Account",
+				"command": "Withdraw",
+				"phase": "open, funded",
+				"after": "Deposited",
+				"outcome": {
+					"kind": "events",
+					"events": [
+						"Withdrawn"
+					],
+					"phase": "open, funded"
+				},
+				"evidence": "recording",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "Withdraw",
+				"phase": "open, funded",
+				"after": "Deposited",
+				"outcome": {
+					"kind": "events",
+					"events": [
+						"Withdrawn"
+					],
+					"phase": "open, empty"
+				},
+				"evidence": "recording",
+				"count": 1
+			},
+			{
+				"aggregate": "Account",
+				"command": "CloseAccount",
+				"phase": "open, empty",
+				"after": "Withdrawn",
+				"outcome": {
+					"kind": "events",
+					"events": [
+						"AccountClosed"
+					],
+					"phase": "closed"
+				},
+				"evidence": "recording",
+				"count": 1
+			},
+			{
+				"aggregate": "Customer",
+				"command": "unknown",
+				"outcome": {
+					"kind": "events",
+					"events": [
+						"CustomerRegistered"
+					]
+				},
+				"evidence": "recording",
+				"count": 2
+			}
+		]
+	},
+	"recordings": [
+		{
+			"version": 1,
+			"system": "bank-pg",
+			"title": "One process on Postgres",
+			"recordedAt": "2026-12-10T20:38:10.767Z",
+			"values": "masked",
+			"entries": [
+				{
+					"kind": "event",
+					"position": 1,
+					"id": "7e1a8a6a-403e-49e9-9778-69edbff82fcd",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 1,
+					"type": "AccountOpened",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.227Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "AccountOpened",
+						"owner": {
+							"masked": "name",
+							"state": "clear"
+						}
+					},
+					"correlationId": "b2f3f39e-2ad2-4558-bfb1-6c74865c66e8",
+					"causationId": "OpenAccount",
+					"actor": null,
+					"context": {},
+					"subjects": [
+						"alice"
+					],
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "0"
+					},
+					"phase": "open, empty"
+				},
+				{
+					"kind": "event",
+					"position": 2,
+					"id": "52890334-6056-48da-a4b4-6c2d4db3844a",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 1,
+					"type": "AccountOpened",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.233Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "AccountOpened",
+						"owner": {
+							"masked": "name",
+							"state": "clear"
+						}
+					},
+					"correlationId": "3762d871-11a8-47cb-8148-65d9b80be5b4",
+					"causationId": "OpenAccount",
+					"actor": null,
+					"context": {},
+					"subjects": [
+						"bob"
+					],
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "0"
+					},
+					"phase": "open, empty"
+				},
+				{
+					"kind": "event",
+					"position": 3,
+					"id": "c47a8602-f82a-4b97-85c2-f4cef094aa76",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 2,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.235Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "100"
+					},
+					"correlationId": "3930b2b8-ef26-496d-b30a-95d12dec71e6",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "100"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 4,
+					"id": "33783314-25f1-4902-8021-9579ceeec996",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 3,
+					"type": "Withdrawn",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.238Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Withdrawn",
+						"amount": "30"
+					},
+					"correlationId": "e65ada86-60ff-4519-a81d-a171981cba6c",
+					"causationId": "Transfer",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "70"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 5,
+					"id": "55e84f77-c470-42a0-a196-ff58296ecb10",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 2,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.240Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "30"
+					},
+					"correlationId": "e65ada86-60ff-4519-a81d-a171981cba6c",
+					"causationId": "Transfer",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "30"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 6,
+					"id": "526af816-3633-4084-b0b1-2f163cf7aedf",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 3,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.244Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "5"
+					},
+					"correlationId": "c320f318-57c9-4ef4-a97d-7a35f9916505",
+					"causationId": "Deposit",
+					"actor": "retry 1",
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "35"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 7,
+					"id": "d264b6b7-75a9-4c7f-a332-dfb70b839b67",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 4,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.249Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "1"
+					},
+					"correlationId": "2854be50-9da5-4450-93fd-0e6b4e144676",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "71"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 8,
+					"id": "dc619213-97a7-4657-8c36-7fcbaceb74d8",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 5,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.252Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "1"
+					},
+					"correlationId": "88ec2494-7694-4aad-a002-89ed7e8d732e",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "72"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 10,
+					"id": "bf891ade-5641-499f-9be5-94152284aae5",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 6,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.261Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "1"
+					},
+					"correlationId": "b2ea1194-814d-4a93-96f6-c5ae2a47a884",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "73"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 12,
+					"id": "f543600f-6bf2-4820-9cfb-2c248f858a82",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 7,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.265Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "1"
+					},
+					"correlationId": "4ce32a92-05de-4cab-8815-9a27fd739481",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "74"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 17,
+					"id": "3bf724f7-7d25-4c60-ad79-c29b9d3ce77e",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 8,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.273Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "1"
+					},
+					"correlationId": "365b9dc1-ccbc-42e7-b585-b543be329d27",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "75"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 20,
+					"id": "5a585ad7-a2f9-4044-a4c6-2e11357b41ae",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 9,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.276Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "1"
+					},
+					"correlationId": "38522f9b-c27d-4324-900e-9942c78e9eaa",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "76"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 22,
+					"id": "9fa38b57-843c-49ef-92e9-daae3d1b43db",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 10,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.280Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "1"
+					},
+					"correlationId": "3bf56def-c268-4f52-b52c-906e6823f125",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "77"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 23,
+					"id": "c1b4df71-5a9e-4cbf-9543-968094b736cb",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 11,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.282Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "1"
+					},
+					"correlationId": "9040c17e-03fd-4ca6-ae31-77b743ddbb4d",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "78"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 25,
+					"id": "a1a31ecf-a36e-4a6a-bbdc-43fa976a250d",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 12,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.285Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "1"
+					},
+					"correlationId": "8a0f3cb5-7bcb-433f-a85f-a65ed3806829",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "79"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 26,
+					"id": "78236b7d-8b23-4b8e-b942-bed2d93e8490",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 13,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.291Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "1"
+					},
+					"correlationId": "7da28ddd-9c0a-4687-a401-0a5b07fe086c",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "80"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 27,
+					"id": "f48f3353-af70-40f2-ab55-d75b134fb442",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 4,
+					"type": "Withdrawn",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.298Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Withdrawn",
+						"amount": "15"
+					},
+					"correlationId": "d34c1086-b560-41c1-9ab5-b9033034f211",
+					"causationId": "Withdraw",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "20"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 28,
+					"id": "fd8424eb-0cd8-49e9-b252-022cdb1e0413",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 14,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.320Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "1"
+					},
+					"correlationId": "7d43dd82-7010-4ef3-a22e-850d43227256",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "81"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 29,
+					"id": "0d570a5b-7e5b-4fda-bb53-ca9c2a8eea45",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 5,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.320Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "2"
+					},
+					"correlationId": "7115916a-9c6e-4d85-9521-aa2b43e20547",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "22"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 31,
+					"id": "6abe2a22-19fe-470b-9066-e006f6584ce8",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 6,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.325Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "4"
+					},
+					"correlationId": "f7a188b8-4e6f-4107-b979-4f9bd32a089c",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "26"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 32,
+					"id": "b54bc37c-5966-4d19-8160-0b7e916ef64e",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 15,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.327Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "5"
+					},
+					"correlationId": "1c5ddc62-7d9b-43cd-85eb-c9d7392e3179",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "86"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 33,
+					"id": "ec64f936-6cee-4c7e-82c5-534a389009e7",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 7,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.332Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "6"
+					},
+					"correlationId": "de8fc6fa-1f2c-4e2d-aa86-7d40ac2f8bc3",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "32"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 34,
+					"id": "8df5bf0d-de81-45e0-a56c-53b39b53b46c",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 16,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.334Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "3"
+					},
+					"correlationId": "b846f848-87b6-451f-b643-2bf092c316ec",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "89"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 36,
+					"id": "9cd12cc8-d87e-4e50-9312-8cd3ddee343d",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 8,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.336Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "1"
+					},
+					"correlationId": "5e24c7ae-89b8-4492-9019-9503158069b0",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "33"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 37,
+					"id": "38290c14-edd2-4822-bb97-fb4392e5b99c",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 17,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.338Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "2"
+					},
+					"correlationId": "cd0ae50a-d62c-4dd4-8ba9-fda3f05d4905",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "91"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 38,
+					"id": "14cfa377-f94c-4a20-a0cc-7bea19d43241",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 9,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.339Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "3"
+					},
+					"correlationId": "f1ac2ca3-5899-4339-9612-d9b1bf8e4705",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "36"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 39,
+					"id": "bcae4042-5a1a-4110-850a-f137b57ef6c2",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 18,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.340Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "4"
+					},
+					"correlationId": "387bc38e-3b6d-40c0-adb2-1e4db34ffa9d",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "95"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 40,
+					"id": "949e943e-4832-4e64-bb44-9194ed2b5576",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 10,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.341Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "5"
+					},
+					"correlationId": "76f1440d-0dbc-4b13-a24a-8f033b012dbd",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "41"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 41,
+					"id": "4b4c1395-9648-4553-88a4-20ccbf50fafd",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 19,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.342Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "6"
+					},
+					"correlationId": "8cc5c1f9-ec7c-486b-a32e-31e6703a8805",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "101"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 43,
+					"id": "3440e429-19c3-4366-976f-c8af9c89fc4f",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 11,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.344Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "7"
+					},
+					"correlationId": "0337b395-d4d2-4fa3-bb6c-c915c9117041",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "48"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 44,
+					"id": "5d1026e5-2055-427e-bea1-3bad97481f4c",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 20,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.349Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "1"
+					},
+					"correlationId": "ff7f0bcf-4c0a-4c13-9d3b-831738a5c205",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "102"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 46,
+					"id": "be36decd-265b-4618-9f0c-a970e1155b95",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 12,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.350Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "2"
+					},
+					"correlationId": "e38c6b2c-e505-4969-9145-70266339f569",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "50"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 47,
+					"id": "55c289bc-d23b-4924-9deb-c09ac3001da4",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 21,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.352Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "3"
+					},
+					"correlationId": "289888f3-9785-4eeb-b20d-e4594f49a294",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "105"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 48,
+					"id": "aad21685-87b7-4080-a695-1965d81d4e9a",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 13,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.353Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "4"
+					},
+					"correlationId": "09176a4b-28a8-41af-a1e4-8f472a5b9d4f",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "54"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 49,
+					"id": "f29cefab-752c-468c-8e57-b66706bd0f3c",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 22,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.354Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "5"
+					},
+					"correlationId": "57a98a78-6fe9-4ab4-8c0f-93bc0c0bb097",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "110"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 50,
+					"id": "431b89e1-ec76-4cfa-9f41-d9df796bbbd8",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 14,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.355Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "6"
+					},
+					"correlationId": "5bc3907f-f2e6-4bba-a206-364660eab01b",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "60"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 51,
+					"id": "74bd149e-4d85-4ca8-905f-b89f1fb001e9",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 23,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.356Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "7"
+					},
+					"correlationId": "55d51c13-fd8f-4c4c-8975-ce6a5f7023d0",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "117"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 52,
+					"id": "60a386a2-271c-4816-93cc-b01ef54c5d2e",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 24,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.358Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "7"
+					},
+					"correlationId": "c4042f1c-b987-43a9-b200-a541c4852e79",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "124"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 53,
+					"id": "24353667-5f01-4204-bf6b-9db1cfe10f33",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 15,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.358Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "1"
+					},
+					"correlationId": "32ce6751-04dd-447b-a708-5f6460f01b38",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "61"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 54,
+					"id": "ac8b263d-e0ee-46e1-a4a0-8351bc69c8f9",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 25,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.359Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "2"
+					},
+					"correlationId": "54d8166b-142b-4851-bd1d-38f60a49365e",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "126"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 55,
+					"id": "31270ff2-32f5-4359-8339-9ff4ff837595",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 16,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.360Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "3"
+					},
+					"correlationId": "2ded08fe-2c3a-4948-92ab-2996c9f6cf1f",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "64"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 56,
+					"id": "e8f61d78-9d48-4ffa-a8b7-411565ad6b92",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 26,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.361Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "4"
+					},
+					"correlationId": "303cf84d-3378-41d6-8ef6-3327d609286d",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "130"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 57,
+					"id": "6155bbd1-9971-4555-a0b1-833d99b83341",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 17,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.362Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "5"
+					},
+					"correlationId": "710cd4bb-f213-4ce6-84f5-a8dd0ec762d8",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "69"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 58,
+					"id": "420dd8ee-ad4f-4460-b930-bb91fca1c6c6",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 27,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.363Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "6"
+					},
+					"correlationId": "a180759c-aac4-42f6-b787-6d9fd6749918",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "136"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 59,
+					"id": "8fe97924-c6ca-41e0-ba92-1726eefc6b44",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 18,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.363Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "7"
+					},
+					"correlationId": "c6bdd627-b12b-4793-b65a-9a6c0e26eea6",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "76"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 60,
+					"id": "1225efba-05bc-4067-8ea0-e26e77c2ac30",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 28,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.364Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "1"
+					},
+					"correlationId": "53a246cd-d979-4530-8213-0936d1b8ec62",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "137"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 61,
+					"id": "6be813a5-477e-40c4-b6d9-1c0480323880",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 19,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.365Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "2"
+					},
+					"correlationId": "37258cbc-6844-4829-859b-01dadc36d1eb",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "78"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 62,
+					"id": "a5e7b943-0ccb-4d84-83a3-a4cb2a3972dc",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 29,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.365Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "3"
+					},
+					"correlationId": "fc48a437-7d37-446e-aa3c-9290e94eff03",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "140"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 63,
+					"id": "290c638d-c46a-4848-94ad-638dfb34b4d5",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 30,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.367Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "5"
+					},
+					"correlationId": "342ea631-46a0-453d-a344-d69d84a8917a",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "145"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 64,
+					"id": "e43249e3-2313-48bf-9ed9-9084a5da2934",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 20,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.367Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "4"
+					},
+					"correlationId": "95c9f729-5b9a-4831-bc59-72f58a15af49",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "82"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 65,
+					"id": "f2366b96-3089-4b38-a8d9-932b9934a497",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 21,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.369Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "6"
+					},
+					"correlationId": "0585266f-c909-41f3-b0dd-bd3d537e1ca7",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "88"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 66,
+					"id": "4541cfd0-80e4-4c4f-a1ef-45da33729039",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 31,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.369Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "7"
+					},
+					"correlationId": "59aeee21-b24f-4884-bac0-31cd8e49646e",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "152"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 67,
+					"id": "307ec73b-61bc-4fe1-b659-838e5e1edd6e",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 22,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.370Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "1"
+					},
+					"correlationId": "224d45e9-6cb6-4efe-854a-50d668dc097b",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "89"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 68,
+					"id": "240b0a6b-4aa3-428d-8dab-cc4db0607118",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 32,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.370Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "2"
+					},
+					"correlationId": "f82d6da0-9af8-48e6-9129-2a6978c0b901",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "154"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 69,
+					"id": "17175940-8e6d-45e1-ba9c-82c2505a5094",
+					"aggregateType": "Account",
+					"aggregateId": "alice",
+					"version": 33,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.372Z",
+					"payload": {
+						"id": "alice",
+						"_tag": "Deposited",
+						"amount": "4"
+					},
+					"correlationId": "1324cca1-a030-4f19-91a2-f4e5f49e00e0",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "alice",
+						"open": true,
+						"closed": false,
+						"balance": "158"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 70,
+					"id": "381be9ce-3c9b-48f1-b6b8-18fd30731898",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 23,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.372Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "3"
+					},
+					"correlationId": "05e70d4f-3e94-4f32-97d0-bd122effbdcd",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "92"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 71,
+					"id": "5052c2ea-9edf-4269-b328-7c0e72c5f0fd",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 24,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.373Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "5"
+					},
+					"correlationId": "6d7ab734-f63d-45e4-8408-a5cfd2302fae",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "97"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 72,
+					"id": "d10a2c95-ed0a-468b-b808-8149627c005d",
+					"aggregateType": "Account",
+					"aggregateId": "bob",
+					"version": 25,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.382Z",
+					"payload": {
+						"id": "bob",
+						"_tag": "Deposited",
+						"amount": "5"
+					},
+					"correlationId": "f2b40c62-b3c4-40cc-8970-9e4b2ecf57eb",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"state": {
+						"id": "bob",
+						"open": true,
+						"closed": false,
+						"balance": "102"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 73,
+					"id": "4a6514a6-ce30-4132-94d4-565342098a3c",
+					"aggregateType": "Account",
+					"aggregateId": "dave",
+					"version": 1,
+					"type": "AccountOpened",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.692Z",
+					"payload": {
+						"id": "dave",
+						"_tag": "AccountOpened",
+						"owner": {
+							"masked": "name",
+							"state": "clear"
+						}
+					},
+					"correlationId": "fd366b36-8e31-44a9-bea3-6710915a0190",
+					"causationId": "OpenAccount",
+					"actor": null,
+					"context": {},
+					"archived": true,
+					"subjects": [
+						"dave"
+					],
+					"state": {
+						"id": "dave",
+						"open": true,
+						"closed": false,
+						"balance": "0"
+					},
+					"phase": "open, empty"
+				},
+				{
+					"kind": "event",
+					"position": 74,
+					"id": "a3c1544f-0473-4d46-8d54-49b83699ebed",
+					"aggregateType": "Account",
+					"aggregateId": "dave",
+					"version": 2,
+					"type": "Deposited",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.693Z",
+					"payload": {
+						"id": "dave",
+						"_tag": "Deposited",
+						"amount": "25"
+					},
+					"correlationId": "cac7a441-bcb0-4fad-b360-87cdad5eff96",
+					"causationId": "Deposit",
+					"actor": null,
+					"context": {},
+					"archived": true,
+					"state": {
+						"id": "dave",
+						"open": true,
+						"closed": false,
+						"balance": "25"
+					},
+					"phase": "open, funded"
+				},
+				{
+					"kind": "event",
+					"position": 75,
+					"id": "c9be87d6-cbb9-49f8-9513-20eb96c76751",
+					"aggregateType": "Account",
+					"aggregateId": "dave",
+					"version": 3,
+					"type": "Withdrawn",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.695Z",
+					"payload": {
+						"id": "dave",
+						"_tag": "Withdrawn",
+						"amount": "25"
+					},
+					"correlationId": "8fd27ee0-2f7e-4207-bd74-9b9fd135e3ba",
+					"causationId": "Withdraw",
+					"actor": null,
+					"context": {},
+					"archived": true,
+					"state": {
+						"id": "dave",
+						"open": true,
+						"closed": false,
+						"balance": "0"
+					},
+					"phase": "open, empty"
+				},
+				{
+					"kind": "event",
+					"position": 76,
+					"id": "2aef954c-17c2-4655-92ee-f93850030d76",
+					"aggregateType": "Account",
+					"aggregateId": "dave",
+					"version": 4,
+					"type": "AccountClosed",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.696Z",
+					"payload": {
+						"id": "dave",
+						"_tag": "AccountClosed"
+					},
+					"correlationId": "62b5bbad-cf6c-4219-a496-626d481bd052",
+					"causationId": "CloseAccount",
+					"actor": null,
+					"context": {},
+					"archived": true,
+					"state": {
+						"id": "dave",
+						"open": false,
+						"closed": true,
+						"balance": "0"
+					},
+					"phase": "closed"
+				},
+				{
+					"kind": "lifecycle",
+					"at": "2026-12-10T20:38:10.709Z",
+					"op": "tombstone",
+					"aggregateType": "Account",
+					"aggregateId": "erin"
+				},
+				{
+					"kind": "event",
+					"position": 79,
+					"id": "c3f21400-a4ee-4bff-8926-baa4c58c3cd4",
+					"aggregateType": "Customer",
+					"aggregateId": "cus-1",
+					"version": 1,
+					"type": "CustomerRegistered",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.713Z",
+					"payload": {
+						"masked": "undescribed",
+						"state": "clear"
+					},
+					"correlationId": "example-10",
+					"causationId": null,
+					"actor": null,
+					"context": {}
+				},
+				{
+					"kind": "event",
+					"position": 80,
+					"id": "1a4c4ff3-fd18-4197-befe-d67961f0576e",
+					"aggregateType": "Customer",
+					"aggregateId": "cus-2",
+					"version": 1,
+					"type": "CustomerRegistered",
+					"schemaVersion": 1,
+					"at": "2026-12-10T20:38:10.714Z",
+					"payload": {
+						"masked": "undescribed",
+						"state": "clear"
+					},
+					"correlationId": "example-10",
+					"causationId": null,
+					"actor": null,
+					"context": {}
+				},
+				{
+					"kind": "consumer",
+					"at": "2026-12-10T20:38:10.767Z",
+					"name": "account_balances@2",
+					"role": "projection",
+					"position": 32
+				},
+				{
+					"kind": "consumer",
+					"at": "2026-12-10T20:38:10.767Z",
+					"name": "account_turnover",
+					"role": "projection",
+					"position": 80
+				},
+				{
+					"kind": "consumer",
+					"at": "2026-12-10T20:38:10.767Z",
+					"name": "customer_emails",
+					"role": "projection",
+					"position": 80,
+					"parked": [
+						"Customer/cus-2"
+					]
+				}
+			]
+		}
+	]
+}

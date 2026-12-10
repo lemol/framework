@@ -1,0 +1,160 @@
+# Inspector
+
+A viewer for a system built on `@lemol/framework`: what its code declares,
+and what a run of it did. It reads bundles, the JSON `describeSystem` and
+`exportRecording` produce, and draws them. It never connects to a store.
+
+```sh
+bun run dev      # http://localhost:4600, bundles from ./data
+bun run build    # the same pages as files, in ./dist
+bun run check    # typecheck and tests
+```
+
+## What it shows
+
+From a description, which is the code's own declarations:
+
+- **Model**: commands, the events they store, and what reads them, as a flow
+  or in lanes. A command is drawn to an event only where a spec, a recording
+  or an exploration saw it store one.
+- **Catalog**: every command and event with its fields, every read model with
+  the operations it answers.
+- **Privacy map**: each declared personal field, whose it is, how it is
+  protected and how long it is kept, with what is left open first.
+- **Lifecycles**: the framework's own state machines.
+- **Aggregate**: its phases, and a matrix of phase by command with what the
+  rules decide and where that was seen.
+
+From a recording, which is one run:
+
+- **Log**: every event in order beside the core, the whole log as strata on a
+  depth scale. Refusals, erasures, deletions and seals are told where they
+  happened.
+- **Conversation**: everything stored under one correlation id, as a sequence
+  and as a waterfall of spans.
+- **Stream**: one stream version by version, with the state each event left.
+- **Subjects**, **Integrity**, **Operations**.
+
+## Values are masked
+
+A recording is exported masked unless the export says otherwise: a value at a
+declared personal path is replaced by its category and its state. The viewer
+draws that state as a hatch, the same one everywhere, decoded by the legend
+in the rail: stippled is personal and in the clear, cross-hatched is sealed,
+one diagonal is kept apart, an open dashed box is erased, ruled is archived.
+
+## Bundles
+
+`INSPECT_DATA` names the directory of bundles; it defaults to `./data`, which
+holds those made by the framework's examples. To make them again, from the
+framework's root (the `pg-` ones need Postgres, at `DATABASE_URL`):
+
+```sh
+INSPECT_OUT=apps/inspector/data bun examples/sqlite-monolith/main.ts    # bank
+INSPECT_OUT=apps/inspector/data bun examples/sqlite-forget/main.ts      # customers
+INSPECT_OUT=apps/inspector/data bun examples/pg-monolith/main.ts        # bank-pg
+INSPECT_OUT=apps/inspector/data bun examples/pg-tamper/main.ts          # sealed-bank
+INSPECT_OUT=apps/inspector/data bun examples/pg-forget/main.ts          # customers-pg
+INSPECT_OUT=apps/inspector/data bun examples/pg-retention/main.ts       # retention
+INSPECT_OUT=apps/inspector/data bun examples/pg-distributed/main.ts     # bank-distributed
+```
+
+Each is a tour of one part of the framework: `sealed-bank` of a log altered
+and an event deleted behind its seals, `customers-pg` of forgetting,
+restricting and correcting, `retention` of three years on a test clock with
+a rule, a deferral and a legal hold, `bank-distributed` of an API and three
+workers, recorded once while two messages wait in a queue.
+
+Any system can write its own: `describeSystem` and `exportRecording` return
+plain data, and a bundle is `{ description, recordings }` as JSON.
+
+## A system of your own
+
+A system exports itself with `describeSystem` and `exportRecording`, as the
+framework's README shows under "Seeing a system". What they return, written
+as JSON, is all the inspector reads. Three ways in:
+
+- **A report.** Pages as files, for any server of files to serve from its
+  root. Give it a bundle, or a description and the recordings of the system
+  it names, in any order:
+
+  ```sh
+  bun apps/inspector/report.ts description.json recording.json --out report
+  ```
+
+- **The home page.** With the server running, choose the same files in the
+  panel at the foot of the home page, or drop them on it. The server reads
+  them and keeps them in memory until it stops: nothing is written and
+  nothing is sent on. A file that is not what an export writes is refused,
+  with its name and the reason.
+- **The data directory.** A bundle saved as `<name>.json` in `INSPECT_DATA`
+  is shown from the next start.
+
+## Following a running system
+
+`INSPECT_LIVE` names where a running system mounts `inspectHandler`; several
+addresses are separated by commas. From the framework's root:
+
+```sh
+INSPECT_SERVE=4700 bun examples/sqlite-live/main.ts
+INSPECT_LIVE=http://localhost:4700/_inspect bun --cwd apps/inspector dev
+```
+
+The system is listed beside the bundles and read again for every page. On a
+recording's pages a control in the head says `following`: when the system's
+stream says the recording moved, the page's head, body and rail are replaced
+where they stand, new rows are marked, and a reader at the foot of the log
+stays at its foot. Pressing the control pauses it and counts what has
+happened since. A system that stops answering keeps what the last read
+showed, marked unreachable; one that never answered is named on the first
+page. The inspector's server does the asking and passes the stream through,
+so the browser never needs the system's address, and the endpoint needs to
+allow no other origin. Without script the page is the recording as it was
+read when the page was made. The static build holds bundles only.
+
+## Acting on a running system
+
+A system that passes `actions` to `inspectHandler` gets one more page, Act,
+listed under Playground in the rail. Each action is drawn as a form of the
+fields its schema declares — one form per command for a dispatch — with a
+second button, where the action can answer it, that asks what it would do
+and stores nothing. From the framework's root:
+
+```sh
+INSPECT_SERVE=4701 bun examples/sqlite-playground/main.ts
+INSPECT_LIVE=http://127.0.0.1:4701/_inspect bun --cwd apps/inspector dev
+```
+
+A form posts to the inspector's own server, which asks the system and
+answers with the page again: what was typed is left in the form, and what
+came of it — done, refused and by which rule, or not sent — is told in the
+card that asked. It needs no script. The inspector sends on only what comes
+from its own pages; the system decides what an action is, and whoever can
+reach either can ask for every one. Offer actions over a store that is
+thrown away.
+
+The playground offers the bank's commands, a read model to catch up,
+archiving and tombstoning, sealing, tampering and verifying, an account's
+path as a spec, and, over customers whose names are sealed: register,
+restrict, hold, forget, a clock to send ahead and the retention sweep that
+then finds them due.
+
+## How it is built
+
+Every page is rendered on the server and complete without a script,
+diagrams included: `@lemol/framework/inspect` writes Mermaid text and Pele
+draws it to SVG where the page is rendered. The one browser entry,
+`app/public/entry.ts`, adds zoom and tracing to a diagram, the core following
+the reader, and a scrubber over a stream's versions.
+
+- `app/inspect.ts` is the one edge to the framework, and it is server-only.
+- `app/data.ts` reads and indexes the bundles.
+- `app/theme.ts` is the token theme, `app/styles.ts` the app's own stylesheet.
+- `app/ui/` holds the shell, the shared parts and the pages.
+- `scripts/pages.ts` lists every page the bundles give rise to; the tests
+  fetch each and the static build writes each.
+
+`INSPECT_SCHEME=light` or `dark` pins the colour scheme, for a capture or a
+static build; unset, the page follows the reader's.
+
+The static build links from the root, so serve `dist/` at the root of a host.
