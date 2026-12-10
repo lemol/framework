@@ -675,7 +675,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 	};
 
 	// A projector registers itself when it is built, before its lanes are.
-	if (config.consumer === undefined) {
+	if (consumer.kind !== "projection") {
 		yield* registerPrivacyConsumer({
 			...consumer,
 			sources: consumer.sources ?? [],

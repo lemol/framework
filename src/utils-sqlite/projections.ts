@@ -644,6 +644,7 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 					failureTextReason: runOptions?.failureTextReason,
 					aggregateIds: aggregateIdFormatterOf(db),
 				});
+
 				const onFailure = runOptions?.onFailure;
 				let removed = false;
 

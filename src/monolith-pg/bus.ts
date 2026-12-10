@@ -32,6 +32,7 @@ import {
 	tally,
 	type DecisionWorkflowDef,
 	type TaggedEventStore,
+	registerPrivacyConsumer,
 } from "@lemol/framework/core";
 import {
 	installSchema,
@@ -253,6 +254,16 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 					});
 				},
 			);
+
+			// Each inline projection is held to the preset in force, if any.
+			for (const { projection, version } of projections) {
+				yield* registerPrivacyConsumer({
+					place: version,
+					kind: "projection",
+					sources: projection.sources,
+					forget: projection.forget,
+				});
+			}
 
 			const versions = yield* makePgProjectionVersions(
 				config.projectionVersionsTable,

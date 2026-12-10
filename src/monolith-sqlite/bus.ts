@@ -19,6 +19,7 @@ import {
 	WorkflowInternalError,
 	type WorkflowRegistry,
 	aggregateIdFormatterOf,
+	aggregateIdsUnderPrivacy,
 	aggregateSpanAttributes,
 	concurrencyConflict,
 	count,
@@ -230,7 +231,10 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 									const repo = yield* repositoryOf(workflow);
 
 									// Suspended, so the span times the work.
-									const formatId = aggregateIdFormatterOf(repo);
+									const formatId = yield* aggregateIdsUnderPrivacy(
+										aggregateIdFormatterOf(repo),
+										repo.aggregateType,
+									);
 
 									const saved = yield* Effect.provideService(
 										Effect.suspend(() =>
@@ -584,7 +588,10 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					const aggregateType = repo.aggregateType ?? "unknown";
 
 					// Suspended, so the span times the write.
-					const formatId = aggregateIdFormatterOf(repo);
+					const formatId = yield* aggregateIdsUnderPrivacy(
+						aggregateIdFormatterOf(repo),
+						aggregateType,
+					);
 
 					yield* Effect.provideService(
 						Effect.suspend(() =>

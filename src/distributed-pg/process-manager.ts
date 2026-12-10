@@ -6,6 +6,7 @@ import {
 	type StoredEvent,
 	type Tagged,
 	applyProjection,
+	checkConsumerPrivacy,
 	eventMetadata,
 	prepareProjection,
 	projectionSource,
@@ -239,6 +240,7 @@ export const makeProcessManager = <Command, E = never, R = never>(
 		checkpointsTable: config.checkpointsTable,
 		deadLettersTable: config.deadLettersTable,
 		parkedAggregatesTable: config.parkedAggregatesTable,
+		consumer: { kind: "process-manager", sources: process.sources },
 	});
 };
 
@@ -254,6 +256,15 @@ export const layerProcessManager = <Command, E, R, RQ>(
 			const queue = yield* config.queue;
 			const manager = yield* makeProcessManager({ ...config, queue });
 
+			// A setting the preset refuses fails the layer, not the fiber.
+			yield* checkConsumerPrivacy({
+				place: config.name,
+				kind: "process-manager",
+				// What it reads: the reactions' sources, with nowhere to emit to.
+				sources: config.on.map((reaction) => reaction(() => Effect.void)),
+				failureText: options?.failureText,
+				failureTextReason: options?.failureTextReason,
+			});
 			yield* Effect.forkScoped(manager.run(options));
 		}),
 	);

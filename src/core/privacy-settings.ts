@@ -448,6 +448,7 @@ export const makePrivacySettings = (
 			if (events === undefined) {
 				// Declared, in categories the preset cannot see: every one of them.
 				if (source.personal === true) found.add("*");
+
 				continue;
 			}
 
@@ -1189,3 +1190,34 @@ export const checkConsumerPrivacy = (
 			aggregateIds: makeAggregateIdFormatter(),
 		}),
 	);
+
+/**
+ * How a consumer writes the ids of `aggregateType` in its spans: the
+ * store's way, or, under a preset that asks for more of a declared source,
+ * the preset's. With no preset, the store's.
+ */
+export const aggregateIdsUnderPrivacy = (
+	formatter: AggregateIdFormatter,
+	aggregateType: string | undefined,
+): Effect.Effect<AggregateIdFormatter> =>
+	Effect.map(Effect.serviceOption(PrivacySettings), (option) => {
+		if (Option.isNone(option) || aggregateType === undefined) {
+			return formatter;
+		}
+
+		const settings = option.value;
+
+		if (settings.categoriesOf([{ aggregateType }]).length === 0) {
+			return formatter;
+		}
+
+		const spans = settings.preset.settings.find(
+			(entry) =>
+				entry.setting === "spans.aggregate-id" && entry.category === undefined,
+		);
+
+		return spans === undefined ||
+			isAsStrict("spans.aggregate-id", spans.value, formatter.mode)
+			? formatter
+			: presetFormatter(settings, spans.value as AggregateIdMode);
+	});

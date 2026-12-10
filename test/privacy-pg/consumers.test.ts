@@ -10,6 +10,7 @@ import {
 	installPgEventStore,
 	makePgRepository,
 } from "@lemol/framework/eventstore-pg";
+import { makePgCommandBusLayer } from "@lemol/framework/monolith-pg";
 import { describePrivacy, gdpr, layerPrivacy } from "@lemol/framework/privacy";
 import {
 	installPgSubjectKeys,
@@ -195,6 +196,20 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 				},
 			]);
 
+			// A command bus that runs it inline is refused alike.
+			const inline = await node.run(
+				Effect.scoped(
+					Layer.build(
+						makePgCommandBusLayer({ workflows: {}, projections: [bare] }),
+					),
+				).pipe(Effect.exit),
+			);
+
+			expect(defectOf(inline)).toBeInstanceOf(PolicyViolation);
+			expect((defectOf(inline) as PolicyViolation).findings).toMatchObject([
+				{ rule: "forget.hook", source: "Member", path: "no_forget" },
+			]);
+
 			// With no preset, the same projector is built.
 			const plain = await pg.node(keys);
 			const built = await plain.run(
@@ -234,6 +249,7 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 				failureText: "full",
 				failureTextReason: reason,
 			});
+
 			const parked = await node.run(program);
 
 			expect(parked.error).toContain(`cannot project ${id}`);

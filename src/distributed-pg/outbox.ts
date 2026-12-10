@@ -7,6 +7,9 @@ import {
 	Metrics,
 	SpanAttributes,
 	Spans,
+	consumerPrivacy,
+	makeAggregateIdFormatter,
+	registerPrivacyConsumer,
 	storageError,
 } from "@lemol/framework/core";
 import { withSchemaSessionLock } from "@lemol/framework/eventstore-pg";
@@ -243,6 +246,11 @@ export interface RelayOptions<A = unknown> {
 	 */
 	readonly failureText?: FailureText | undefined;
 	/**
+	 * Why `failureText` is weaker than the preset in force asks: required
+	 * for it under a preset, and listed by `describePrivacy` with it.
+	 */
+	readonly failureTextReason?: string | undefined;
+	/**
 	 * Called with the full failure `cause`, the decoded message (or `undefined`
 	 * when the stored row could not be decoded) and its delivery info on each
 	 * failed attempt, so the application can report it to a sink its own rules
@@ -358,6 +366,16 @@ export const makeOutboxOf = Effect.fnUntraced(function* <A, R = never>(
 					protection.protect,
 					protection.part,
 				);
+
+	// A queue whose messages declare personal fields is a consumer of a
+	// declared source: held to the preset in force, if any.
+	const consumer = {
+		place: options.name,
+		kind: "outbox" as const,
+		sources: [{ aggregateType: options.name, events: options.schema }],
+	};
+
+	yield* registerPrivacyConsumer(consumer);
 
 	// Protected, the queue holds sealed JSON: the outbox decodes it itself,
 	// once it is opened.
@@ -610,8 +628,23 @@ export const makeOutboxOf = Effect.fnUntraced(function* <A, R = never>(
 	const relay = <E, R>(
 		deliver: (message: A, info: MessageInfo) => Effect.Effect<unknown, E, R>,
 		relayOptions?: RelayOptions<A>,
+	): Effect.Effect<never, never, R> =>
+		// Held to the preset in force before anything is delivered.
+		Effect.flatMap(
+			consumerPrivacy({
+				...consumer,
+				failureText: relayOptions?.failureText,
+				failureTextReason: relayOptions?.failureTextReason,
+				aggregateIds: makeAggregateIdFormatter(),
+			}),
+			({ failureText }) => relayWith(failureText, deliver, relayOptions),
+		);
+
+	const relayWith = <E, R>(
+		failureText: FailureText,
+		deliver: (message: A, info: MessageInfo) => Effect.Effect<unknown, E, R>,
+		relayOptions?: RelayOptions<A>,
 	): Effect.Effect<never, never, R> => {
-		const failureText = relayOptions?.failureText ?? "full";
 		const onFailure = relayOptions?.onFailure;
 
 		const failing = (

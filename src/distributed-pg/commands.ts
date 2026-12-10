@@ -6,6 +6,9 @@ import {
 	type DispatchOptions,
 	type FailureText,
 	type Protection,
+	checkConsumerPrivacy,
+	consumerPrivacy,
+	makeAggregateIdFormatter,
 	storedContext,
 } from "@lemol/framework/core";
 import type { PgCommandBus } from "@lemol/framework/monolith-pg";
@@ -92,6 +95,11 @@ export interface CommandWorkerOptions<Command, Error> {
 	 * relay's warnings, and the default rejection warning. Defaults to `"full"`.
 	 */
 	readonly failureText?: FailureText | undefined;
+	/**
+	 * Why `failureText` is weaker than the preset in force asks: required
+	 * for it under a preset, and listed by `describePrivacy` with it.
+	 */
+	readonly failureTextReason?: string | undefined;
 	/**
 	 * Called with the full failure `cause`, the decoded command (or `undefined`
 	 * when the stored row could not be decoded) and its delivery info on each
@@ -192,13 +200,15 @@ export const makeCommandQueue = Effect.fnUntraced(function* <
 		readonly context?: DispatchContext | undefined;
 	};
 
+	const envelope = envelopeOf(options.commands) as unknown as Schema.Codec<
+		Envelope,
+		any
+	>;
+
 	const outbox: Outbox<Envelope> = yield* makeOutboxOf<Envelope, R>(
 		{
 			name: options.name ?? DEFAULT_COMMAND_QUEUE,
-			schema: envelopeOf(options.commands) as unknown as Schema.Codec<
-				Envelope,
-				any
-			>,
+			schema: envelope,
 			maxAttempts: options.maxAttempts,
 			retrySchedule: options.retrySchedule,
 		},
@@ -231,9 +241,27 @@ export const makeCommandQueue = Effect.fnUntraced(function* <
 	const work = <Error>(
 		bus: PgCommandBus<Command, Error>,
 		workOptions?: CommandWorkerOptions<Command, Error>,
+	): Effect.Effect<never> =>
+		// Held to the preset in force before anything is delivered; the relay
+		// is given what the worker was, and holds it alike.
+		Effect.flatMap(
+			consumerPrivacy({
+				place: outbox.name,
+				kind: "outbox",
+				sources: [{ aggregateType: outbox.name, events: envelope }],
+				failureText: workOptions?.failureText,
+				failureTextReason: workOptions?.failureTextReason,
+				aggregateIds: makeAggregateIdFormatter(),
+			}),
+			({ failureText }) => workWith(failureText, bus, workOptions),
+		);
+
+	const workWith = <Error>(
+		failureText: FailureText,
+		bus: PgCommandBus<Command, Error>,
+		workOptions?: CommandWorkerOptions<Command, Error>,
 	): Effect.Effect<never> => {
 		const retryWhen = workOptions?.retryWhen ?? retryable;
-		const failureText = workOptions?.failureText ?? "full";
 		const onFailure = workOptions?.onFailure;
 
 		const onRejected =
@@ -286,7 +314,8 @@ export const makeCommandQueue = Effect.fnUntraced(function* <
 					),
 			{
 				concurrency: workOptions?.concurrency,
-				failureText,
+				failureText: workOptions?.failureText,
+				failureTextReason: workOptions?.failureTextReason,
 				onFailure:
 					onFailure === undefined
 						? undefined
@@ -324,6 +353,19 @@ export const layerCommandWorkers = <Command, Error, Id, R = never>(
 			const commands = yield* makeCommandQueue(queue);
 			const dispatcher = yield* Effect.service(bus);
 
+			// A setting the preset refuses fails the layer, not the fiber.
+			yield* checkConsumerPrivacy({
+				place: commands.name,
+				kind: "outbox",
+				sources: [
+					{
+						aggregateType: commands.name,
+						events: envelopeOf(queue.commands) as Schema.Top,
+					},
+				],
+				failureText: options?.failureText,
+				failureTextReason: options?.failureTextReason,
+			});
 			yield* Effect.forkScoped(commands.work(dispatcher, options));
 		}),
 	);

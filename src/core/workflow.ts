@@ -6,6 +6,7 @@ import {
 	aggregateIdFormatterOf,
 	aggregateSpanAttributes,
 } from "./observability";
+import { aggregateIdsUnderPrivacy } from "./privacy-settings";
 import type {
 	Aggregate,
 	AggregateModel,
@@ -217,7 +218,10 @@ export function decideWorkflow<
 
 			// A store that answers synchronously — the one with `transaction` —
 			// cannot open a span of its own, so its load gets one here.
-			const formatId = aggregateIdFormatterOf(repository);
+			const formatId = yield* aggregateIdsUnderPrivacy(
+				aggregateIdFormatterOf(repository),
+				repository.aggregateType,
+			);
 
 			const aggregate = yield* "transaction" in repository
 				? Effect.withSpan(load, Spans.load, {
