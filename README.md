@@ -658,6 +658,9 @@ whose key opened it, so reading one customer's aggregate that holds a second
 customer's field records a read of each; `accesses({ subject })` lists both.
 Two loads of the same aggregate in one `withAccess` write one record. The
 purpose is one of the application's own codes; the actor an opaque id.
+`instance` says which instance read: `HOSTNAME` and the process id where
+both exist, else a random id made once per log, so name it
+(`layerPgAccessLog({ instance })`) where a record must lead back to a host.
 
 What is not, by default, and why:
 

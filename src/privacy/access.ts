@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { hostname } from "node:os";
 import {
 	AccessCall,
 	type AccessNotDeclared,
@@ -134,7 +133,11 @@ export interface AccessLogOptions {
 				readonly processManagers?: boolean | undefined;
 		  }
 		| undefined;
-	/** Names this instance in every record; host and process id by default. */
+	/**
+	 * Names this instance in every record. By default `HOSTNAME` and the
+	 * process id where both exist, else a random id made once per log: name
+	 * it where a record must lead back to a host.
+	 */
 	readonly instance?: string | undefined;
 }
 
@@ -177,12 +180,18 @@ export const AccessLog = Context.Service<AccessLog>(
 	"@lemol/framework/privacy/AccessLog",
 );
 
+/**
+ * The container's host name and the process id where there are both — a
+ * container sets `HOSTNAME` — else an id of its own, made once per log. A
+ * Worker has neither, so name instances there.
+ */
 const defaultInstance = (): string => {
-	try {
-		return `${hostname()}:${process.pid}`;
-	} catch {
-		return randomUUID();
-	}
+	const host = globalThis.process?.env?.HOSTNAME;
+	const pid = globalThis.process?.pid;
+
+	return host !== undefined && host !== "" && pid !== undefined
+		? `${host}:${pid}`
+		: randomUUID();
 };
 
 const millisOf = (
