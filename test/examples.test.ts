@@ -254,6 +254,27 @@ describe("examples", () => {
 				expect(result.exitCode).toBe(0);
 			}, 60_000);
 
+			it(`pg-access runs on the ${driver} driver`, async () => {
+				const result = await runOnPg(
+					"examples/pg-access/main.ts",
+					"example_pg_access",
+					driver,
+				);
+
+				expect(result.output).toContain(
+					"a load outside withAccess is refused: AccessNotDeclared",
+				);
+				expect(result.output).toContain("accounting for pat-1: 4 reads");
+				expect(result.output).toContain(
+					"clerk-2 read the invoices read model for payment, on ward-3",
+				);
+				expect(result.output).toContain(
+					"outside treatment, payment and operations: dr-9 read the chart (Patient pat-1) for emergency, break-glass, on ward-3",
+				);
+				expect(result.output).toContain("emergency reads to review: dr-9");
+				expect(result.exitCode).toBe(0);
+			});
+
 			it(`pg-tamper runs on the ${driver} driver`, async () => {
 				const result = await runOnPg(
 					"examples/pg-tamper/main.ts",

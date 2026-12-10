@@ -13,6 +13,7 @@ more domain, `campus/domain.ts`, keeps rules that no aggregate owns, and
 | [`pg-parking`](pg-parking/main.ts) | Postgres | A read model whose handler fails for one account: the account is parked, its events wait in order while the others stay up to date, and once the handler is fixed `retryParked` applies them. |
 | [`pg-forget`](pg-forget/main.ts) | Postgres | Declared fields stored encrypted under each customer's key with `protect: encrypted()`, backed by `SubjectKeys` and `layerPgSubjectKeys`; the events and snapshots tables never hold a name or an email. Rotates the master key halfway through with `rewrapSubjectKeys`, destroys one customer's key — its load still succeeds with erased values, and new writes are refused with `SubjectForgotten` — and rebuilds the directory read model, skipping events with erased fields, while the other customer reads untouched. |
 | [`sqlite-forget`](sqlite-forget/main.ts) | SQLite | Uses `protect: encrypted()` with per-subject keys for events and snapshots, destroys one customer’s key, and rebuilds a read model while another customer remains readable; also wires a protected tagged store, and exports one customer before the forget (both aggregates, only their fields) and again after (erased). |
+| [`pg-access`](pg-access/main.ts) | Postgres | Who read a patient's record, when and why: a clinician, a billing clerk and an emergency read inside `withAccess`, each recorded once per call in `subject_access`; a read of an invoices read model stated with `recordAccess`; a load with no reader refused with `AccessNotDeclared`; then the accounting for the patient, the disclosures outside treatment, payment and operations, and the emergency reads for review. |
 | [`pg-tamper`](pg-tamper/main.ts) | Postgres | A tamper-evident log: a sealer hashes each event and seals the log every four events, signed with Ed25519 or HMAC and kept outside the database through `onSeal`. A deposit changed by SQL loads without complaint, and `verifyLog` reports it `altered`; an event past the last seal, changed the same way, goes unseen. In a second run a deposit deleted by SQL is reported `missing`. |
 | [`pg-boundaries`](pg-boundaries/main.ts) | Postgres | Rules across entities with tags and a conditional append: a unique username, and a seat on a course within the student's own limit. Two registrations of one name race and exactly one commits. |
 | [`sqlite-boundaries`](sqlite-boundaries/main.ts) | SQLite, in memory or a file | The same rules as `pg-boundaries`, on either SQLite driver: one transaction checks the condition and inserts, so the same race commits exactly one. |
@@ -32,6 +33,7 @@ bun examples/pg-monolith/main.ts
 bun examples/pg-distributed/main.ts
 bun examples/pg-parking/main.ts
 bun examples/pg-forget/main.ts
+bun examples/pg-access/main.ts
 bun examples/pg-tamper/main.ts
 bun examples/pg-boundaries/main.ts
 bun examples/d1-worker/main.ts
