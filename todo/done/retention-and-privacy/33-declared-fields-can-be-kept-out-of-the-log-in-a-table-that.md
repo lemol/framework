@@ -2,6 +2,9 @@
 title: Declared fields can be kept out of the log, in a table that is erased and
   corrected
 depends_on: [10, 28, 32]
+group: Retention and privacy
+completed_at: 2026-12-10T12:33:30Z
+outcome: completed
 ---
 **Why.** Not everyone accepts a destroyed key as erasure. The EDPB's guidelines on append-only ledgers (02/2025) say that encrypted personal data is still personal data and that every cipher has a limited life; the CNIL says such techniques come close to erasure without having strictly the same effect. And under encryption a correction (GDPR Art. 16) is a rewrite of history. Verraes's "forgettable payload" answers both: the event holds a reference, the value lives in a table that can change, erasure is a `DELETE` and correction an `UPDATE`. The price is a log that no longer stands alone — a second read on every decode, and a backup of the events without that table is missing the values.
 
@@ -68,3 +71,16 @@ Ship it as `examples/pg-kept-apart/main.ts`: the customers of the forgetting exa
 - **The values table lives in the events' database**, reached through the same client, so the row commits with the event; another database is not offered (a values store outside the database is out of scope). A reference whose row is missing reads as erased all the same.
 - **Not both.** A value kept apart is not also encrypted under the subject's key: correction and erasure are then plain statements, and the table's protection is the database's own — its access control and a backup retention no longer than the erasure deadline. A source that wants a cipher uses `encrypted()`.
 
+## Comments
+
+### @agent at 2026-12-10 12:33:30 +00:00
+
+Done in 6 slices (split by the splitter, split#1):
+- pg-write-read          Declared fields kept apart: the protection and its Postgres write and read           landed 6085b77
+- pg-forget              forget erases a kept-apart subject on Postgres by deleting its rows                  landed 9587a7f
+- pg-correct             correct replaces a kept value on Postgres, and read models and snapshots follow      landed c661325
+- pg-example-docs        The kept-apart example on Postgres and the README comparison of the two protections  landed 7e04662
+- sqlite-write-read      Kept-apart fields written and read on SQLite and D1                                  landed 733cf95
+- sqlite-forget-correct  forget and correct for kept-apart fields on SQLite and D1                            this change
+
+run 01M9F3KKNDGJSYBNCC9JCVQBTS
