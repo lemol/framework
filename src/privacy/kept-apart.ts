@@ -111,15 +111,31 @@ export const SyncKeptValues = Context.Service<SyncKeptValues>(
 
 /** Batch values table access for transforms on an asynchronous SQLite store (D1 among them). */
 export interface BatchKeptValues {
-	/** Statements that add an event's rows, to commit in the append's batch. */
+	/**
+	 * Statements that add an event's rows, to commit in the append's batch:
+	 * a guard per subject first, refusing the batch when a forget marker
+	 * for it lands before the batch runs. Subjects already in `guarded`
+	 * keep the guard they have, so one save guards each once; an `encode`
+	 * of one entry passes a set of its own.
+	 */
 	readonly insert: (
 		rows: ReadonlyArray<KeptRow>,
+		guarded?: Set<string> | undefined,
 	) => Effect.Effect<ReadonlyArray<BatchStatement>, DataError>;
 	/** Statements that replace an owner's rows, to commit in the snapshot's batch. */
 	readonly replace: (
 		owner: string,
 		rows: ReadonlyArray<KeptRow>,
 	) => Effect.Effect<ReadonlyArray<BatchStatement>, DataError>;
+	/**
+	 * After a batch holding `insert`'s statements was refused, says whether
+	 * a forget marker for one of the rows explains it: fails with
+	 * `SubjectForgotten` when it does, and succeeds when it does not, so
+	 * the batch failure stands.
+	 */
+	readonly recheck: (
+		rows: ReadonlyArray<KeptRow>,
+	) => Effect.Effect<void, DataError>;
 }
 
 export const BatchKeptValues = Context.Service<BatchKeptValues>(
@@ -396,6 +412,7 @@ const makeBatchTransform = (
 	const encode = (
 		payload: Schema.Json,
 		context: PayloadContext,
+		guarded: Set<string>,
 	): Effect.Effect<BatchEncodedPayload, DataError> =>
 		Effect.gen(function* () {
 			const { out, owner, rows } = yield* prepareEncode(
@@ -405,22 +422,38 @@ const makeBatchTransform = (
 				snapshots,
 			);
 
-			const statements =
-				context.kind === "snapshot"
-					? yield* batchValues.replace(owner, rows)
-					: rows.length > 0
-						? yield* batchValues.insert(rows)
-						: [];
+			if (context.kind === "snapshot") {
+				const statements = yield* batchValues.replace(owner, rows);
 
-			return statements.length === 0
-				? { payload: out }
-				: { payload: out, statements };
+				return statements.length === 0
+					? { payload: out }
+					: { payload: out, statements };
+			}
+
+			if (rows.length === 0) return { payload: out };
+
+			const statements = yield* batchValues.insert(rows, guarded);
+
+			return {
+				payload: out,
+				statements,
+				recheck: () => batchValues.recheck(rows),
+			};
 		});
 
 	return {
-		encode,
+		encode: (payload, context) => encode(payload, context, new Set()),
 		encodeMany: (entries) =>
-			Effect.forEach(entries, (entry) => encode(entry.payload, entry.context)),
+			Effect.gen(function* () {
+				const guarded = new Set<string>();
+				const encoded: Array<BatchEncodedPayload> = [];
+
+				for (const entry of entries) {
+					encoded.push(yield* encode(entry.payload, entry.context, guarded));
+				}
+
+				return encoded;
+			}),
 		decode: base.decode,
 		decodeMany: base.decodeMany,
 		decodeLoad: base.decodeMany,

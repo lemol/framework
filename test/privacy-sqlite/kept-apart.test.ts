@@ -369,6 +369,97 @@ describe.each(sqliteDrivers)(
 			});
 		});
 
+		it("reads the forgetting marker once per subject, not once per row", async () => {
+			const out = await run(
+				Effect.gen(function* () {
+					const db = yield* SqliteDatabase;
+					const rawGet = db.get.bind(db);
+					let markerReads = 0;
+
+					(db as unknown as Record<string, unknown>).get = (
+						sql: unknown,
+						...params: Array<unknown>
+					) => {
+						if (typeof sql === "string" && sql.includes("SubjectForgotten")) {
+							markerReads += 1;
+						}
+
+						return (rawGet as (...args: Array<unknown>) => unknown)(
+							sql,
+							...params,
+						);
+					};
+
+					try {
+						const values = yield* SyncKeptValues;
+
+						// Two rows of one subject: an append builds one row per
+						// subject, so this pins the layer's contract directly.
+						values.insert([
+							{
+								owner: "event-1",
+								subject: "cus-9",
+								aggregateType: "Customer",
+								aggregateId: "cus-9",
+								fields: {
+									"[0]": {
+										value: "Nine",
+										category: "name",
+										path: "name",
+										label: "name",
+									},
+								},
+							},
+							{
+								owner: "event-2",
+								subject: "cus-9",
+								aggregateType: "Customer",
+								aggregateId: "cus-9",
+								fields: {
+									"[0]": {
+										value: "nine@example.com",
+										category: "contact",
+										path: "email",
+										label: "email",
+									},
+								},
+							},
+						]);
+
+						return { markerReads };
+					} finally {
+						(db as unknown as Record<string, unknown>).get = rawGet;
+					}
+				}),
+			);
+
+			expect(out.markerReads).toBe(1);
+		});
+
+		it("fails closed when the forgetting marker cannot be read", async () => {
+			const out = await run(
+				Effect.gen(function* () {
+					const customers = yield* repository(100);
+
+					const write = customers.save(
+						"cus-1",
+						0,
+						[registered("cus-1", "Alice", "alice@example.com")],
+						metadata,
+					);
+
+					return Result.isFailure(write)
+						? (write.failure as { readonly _tag: string })._tag
+						: "success";
+				}),
+				layerSqliteKeptValues({ eventsTable: "snapshots" }),
+			);
+
+			// `snapshots` has no aggregate columns: a swallowed error would
+			// leave the refusal off and the append would succeed.
+			expect(out).toBe("StorageError");
+		});
+
 		it("reads a value whose row is gone as erased, in a load, a snapshot and a rebuild, and leaves another subject's", async () => {
 			const applied = syncDirectory();
 
@@ -1142,6 +1233,74 @@ describe.each(asyncSqliteDrivers)(
 			expect(out.loadReads).toEqual([500]);
 			expect(out.projected).toBe(500);
 			expect(out.pageReads).toEqual([100, 100, 100, 100, 100]);
+		});
+
+		it("appends five hundred events of one subject with one guard and no marker read", async () => {
+			const out = await run(
+				Effect.gen(function* () {
+					const db = yield* SqliteAsyncDatabase;
+					const rawGet = db.get.bind(db);
+					let markerReads = 0;
+
+					(db as unknown as Record<string, unknown>).get = (
+						sql: unknown,
+						...params: Array<unknown>
+					) => {
+						if (typeof sql === "string" && sql.includes("SubjectForgotten")) {
+							markerReads += 1;
+						}
+
+						return (rawGet as (...args: Array<unknown>) => unknown)(
+							sql,
+							...params,
+						);
+					};
+
+					const rawBatch = db.batch.bind(db);
+					let guards = 0;
+
+					(db as unknown as Record<string, unknown>).batch = (
+						statements: unknown,
+					) => {
+						for (const statement of statements as ReadonlyArray<{
+							readonly sql: string;
+						}>) {
+							if (statement.sql.includes("SubjectForgotten")) guards += 1;
+						}
+
+						return (rawBatch as (args: unknown) => unknown)(statements);
+					};
+
+					try {
+						const customers = yield* repository(100);
+						const changes: Array<CustomerEvent> = Array.from(
+							{ length: 499 },
+							(_, index) => ({
+								_tag: "EmailChanged",
+								id: "cus-1",
+								email: `alice+${index}@example.com`,
+							}),
+						);
+
+						yield* customers.save(
+							"cus-1",
+							0,
+							[registered("cus-1", "Alice", "alice@example.com"), ...changes],
+							metadata,
+						);
+
+						return { markerReads, guards };
+					} finally {
+						(db as unknown as Record<string, unknown>).get = rawGet;
+						(db as unknown as Record<string, unknown>).batch = rawBatch;
+					}
+				}),
+			);
+
+			// The batch carries the marker check, once for the subject, so
+			// the append pays no round trip for it — on D1 each read is one.
+			expect(out.markerReads).toBe(0);
+			expect(out.guards).toBe(1);
 		});
 
 		it("runs upcasters on the payload with its values put back", async () => {

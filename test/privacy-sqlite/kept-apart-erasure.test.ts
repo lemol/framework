@@ -1,5 +1,10 @@
 import { afterAll, describe, expect, it } from "bun:test";
-import { defineProjection, on, onSync } from "@lemol/framework/core";
+import {
+	type BatchStatement,
+	defineProjection,
+	on,
+	onSync,
+} from "@lemol/framework/core";
 import {
 	SqliteAsyncDatabase,
 	SqliteDatabase,
@@ -1517,6 +1522,98 @@ describe.each(asyncSqliteDrivers)(
 				{ id: "cus-2", name: "Bob", email: "bob@example.com" },
 			]);
 			expect(out.verified).toEqual([]);
+		});
+
+		it("refuses an append whose batch a forget slips in before, leaving no row and no event", async () => {
+			const out = await run(
+				Effect.gen(function* () {
+					const customers = yield* seed;
+					const db = yield* SqliteAsyncDatabase;
+					const erasure = yield* makeSqliteAsyncErasure({
+						sources: [customerConfig],
+						snapshots,
+					});
+
+					yield* customers.save(
+						"cus-3",
+						0,
+						[registered("cus-3", "Carol", "carol@example.com")],
+						metadata,
+					);
+
+					const eventIdsOf = Effect.promise(() =>
+						db
+							.all<{ readonly event_id: string }>(
+								"SELECT event_id FROM events WHERE aggregate_type = 'Customer' AND aggregate_id = 'cus-3'",
+							)
+							.then((rows) => rows.map((row) => row.event_id)),
+					);
+
+					const valueOwnersOf = Effect.promise(() =>
+						db.all<{ readonly owner: string }>(
+							"SELECT owner FROM personal_values WHERE subject = 'cus-3'",
+						),
+					);
+
+					const before = (yield* eventIdsOf).length;
+
+					// A forget that commits after the append's encode but before
+					// its batch: without an in-batch guard the values land and
+					// the load reads them back.
+					const rawBatch = db.batch.bind(db);
+					let armed = true;
+
+					(db as unknown as { batch: typeof db.batch }).batch = async (
+						statements: ReadonlyArray<BatchStatement>,
+					) => {
+						if (armed) {
+							armed = false;
+							await Effect.runPromise(erasure.forget("cus-3", forgetOptions));
+						}
+
+						return rawBatch(statements);
+					};
+
+					const write = yield* Effect.result(
+						customers.save(
+							"cus-3",
+							1,
+							[
+								{
+									_tag: "EmailChanged",
+									id: "cus-3",
+									email: "carol+2@example.com",
+								},
+							],
+							metadata,
+						),
+					);
+
+					(db as unknown as { batch: typeof db.batch }).batch = rawBatch;
+
+					const after = (yield* eventIdsOf).length;
+					const values = yield* valueOwnersOf;
+					const verified = yield* erasure.verifyForgotten("cus-3");
+					const bob = yield* customers.load("cus-2");
+
+					return {
+						write: Result.isFailure(write)
+							? (write.failure as { readonly _tag: string })._tag
+							: "success",
+						before,
+						after,
+						values,
+						verified: verified.remaining,
+						bob: bob.state,
+					};
+				}),
+			);
+
+			expect(out.write).toBe("SubjectForgotten");
+			expect(out.after).toBe(out.before);
+			expect(out.values).toEqual([]);
+			expect(out.verified).toEqual([]);
+			expect(out.bob.name).toBe("Bob");
 		});
 
 		it("reports a values row put back for a forgotten subject", async () => {

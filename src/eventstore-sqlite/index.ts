@@ -148,11 +148,13 @@ export type SqliteBatchPayloadTransform = BatchPayloadTransform;
 /**
  * The statements of an append, in batch order: each event's insert, then the
  * transform's statements for it. `inserts` holds where each event's insert
- * is, whose row count says whether it went in.
+ * is, whose row count says whether it went in. `rechecks` holds what each
+ * event's transform answers to explain a refused batch, in event order.
  */
 export interface AppendStatements {
 	readonly statements: ReadonlyArray<BatchStatement>;
 	readonly inserts: ReadonlyArray<number>;
+	readonly rechecks: ReadonlyArray<() => Effect.Effect<void, DataError>>;
 }
 
 /**
@@ -167,6 +169,7 @@ const encodeForBatch = (
 	{
 		readonly payload: Schema.Json;
 		readonly statements: ReadonlyArray<BatchStatement>;
+		readonly recheck: (() => Effect.Effect<void, DataError>) | undefined;
 	},
 	DataError
 > =>
@@ -182,6 +185,7 @@ const encodeForBatch = (
 			: Effect.succeed({
 					payload: encoded.payload,
 					statements: encoded.statements ?? [],
+					recheck: encoded.recheck,
 				}),
 	);
 
@@ -1623,13 +1627,14 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 					);
 				}
 
-				return { statements, inserts };
+				return { statements, inserts, rechecks: [] };
 			});
 		}
 
 		return Effect.gen(function* () {
 			const statements: BatchStatement[] = [];
 			const inserts: number[] = [];
+			const rechecks: Array<() => Effect.Effect<void, DataError>> = [];
 
 			if (transform.encodeMany !== undefined) {
 				const entries: Array<PayloadEntry> = [];
@@ -1694,6 +1699,8 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 						);
 					}
 
+					if (each.recheck !== undefined) rechecks.push(each.recheck);
+
 					inserts.push(statements.length);
 					statements.push(
 						insertStatement(
@@ -1709,7 +1716,7 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 					);
 				}
 
-				return { statements, inserts };
+				return { statements, inserts, rechecks };
 			}
 
 			let version = expectedVersion;
@@ -1740,6 +1747,10 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 					eventId,
 				});
 
+				if (transformed.recheck !== undefined) {
+					rechecks.push(transformed.recheck);
+				}
+
 				inserts.push(statements.length);
 				statements.push(
 					insertStatement(
@@ -1761,7 +1772,7 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 				statements.push(...(indexed.get(eventId) ?? []));
 			}
 
-			return { statements, inserts };
+			return { statements, inserts, rechecks };
 		});
 	}
 
@@ -1865,11 +1876,33 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 			}).pipe(
 				// The guard breaks the batch when a tombstone landed after
 				// the read above; whatever the driver calls that failure, a
-				// marker now present says what it was.
+				// marker now present says what it was. A transform's own
+				// guards — kept-apart values carry one per subject — are
+				// explained the same way, through their rechecks.
 				Effect.catch((failure) =>
-					Effect.flatMap(isTombstoned(id), (tombstoned) =>
-						tombstoned ? Effect.fail(streamDeleted(id)) : Effect.fail(failure),
-					),
+					Effect.gen(function* () {
+						if (yield* isTombstoned(id)) {
+							return yield* Effect.fail(streamDeleted(id));
+						}
+
+						// A recheck succeeds when the batch failure had another
+						// cause, and fails with the precise error when a
+						// change that landed first explains it.
+						for (const recheck of append.rechecks) {
+							const translated = yield* recheck().pipe(
+								Effect.match({
+									onFailure: (error) => error,
+									onSuccess: () => undefined,
+								}),
+							);
+
+							if (translated !== undefined) {
+								return yield* Effect.fail(translated);
+							}
+						}
+
+						return yield* Effect.fail(failure);
+					}),
 				),
 			);
 

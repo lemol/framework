@@ -131,6 +131,13 @@ export interface BatchEncodedPayload {
 	 * whole batch.
 	 */
 	readonly statements?: ReadonlyArray<BatchStatement> | undefined;
+	/**
+	 * After a batch holding `statements` was refused, says whether a change
+	 * that landed first explains it: fails with the precise error when it
+	 * does, and succeeds when it does not, so the batch failure stands. A
+	 * store runs each answer's recheck in order and keeps the first failure.
+	 */
+	readonly recheck?: (() => Effect.Effect<void, DataError>) | undefined;
 }
 
 /**
