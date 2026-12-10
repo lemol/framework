@@ -1108,11 +1108,13 @@ const welcomes = yield* makeOutbox({ name: "welcomes", schema: Welcome, protect:
   transaction that marks a message completed deletes its rows, as does the
   one that cancels a scheduled message; the completed row the cleanup prunes
   later holds only references. A failed message keeps its values, as it keeps
-  its `last_failure`, until its subject is forgotten (`forget` deletes the
-  subject's rows). A `PersistedQueue.layerCleanup` given `failedTimeToLive`
-  deletes a failed message's values as it prunes the message, when it runs in
-  a process that made the queue; deleting a failed message by hand leaves
-  them, to delete by its owner.
+  its `last_failure`, until the message goes. A `PersistedQueue.layerCleanup`
+  given `failedTimeToLive` deletes them by owner in the transaction that
+  prunes the message, in whatever process it runs: the store reads the table
+  `layerPgQueues({ keptValuesTable })` names, `personal_values` by default.
+  `forget` deletes the subject's waiting, scheduled and failed messages and,
+  with each, every row it owns, another subject's too. Deleting a message by
+  hand leaves its rows, to delete by its owner.
 - **The idempotency table is not protected.** `command_idempotency` holds a
   key and an aggregate's id. A queued command's key is `<queue>:<message
   id>`; a caller's key is the caller's. Never derive either from a personal

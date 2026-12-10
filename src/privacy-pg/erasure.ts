@@ -82,6 +82,7 @@ import {
 	makeRetentionKeptUntil,
 	makeRetentionPlans,
 	makeRetentionSweeper,
+	messageOwner,
 	messageOwnerPrefix,
 	parseMessageOwner,
 	reapplyReason,
@@ -1098,12 +1099,32 @@ export const makePgErasure = <
 
 						// After the key row: a publish holding it commits its
 						// message first, and one after it is refused.
-						yield* deletePgMessagesOf(subject, {
+						const messages = yield* deletePgMessagesOf(subject, {
 							tableName: options.queues?.tableName,
 						}).pipe(
 							Effect.provideService(SqlClient, client),
 							asDataError(`Failed to delete the messages of ${subject}`),
 						);
+
+						// A message goes whole: the rows it keeps for its
+						// other subjects go with it.
+						if (messages.length > 0 && (yield* keptValuesPresent)) {
+							const owners = messages.map((message) =>
+								messageOwner(message.queue, message.id),
+							);
+
+							yield* sql`
+								DELETE FROM ${keptValues}
+								WHERE owner IN (
+									SELECT jsonb_array_elements_text(${JSON.stringify(owners)}::text::jsonb)
+								)
+							`.pipe(
+								asDataError(
+									`Failed to delete the values of ${subject}'s messages`,
+								),
+							);
+						}
+
 						const stream = yield* readSubjectStream(subject);
 						const appended = !stream.forgotten;
 

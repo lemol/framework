@@ -67,6 +67,12 @@ export interface PgQueueStoreOptions {
 	readonly lockRefreshInterval?: Duration.Input | undefined;
 	/** How long a message stays claimed after its worker stops refreshing it. */
 	readonly lockExpiration?: Duration.Input | undefined;
+	/**
+	 * The values table a `keptApart()` queue writes to, as
+	 * `layerPgKeptValues` names it; `personal_values` by default. Pruning a
+	 * message deletes the rows it owns there, whichever process prunes it.
+	 */
+	readonly keptValuesTable?: string | undefined;
 }
 
 /** Counts what a queue holds, for the `framework_queue_depth` gauge. */
@@ -205,8 +211,9 @@ export interface OutboxOptions<A, R = never> {
 	 * under its subject's key; `keptApart()` writes each to the values table,
 	 * owned by the message (`messageOwner`), in the publish's transaction,
 	 * and deletes them in the transaction that completes the message or
-	 * cancels its schedule — not when the cleanup prunes it. A failed message
-	 * keeps them until its subject is forgotten or the cleanup prunes it.
+	 * cancels its schedule. A failed message keeps them until the cleanup
+	 * prunes it, which deletes them in the same transaction, or one of its
+	 * subjects is forgotten, which deletes the message and every row it owns.
 	 * Every declared field names the field of the message that holds its
 	 * subject's id. A message is
 	 * indexed by its subjects when it is published, `forget` deletes the
@@ -371,14 +378,11 @@ export const makeOutboxOf = Effect.fnUntraced(function* <A, R = never>(
 	const counter = yield* Effect.serviceOption(PgQueueDepth);
 	const scheduled = yield* Effect.serviceOption(PgScheduledQueue);
 	const store = yield* Effect.serviceOption(PersistedQueue.PersistedQueueStore);
-	const managedStore = Option.isSome(store) && isPgQueueStore(store.value);
+	const pgStore = Option.filter(store, isPgQueueStore);
+	const managedStore = Option.isSome(pgStore);
 
-	if (
-		sealer !== undefined &&
-		Option.isSome(store) &&
-		isPgQueueStore(store.value)
-	) {
-		store.value.registerCleanup(options.name, sealer.remove);
+	if (sealer !== undefined && Option.isSome(pgStore)) {
+		pgStore.value.registerCleanup(options.name, sealer.remove);
 	}
 
 	if (
@@ -435,7 +439,8 @@ export const makeOutboxOf = Effect.fnUntraced(function* <A, R = never>(
 		}
 
 		const sql = Option.getOrThrow(client);
-		const offer = Option.getOrThrow(store).offer;
+		const queueStore = Option.getOrThrow(pgStore);
+		const offer = queueStore.offer;
 		const schedule = Option.getOrThrow(scheduled);
 		const index = Option.getOrThrow(subjects);
 		const custom = publishOptions?.id;
@@ -449,14 +454,8 @@ export const makeOutboxOf = Effect.fnUntraced(function* <A, R = never>(
 		return Effect.gen(function* () {
 			if (custom !== undefined) {
 				yield* sql`SELECT pg_advisory_xact_lock(hashtext(${options.name}), hashtext(${id}))`;
-				const queueStore = Option.getOrThrow(store);
 
-				if (
-					isPgQueueStore(queueStore) &&
-					(yield* queueStore.exists(options.name, id))
-				) {
-					return id;
-				}
+				if (yield* queueStore.exists(options.name, id)) return id;
 
 				const seen = yield* schedule
 					.exists({ queue: options.name, id })

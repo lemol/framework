@@ -142,45 +142,59 @@ export const pgPendingMessagesOf = (
 		}));
 	});
 
+interface DeletedMessage {
+	readonly queue_name: string;
+	readonly id: string;
+}
+
 /**
  * Deletes the subject's messages that are waiting, failed or scheduled, and
  * every index row of the subject, in the transaction in context. A message
  * a worker holds goes too: its worker finds the key destroyed and resolves
  * it as rejected. Completed messages stay for the cleanup: their rows only
  * hold ciphertext under a key that is gone, and drop a second publish of
- * their id. Answers how many messages went.
+ * their id. Answers the messages that went, by queue and id, so that the
+ * caller deletes what else they own — their kept-apart values, under each
+ * one's `messageOwner` — in the same transaction.
  */
 export const deletePgMessagesOf = (
 	subject: string,
 	options?: PgMessagesOfOptions,
-): Effect.Effect<number, SqlError, SqlClient> =>
+): Effect.Effect<
+	ReadonlyArray<{ readonly queue: string; readonly id: string }>,
+	SqlError,
+	SqlClient
+> =>
 	Effect.gen(function* () {
 		const tableName = options?.tableName ?? DEFAULT_QUEUE_TABLE;
 
-		if (!(yield* presentTable(messageSubjectsTableName(tableName)))) return 0;
+		if (!(yield* presentTable(messageSubjectsTableName(tableName)))) return [];
 
 		const sql = (yield* SqlClient).withoutTransforms();
 		const index = sql(messageSubjectsTableName(tableName));
 		const queue = sql(tableName);
 		const scheduled = sql(scheduledTableName(tableName));
 
-		const queued = yield* sql`
+		const queued = yield* sql<DeletedMessage>`
 			DELETE FROM ${queue} AS q USING ${index} AS x
 			WHERE x.subject = ${subject}
 				AND q.queue_name = x.queue_name AND q.id = x.id
 				AND q.state IN ('pending', 'failed')
-			RETURNING q.id
+			RETURNING q.queue_name, q.id
 		`;
 
-		const waiting = yield* sql`
+		const waiting = yield* sql<DeletedMessage>`
 			DELETE FROM ${scheduled} AS s USING ${index} AS x
 			WHERE x.subject = ${subject}
 				AND s.queue_name = x.queue_name AND s.id = x.id
 				AND s.state = 'pending'
-			RETURNING s.id
+			RETURNING s.queue_name, s.id
 		`;
 
 		yield* sql`DELETE FROM ${index} WHERE subject = ${subject}`;
 
-		return queued.length + waiting.length;
+		return [...queued, ...waiting].map((row) => ({
+			queue: row.queue_name,
+			id: row.id,
+		}));
 	});

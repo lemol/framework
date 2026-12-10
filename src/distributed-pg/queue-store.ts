@@ -3,6 +3,7 @@ import {
 	formatFailure,
 	formattedFailure,
 } from "@lemol/framework/core";
+import { messageOwner } from "@lemol/framework/privacy";
 import {
 	Cause,
 	Context,
@@ -18,10 +19,13 @@ import {
 } from "effect";
 import * as PersistedQueue from "effect/persistence/PersistedQueue";
 import { SqlClient } from "effect/sql/SqlClient";
+import type { SqlError } from "effect/sql/SqlError";
 import { DEFAULT_QUEUE_TABLE } from "./scheduled";
 import { messageSubjectsTableName } from "./subjects";
 
 const CLEANUP_BATCH_SIZE = 1000;
+// `DEFAULT_KEPT_VALUES_TABLE` of privacy-pg, which imports this module.
+const DEFAULT_KEPT_VALUES_TABLE = "personal_values";
 const DEAD_LETTER_TAG = "~effect/persistence/PersistedQueue/DeadLetter";
 
 const PgQueueStoreSymbol = Symbol.for(
@@ -42,7 +46,7 @@ export const isPgQueueStore = (
 	readonly exists: (
 		name: string,
 		id: string,
-	) => Effect.Effect<boolean, import("effect/sql/SqlError").SqlError>;
+	) => Effect.Effect<boolean, SqlError>;
 } => Predicate.isObject(value) && PgQueueStoreSymbol in value;
 
 export interface DeliveryFailurePayload {
@@ -133,6 +137,7 @@ export interface PgQueueStoreConfig {
 	readonly pollInterval?: Duration.Input | undefined;
 	readonly lockRefreshInterval?: Duration.Input | undefined;
 	readonly lockExpiration?: Duration.Input | undefined;
+	readonly keptValuesTable?: string | undefined;
 }
 
 interface QueueRow {
@@ -227,6 +232,10 @@ export const makePgQueueStore = Effect.fnUntraced(function* (
 	const tableName = options?.tableName ?? DEFAULT_QUEUE_TABLE;
 	const tableNameSql = sql(tableName);
 	const subjectsSql = sql(messageSubjectsTableName(tableName));
+	const keptValuesTableName =
+		options?.keptValuesTable ?? DEFAULT_KEPT_VALUES_TABLE;
+
+	const keptValuesSql = sql(keptValuesTableName);
 
 	const pollInterval = Duration.max(
 		options?.pollInterval !== undefined
@@ -476,8 +485,32 @@ export const makePgQueueStore = Effect.fnUntraced(function* (
 	});
 
 	// A pruned message's kept-apart values go in the transaction that prunes
-	// it. A completed message's went when it completed; a failed one keeps
-	// its values until then.
+	// it, by owner and in one statement, whether or not this process made
+	// its queue. A completed message's went when it completed, unless the
+	// process that completed it never made the queue; a failed one keeps its
+	// values until then.
+	const deleteKeptValues = (
+		pruned: ReadonlyArray<{ readonly queue_name: string; readonly id: string }>,
+	) =>
+		Effect.gen(function* () {
+			if (pruned.length === 0) return;
+
+			const [table] = yield* sql<{ readonly present: boolean }>`
+				SELECT to_regclass(${keptValuesTableName}) IS NOT NULL AS present
+			`;
+
+			if (table?.present !== true) return;
+
+			const owners = pruned.map((row) => messageOwner(row.queue_name, row.id));
+
+			yield* sql`
+				DELETE FROM ${keptValuesSql}
+				WHERE owner IN (
+					SELECT jsonb_array_elements_text(${JSON.stringify(owners)}::text::jsonb)
+				)
+			`;
+		});
+
 	const cleanupBatch = (state: string, seconds: number) =>
 		sql.withTransaction(
 			Effect.gen(function* () {
@@ -500,13 +533,7 @@ export const makePgQueueStore = Effect.fnUntraced(function* (
 						SELECT queue_name, id FROM deleted_entries
 					`;
 
-				if (state === "failed") {
-					for (const row of pruned) {
-						const cleanup = cleanups.get(row.queue_name);
-
-						if (cleanup !== undefined) yield* cleanup(row.id);
-					}
-				}
+				yield* deleteKeptValues(pruned);
 
 				return pruned.length;
 			}),

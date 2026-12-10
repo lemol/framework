@@ -86,6 +86,21 @@ const Welcome = Schema.Struct({
 	}),
 });
 
+const Transfer = Schema.Struct({
+	fromId: Schema.String,
+	fromName: personal(Schema.String, {
+		category: "name",
+		subject: "fromId",
+		erased: "",
+	}),
+	toId: Schema.String,
+	toName: personal(Schema.String, {
+		category: "name",
+		subject: "toId",
+		erased: "",
+	}),
+});
+
 const protectedCustomer = { ...customerSource, protect: encrypted() } as const;
 
 const forgetOptions = { reason: "erasure request 34", actor: "dpo-1" };
@@ -282,21 +297,165 @@ describe.skipIf(!pgAvailable)("protected queues on Postgres", () => {
 						expect(rows.map((row) => row.owner)).toEqual([
 							"message:kept-welcomes:w-1",
 						]);
+						const stored = [...(yield* queueRows), ...(yield* scheduledRows)];
+
+						expect(stored.map((row) => row.id).toSorted()).toEqual([
+							"cancel",
+							"w-1",
+						]);
+
+						for (const row of stored) {
+							expect(row.element).not.toContain("@example.org");
+						}
+
 						yield* Effect.forkScoped(
 							outbox.relay((message) =>
 								Effect.sync(() => delivered.push(message.email)),
 							),
 						);
-						yield* eventually(
-							sql<{
-								readonly count: string;
-							}>`SELECT count(*)::text AS count FROM personal_values`,
-							(rows) => rows[0]?.count === "0",
-						);
+						expect(
+							yield* eventually(
+								sql<{
+									readonly count: string;
+								}>`SELECT count(*)::text AS count FROM personal_values`,
+								(rows) => rows[0]?.count === "0",
+							),
+						).toEqual([{ count: "0" }]);
 					}).pipe(Effect.scoped),
 				);
 
 				expect(delivered).toEqual(["ada@example.org"]);
+			});
+
+			it("a cleanup in a process that never made the queue prunes a failed message's values", async () => {
+				const maker = await pg.node(
+					queuesLayer.pipe(Layer.provideMerge(layerPgKeptValues())),
+				);
+
+				const owners = Effect.flatMap(sqlClient, (sql) =>
+					sql<{
+						readonly owner: string;
+					}>`SELECT owner FROM personal_values ORDER BY owner`.pipe(
+						Effect.map((rows) => rows.map((row) => row.owner)),
+					),
+				);
+
+				await maker.run(
+					Effect.gen(function* () {
+						const outbox = yield* makeOutbox({
+							name: "kept-failing",
+							schema: Welcome,
+							protect: keptApart(),
+							maxAttempts: 1,
+						});
+
+						for (const id of ["w-1", "w-2"]) {
+							yield* outbox.publish(
+								{ customerId: "cus-1", email: `${id}@example.org` },
+								{ id },
+							);
+						}
+
+						yield* Effect.forkScoped(
+							outbox.relay(() => Effect.fail("unreachable")),
+						);
+						expect(
+							yield* eventually(queueRows, (rows) =>
+								rows.every((row) => row.state === "failed"),
+							),
+						).toHaveLength(2);
+					}).pipe(Effect.scoped),
+				);
+				await maker.dispose();
+
+				const maintenance = await pg.node(queuesLayer);
+
+				await maintenance.run(
+					Effect.gen(function* () {
+						const store = yield* PersistedQueue.PersistedQueueStore;
+
+						expect(yield* owners).toEqual([
+							"message:kept-failing:w-1",
+							"message:kept-failing:w-2",
+						]);
+						yield* store.cleanup({
+							timeToLive: Duration.zero,
+							failedTimeToLive: Duration.zero,
+						});
+						expect(yield* queueRows).toEqual([]);
+						expect(yield* owners).toEqual([]);
+					}),
+				);
+			});
+
+			it("forgetting one subject of a message deletes every row the message owns", async () => {
+				const node = await pg.node(
+					queuesLayer.pipe(Layer.provideMerge(layerPgKeptValues())),
+				);
+
+				await node.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+						const outbox = yield* makeOutbox({
+							name: "transfers",
+							schema: Transfer,
+							protect: keptApart(),
+						});
+
+						const rows = () =>
+							sql<{
+								readonly owner: string;
+								readonly subject: string;
+							}>`SELECT owner, subject FROM personal_values ORDER BY owner, subject`;
+
+						const transfer = (fromId: string, toId: string) => ({
+							fromId,
+							fromName: "Ada",
+							toId,
+							toName: "Grace",
+						});
+
+						yield* outbox.publish(transfer("cus-1", "cus-2"), { id: "t-1" });
+						yield* outbox.publish(transfer("cus-1", "cus-3"), {
+							id: "t-2",
+							deliverAt: new Date(Date.now() + 3600000),
+						});
+						yield* outbox.publish(transfer("cus-4", "cus-2"), { id: "t-3" });
+						expect(yield* rows()).toEqual([
+							{ owner: "message:transfers:t-1", subject: "cus-1" },
+							{ owner: "message:transfers:t-1", subject: "cus-2" },
+							{ owner: "message:transfers:t-2", subject: "cus-1" },
+							{ owner: "message:transfers:t-2", subject: "cus-3" },
+							{ owner: "message:transfers:t-3", subject: "cus-2" },
+							{ owner: "message:transfers:t-3", subject: "cus-4" },
+						]);
+						const erasure = yield* makePgErasure({
+							sources: [{ ...customerSource, protect: keptApart() }],
+							queues: {},
+						});
+
+						yield* erasure.forget("cus-1", forgetOptions);
+						expect(yield* rows()).toEqual([
+							{ owner: "message:transfers:t-3", subject: "cus-2" },
+							{ owner: "message:transfers:t-3", subject: "cus-4" },
+						]);
+						expect(yield* erasure.verifyForgotten("cus-1")).toMatchObject({
+							remaining: [],
+						});
+						// t-3, its queued row and its kept row, is all that is left of cus-2.
+						const left = (yield* erasure.verifyForgotten("cus-2")).remaining;
+
+						expect(
+							left.map((found) => ({
+								kind: found.kind,
+								id: "id" in found ? found.id : undefined,
+							})),
+						).toEqual([
+							{ kind: "message", id: "t-3" },
+							{ kind: "message", id: "t-3" },
+						]);
+					}),
+				);
 			});
 
 			it("keeps a failed message's values until the cleanup prunes it", async () => {
@@ -383,6 +542,22 @@ describe.skipIf(!pgAvailable)("protected queues on Postgres", () => {
 						expect((yield* rows()).map((row) => row.owner)).toEqual([
 							"message:commands:one",
 						]);
+						yield* queue.enqueue(command, {
+							id: "later",
+							deliverAt: new Date(Date.now() + 3600000),
+						});
+						const stored = [...(yield* queueRows), ...(yield* scheduledRows)];
+
+						expect(stored.map((row) => row.id).toSorted()).toEqual([
+							"later",
+							"one",
+						]);
+
+						for (const row of stored) {
+							expect(row.element).not.toContain("Ada");
+						}
+
+						expect(yield* queue.cancel("later")).toBe(true);
 						yield* queue.enqueue(command, {
 							id: "cancel",
 							deliverAt: new Date(Date.now() + 3600000),
