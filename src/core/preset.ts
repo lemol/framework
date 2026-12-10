@@ -1,4 +1,3 @@
-import { DateTime } from "effect";
 import {
 	type CategoryPolicy,
 	definePolicy,
@@ -9,7 +8,6 @@ import {
 	type PolicyReads,
 } from "./policy";
 import {
-	addRetentionDuration,
 	parseRetentionDuration,
 	type RetentionDuration,
 	type RetentionRule,
@@ -258,12 +256,7 @@ const exact = (scope: Spec["scope"], normalize: Spec["normalize"]): Spec => ({
 	merge: (a, b) => (sameJson(a, b) ? equal : conflict),
 });
 
-const anchor = DateTime.makeUnsafe("2000-01-01T00:00:00Z");
-
-const millisOf = (duration: RetentionDuration): number =>
-	DateTime.toEpochMillis(addRetentionDuration(anchor, duration));
-
-/** A duration: the longer is the stricter. */
+/** Calendar and fixed durations only order when their units are comparable. */
 const duration = (scope: Spec["scope"]): Spec => ({
 	scope,
 	normalize: (value, at) => {
@@ -278,8 +271,33 @@ const duration = (scope: Spec["scope"]): Spec => ({
 		return value;
 	},
 	merge: (a, b) => {
-		const order =
-			millisOf(a as RetentionDuration) - millisOf(b as RetentionDuration);
+		const scalar = (value: unknown) => {
+			const parts = parseRetentionDuration(value as RetentionDuration);
+			const months = (parts.years ?? 0) * 12 + (parts.months ?? 0);
+			const fixed =
+				(((((parts.weeks ?? 0) * 7 + (parts.days ?? 0)) * 24 +
+					(parts.hours ?? 0)) *
+					60 +
+					(parts.minutes ?? 0)) *
+					60 +
+					(parts.seconds ?? 0)) *
+					1000 +
+				(parts.milliseconds ?? 0);
+
+			return { months, fixed };
+		};
+
+		const x = scalar(a);
+		const y = scalar(b);
+
+		if (
+			(x.months !== 0 && y.fixed !== 0) ||
+			(y.months !== 0 && x.fixed !== 0)
+		) {
+			return conflict;
+		}
+
+		const order = x.months - y.months || x.fixed - y.fixed;
 
 		return order === 0 ? equal : order > 0 ? first : second;
 	},
@@ -364,7 +382,11 @@ const protection: Spec = {
 
 		if (sameSet(both, x)) return sameSet(x, y) ? equal : first;
 
-		if (sameSet(both, y)) return second;
+		if (sameSet(both, y)) {
+			return both.every((name, index) => name === y[index])
+				? second
+				: { kind: "new", value: Object.freeze(both) };
+		}
 
 		return { kind: "new", value: Object.freeze(both) };
 	},
@@ -374,12 +396,14 @@ const retentionRule = exact("category", (value, at) => {
 	if (!isPlainObject(value)) refuse(`${at} must be a retention rule`);
 
 	try {
-		validateRetentionRule(value as unknown as RetentionRule);
+		const rule = validateRetentionRule(value as unknown as RetentionRule);
+
+		if (typeof rule.from === "object") Object.freeze(rule.from);
+
+		return Object.freeze(rule);
 	} catch (error) {
 		refuse(`${at} is not a retention rule: ${(error as Error).message}`);
 	}
-
-	return Object.freeze({ ...(value as object) });
 });
 
 const specs: Readonly<Record<PresetSettingName, Spec>> = {
@@ -594,14 +618,20 @@ const policyOf = (
 ): Policy => {
 	const top = settings.filter((entry) => entry.category === undefined);
 	const declared = policyEntry(top);
-	const categories: Record<string, CategoryPolicy> = {};
+	const categories: Record<string, CategoryPolicy> = Object.create(null);
+	const groups = new Map<string, Array<PresetSetting>>();
 
 	for (const entry of settings) {
-		const name = entry.category;
+		if (entry.category === undefined) continue;
 
-		if (name === undefined || Object.hasOwn(categories, name)) continue;
+		const group = groups.get(entry.category) ?? [];
 
-		const own = policyEntry(settings.filter((s) => s.category === name));
+		group.push(entry);
+		groups.set(entry.category, group);
+	}
+
+	for (const [name, entries] of groups) {
+		const own = policyEntry(entries);
 
 		if (own.forbidden === true) {
 			categories[name] = { forbidden: true };
@@ -622,9 +652,7 @@ const policyOf = (
 
 	return definePolicy({
 		strict: top.find((entry) => entry.setting === "strict")?.value === true,
-		...(Object.keys(declared).length > 0
-			? { declared: declared as CategoryPolicy }
-			: {}),
+		declared: declared as CategoryPolicy,
 		categories,
 		rules,
 	});
@@ -694,6 +722,12 @@ export const definePreset = (definition: PresetDefinition): Preset => {
 		if (entry !== undefined) settings.push(entry);
 	}
 
+	const defaults = new Map(
+		settings
+			.filter((item) => item.category === undefined)
+			.map((item) => [item.setting, item]),
+	);
+
 	const categories = definition.categories;
 
 	if (categories !== undefined && !isPlainObject(categories)) {
@@ -721,9 +755,47 @@ export const definePreset = (definition: PresetDefinition): Preset => {
 			refuse(`${at} clause must be a non-empty string`);
 		}
 
-		settings.push(
-			...categoryEntries(name, category, entry, clause as string | undefined),
+		const own = categoryEntries(
+			name,
+			category,
+			entry,
+			clause as string | undefined,
 		);
+
+		const forbidden = own.some(
+			(item) => item.setting === "forbidden" && item.value === true,
+		);
+
+		for (const item of own) {
+			if (forbidden && item.setting !== "forbidden") continue;
+
+			const every = defaults.get(item.setting);
+
+			if (every === undefined) {
+				settings.push(item);
+				continue;
+			}
+
+			const result = specs[item.setting].merge(every.value, item.value);
+
+			if (result.kind === "conflict") {
+				throw new PresetConflict({ ...every, category }, item);
+			}
+
+			const selected =
+				result.kind === "first" || result.kind === "equal" ? every : item;
+
+			const value = result.kind === "new" ? result.value : selected.value;
+
+			settings.push(
+				Object.freeze({
+					...selected,
+					category,
+					value,
+					...clauses(every, item),
+				}),
+			);
+		}
 	}
 
 	const rules = definition.rules ?? [];
@@ -843,54 +915,97 @@ const combineTwo = (
 		),
 	].map((entry) => [entry.setting, entry.category] as const);
 
-	const settings = keys.map(([setting, category]) => {
-		const x = effective(inA, setting, category);
-		const y = effective(inB, setting, category);
+	const forbiddenCategories = new Set(
+		keys
+			.filter(
+				([setting, category]) =>
+					category !== undefined &&
+					setting === "forbidden" &&
+					(inA.get(keyOf(setting, category))?.value === true ||
+						inB.get(keyOf(setting, category))?.value === true),
+			)
+			.map(([, category]) => category),
+	);
 
-		if (x === undefined) return y as PresetSetting;
+	const settings = keys
+		.filter(
+			([setting, category]) =>
+				category === undefined ||
+				!forbiddenCategories.has(category) ||
+				setting === "forbidden",
+		)
+		.map(([setting, category]) => {
+			const x = effective(inA, setting, category);
+			const y = effective(inB, setting, category);
 
-		if (y === undefined) return x;
+			if (x === undefined) return y as PresetSetting;
 
-		const merged = specs[setting].merge(x.value, y.value);
-		const key = keyOf(setting, category);
-		const joined = `${x.preset} + ${y.preset}`;
+			if (y === undefined) return x;
 
-		const entry = (
-			value: unknown,
-			preset: string,
-			from: PresetFrom,
-		): PresetSetting =>
-			Object.freeze({
-				setting,
-				...(category === undefined ? {} : { category }),
-				value,
-				preset,
-				from,
-				...clauses(x, y),
-			});
+			const merged = specs[setting].merge(x.value, y.value);
+			const key = keyOf(setting, category);
+			const joined = `${x.preset} + ${y.preset}`;
 
-		switch (merged.kind) {
-			case "first":
-			case "equal":
-				return entry(x.value, x.preset, x.from);
-			case "second":
-				return entry(y.value, y.preset, y.from);
-			case "new":
-				return entry(merged.value, joined, x.from);
-			case "conflict": {
-				if (!decisions.has(key)) {
-					throw new PresetConflict(
-						x.category === undefined ? x : { ...x, category },
-						y,
-					);
+			const entry = (
+				value: unknown,
+				preset: string,
+				from: PresetFrom,
+			): PresetSetting =>
+				Object.freeze({
+					setting,
+					...(category === undefined ? {} : { category }),
+					value,
+					preset,
+					from,
+					...clauses(x, y),
+				});
+
+			switch (merged.kind) {
+				case "first":
+				case "equal":
+					return entry(x.value, x.preset, x.from);
+				case "second":
+					return entry(y.value, y.preset, y.from);
+				case "new":
+					return entry(merged.value, joined, x.from);
+				case "conflict": {
+					const fallback = keyOf(setting, undefined);
+					const decisionKey = decisions.has(key) ? key : fallback;
+
+					if (!decisions.has(decisionKey)) {
+						throw new PresetConflict(
+							x.category === undefined ? x : { ...x, category },
+							y,
+						);
+					}
+
+					const choice = decisions.get(decisionKey);
+
+					if (!sameJson(choice, x.value) && !sameJson(choice, y.value)) {
+						refuse(`a decision on ${setting} must select an offered value`);
+					}
+
+					used.add(decisionKey);
+
+					if (decisionKey !== fallback && decisions.has(fallback)) {
+						const defaultChoice = decisions.get(fallback);
+						const declaredA = inA.get(fallback);
+						const declaredB = inB.get(fallback);
+
+						if (
+							(declaredA !== undefined &&
+								sameJson(defaultChoice, declaredA.value)) ||
+							(declaredB !== undefined &&
+								sameJson(defaultChoice, declaredB.value))
+						) {
+							used.add(fallback);
+						}
+					}
+
+					return entry(choice, joined, "decision");
 				}
-
-				used.add(key);
-
-				return entry(decisions.get(key), joined, "decision");
 			}
-		}
-	});
+		});
 
 	return makePreset(`${a.name} + ${b.name}`, settings, [
 		...a.rules,

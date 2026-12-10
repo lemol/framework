@@ -185,9 +185,10 @@ describe("hipaa", () => {
 		expect(setting(preset, "dispatch.actor")?.value).toBe("required");
 		expect(setting(preset, "log")?.value).toBe("sealed");
 
-		for (const entry of preset.settings) {
-			expect(entry.clause, entry.setting).toStartWith("HIPAA 45 CFR 164.");
-		}
+		expect(
+			setting(preset, "retention.minimum", "health")?.clause,
+		).toBeUndefined();
+		expect(setting(preset, "erasure", "health")?.clause).toBeUndefined();
 	});
 
 	test("takes emergency purposes of the application's own", () => {
@@ -230,13 +231,17 @@ describe("pciDss", () => {
 
 	const WithCode = Schema.TaggedStruct("Charged", {
 		id: notPersonal(Schema.String),
+		track: personal(Schema.String, {
+			category: { name: "track-data", special: false },
+			erased: "",
+		}),
 		cvv: personal(Schema.String, {
 			category: { name: "card-verification", special: false },
 			erased: "",
 		}),
 	});
 
-	test("protects a card number in any form 3.5.1 allows", () => {
+	test("accepts the three framework protection names for card numbers", () => {
 		for (const name of ["encrypted", "kept-apart", "keyed-hash"]) {
 			const findings = policyFindings(pciDss().policy, {
 				sources: [sourceOf("Payment", Paid, named(name))],
@@ -262,6 +267,7 @@ describe("pciDss", () => {
 		});
 
 		expect(rulesOf(findings)).toEqual([
+			["forbidden-category", "Payment", "track"],
 			["forbidden-category", "Payment", "cvv"],
 		]);
 		expect(setting(pciDss(), "forbidden", "track-data")?.clause).toBe(
@@ -411,4 +417,36 @@ describe("a preset written in the application", () => {
 
 		expect(rulesOf(findings)).toEqual([["purpose", "Referral", ""]]);
 	});
+});
+
+test("scoped presets accept unrelated declared categories alongside governed fields", () => {
+	const Mixed = Schema.TaggedStruct("Mixed", {
+		id: notPersonal(Schema.String),
+		name: personal(Schema.String, { category: "name", erased: "" }),
+		health: personal(Schema.String, { category: "health", erased: "" }),
+		pan: personal(Schema.String, {
+			category: "card-number",
+			erased: "",
+		}),
+	});
+
+	for (const preset of [hipaa({ keepAtLeast: "1 year" }), pciDss()]) {
+		const findings = policyFindings(preset.policy, {
+			sources: [sourceOf("Mixed", Mixed, named("encrypted"))],
+			access: {},
+		});
+
+		expect(
+			findings.some((finding) => finding.rule === "unknown-category"),
+		).toBe(false);
+	}
+});
+
+test("a category decision overrides a wildcard decision for the declared default", () => {
+	const preset = combine(gdpr(), hipaa({ keepAtLeast: "1 year" }), {
+		decide: { erasure: { health: "deferred", "*": "allowed" } },
+	});
+
+	expect(setting(preset, "erasure", "health")?.value).toBe("deferred");
+	expect(setting(preset, "erasure")?.value).toBe("allowed");
 });

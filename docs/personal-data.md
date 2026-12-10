@@ -53,7 +53,7 @@ const policy = definePolicy({
   },
 });
 
-yield* checkPolicy(policy, { sources, projections, queues, access });
+yield* checkPolicy(policy, { sources, projections, queues, access, erasure: { sources } });
 ```
 
 `strict: true` also requires a personal or non-personal declaration for each
@@ -71,7 +71,7 @@ with `definePreset`, the same function an application writes a regime of its
 own with.
 
 ```ts
-import { combine, definePreset } from "@lemol/framework/core";
+import { checkPolicy, combine, definePreset } from "@lemol/framework/core";
 import { gdpr, pciDss } from "@lemol/framework/privacy";
 
 const preset = combine(gdpr({ retention }), pciDss());
@@ -88,6 +88,13 @@ opposite things, such as erasure on request against erasure deferred, it
 throws `PresetConflict` naming the setting until the application decides which
 holds for which category:
 `combine(gdpr(), hipaa({ keepAtLeast }), { decide: { erasure: { health: "deferred" } } })`.
+
+PCI DSS requires PAN to be unreadable wherever stored. Keeping it apart alone
+does not achieve that, and a protection named `keyed-hash` must hash the entire
+PAN with appropriate key management. Safe failure text helps limit display;
+these settings alone do not establish compliance. HIPAA’s documentation
+retention period does not set the medical record minimum; the caller supplies
+that period, and deferral is a framework choice.
 
 A preset written outside the package combines settings the framework's parts
 already read, and checks what it likes at start with its own `rules`. A

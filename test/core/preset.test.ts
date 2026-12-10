@@ -397,3 +397,134 @@ describe("combine", () => {
 		).toContainEqual(["protection", "name"]);
 	});
 });
+
+test("merges declared floors, preserves protection order and validates decisions", () => {
+	const p = definePreset({
+		name: "p",
+		protection: "encrypted",
+		failureText: "safe",
+		categories: { health: { protection: "none", failureText: "full" } },
+	});
+
+	expect(p.policy.categories.health?.protection).toEqual(["encrypted"]);
+	expect(p.policy.categories.health?.failureText).toBe("safe");
+	const a = definePreset({
+		name: "a",
+		categories: {
+			health: {
+				protection: ["encrypted", "kept-apart", "keyed-hash"],
+				erasure: "allowed",
+			},
+		},
+	});
+
+	const b = definePreset({
+		name: "b",
+		categories: {
+			health: { protection: ["kept-apart", "encrypted"], erasure: "deferred" },
+		},
+	});
+
+	expect(
+		combine(a, b, { decide: { erasure: { "*": "deferred" } } }).policy
+			.categories.health?.protection,
+	).toEqual(["encrypted", "kept-apart"]);
+	expect(() =>
+		combine(a, b, { decide: { erasure: { health: "never" } } }),
+	).toThrow();
+});
+
+test("copies retention rules and rejects incomparable calendar minimums", () => {
+	const rule = {
+		after: "1 year" as const,
+		from: { event: "Paid" },
+		then: "archive" as const,
+	};
+
+	const p = definePreset({ name: "p", retention: { rule } });
+
+	rule.from.event = "Other";
+	expect((p.settings[0]!.value as typeof rule).from.event).toBe("Paid");
+	const a = definePreset({ name: "a", retention: { minimum: "30 days" } });
+	const b = definePreset({ name: "b", retention: { minimum: "1 month" } });
+
+	expect(() => combine(a, b)).toThrow(PresetConflict);
+});
+
+test("forbidden categories suppress conflicting inherited and own settings in either order", () => {
+	const a = definePreset({
+		name: "a",
+		protection: "encrypted",
+		erasure: "allowed",
+		categories: { health: { forbidden: true } },
+	});
+
+	const b = definePreset({
+		name: "b",
+		categories: { health: { protection: "kept-apart", erasure: "never" } },
+	});
+
+	for (const result of [combine(a, b), combine(b, a)]) {
+		expect(result.policy.categories.health).toEqual({ forbidden: true });
+		expect(
+			result.settings
+				.filter((entry) => entry.category === "health")
+				.map((entry) => entry.setting),
+		).toEqual(["forbidden"]);
+	}
+});
+
+test("preserves arbitrary category keys and allows unmentioned declarations", () => {
+	const preset = definePreset({
+		name: "own",
+		categories: { ["__proto__"]: { protection: "encrypted" } },
+	});
+
+	expect(Object.hasOwn(preset.policy.categories, "__proto__")).toBe(true);
+
+	const Event = Schema.TaggedStruct("Event", {
+		id: notPersonal(Schema.String),
+		secret: personal(Schema.String, {
+			category: { name: "__proto__", special: false },
+			erased: "",
+		}),
+		ordinary: personal(Schema.String, { category: "name", erased: "" }),
+	});
+
+	expect(
+		policyFindings(preset.policy, {
+			sources: [
+				{
+					...patients(named("encrypted")),
+					events: Event as unknown as Schema.Codec<any, Schema.Json>,
+				},
+			],
+		}),
+	).toEqual([]);
+});
+
+test("normalizes retention rules before comparison", () => {
+	const a = definePreset({
+		name: "a",
+		retention: {
+			rule: { after: "1 year", from: { event: "Paid" }, then: "archive" },
+		},
+	});
+
+	const b = definePreset({
+		name: "b",
+		retention: {
+			rule: { then: "archive", from: { event: "Paid" }, after: "1 year" },
+		},
+	});
+
+	const c = definePreset({
+		name: "c",
+		retention: {
+			rule: { after: "1 year", from: { event: "Closed" }, then: "archive" },
+		},
+	});
+
+	expect(() => combine(a, b)).not.toThrow();
+	expect(() => combine(a, c)).toThrow(PresetConflict);
+});

@@ -77,9 +77,8 @@ export interface HipaaOptions {
  * `health` category: encrypted (45 CFR 164.312(a)(2)(iv)); reads recorded
  * (164.312(b)) and refused without a declared reader (164.312(a)(1));
  * emergency access always recorded (164.312(a)(2)(ii)); safe failure text
- * (164.502(b)); kept at least the minimum given (164.316(b)(2)(i), and state
- * law); a request to erase deferred until then, and a correction made as a
- * new event (164.526); every dispatch naming its actor (164.312(b)); the log
+ * (164.502(b)); kept for the caller's chosen minimum and erasure deferred
+ * during it; correction as a new event supports amendment (164.526); every dispatch naming its actor (164.312(b)); the log
  * sealed (164.312(c)(1)).
  */
 export const hipaa = (options: HipaaOptions): Preset => {
@@ -102,15 +101,13 @@ export const hipaa = (options: HipaaOptions): Preset => {
 				retention: {
 					required: {
 						value: true,
-						clause: "HIPAA 45 CFR 164.316(b)(2)(i)",
 					},
 					minimum: {
 						value: options.keepAtLeast,
-						clause: "HIPAA 45 CFR 164.316(b)(2)(i)",
 						from: "option",
 					},
 				},
-				erasure: { value: "deferred", clause: "HIPAA 45 CFR 164.526" },
+				erasure: "deferred",
 			},
 		},
 		reader: { value: "required", clause: "HIPAA 45 CFR 164.312(a)(1)" },
@@ -132,10 +129,13 @@ export interface PciDssOptions {
 
 /**
  * What PCI DSS v4.0 asks of the framework: a card number always protected,
- * encrypted, kept apart or as a keyed hash (3.5.1); security codes and track
+ * with the framework's encrypted, kept-apart or keyed-hash names contributing
+ * to protection (3.5.1); security codes and track
  * data stored in no schema (3.3.1.1, 3.3.1.2); reads of card numbers
  * recorded (10.2.1.1) and kept twelve months (10.5.1); safe failure text
- * (3.4.1); the log sealed (10.3.4).
+ * (3.4.1); the log sealed (10.3.4). Separate storage alone does not render
+ * PAN unreadable; keyed hashing must cover the entire PAN with appropriate key
+ * management. These names alone do not establish those requirements.
  */
 export const pciDss = (options: PciDssOptions = {}): Preset => {
 	const cards = options.cardCategories ?? ["card-number"];
