@@ -135,6 +135,8 @@ const accountSummary = defineProjection({
 				}),
 		}),
 	],
+	forget: (subject) =>
+		execute("DELETE FROM account_summary WHERE id = ?", subject),
 	reset: execute("DELETE FROM account_summary"),
 });
 

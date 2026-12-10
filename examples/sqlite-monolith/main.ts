@@ -89,6 +89,8 @@ const balancesV2 = defineProjection({
 				),
 		}),
 	],
+	forget: (subject) =>
+		execute("DELETE FROM account_balances_v2 WHERE id = ?", subject),
 	reset: execute("DELETE FROM account_balances_v2"),
 });
 

@@ -85,6 +85,8 @@ const directory = defineProjection({
 			{ erased: "skip" },
 		),
 	],
+	// Reached at a subject's `SubjectForgotten` marker, in log order.
+	forget: (subject) => execute("DELETE FROM directory WHERE id = ?", subject),
 	reset: execute("DELETE FROM directory"),
 	export: (subject: string) =>
 		query<{ readonly id: string; readonly name: string }>(

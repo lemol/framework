@@ -113,6 +113,9 @@ const directory = defineProjection({
 			{ erased: "skip" },
 		),
 	],
+	// Reached at a subject's `SubjectForgotten` marker, in log order.
+	forget: (subject) =>
+		execute("DELETE FROM customer_directory WHERE id = ?", subject),
 	reset: execute("DELETE FROM customer_directory"),
 });
 

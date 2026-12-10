@@ -83,6 +83,11 @@ const balances = defineProjection({
 				),
 		}),
 	],
+	forget: (subject) =>
+		Effect.flatMap(
+			sqlClient,
+			(sql) => sql`DELETE FROM parked_balances WHERE id = ${subject}`,
+		),
 });
 
 const readBalances = Effect.flatMap(

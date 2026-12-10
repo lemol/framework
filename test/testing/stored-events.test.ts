@@ -110,6 +110,7 @@ describe("storedEvents", () => {
 
 		const projection = defineProjection({
 			name: "movements",
+			forget: "nothing to do",
 			on: [
 				on(accountSource, {
 					Deposited: (event, stored) =>

@@ -218,6 +218,11 @@ export const balancesProjectionOf = (table: string, version?: number) =>
 					),
 			}),
 		],
+		forget: (subject) =>
+			Effect.flatMap(
+				Effect.service(SqlClient),
+				(sql) => sql`DELETE FROM ${sql(table)} WHERE id = ${subject}`,
+			),
 		reset: Effect.flatMap(
 			Effect.service(SqlClient),
 			(sql) => sql`TRUNCATE ${sql(table)}`,

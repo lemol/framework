@@ -1,6 +1,7 @@
 /**
- * Forgetting a customer on Postgres by destroying one wrapped encryption key,
- * with no event rewritten, and rotating the master key halfway through.
+ * Forgetting a customer on Postgres: one `forget` appends a marker to the
+ * log, destroys the customer's key, deletes their snapshots and closes the
+ * request, and every read model follows the marker in log order.
  *
  *   bun examples/pg-forget/main.ts
  *   PG_DRIVER=bun bun examples/pg-forget/main.ts
@@ -8,14 +9,20 @@
  * Shows: declared fields stored encrypted under their customer's key with one
  * line of wiring, `protect: encrypted()`, backed by `SubjectKeys` and
  * `layerPgSubjectKeys`. Two customers register and update their emails, each
- * getting a snapshot and a row in a read model; the events and snapshots
- * tables never hold a name or an email. Halfway through,
+ * getting a snapshot, a row in an inline read model (the directory, run by the
+ * bus) and a row in one behind a checkpoint (the mailing list); the events and
+ * snapshots tables never hold a name or an email. Halfway through,
  * `rewrapSubjectKeys` rotates the master key from `master-1` to `master-2`
- * without touching any event, and a fresh runtime holding only `master-2`
- * reads both customers. Destroying one customer's key makes its declared
- * fields read as their erased values — its load still succeeds — while the
- * other customer is untouched. A rebuild of the read model, which skips
- * events with erased fields, leaves only the remaining customer.
+ * without touching any event.
+ *
+ * Then the first customer asks to be erased: `requestErasure` opens the
+ * request, their last email change lands while the mailing list is paused,
+ * and `forget` runs. The directory loses the row in the forgetting
+ * transaction; the mailing list loses it when it reaches the marker, after
+ * applying the email change it had not seen yet. No snapshot, no load and no
+ * read model still shows the customer, a write about them is refused with
+ * `SubjectForgotten`, the request reads as met, `verifyForgotten` finds
+ * nothing, and the other customer is whole.
  */
 import { randomBytes } from "node:crypto";
 import {
@@ -38,14 +45,16 @@ import {
 } from "@lemol/framework/monolith-pg";
 import {
 	KeyWrap,
-	SubjectKeys,
+	type SubjectKeys,
 	encrypted,
 	layerLocalKeyWrap,
 	rewrapSubjectKeys,
 } from "@lemol/framework/privacy";
 import {
+	installPgErasure,
 	installPgSubjectKeys,
 	layerPgSubjectKeys,
+	makePgErasure,
 } from "@lemol/framework/privacy-pg";
 import {
 	installPgSubscriptions,
@@ -190,57 +199,100 @@ const CustomerRepositoryLive = Layer.effect(
 	}),
 );
 
-const DIRECTORY_TABLE_SQL = `CREATE TABLE IF NOT EXISTS customer_directory (
+const READ_MODELS_SQL = [
+	`CREATE TABLE IF NOT EXISTS customer_directory (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   email TEXT NOT NULL
-)`;
+)`,
+	`CREATE TABLE IF NOT EXISTS mailing_list (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL
+)`,
+];
 
 const sqlClient = Effect.service(SqlClient);
 
-// Reads through the same protection; an event with erased fields is skipped.
+// Inline: the bus applies it in each command's transaction, and `forget` in
+// its own. `forget` finds the customer's row by id; it needs no key.
 const directory = defineProjection({
 	name: "customer_directory",
 	on: [
-		on(
-			customerSource,
-			{
-				CustomerRegistered: (event) =>
-					Effect.flatMap(
-						sqlClient,
-						(sql) =>
-							sql`INSERT INTO customer_directory (id, name, email) VALUES (${event.id}, ${event.name}, ${event.email})`,
-					),
-				EmailChanged: (event) =>
-					Effect.flatMap(
-						sqlClient,
-						(sql) =>
-							sql`UPDATE customer_directory SET email = ${event.email} WHERE id = ${event.id}`,
-					),
-			},
-			{ erased: "skip" },
-		),
+		on(customerSource, {
+			CustomerRegistered: (event) =>
+				Effect.flatMap(
+					sqlClient,
+					(sql) =>
+						sql`INSERT INTO customer_directory (id, name, email) VALUES (${event.id}, ${event.name}, ${event.email})`,
+				),
+			EmailChanged: (event) =>
+				Effect.flatMap(
+					sqlClient,
+					(sql) =>
+						sql`UPDATE customer_directory SET email = ${event.email} WHERE id = ${event.id}`,
+				),
+		}),
 	],
+	forget: (subject) =>
+		Effect.flatMap(
+			sqlClient,
+			(sql) => sql`DELETE FROM customer_directory WHERE id = ${subject}`,
+		),
 	reset: Effect.flatMap(sqlClient, (sql) => sql`TRUNCATE customer_directory`),
 });
 
+// Behind a checkpoint: it reaches the marker in log order, after every event
+// before it.
+const mailingList = defineProjection({
+	name: "mailing_list",
+	on: [
+		on(customerSource, {
+			CustomerRegistered: (event) =>
+				Effect.flatMap(
+					sqlClient,
+					(sql) =>
+						sql`INSERT INTO mailing_list (id, email) VALUES (${event.id}, ${event.email})`,
+				),
+			EmailChanged: (event) =>
+				Effect.flatMap(
+					sqlClient,
+					(sql) =>
+						sql`UPDATE mailing_list SET email = ${event.email} WHERE id = ${event.id}`,
+				),
+		}),
+	],
+	forget: (subject) =>
+		Effect.flatMap(
+			sqlClient,
+			(sql) => sql`DELETE FROM mailing_list WHERE id = ${subject}`,
+		),
+	reset: Effect.flatMap(sqlClient, (sql) => sql`TRUNCATE mailing_list`),
+});
+
+interface Row {
+	readonly id: string;
+	readonly name?: string;
+	readonly email: string;
+}
+
 const readDirectory = Effect.flatMap(
 	sqlClient,
-	(sql) =>
-		sql<{
-			readonly id: string;
-			readonly name: string;
-			readonly email: string;
-		}>`SELECT id, name, email FROM customer_directory ORDER BY id`,
+	(sql) => sql<Row>`SELECT id, name, email FROM customer_directory ORDER BY id`,
 );
 
-const formatDirectory = (
-	rows: ReadonlyArray<{
-		readonly id: string;
-		readonly name: string;
-		readonly email: string;
-	}>,
-) => rows.map((row) => `${row.id} (${row.name}, ${row.email})`).join(", ");
+const readMailingList = Effect.flatMap(
+	sqlClient,
+	(sql) => sql<Row>`SELECT id, email FROM mailing_list ORDER BY id`,
+);
+
+const formatRows = (rows: ReadonlyArray<Row>) =>
+	rows
+		.map((row) =>
+			row.name === undefined
+				? `${row.id} (${row.email})`
+				: `${row.id} (${row.name}, ${row.email})`,
+		)
+		.join(", ");
 
 const model: AggregateModel<
 	string,
@@ -282,9 +334,13 @@ const Master2Wrap = layerLocalKeyWrap(
 ).pipe(Layer.orDie);
 
 const makeAppLayer = (wrap: Layer.Layer<KeyWrap>) =>
-	makePgCommandBusLayer<CustomerCommand, CustomerError, CustomerRepository>({
+	makePgCommandBusLayer<
+		CustomerCommand,
+		CustomerError,
+		CustomerRepository | SubjectKeys
+	>({
 		workflows,
-		projections: [],
+		projections: [directory],
 	}).pipe(
 		Layer.provideMerge(CustomerRepositoryLive),
 		Layer.provideMerge(
@@ -302,11 +358,19 @@ const holdsPlaintext = (rows: ReadonlyArray<{ readonly payload: string }>) =>
 			row.payload.includes("example.com"),
 	);
 
+const holdsAlice = (rows: ReadonlyArray<Row>) =>
+	rows.some(
+		(row) =>
+			row.id === "cust-1" ||
+			row.name === "Alice" ||
+			row.email.startsWith("alice"),
+	);
+
 const phaseBeforeRotation = Effect.gen(function* () {
 	const sql = yield* SqlClient;
 	const bus = yield* Effect.service(Bus);
 	const customers = yield* Effect.service(CustomerRepository);
-	const projector = yield* makePgProjector(directory);
+	const mailing = yield* makePgProjector(mailingList);
 
 	yield* say(
 		"1. Two customers, their names and emails sealed under SubjectKeys (master-1)",
@@ -335,14 +399,15 @@ const phaseBeforeRotation = Effect.gen(function* () {
 	});
 
 	// Loading after 2 events writes a sealed snapshot for each customer.
-	const aliceBefore = yield* customers.load("cust-1");
-	const bobBefore = yield* customers.load("cust-2");
-
-	yield* projector.catchUp;
+	yield* customers.load("cust-1");
+	yield* customers.load("cust-2");
+	yield* mailing.catchUp;
 
 	const directoryBefore = yield* readDirectory;
+	const mailingBefore = yield* readMailingList;
 
-	yield* say(`    directory: ${formatDirectory(directoryBefore)}`);
+	yield* say(`    directory (inline): ${formatRows(directoryBefore)}`);
+	yield* say(`    mailing list (behind): ${formatRows(mailingBefore)}`);
 
 	const rawEvents = yield* sql<{ readonly payload: string }>`
 		SELECT payload::text AS payload FROM events ORDER BY global_seq
@@ -358,33 +423,24 @@ const phaseBeforeRotation = Effect.gen(function* () {
 	yield* say(
 		`    ${rawEvents.length} events, ${rawSnapshots.length} snapshots, plaintext in store: ${plaintextInStore}`,
 	);
-	yield* say(`    a stored name: ${JSON.parse(rawEvents[0]!.payload).name}`);
 
-	yield* say("2. Rotate master key without rewriting any event");
+	yield* say("2. Rotate the master key without rewriting any event");
 
 	const from = yield* KeyWrap;
 	const to = yield* Effect.provide(Effect.service(KeyWrap), Master2Wrap);
 	const rotation = yield* rewrapSubjectKeys({ from, to });
-
-	const wrappedByRows = yield* sql<{ readonly wrapped_by: string }>`
-		SELECT wrapped_by FROM subject_keys ORDER BY subject
-	`;
 
 	yield* say(
 		`    rewrapped ${rotation.rewrapped} keys from ${from.masterKeyId} to ${to.masterKeyId}`,
 	);
 
 	return {
-		aliceBefore: `${aliceBefore.state.name}:${aliceBefore.state.email}`,
-		bobBefore: `${bobBefore.state.name}:${bobBefore.state.email}`,
 		plaintextInStore,
 		eventCountBefore: rawEvents.length,
 		snapshotCountBefore: rawSnapshots.length,
 		directoryBeforeCount: directoryBefore.length,
+		mailingBeforeCount: mailingBefore.length,
 		rewrappedCount: rotation.rewrapped,
-		allOnMaster2:
-			wrappedByRows.length === 2 &&
-			wrappedByRows.every((row) => row.wrapped_by === "master-2"),
 	};
 });
 
@@ -392,99 +448,135 @@ const phaseAfterRotation = Effect.gen(function* () {
 	const sql = yield* SqlClient;
 	const bus = yield* Effect.service(Bus);
 	const customers = yield* Effect.service(CustomerRepository);
-	const keys = yield* SubjectKeys;
-	const projector = yield* makePgProjector(directory);
+	const mailing = yield* makePgProjector(mailingList);
 
-	// A second view of the same table without snapshots, so we can check that
-	// the forgotten customer's events themselves read as erased too.
+	const erasure = yield* makePgErasure({
+		sources: [customerSource],
+		projections: [directory],
+	});
+
+	// A view of the same log without snapshots: the forgotten customer's
+	// events themselves read as erased.
 	const customersEventsOnly = yield* makePgRepository({
 		...customerSource,
 		evolve: evolveCustomer,
 		initial: initialCustomer,
 	});
 
-	// Fresh runtime holding only master-2 still opens both customers.
-	const aliceAfterRotate = yield* customers.load("cust-1");
-	const bobAfterRotate = yield* customers.load("cust-2");
+	const bobBefore = yield* customers.load("cust-2");
 
 	yield* say(
-		`    master-2 opens both: ${aliceAfterRotate.state.name} (${aliceAfterRotate.state.email}), ${bobAfterRotate.state.name} (${bobAfterRotate.state.email})`,
+		`    master-2 opens ${bobBefore.state.name} (${bobBefore.state.email})`,
 	);
 
-	yield* say("3. Forget cust-1 by destroying its key (no event is rewritten)");
-	yield* keys.destroy("cust-1");
+	yield* say("3. cust-1 asks to be erased; their last change lands first");
+	yield* erasure.requestErasure("cust-1");
+	yield* bus.dispatch({
+		_tag: "ChangeEmail",
+		id: "cust-1",
+		email: "alice+3@example.com",
+	});
 
-	const cust1Status = yield* keys.status("cust-1");
-	const directoryStillHasCopy = yield* readDirectory;
+	const open = yield* erasure.erasureRequests({ status: "open" });
 
-	yield* say(`    cust-1 key status: ${cust1Status.state}`);
+	yield* say(`    open requests: ${open.map((entry) => entry.subject)}`);
+
+	yield* say("4. forget cust-1: one transaction, one marker in the log");
+
+	const forgotten = yield* erasure.forget("cust-1", {
+		reason: "erasure request 2026-118",
+		actor: "dpo-2",
+	});
+
+	const snapshotsOfAlice = yield* sql<{ readonly count: string }>`
+		SELECT count(*)::text AS count FROM snapshots WHERE aggregate_id = 'cust-1'
+	`;
+
+	const directoryAfter = yield* readDirectory;
+
 	yield* say(
-		`    existing read model still holds its copy: ${formatDirectory(directoryStillHasCopy)}`,
+		`    marker appended: ${forgotten.appended}, snapshots deleted: ${forgotten.snapshotsDeleted}`,
 	);
+	yield* say(
+		`    directory, in the same transaction: ${formatRows(directoryAfter)}`,
+	);
+
+	// The paused mailing list catches up: the email change, then the marker.
+	yield* mailing.catchUp;
+
+	const mailingAfter = yield* readMailingList;
+
+	yield* say(`    mailing list, at the marker: ${formatRows(mailingAfter)}`);
 
 	yield* say(
-		"4. cust-1 loads with its erased values, a write about it is refused; cust-2 is intact",
+		"5. cust-1 loads erased, a write about it is refused; cust-2 is whole",
 	);
 
-	const fromSnapshot = yield* customers.load("cust-1");
+	const fromLoad = yield* customers.load("cust-1");
 	const fromEvents = yield* customersEventsOnly.load("cust-1");
 	const write = yield* Effect.result(
 		bus.dispatch({
 			_tag: "ChangeEmail",
 			id: "cust-1",
-			email: "alice+3@example.com",
+			email: "alice+4@example.com",
 		}),
 	);
 
-	const bobAfterForget = yield* customers.load("cust-2");
+	const bob = yield* customers.load("cust-2");
 
 	const writeError = Result.isFailure(write)
 		? (write.failure as { readonly _tag?: string })._tag
 		: undefined;
 
 	yield* say(
-		`    cust-1 loads erased: (${fromSnapshot.state.name}, ${fromSnapshot.state.email}) from its snapshot, (${fromEvents.state.name}, ${fromEvents.state.email}) from its events`,
+		`    cust-1 loads erased: (${fromLoad.state.name}, ${fromLoad.state.email}) at v${fromLoad.version}`,
 	);
 	yield* say(`    a new email for cust-1 is refused: ${writeError}`);
 	yield* say(
-		`    cust-2 intact: ${bobAfterForget.state.name} (${bobAfterForget.state.email}) at v${bobAfterForget.version}`,
+		`    cust-2 whole: ${bob.state.name} (${bob.state.email}) at v${bob.version}`,
 	);
 
-	yield* say("5. Rebuild skips cust-1's erased events and keeps cust-2");
-	yield* bus.dispatch({
-		_tag: "ChangeEmail",
-		id: "cust-2",
-		email: "bob+new@example.com",
-	});
-	yield* projector.rebuild;
+	yield* say("6. The evidence: the ledger and what remains");
 
-	const directoryAfter = yield* readDirectory;
-	const eventCountAfter = yield* sql<{ readonly count: string }>`
-		SELECT count(*)::text AS count FROM events
-	`;
+	const stillOpen = yield* erasure.erasureRequests({ status: "open" });
+	const met = yield* erasure.erasureRequests({ status: "met" });
+	const verified = yield* erasure.verifyForgotten("cust-1");
 
-	yield* say(`    rebuilt directory: ${formatDirectory(directoryAfter)}`);
+	yield* say(
+		`    open: ${stillOpen.length}, met: ${met.map((entry) => entry.subject)}, remaining: ${verified.remaining.length}`,
+	);
+
+	yield* mailing.rebuild;
+
+	const rebuilt = yield* readMailingList;
+
+	yield* say(`    rebuilt mailing list: ${formatRows(rebuilt)}`);
 
 	const erased = (customer: Customer) =>
 		customer.name === "" && customer.email === "erased@invalid.example";
 
 	return {
-		openedUnderMaster2:
-			aliceAfterRotate.state.email === "alice+2@example.com" &&
-			bobAfterRotate.state.email === "bob+2@example.com",
-		cust1Destroyed: cust1Status.state === "destroyed",
-		directoryStillHasAlice: directoryStillHasCopy.some(
-			(row) => row.id === "cust-1",
-		),
-		snapshotErased: erased(fromSnapshot.state) && fromSnapshot.version === 2,
-		eventsErased: erased(fromEvents.state) && fromEvents.version === 2,
+		requestOpened: open.some((entry) => entry.subject === "cust-1"),
+		appended: forgotten.appended,
+		snapshotsDeleted: forgotten.snapshotsDeleted,
+		snapshotsOfAlice: Number(snapshotsOfAlice[0]?.count ?? -1),
+		directoryAfter: formatRows(directoryAfter),
+		directoryHoldsAlice: holdsAlice(directoryAfter),
+		mailingHoldsAlice: holdsAlice(mailingAfter),
+		mailingAfter: formatRows(mailingAfter),
+		loadErased: erased(fromLoad.state) && fromLoad.version === 3,
+		eventsErased: erased(fromEvents.state) && fromEvents.version === 3,
 		writeForgotten: writeError === "SubjectForgotten",
-		bobIntact:
-			bobAfterForget.state.name === "Bob" &&
-			bobAfterForget.state.email === "bob+2@example.com" &&
-			bobAfterForget.version === 2,
-		eventCountAfter: Number(eventCountAfter[0]?.count ?? 0),
-		directoryAfter: formatDirectory(directoryAfter),
+		bobWhole:
+			bob.state.name === "Bob" &&
+			bob.state.email === "bob+2@example.com" &&
+			bob.version === 2,
+		requestMet:
+			stillOpen.length === 0 &&
+			met.length === 1 &&
+			met[0]?.forgottenAt !== undefined,
+		remaining: verified.remaining.length,
+		rebuilt: formatRows(rebuilt),
 	};
 });
 
@@ -493,7 +585,8 @@ const program = Effect.gen(function* () {
 	yield* installPgCommandBus();
 	yield* installPgSubscriptions();
 	yield* installPgSubjectKeys();
-	yield* installSchema([DIRECTORY_TABLE_SQL]);
+	yield* installPgErasure();
+	yield* installSchema(READ_MODELS_SQL);
 
 	const before = yield* Effect.scoped(phaseBeforeRotation).pipe(
 		Effect.provide(makeAppLayer(Master1Wrap)),
@@ -513,23 +606,27 @@ const result = await Effect.runPromise(
 );
 
 if (
-	result.aliceBefore !== "Alice:alice+2@example.com" ||
-	result.bobBefore !== "Bob:bob+2@example.com" ||
 	result.plaintextInStore ||
 	result.eventCountBefore !== 4 ||
 	result.snapshotCountBefore !== 2 ||
 	result.directoryBeforeCount !== 2 ||
+	result.mailingBeforeCount !== 2 ||
 	result.rewrappedCount !== 2 ||
-	!result.allOnMaster2 ||
-	!result.openedUnderMaster2 ||
-	!result.cust1Destroyed ||
-	!result.directoryStillHasAlice ||
-	!result.snapshotErased ||
+	!result.requestOpened ||
+	!result.appended ||
+	result.snapshotsDeleted !== 1 ||
+	result.snapshotsOfAlice !== 0 ||
+	result.directoryHoldsAlice ||
+	result.directoryAfter !== "cust-2 (Bob, bob+2@example.com)" ||
+	result.mailingHoldsAlice ||
+	result.mailingAfter !== "cust-2 (bob+2@example.com)" ||
+	!result.loadErased ||
 	!result.eventsErased ||
 	!result.writeForgotten ||
-	!result.bobIntact ||
-	result.eventCountAfter !== 5 ||
-	result.directoryAfter !== "cust-2 (Bob, bob+new@example.com)"
+	!result.bobWhole ||
+	!result.requestMet ||
+	result.remaining !== 0 ||
+	result.rebuilt !== "cust-2 (bob+2@example.com)"
 ) {
 	throw new Error(`Unexpected outcome: ${JSON.stringify(result)}`);
 }

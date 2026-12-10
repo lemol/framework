@@ -35,6 +35,12 @@ export const balances = defineProjection({
 				),
 		}),
 	],
+	// The row names the owner: it goes at the account's `SubjectForgotten`.
+	forget: (subject) =>
+		Effect.flatMap(
+			Effect.service(SqlClient),
+			(sql) => sql`DELETE FROM account_balances WHERE id = ${subject}`,
+		),
 	// What `rebuild` runs before replaying the log.
 	reset: Effect.flatMap(
 		Effect.service(SqlClient),

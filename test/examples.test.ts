@@ -243,13 +243,20 @@ describe("examples", () => {
 				);
 				expect(result.output).toContain("plaintext in store: false");
 				expect(result.output).toContain(
-					"cust-1 loads erased: (, erased@invalid.example) from its snapshot, (, erased@invalid.example) from its events",
+					"directory, in the same transaction: cust-2 (Bob, bob+2@example.com)",
+				);
+				expect(result.output).toContain(
+					"mailing list, at the marker: cust-2 (bob+2@example.com)",
+				);
+				expect(result.output).toContain(
+					"cust-1 loads erased: (, erased@invalid.example) at v3",
 				);
 				expect(result.output).toContain(
 					"a new email for cust-1 is refused: SubjectForgotten",
 				);
+				expect(result.output).toContain("open: 0, met: cust-1, remaining: 0");
 				expect(result.output).toContain(
-					"rebuilt directory: cust-2 (Bob, bob+new@example.com)",
+					"rebuilt mailing list: cust-2 (bob+2@example.com)",
 				);
 				expect(result.exitCode).toBe(0);
 			}, 60_000);

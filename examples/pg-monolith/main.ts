@@ -99,6 +99,8 @@ const turnover = defineProjection({
 			Withdrawn: (event) => movement(event.id, event.amount),
 		}),
 	],
+	// Ids and amounts only: no declared field of the owner is kept here.
+	forget: "nothing to do",
 	reset: Effect.flatMap(
 		Effect.service(SqlClient),
 		(sql) => sql`TRUNCATE account_turnover`,
@@ -154,6 +156,11 @@ const balancesV2 = defineProjection({
 				),
 		}),
 	],
+	forget: (subject) =>
+		Effect.flatMap(
+			Effect.service(SqlClient),
+			(sql) => sql`DELETE FROM account_balances_v2 WHERE id = ${subject}`,
+		),
 	reset: Effect.flatMap(
 		Effect.service(SqlClient),
 		(sql) => sql`TRUNCATE account_balances_v2`,
