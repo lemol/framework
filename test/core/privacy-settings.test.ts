@@ -14,11 +14,12 @@ import {
 	claimPrivacyStores,
 	combine,
 	refuseOutsidePrivacy,
+	releasePrivacyStores,
 	underPrivacy,
 	unprotected,
 } from "@lemol/framework/core";
 import { gdpr, pciDss } from "@lemol/framework/privacy";
-import { Cause, Effect, Exit, Schema } from "effect";
+import { Cause, Effect, Exit, Schema, Scope } from "effect";
 
 const named = (name: string): Protection => ({
 	_tag: "Protection",
@@ -773,14 +774,14 @@ describe("a source built outside the preset", () => {
 		]);
 	});
 
-	test("before the preset is put in force is refused when it is", () => {
+	test("in a scope still open before the preset is put in force is refused when it is", () => {
 		const store = {};
+		const scope = Effect.runSync(Scope.make());
 
-		refuseOutsidePrivacy(
-			store,
-			source("Customer", Registered) as Parameters<
-				typeof refuseOutsidePrivacy
-			>[1],
+		Effect.runSync(
+			underPrivacy(source("Customer", Registered), at(store)).pipe(
+				Effect.provideService(Scope.Scope, scope),
+			),
 		);
 
 		expect(rulesOf(claimPrivacyStores(settingsOf(), [store]))).toEqual([
@@ -788,14 +789,14 @@ describe("a source built outside the preset", () => {
 		]);
 	});
 
-	test("is refused when a source under the preset is built on the same database", () => {
+	test("in a scope still open is refused when a source under the preset is built on the same database", () => {
 		const store = {};
+		const scope = Effect.runSync(Scope.make());
 
-		refuseOutsidePrivacy(
-			store,
-			source("Customer", Registered) as Parameters<
-				typeof refuseOutsidePrivacy
-			>[1],
+		Effect.runSync(
+			underPrivacy(source("Customer", Registered), at(store)).pipe(
+				Effect.provideService(Scope.Scope, scope),
+			),
 		);
 
 		const error = violation(
@@ -805,6 +806,100 @@ describe("a source built outside the preset", () => {
 		expect(rulesOf(error.findings)).toEqual([
 			["outside-preset", "Customer", "email", "GDPR Art. 32(1)(a)"],
 		]);
+	});
+
+	test("in a scope that has closed is forgotten: a preset put in force later starts", () => {
+		const store = {};
+		const scope = Effect.runSync(Scope.make());
+
+		Effect.runSync(
+			underPrivacy(source("Customer", Registered), at(store)).pipe(
+				Effect.provideService(Scope.Scope, scope),
+			),
+		);
+		Effect.runSync(Scope.close(scope, Exit.void));
+
+		expect(claimPrivacyStores(settingsOf(), [store])).toEqual([]);
+		expect(
+			Exit.isSuccess(
+				placed(source("Order", Registered), settingsOf(), at(store)),
+			),
+		).toBe(true);
+	});
+
+	test("with no scope is held only to the preset in force when it is built", () => {
+		const store = {};
+
+		expect(
+			Exit.isSuccess(
+				Effect.runSyncExit(
+					underPrivacy(source("Customer", Registered), at(store)),
+				),
+			),
+		).toBe(true);
+		expect(claimPrivacyStores(settingsOf(), [store])).toEqual([]);
+	});
+
+	test("after the preset that held its database is released is let be", () => {
+		const store = {};
+		const settings = settingsOf();
+
+		claimPrivacyStores(settings, [store]);
+		releasePrivacyStores(settings);
+
+		expect(
+			Exit.isSuccess(
+				Effect.runSyncExit(
+					underPrivacy(source("Customer", Registered), at(store)),
+				),
+			),
+		).toBe(true);
+		expect(() =>
+			refuseOutsidePrivacy(
+				store,
+				source("Customer", Registered) as Parameters<
+					typeof refuseOutsidePrivacy
+				>[1],
+			),
+		).not.toThrow();
+	});
+
+	test("on a database a place under the preset claimed is let be once that preset is released", () => {
+		const store = {};
+		const settings = settingsOf();
+
+		expect(
+			Exit.isSuccess(placed(source("Order", Registered), settings, at(store))),
+		).toBe(true);
+
+		releasePrivacyStores(settings);
+
+		expect(
+			Exit.isSuccess(
+				Effect.runSyncExit(
+					underPrivacy(source("Customer", Registered), at(store)),
+				),
+			),
+		).toBe(true);
+	});
+
+	test("is still refused by a later preset when an earlier one is released", () => {
+		const store = {};
+		const earlier = settingsOf();
+		const later = settingsOf();
+
+		claimPrivacyStores(earlier, [store]);
+		claimPrivacyStores(later, [store]);
+		releasePrivacyStores(earlier);
+
+		expect(() =>
+			refuseOutsidePrivacy(
+				store,
+				source("Customer", Registered) as Parameters<
+					typeof refuseOutsidePrivacy
+				>[1],
+			),
+		).toThrow(PolicyViolation);
 	});
 
 	test("with no declared field, or on another database, is let be", () => {

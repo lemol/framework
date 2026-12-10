@@ -13,6 +13,7 @@ import {
 	type Preset,
 	PrivacySettings,
 	type Protection,
+	releasePrivacyStores,
 	type ProtectionTarget,
 } from "@lemol/framework/core";
 import { Context, Effect, Layer, Option } from "effect";
@@ -71,8 +72,8 @@ const encryptedWith = (
  * naming the source, the path and the clause, so the application fails at
  * start. So does a source with a declared field built outside this layer
  * on a database handle it is in force for: one this layer is built with,
- * or one a source under it is built on. With no `layerPrivacy`, nothing
- * changes.
+ * or one a source under it is built on, for as long as this layer is
+ * in force. With no `layerPrivacy`, nothing changes.
  *
  * A preset serves its regime's clauses; it does not make an application
  * compliant.
@@ -116,8 +117,13 @@ export const layerPrivacy = (
 				},
 			});
 
-			// Every handle this layer is built with is held to the preset: a
-			// source built on one outside the layer is refused.
+			// Every handle this layer is built with is held to the preset, as
+			// is each a place under it is built on, until the layer is
+			// released: a source built on one outside the layer is refused.
+			yield* Effect.addFinalizer(() =>
+				Effect.sync(() => releasePrivacyStores(settings)),
+			);
+
 			const outside = claimPrivacyStores(settings, context.mapUnsafe.values());
 
 			if (outside.length > 0) {

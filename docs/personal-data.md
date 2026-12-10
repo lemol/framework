@@ -23,7 +23,7 @@ application must assess which obligations apply and implement the remaining work
 | HIPAA 164.528 | `accesses`, `recordAccess` | Identify and record actual reportable disclosures, including recipients and details, even when a protected read was logged. |
 | PCI DSS 3 | `definePolicy`, `checkPolicy`, `encrypted` | Forbid card-verification data after authorization under 3.3.1; encryption does not permit its retention. Control keys and retention. |
 | PCI DSS 10 | `withAccess`, `recordAccess` | Collect, protect, review and retain audit logs across systems. |
-| GDPR, HIPAA and PCI DSS: presets | `gdpr`, `hipaa`, `pciDss`, `definePreset`, `combine`, `PresetConflict`, `layerPrivacy`, `describePrivacy`, `PrivacySettings`, `unprotected`, `isAsStrict`, `presetSettingValue`, `claimPrivacyStores`, `refuseOutsidePrivacy` | Choose the regimes that apply, decide where two disagree, and meet what each regime asks that no setting provides. A preset serves the clauses it names, and certifies nothing. |
+| GDPR, HIPAA and PCI DSS: presets | `gdpr`, `hipaa`, `pciDss`, `definePreset`, `combine`, `PresetConflict`, `layerPrivacy`, `describePrivacy`, `PrivacySettings`, `unprotected`, `isAsStrict`, `presetSettingValue`, `claimPrivacyStores`, `releasePrivacyStores`, `refuseOutsidePrivacy` | Choose the regimes that apply, decide where two disagree, and meet what each regime asks that no setting provides. A preset serves the clauses it names, and certifies nothing. |
 | Protection reference operations | `keptValuePrefix`, `KeptValues`, `SyncKeptValues`, `BatchKeptValues`, `snapshotOwner`, `messageOwnerPrefix`, `messageOwner`, `parseMessageOwner`, `slotOf`, `formatKeptReference`, `parseKeptReference`, `isKeptApartProtection`, `hasKeptReference` | Operate the value store and protect its references and copies, including queued message values. |
 | GDPR Art. 5 and 30: declaration and inventory | `PersonalDeclarationError`, `personalAnnotationKey`, `notPersonalAnnotationKey`, `knownPersonalCategories`, `specialPersonalCategories`, `aggregateSubject`, `isAggregateSubject`, `classifyPersonalCategory`, `isSpecialPersonalCategory`, `resolvePersonalLabel`, `personalFields`, `declaredPersonalFields`, `undeclaredFields`, `checkSourceSubject`, `warnUnretainedSources` | Declare fields accurately and maintain a complete inventory. |
 | HIPAA 164.312: read scope | `ReadScope`, `readingAs`, `readingFor`, `AccessCall`, `oneAccessCall`, `accessKey`, `accessNotDeclared`, `isAccessNotDeclared` | Authenticate callers and supply accurate purpose and identity. |
@@ -166,16 +166,26 @@ A preset's own `rules` run over every source built under it so far, the one
 being built with them, so a rule over the whole application refuses the
 source that breaks it; a finding keeps the clause its rule gives. A rule
 that asks for a source to be present answers at the first source built, so
-write rules about what is there.
+write rules about what is there. Each source built runs the rules over all
+before it, so the check grows with the square of the number of sources: a
+few hundred cost milliseconds, a few thousand seconds.
 
 A source built outside `layerPrivacy` takes nothing from it. Where it is
 built on a database handle the preset is in force for — one `layerPrivacy`
 is built with, or one a source under it is built on — and declares a field,
 it is refused at start with an `outside-preset` finding for each field,
-whichever is built first; a repository constructed directly with `new
-SQLiteRepository` or `new AsyncSQLiteRepository` is held the same way. A
-source on a handle the preset never sees, such as a second connection pool,
-is not caught: give `layerPrivacy` the database layer the stores use.
+whichever of the two is built first; a repository constructed directly with
+`new SQLiteRepository` or `new AsyncSQLiteRepository` is held the same way.
+Each lasts only as long as what made it. The preset is in force for a handle
+until the `layerPrivacy` that put it there is released: a run with no
+`layerPrivacy` after that, on the same handle, builds as it always did. A
+source built outside the preset is remembered until the scope it was built
+in closes — the layer that builds it — so a seed or migration run that has
+finished does not refuse the application that starts after it; one built
+with no scope at all, such as a repository constructed directly, is held
+only to the preset in force when it is built. A source on a handle the
+preset never sees, such as a second connection pool, is not caught: give
+`layerPrivacy` the database layer the stores use.
 
 A preset written outside the package combines settings the framework's parts
 already read, and checks what it likes at start with its own `rules`. A

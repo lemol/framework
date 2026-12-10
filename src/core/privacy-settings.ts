@@ -1,4 +1,4 @@
-import { Context, Effect, Option, type Schema } from "effect";
+import { Context, Effect, Option, type Schema, Scope } from "effect";
 import { aggregateSubject, declaredPersonalFields } from "./personal";
 import type { PersonalSubject } from "./personal";
 import {
@@ -233,20 +233,28 @@ export interface PrivacyProtections {
 		| undefined;
 }
 
-/** Each database handle a preset is in force for, and the sources built on it outside one. */
+/**
+ * Each database handle a preset is in force for, and the sources built on
+ * it outside one. Both last only as long as what made them: a claim until
+ * the `layerPrivacy` that made it is released, a note until the scope its
+ * source was built in closes.
+ */
 interface Ledger {
 	settings: PrivacySettings | undefined;
-	readonly outside: Map<string, PolicySource>;
+	readonly outside: Set<PolicySource>;
 }
 
 const ledgers = new WeakMap<object, Ledger>();
+
+/** The handles each settings claimed, so its layer can release them. */
+const claims = new WeakMap<PrivacySettings, Set<object>>();
 
 const ledgerOf = (store: object): Ledger => {
 	const known = ledgers.get(store);
 
 	if (known !== undefined) return known;
 
-	const made: Ledger = { settings: undefined, outside: new Map() };
+	const made: Ledger = { settings: undefined, outside: new Set() };
 
 	ledgers.set(store, made);
 
@@ -263,6 +271,7 @@ export const claimPrivacyStores = (
 	stores: Iterable<unknown>,
 ): ReadonlyArray<PolicyFinding> => {
 	const findings: Array<PolicyFinding> = [];
+	const seen = new Set<string>();
 
 	for (const store of stores) {
 		if (
@@ -273,10 +282,16 @@ export const claimPrivacyStores = (
 		}
 
 		const ledger = ledgerOf(store);
+		const claimed = claims.get(settings) ?? new Set<object>();
 
 		ledger.settings = settings;
+		claimed.add(store);
+		claims.set(settings, claimed);
 
-		for (const source of ledger.outside.values()) {
+		for (const source of ledger.outside) {
+			if (seen.has(source.aggregateType)) continue;
+
+			seen.add(source.aggregateType);
 			findings.push(...settings.outside(source));
 		}
 	}
@@ -285,27 +300,70 @@ export const claimPrivacyStores = (
 };
 
 /**
+ * Take `settings` out of force for every handle it claimed, where no later
+ * preset has claimed it since. `layerPrivacy` runs it when its scope
+ * closes, so a handle outlives the composition that held it to a preset.
+ */
+export const releasePrivacyStores = (settings: PrivacySettings): void => {
+	for (const store of claims.get(settings) ?? []) {
+		const ledger = ledgerOf(store);
+
+		if (ledger.settings === settings) ledger.settings = undefined;
+	}
+
+	claims.delete(settings);
+};
+
+/**
  * Hold a source built with no preset in its context to the database it is
  * built on: where a preset is in force for that handle, a source with a
- * declared field is refused with `PolicyViolation`; else it is noted, so a
- * preset put in force for the handle later refuses it then.
+ * declared field is refused with `PolicyViolation`. A repository
+ * constructed directly calls it; it is held only to the preset in force
+ * when it is constructed.
  */
 export const refuseOutsidePrivacy = (
 	store: object,
 	source: PolicySource,
 ): void => {
-	const ledger = ledgerOf(store);
+	const settings = ledgerOf(store).settings;
 
-	if (ledger.settings === undefined) {
-		ledger.outside.set(source.aggregateType, source);
+	if (settings === undefined) return;
 
-		return;
-	}
-
-	const findings = ledger.settings.outside(source);
+	const findings = settings.outside(source);
 
 	if (findings.length > 0) throw new PolicyViolation(findings);
 };
+
+/**
+ * `refuseOutsidePrivacy` for a source a maker builds. Built in a scope — a
+ * layer — a source the handle's preset cannot yet see is noted until that
+ * scope closes, so a preset put in force for the handle meanwhile refuses
+ * it then. Built with no scope, it is held only to the preset in force now.
+ */
+const holdOutsidePrivacy = (
+	store: object,
+	source: PolicySource,
+): Effect.Effect<void> =>
+	Effect.flatMap(Effect.serviceOption(Scope.Scope), (scope) =>
+		Effect.suspend(() => {
+			const ledger = ledgerOf(store);
+
+			if (ledger.settings !== undefined || Option.isNone(scope)) {
+				refuseOutsidePrivacy(store, source);
+
+				return Effect.void;
+			}
+
+			ledger.outside.add(source);
+
+			return Scope.addFinalizer(
+				scope.value,
+				Effect.sync(() => {
+					ledger.outside.delete(source);
+				}),
+			);
+		}),
+	);
 
 /**
  * The settings of one preset, holding every place built under it. Made by
@@ -811,15 +869,14 @@ export const underPrivacy = <C extends PrivacyPlaceConfig>(
 			>;
 		}
 
-		return Effect.sync(() => {
-			refuseOutsidePrivacy(at.store, config as unknown as PolicySource);
-
-			return {
+		return Effect.as(
+			holdOutsidePrivacy(at.store, config as unknown as PolicySource),
+			{
 				config: isUnprotected(config.protect)
 					? { ...config, protect: undefined }
 					: config,
 				protect: undefined,
 				payload: undefined,
-			};
-		});
+			},
+		);
 	});

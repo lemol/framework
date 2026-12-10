@@ -8,6 +8,7 @@ import {
 	unprotected,
 } from "@lemol/framework/core";
 import {
+	AsyncSQLiteRepository,
 	SQLiteRepository,
 	SqliteAsyncDatabase,
 	SqliteDatabase,
@@ -520,15 +521,95 @@ describe.each([...sqliteDrivers])(
 			const { handle, under } = await setup();
 
 			try {
+				const constructed = await Effect.runPromise(
+					Effect.gen(function* () {
+						yield* makeSQLiteRepository(repositoryConfig);
+
+						return Result.try(
+							() => new SQLiteRepository(handle.db, repositoryConfig),
+						);
+					}).pipe(Effect.provide(under(gdpr()))),
+				);
+
+				expect(Result.isFailure(constructed)).toBe(true);
+				expect(
+					Result.isFailure(constructed) && constructed.failure,
+				).toBeInstanceOf(PolicyViolation);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("builds under gdpr() on a database an earlier run with no preset built on, once that run is over", async () => {
+			const { handle, db, under, rows } = await setup();
+
+			try {
+				await Effect.runPromise(
+					makeSQLiteRepository(repositoryConfig).pipe(Effect.provide(db)),
+				);
+				await Effect.runPromise(
+					Effect.scoped(
+						Layer.build(
+							Layer.effectDiscard(
+								Effect.asVoid(makeSQLiteRepository(repositoryConfig)),
+							).pipe(Layer.provide(db)),
+						),
+					),
+				);
+
+				await Effect.runPromise(
+					Effect.gen(function* () {
+						const customers = yield* makeSQLiteRepository(repositoryConfig);
+
+						Result.getOrThrow(
+							customers.save(
+								"cus-1",
+								0,
+								[registered("cus-1", "Secret Name", "secret@example.com")],
+								metadata,
+							),
+						);
+					}).pipe(Effect.provide(under(gdpr()))),
+				);
+
+				expect(role(rows().events, ["name", "email"], "Customer")).toEqual({
+					count: 1,
+					sealed: true,
+				});
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("with no layerPrivacy, stores what it stores on a database an earlier run held to gdpr(), once that run is over", async () => {
+			const { handle, db, under, rows } = await setup();
+
+			try {
 				await Effect.runPromise(
 					makeSQLiteRepository(repositoryConfig).pipe(
 						Effect.provide(under(gdpr())),
 					),
 				);
 
-				expect(() => new SQLiteRepository(handle.db, repositoryConfig)).toThrow(
-					PolicyViolation,
+				await Effect.runPromise(
+					Effect.gen(function* () {
+						const customers = yield* makeSQLiteRepository(repositoryConfig);
+
+						Result.getOrThrow(
+							customers.save(
+								"cus-1",
+								0,
+								[registered("cus-1", "Secret Name", "secret@example.com")],
+								metadata,
+							),
+						);
+					}).pipe(Effect.provide(db)),
 				);
+
+				expect(
+					() => new SQLiteRepository(handle.db, repositoryConfig),
+				).not.toThrow();
+				expect(JSON.stringify(rows().events)).toContain("secret@example.com");
 			} finally {
 				handle.close();
 			}
@@ -733,6 +814,32 @@ describe.each([...asyncSqliteDrivers])(
 
 				expect(error).toBeInstanceOf(PolicyViolation);
 				expect(error.message).toContain("GDPR Art. 32(1)(a)");
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("refuses a repository constructed directly on a database the preset is in force for", async () => {
+			const { handle, under } = await setup();
+
+			try {
+				const constructed = await Effect.runPromise(
+					Effect.gen(function* () {
+						yield* makeAsyncSQLiteRepository(repositoryConfig);
+
+						return Result.try(
+							() => new AsyncSQLiteRepository(handle.db, repositoryConfig),
+						);
+					}).pipe(Effect.provide(under(gdpr()))),
+				);
+
+				expect(Result.isFailure(constructed)).toBe(true);
+				expect(
+					Result.isFailure(constructed) && constructed.failure,
+				).toBeInstanceOf(PolicyViolation);
+				expect(
+					() => new AsyncSQLiteRepository(handle.db, repositoryConfig),
+				).not.toThrow();
 			} finally {
 				handle.close();
 			}
