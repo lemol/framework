@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { PolicyViolation } from "@lemol/framework/core";
 import * as privacy from "@lemol/framework/privacy";
 import * as pg from "@lemol/framework/privacy-pg";
 import * as pgRewrite from "@lemol/framework/privacy-pg/rewrite";
 import * as sqlite from "@lemol/framework/privacy-sqlite";
 import * as sqliteRewrite from "@lemol/framework/privacy-sqlite/rewrite";
+import * as personal from "../src/core/personal";
+import * as policy from "../src/core/policy";
 
 const capabilities = (guide: string) => {
 	const table = guide.split("<!-- capabilities -->")[1] ?? "";
@@ -17,23 +18,38 @@ const capabilities = (guide: string) => {
 		.join("\n");
 };
 
-test("the obligation table covers public privacy capabilities", () => {
-	const guide = readFileSync("docs/personal-data.md", "utf8");
-	const cells = capabilities(guide);
-
-	for (const name of new Set([
+const coverageNames = () =>
+	new Set([
 		...Object.keys(privacy),
 		...Object.keys(pgRewrite),
 		...Object.keys(pg),
 		...Object.keys(sqlite),
 		...Object.keys(sqliteRewrite),
-		PolicyViolation.name,
-	])) {
+		...Object.keys(personal),
+		...Object.keys(policy),
+	]);
+
+test("the obligation table covers public privacy capabilities", () => {
+	const guide = readFileSync("docs/personal-data.md", "utf8");
+	const cells = capabilities(guide);
+
+	for (const name of coverageNames()) {
 		expect(cells, name).toContain(`\`${name}\``);
 	}
 
 	expect(guide).toContain("helps implement");
 	expect(guide).not.toMatch(/\b(?:compliant|validated|anonymised)\b/i);
+});
+
+test("core policy and declaration exports are included in coverage", () => {
+	for (const name of [
+		"definePolicy",
+		"checkPolicy",
+		"personal",
+		"notPersonal",
+	]) {
+		expect(coverageNames()).toContain(name);
+	}
 });
 
 test("a prose mention does not count as a capability row", () => {
