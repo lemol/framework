@@ -75,18 +75,14 @@ export interface SubjectKeys {
 		version: number,
 	) => Effect.Effect<Uint8Array, SubjectForgotten | KeyWrapError | DataError>;
 	/**
-	 * `open`, with whose key it is: the subject an access record names. A
-	 * service without it is read through `open`, and a record names the
-	 * subject the current declarations give the field.
+	 * Whose key `open` just opened, from what it holds in memory: the subject
+	 * an access record names. Undefined when it holds nothing for the key;
+	 * a record then names the subject the current declarations give the
+	 * field. `open` is still what a read goes through, so a service that
+	 * wraps it keeps every read.
 	 */
-	readonly openWithSubject?:
-		| ((
-				keyId: string,
-				version: number,
-		  ) => Effect.Effect<
-				OpenedSubjectKey,
-				SubjectForgotten | KeyWrapError | DataError
-		  >)
+	readonly subjectOf?:
+		| ((keyId: string, version: number) => Effect.Effect<string | undefined>)
 		| undefined;
 	/**
 	 * Removes the wrapped bytes at once, in the transaction that asks — there
@@ -111,19 +107,13 @@ export const SubjectKeys = Context.Service<SubjectKeys>(
 	"@lemol/framework/privacy/SubjectKeys",
 );
 
-/** A key a stored value names, opened, with whose it is. */
-export interface OpenedSubjectKey {
-	readonly key: Uint8Array;
-	readonly subject: string;
-}
-
 /** Synchronous key access for transforms inside a SQLite transaction. */
 export interface SyncSubjectKeys {
 	readonly keyFor: (subject: string) => SubjectKey;
 	readonly open: (keyId: string, version: number) => Uint8Array;
-	/** `open`, with whose key it is; see `SubjectKeys.openWithSubject`. */
-	readonly openWithSubject?:
-		| ((keyId: string, version: number) => OpenedSubjectKey)
+	/** Whose key it is; see `SubjectKeys.subjectOf`. */
+	readonly subjectOf?:
+		| ((keyId: string, version: number) => string | undefined)
 		| undefined;
 }
 
@@ -418,13 +408,7 @@ export const layerSubjectKeys = (
 					return yield* useLiveRow(row);
 				});
 
-			const openWithSubject = (
-				keyId: string,
-				version: number,
-			): Effect.Effect<
-				OpenedSubjectKey,
-				SubjectForgotten | KeyWrapError | DataError
-			> =>
+			const open: SubjectKeys["open"] = (keyId, version) =>
 				Effect.gen(function* () {
 					const nowMillis = yield* Clock.currentTimeMillis;
 					const row = yield* store.byKeyId(keyId, version);
@@ -447,7 +431,7 @@ export const layerSubjectKeys = (
 
 					const hit = yield* cached(row);
 
-					if (hit !== undefined) return { key: hit, subject: row.subject };
+					if (hit !== undefined) return hit;
 
 					const key = yield* wrap.unwrap(
 						row.keyId,
@@ -457,11 +441,19 @@ export const layerSubjectKeys = (
 
 					yield* remember(row, key);
 
-					return { key, subject: row.subject };
+					return key;
 				});
 
-			const open: SubjectKeys["open"] = (keyId, version) =>
-				Effect.map(openWithSubject(keyId, version), (opened) => opened.key);
+			// Every key `open` hands back is in the cache, expired or not, until
+			// a destroy drops it.
+			const subjectOf: NonNullable<SubjectKeys["subjectOf"]> = (
+				keyId,
+				version,
+			) =>
+				Effect.map(
+					SynchronizedRef.get(cache),
+					(entries) => entries.get(cacheKeyOf(keyId, version))?.subject,
+				);
 
 			const destroy: SubjectKeys["destroy"] = (subject) =>
 				Effect.gen(function* () {
@@ -537,7 +529,7 @@ export const layerSubjectKeys = (
 			return SubjectKeys.of({
 				keyFor,
 				open,
-				openWithSubject,
+				subjectOf,
 				destroy,
 				status,
 				rotateSubject,

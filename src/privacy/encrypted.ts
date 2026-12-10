@@ -323,7 +323,7 @@ const cipherFailed =
 		);
 
 /** What a transform needs of the keys: `SubjectKeys`, or the synchronous pair lifted. */
-type TransformKeys = Pick<SubjectKeys, "keyFor" | "open" | "openWithSubject">;
+type TransformKeys = Pick<SubjectKeys, "keyFor" | "open" | "subjectOf">;
 
 /** The access log in scope when the transform is made, if there is one. */
 const builtAccessLog: Effect.Effect<AccessLog | undefined> = Effect.map(
@@ -449,15 +449,11 @@ export function encrypted(
 									catch: (error) =>
 										error as SubjectForgotten | KeyWrapError | DataError,
 								}),
-							...(keys.openWithSubject === undefined
+							...(keys.subjectOf === undefined
 								? {}
 								: {
-										openWithSubject: (id: string, version: number) =>
-											Effect.try({
-												try: () => keys.openWithSubject!(id, version),
-												catch: (error) =>
-													error as SubjectForgotten | KeyWrapError | DataError,
-											}),
+										subjectOf: (id: string, version: number) =>
+											Effect.sync(() => keys.subjectOf!(id, version)),
 									}),
 						};
 
@@ -837,9 +833,12 @@ const makeTransform = (
 			}
 
 			// Each key the page names, opened once; undefined once it is gone.
+			// Whose each is comes after `open`, so a service that wraps `open`
+			// still sees every read.
 			const opened = new Map<
 				string,
-				{ readonly key: Uint8Array; readonly subject?: string } | undefined
+				| { readonly key: Uint8Array; readonly subject: string | undefined }
+				| undefined
 			>();
 
 			for (const values of parsed) {
@@ -848,33 +847,27 @@ const makeTransform = (
 
 					if (opened.has(name)) continue;
 
-					const opening: Effect.Effect<
-						{ readonly key: Uint8Array; readonly subject?: string },
-						SubjectForgotten | KeyWrapError | DataError
-					> =
-						keys.openWithSubject === undefined
-							? Effect.map(keys.open(value.keyId, value.version), (key) => ({
-									key,
-								}))
-							: keys.openWithSubject(value.keyId, value.version);
+					const key = yield* keys.open(value.keyId, value.version).pipe(
+						Effect.map((key): Uint8Array | undefined => key),
+						Effect.catchTag("SubjectForgotten", () =>
+							Effect.succeed(undefined),
+						),
+						Effect.catchTag("KeyWrapError", (error) =>
+							Effect.fail(keyWrapFailed(error)),
+						),
+					);
 
 					opened.set(
 						name,
-						yield* opening.pipe(
-							Effect.map(
-								(
-									found,
-								):
-									| { readonly key: Uint8Array; readonly subject?: string }
-									| undefined => found,
-							),
-							Effect.catchTag("SubjectForgotten", () =>
-								Effect.succeed(undefined),
-							),
-							Effect.catchTag("KeyWrapError", (error) =>
-								Effect.fail(keyWrapFailed(error)),
-							),
-						),
+						key === undefined
+							? undefined
+							: {
+									key,
+									subject:
+										keys.subjectOf === undefined
+											? undefined
+											: yield* keys.subjectOf(value.keyId, value.version),
+								},
 					);
 				}
 			}
