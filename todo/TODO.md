@@ -10,7 +10,6 @@
 
 - [ ] [33 - Declared fields can be kept out of the log, in a table that is erased and corrected](./retention-and-privacy/33-declared-fields-can-be-kept-out-of-the-log-in-a-table-that.md)
 - [ ] [34 - Queued commands and outbox messages protect declared fields and do not outlive their subject](./retention-and-privacy/34-queued-commands-and-outbox-messages-protect-declared-fields.md)
-- [ ] [36 - A stored payload can be rewritten on purpose, to adopt protection or to redact, and leaves a record](./retention-and-privacy/36-a-stored-payload-can-be-rewritten-on-purpose-to-adopt.md)
 - [ ] [38 - Retention rules end data on a schedule, an erasure waits for a duty to keep, and a hold stops both](./retention-and-privacy/38-retention-rules-end-data-on-a-schedule-an-erasure-waits-for.md)
 - [ ] [40 - A test can show a subject is gone: nothing the framework stores still holds their values](./retention-and-privacy/40-a-test-can-show-a-subject-is-gone-nothing-the-framework.md)
 - [ ] [44 - A policy says what each category of data requires, and a model that breaks it is refused at start](./retention-and-privacy/44-a-policy-says-what-each-category-of-data-requires-and-a.md)

@@ -2,6 +2,9 @@
 title: A stored payload can be rewritten on purpose, to adopt protection or to
   redact, and leaves a record
 depends_on: [30, 31]
+group: Retention and privacy
+completed_at: 2026-12-10T06:59:37Z
+outcome: completed
 ---
 **Why.** Two cases have no other answer. A log written before protection holds its personal data in the clear, and declaring a field changes only what is written from then on. And personal data turns up where no declaration covers it: a diagnosis in a free-text note, a card number pasted into a comment. Marten rewrites stored events in place with masking rules (`ApplyEventDataMasking`), KurrentDB has a redaction tool that overwrites an event's data and flags it, Cratis Chronicle replaces a payload with a marker, and Akka ships a one-time migration for adopting its encryption. An immutable log is a discipline, not a law: a rewrite should be rare, said out loud and on the record.
 
@@ -60,3 +63,15 @@ Ship it as `examples/pg-adopt/main.ts`: a log of customers written in the clear,
 **Done when.** A log that predates protection can adopt it, and a value that should never have been stored can be removed, each leaving a record, and `bun run check` passes.
 
 **Out of scope.** Changing an event's type, order or stream; copying a log into a new one; rewriting backups.
+
+## Comments
+
+### @agent at 2026-12-10 06:59:37 +00:00
+
+Done in 4 slices (split by the splitter, split#1):
+- sqlite-rewrite-events  rewriteEvents and the event_rewrites record on SQLite and D1         landed 31149f0
+- sqlite-adopt-redact    adoptProtection and redact on SQLite and D1                          landed 9f86e23
+- pg-rewrite             rewriteEvents, adoptProtection and redact on Postgres, both drivers  landed ab81c7a
+- adopt-example-docs     pg-adopt example, README and the full gate                           this change
+
+run 01M9F6WME8K2X8D1M53K88CN7E
