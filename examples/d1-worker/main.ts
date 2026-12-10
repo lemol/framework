@@ -11,8 +11,12 @@
  */
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { parseProtectedValue } from "@lemol/framework/privacy";
 import { Miniflare } from "miniflare";
+
+// Whole names: a value as short as "Bob" can turn up in ciphertext by
+// chance, and the bank's accounts below are Alice's and Bob's in the clear.
+const ALICE = "Alice Liddell";
+const BOB = "Bob Marley";
 
 const built = await Bun.build({
 	entrypoints: [join(import.meta.dir, "worker.ts")],
@@ -132,8 +136,8 @@ try {
 	console.log(
 		"7. Declared customer fields are encrypted in D1, and one key destroys a customer",
 	);
-	const c1 = await call("POST", "/customers", { id: "a", name: "Alice" });
-	const c2 = await call("POST", "/customers", { id: "b", name: "Bob" });
+	const c1 = await call("POST", "/customers", { id: "a", name: ALICE });
+	const c2 = await call("POST", "/customers", { id: "b", name: BOB });
 
 	if (c1.status !== 201 || c2.status !== 201) {
 		throw new Error(
@@ -146,47 +150,24 @@ try {
 	if (
 		directoryBefore.status !== 200 ||
 		directoryBefore.body.length !== 2 ||
-		directoryBefore.body[0]?.name !== "Alice" ||
-		directoryBefore.body[1]?.name !== "Bob"
+		directoryBefore.body[0]?.name !== ALICE ||
+		directoryBefore.body[1]?.name !== BOB
 	) {
 		throw new Error(
 			`Expected both customers in directory before destroy, got ${directoryBefore.status} ${JSON.stringify(directoryBefore.body)}`,
 		);
 	}
 
-	const stored = await call("GET", "/customers-stored");
-	const storedEvents = stored.body.events as ReadonlyArray<{
-		aggregate_id: string;
-		payload: string;
-	}>;
+	// Neither name is in the events or the snapshots: sealed, as declared.
+	const atRest = await call("POST", "/find", {
+		values: [ALICE, BOB],
+		tables: ["events", "customer_snapshots"],
+	});
 
-	const storedSnapshots = stored.body.snapshots as ReadonlyArray<{
-		aggregate_id: string;
-		payload: string;
-	}>;
-
-	if (storedEvents.length !== 2 || storedSnapshots.length !== 2) {
-		throw new Error("Expected two customer events and two snapshots");
-	}
-
-	for (const row of [...storedEvents, ...storedSnapshots]) {
-		const payload = JSON.parse(row.payload) as Record<string, unknown>;
-		const sealed = payload["name"];
-
-		if (
-			typeof sealed !== "string" ||
-			typeof parseProtectedValue(sealed) === "string"
-		) {
-			throw new Error("Expected encrypted customer name at rest");
-		}
-
-		for (const value of Object.values(payload)) {
-			if (typeof value !== "string" || value === sealed) continue;
-
-			if (value !== "CustomerRegistered" && value !== row.aggregate_id) {
-				throw new Error(`Unexpected cleartext at rest: ${value}`);
-			}
-		}
+	if (atRest.status !== 200 || atRest.body.length !== 0) {
+		throw new Error(
+			`Expected no customer name at rest, got ${JSON.stringify(atRest.body)}`,
+		);
 	}
 
 	await call("POST", "/customers/a/forget");
@@ -194,14 +175,20 @@ try {
 	const alice = await call("GET", "/customers/a");
 	const bob = await call("GET", "/customers/b");
 	const directoryAfter = await call("POST", "/directory/rebuild");
+	// In no table of the database, the rebuilt directory among them.
+	const aliceLeft = await call("POST", "/find", { values: [ALICE] });
+	const bobLeft = await call("POST", "/find", { values: [BOB] });
 
 	console.log("    forgotten customer erased; other customer intact");
 
 	if (
 		alice.body.name !== "" ||
-		bob.body.name !== "Bob" ||
+		bob.body.name !== BOB ||
 		directoryAfter.body.length !== 1 ||
-		directoryAfter.body[0]?.name !== "Bob"
+		directoryAfter.body[0]?.name !== BOB ||
+		aliceLeft.status !== 200 ||
+		aliceLeft.body.length !== 0 ||
+		bobLeft.body.length !== 1
 	) {
 		throw new Error("Unexpected erasure or directory outcome");
 	}

@@ -26,6 +26,7 @@ import {
 	parseProtectedValue,
 } from "@lemol/framework/privacy";
 import {
+	findSqliteValues,
 	installSqliteSubjectKeys,
 	layerSqliteSubjectKeys,
 	makeSqliteSubjectIndex,
@@ -448,6 +449,17 @@ const program = Effect.gen(function* () {
 			rows[0]?.name !== "Bob"
 		) {
 			throw new Error("Unexpected erasure or directory");
+		}
+
+		// No table holds a's name any more, the rebuilt read model among
+		// them, and b's note, sealed, was never in one in the clear.
+		const aliceFound = yield* findSqliteValues(["Alice"]);
+		const noteFound = yield* findSqliteValues(["met at the conference"]);
+
+		if (aliceFound.length > 0 || noteFound.length > 0) {
+			throw new Error(
+				`Expected nothing in the clear: ${JSON.stringify([...aliceFound, ...noteFound])}`,
+			);
 		}
 
 		const after = yield* index.exportSubject("a");

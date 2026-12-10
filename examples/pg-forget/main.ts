@@ -22,7 +22,8 @@
  * applying the email change it had not seen yet. No snapshot, no load and no
  * read model still shows the customer, a write about them is refused with
  * `SubjectForgotten`, the request reads as met, `verifyForgotten` finds
- * nothing, and the other customer is whole.
+ * nothing, `findPgValues` finds none of their values in any table, and the
+ * other customer is whole.
  *
  * A third customer contests the accuracy of their data and asks for
  * processing to be restricted: `restrict` appends `SubjectRestricted`, both
@@ -69,6 +70,7 @@ import {
 	rewrapSubjectKeys,
 } from "@lemol/framework/privacy";
 import {
+	findPgValues,
 	installPgErasure,
 	installPgSubjectKeys,
 	layerPgSubjectKeys,
@@ -501,23 +503,19 @@ const makeAppLayer = (wrap: Layer.Layer<KeyWrap>) =>
 		),
 	);
 
-// A whole JSON string, or an address with its @: random base64url
-// ciphertext or reference can hold "Bob" by chance, never a quote or @.
-const holdsPlaintext = (rows: ReadonlyArray<{ readonly payload: string }>) =>
-	rows.some(
-		(row) =>
-			row.payload.includes('"Alice"') ||
-			row.payload.includes('"Bob"') ||
-			row.payload.includes("@example.com"),
-	);
+// Everything Alice gave, as she gave it. A value as short as "Bob" can turn
+// up in random ciphertext by chance; a whole address cannot.
+const aliceGave = [
+	"Alice",
+	"alice@example.com",
+	"alice+2@example.com",
+	"alice+3@example.com",
+];
+
+const bobGave = ["bob@example.com", "bob+2@example.com"];
 
 const holdsAlice = (rows: ReadonlyArray<Row>) =>
-	rows.some(
-		(row) =>
-			row.id === "cust-1" ||
-			row.name === "Alice" ||
-			row.email.startsWith("alice"),
-	);
+	rows.some((row) => row.id === "cust-1");
 
 const phaseBeforeRotation = Effect.gen(function* () {
 	const sql = yield* SqlClient;
@@ -562,16 +560,19 @@ const phaseBeforeRotation = Effect.gen(function* () {
 	yield* say(`    directory (inline): ${formatRows(directoryBefore)}`);
 	yield* say(`    mailing list (behind): ${formatRows(mailingBefore)}`);
 
-	const rawEvents = yield* sql<{ readonly payload: string }>`
-		SELECT payload::text AS payload FROM events ORDER BY global_seq
+	const rawEvents = yield* sql<{ readonly global_seq: string }>`
+		SELECT global_seq::text FROM events ORDER BY global_seq
 	`;
 
-	const rawSnapshots = yield* sql<{ readonly payload: string }>`
-		SELECT payload::text AS payload FROM snapshots ORDER BY aggregate_id
+	const rawSnapshots = yield* sql<{ readonly aggregate_id: string }>`
+		SELECT aggregate_id FROM snapshots ORDER BY aggregate_id
 	`;
 
+	// The read models hold them, as they should; the log and snapshots do not.
 	const plaintextInStore =
-		holdsPlaintext(rawEvents) || holdsPlaintext(rawSnapshots);
+		(yield* findPgValues([...aliceGave, ...bobGave], {
+			tables: ["events", "snapshots"],
+		})).length > 0;
 
 	yield* say(
 		`    ${rawEvents.length} events, ${rawSnapshots.length} snapshots, plaintext in store: ${plaintextInStore}`,
@@ -694,9 +695,15 @@ const phaseAfterRotation = Effect.gen(function* () {
 	const stillOpen = yield* erasure.erasureRequests({ status: "open" });
 	const met = yield* erasure.erasureRequests({ status: "met" });
 	const verified = yield* erasure.verifyForgotten("cust-1");
+	// Every table of the schema, the read models among them.
+	const aliceFound = yield* findPgValues(aliceGave);
+	const bobFound = yield* findPgValues(bobGave);
 
 	yield* say(
 		`    open: ${stillOpen.length}, met: ${met.map((entry) => entry.subject)}, remaining: ${verified.remaining.length}`,
+	);
+	yield* say(
+		`    Alice's values in any table: ${aliceFound.length}; Bob's: ${new Set(bobFound.map((found) => found.table)).size} tables`,
 	);
 
 	yield* say(
@@ -781,13 +788,8 @@ const phaseAfterRotation = Effect.gen(function* () {
 		? (refusedClaim.failure as { readonly _tag?: string })._tag
 		: undefined;
 
-	const stored = yield* sql<{ readonly row: string }>`
-		SELECT payload::text AS row FROM events
-		UNION ALL SELECT tag FROM events_tags
-		UNION ALL SELECT tag FROM events_tag_locks
-	`;
-
-	const addressStored = stored.some((each) => /dave@example/i.test(each.row));
+	const addressStored =
+		(yield* findPgValues(["dave@example.org", "Dave@Example.ORG"])).length > 0;
 
 	yield* say(`    tag: ${daveTag.replace(/\..*/, ".…")}`);
 	yield* say(
@@ -835,6 +837,8 @@ const phaseAfterRotation = Effect.gen(function* () {
 			met.length === 1 &&
 			met[0]?.forgottenAt !== undefined,
 		remaining: verified.remaining.length,
+		aliceFound,
+		bobTables: new Set(bobFound.map((found) => found.table)).size,
 		rebuilt: formatRows(rebuilt),
 		carolRestrictedStatus,
 		offerError,
@@ -897,6 +901,8 @@ if (
 	!result.bobWhole ||
 	!result.requestMet ||
 	result.remaining !== 0 ||
+	result.aliceFound.length !== 0 ||
+	result.bobTables === 0 ||
 	result.rebuilt !==
 		"cust-2 (bob+2@example.com), cust-3 (carol+corrected@example.com)" ||
 	result.carolRestrictedStatus !== "restricted" ||

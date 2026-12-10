@@ -174,6 +174,120 @@ handlers write to is the caller's to set up.
 [`examples/specs`](examples/specs/main.ts) specifies the bank this way and
 feeds its balances into SQLite in memory.
 
+A model with [declared fields](#personal-data) is specified the same way:
+`specify` folds and decides values, and a declared field is a value like any
+other. A projection over a source that is `encrypted()` needs `SubjectKeys`;
+`makeMemorySubjectKeys()` is one in memory, with fixed bytes, so the spec
+still needs no store. It has the shape of `privacy`'s service, built from
+`effect` alone:
+
+```ts
+import { SubjectKeys } from "@lemol/framework/privacy";
+import { makeMemorySubjectKeys } from "@lemol/framework/testing";
+
+const keys = makeMemorySubjectKeys();
+
+yield* Effect.forEach(log, (stored) => applyProjection(holders, stored)).pipe(
+	Effect.provide(Layer.succeed(SubjectKeys, keys)),
+);
+
+yield* keys.destroy("acc-1"); // the subject's fields now read erased
+```
+
+Every subject's key is the same 32 bytes (`{ key }` gives others), and its
+id is made from the subject, so another instance opens what one sealed. The
+bytes are known: it is for tests only.
+
+### A subject is gone: looking for their values in every table
+
+"The subject is forgotten" is a claim about every table at once: the events,
+the snapshots, the read models, a parked aggregate's error, a failed command,
+a dead letter. `findPgValues`, in `privacy-pg`, and `findSqliteValues` and
+`findSqliteAsyncValues` (D1, libSQL), in `privacy-sqlite`, check it against
+the database instead of against what the code meant to do:
+
+```ts
+import { findPgValues } from "@lemol/framework/privacy-pg";
+
+yield* bus.dispatch({ _tag: "RegisterCustomer", id: "cus-1", name: "Ada Lovelace", email: "ada@example.org" });
+yield* erasure.forget("cus-1", { reason: "test", actor: "dpo" });
+
+const found = yield* findPgValues(["Ada Lovelace", "ada@example.org"]);
+
+expect(found).toEqual([]);
+
+// When it is not:
+// [{ value: "Ada Lovelace", table: "subscription_parked_aggregates",
+//    column: "error",
+//    key: { subscription: "mailing_list", aggregate_type: "Customer", aggregate_id: "cus-1" } }]
+```
+
+It reads every table the database's catalog lists — the schema the client is
+on for Postgres, the main database for SQLite but SQLite's own tables and D1's
+`_cf_` ones — so the framework's tables are covered whatever their names, and
+so are the application's read models, with no list to keep. `{ tables }`
+narrows it to some, `{ except }` leaves some out. Every column is read as
+text, and bytes (`bytea`, `BLOB`) as UTF-8, so a value written in bytes in the
+clear is found and ciphertext is not. A match is the value as given, case
+and all, also behind a JSON string's escapes: `\"`, a value split across
+`\u` sequences, and JSON held in a JSON string. A row is named by its primary
+key, or by `ctid` (Postgres) or `rowid` (SQLite) when it has none.
+
+Run before an erasure, the same scan over the events table shows that a
+declared field never reached the log in the clear:
+`findPgValues(values, { tables: ["events", "snapshots"] })`.
+
+**A scan proves that the strings it was given are absent, not that no
+personal data is.** A value nobody named, a value stored in another form —
+hashed, base64, upper-cased, split across rows — and anything outside the
+database (backups, logs, other systems) is not looked for. And give it whole
+values: a value as short as `"Bob"` can turn up in random ciphertext by
+chance, a whole address cannot.
+
+It is not only for tests. An operator can run it after an erasure, but it
+reads every row of every table it is pointed at, Postgres in pages of 1000
+with no snapshot across them: narrow it with `tables` and run it off-peak. It
+is never run over a sample: the row a sample skips is the one that still holds
+the subject.
+
+#### A conformance suite for a forget
+
+The suite runs a forget over the application's own model and wiring, as
+SQLite drivers run theirs: it does what the application does with a subject —
+the steps it is given: append, snapshot, project, queue, fail a handler —
+and scans the events table after each step; then it forgets, brings read
+models behind a checkpoint up to the marker (`settle`), and scans everything.
+It holds that no declared value was ever in the events table, and that no
+table still holds one; it also fails when the steps wrote the values nowhere,
+which would make a clean scan prove nothing.
+
+```ts
+import { runPgForgetSuite } from "@lemol/framework/privacy-pg/forget-suite";
+
+runPgForgetSuite("customers", {
+	layer: () => AppLayer, // on a database of its own
+	values: ["Ada Lovelace", "ada@example.org"],
+	steps: [
+		{ name: "register", run: bus.dispatch(register("cus-1", "Ada Lovelace", "ada@example.org")) },
+		{ name: "snapshot", run: customers.load("cus-1") },
+		{ name: "fail a handler", run: parkOne },
+	],
+	forget: forget("cus-1", { reason: "test", actor: "dpo" }),
+	settle: mailing.catchUp,
+});
+```
+
+`runSqliteForgetSuite` and `runSqliteAsyncForgetSuite` are SQLite's and D1's,
+from `@lemol/framework/privacy-sqlite/forget-suite`. Each registers its tests
+with `bun:test`; `checkPgForgotten`, `checkSqliteForgotten` and
+`checkSqliteAsyncForgotten` run the same check as an `Effect` and return what
+it found, and `assertForgotten(report)` throws a `SubjectNotForgotten` naming
+every table, column and row. A failure kept in full (`failureText: "full"`,
+the default) holds what the handler's error said: with a value in it, the
+suite finds it in `subscription_parked_aggregates` or a checkpoint's
+`last_error` — keep failures `"safe"` ([Keeping personal values out of stored
+failures](#keeping-personal-values-out-of-stored-failures)).
+
 ## Dispatch options: who, for whom and why
 
 Every bus takes the same options beside a command, and every event the

@@ -45,9 +45,9 @@ import {
 	type SubjectKeys,
 	encrypted,
 	layerLocalKeyWrap,
-	protectedValuePrefix,
 } from "@lemol/framework/privacy";
 import {
+	findPgValues,
 	installPgErasure,
 	installPgSubjectKeys,
 	layerPgSubjectKeys,
@@ -368,32 +368,30 @@ const AppLayer = makePgCommandBusLayer<
 	),
 );
 
-const names = [
-	"Alice",
-	"Bob",
-	"Carol",
-	"Dave",
-	"Erin",
-	"Frank",
-	"Grace",
-	"Heidi",
-	"Ivan",
-	"Judy",
-	"example.com",
+// Every address the customers gave, whole. A name as short as "Bob" can
+// turn up in random ciphertext by chance; a whole address cannot.
+const addresses = [
+	"alice@example.com",
+	"alice+2@example.com",
+	"bob@example.com",
+	"bob+2@example.com",
+	"carol@example.com",
+	"dave@example.com",
+	"erin@example.com",
+	"erin+2@example.com",
+	"frank@example.com",
+	"frank+2@example.com",
+	"grace@example.com",
+	"heidi@example.com",
+	"ivan@example.com",
+	"judy@example.com",
 ];
 
-const holdsAnyName = (rows: ReadonlyArray<{ readonly text: string }>) =>
-	rows.some((row) => names.some((value) => row.text.includes(value)));
+const card = "4111 1111 1111 1111";
 
-const holdsClearName = (rows: ReadonlyArray<{ readonly text: string }>) =>
-	rows.some((row) =>
-		Object.values(JSON.parse(row.text) as Record<string, unknown>).some(
-			(field) =>
-				typeof field === "string" &&
-				!field.startsWith(protectedValuePrefix) &&
-				names.some((value) => field.includes(value)),
-		),
-	);
+/** Whether any of `values` is in these tables, as stored. */
+const heldIn = (values: ReadonlyArray<string>, tables: ReadonlyArray<string>) =>
+	Effect.map(findPgValues(values, { tables }), (found) => found.length > 0);
 
 const metadata = {
 	correlationId: "legacy-import",
@@ -473,7 +471,7 @@ const program = Effect.gen(function* () {
 		SELECT payload::text AS text FROM snapshots
 	`;
 
-	const namesInEventsBefore = holdsClearName(eventsBefore);
+	const namesInEventsBefore = yield* heldIn(addresses, ["events"]);
 
 	yield* say(
 		`    ${eventsBefore.length} events, ${snapshotsBefore.length} snapshots, names in events before: ${namesInEventsBefore}`,
@@ -551,21 +549,19 @@ const program = Effect.gen(function* () {
 		{ concurrency: "unbounded" },
 	);
 
-	const eventsAfter = yield* sql<{ readonly text: string }>`
-		SELECT payload::text AS text FROM events ORDER BY global_seq
-	`;
-
 	const [snapshotsAfter] = yield* sql<{ readonly count: string }>`
 		SELECT count(*)::text AS count FROM snapshots
 	`;
 
-	const rewriteRows = yield* sql<{ readonly text: string }>`
-		SELECT event_id::text || ' ' || reason || ' ' || actor || ' ' || payload_hash_before || ' ' || payload_hash_after AS text
-		FROM event_rewrites
+	const rewriteRows = yield* sql<{ readonly event_id: string }>`
+		SELECT event_id::text AS event_id FROM event_rewrites
 	`;
 
-	const namesInEventsAfter = holdsClearName(eventsAfter);
-	const rewritesHoldPlaintext = holdsAnyName(rewriteRows);
+	const namesInEventsAfter = yield* heldIn(addresses, ["events"]);
+	const rewritesHoldPlaintext = yield* heldIn(
+		[...addresses, card],
+		["event_rewrites", "event_rewrites_runs"],
+	);
 
 	yield* say(
 		`    adopted ${adopted.rewritten} events; stale: ${adopted.stale.join(", ")}; left: ${adopted.left.length}`,
@@ -628,13 +624,7 @@ const program = Effect.gen(function* () {
 		FROM events WHERE event_id = ${noteBefore.event_id}::uuid
 	`;
 
-	const allEventsAfterRedact = yield* sql<{ readonly text: string }>`
-		SELECT payload::text AS text FROM events
-	`;
-
-	const cardInEvents = allEventsAfterRedact.some((row) =>
-		row.text.includes("card 4111"),
-	);
+	const cardInEvents = yield* heldIn([card], ["events"]);
 
 	const positionAndVersionKept =
 		noteAfter?.global_seq === noteBefore.global_seq &&
@@ -658,6 +648,11 @@ const program = Effect.gen(function* () {
 	yield* projector.rebuild;
 
 	const afterForget = yield* readCustomers;
+	// Every table of the schema, the read model among them.
+	const aliceFound = yield* findPgValues([
+		"alice@example.com",
+		"alice+2@example.com",
+	]);
 
 	yield* say(
 		`    cust-1 loads erased: (${alice.state.name}, ${alice.state.email}) at v${alice.version}; remaining: ${verified.remaining.length}`,
@@ -697,6 +692,7 @@ const program = Effect.gen(function* () {
 			bob.state.email === "bob+2@example.com" &&
 			bob.version === 3,
 		remaining: verified.remaining.length,
+		aliceFound,
 		afterForgetCount: afterForget.length,
 		aliceInRebuilt: afterForget.some((row) => row.id === "cust-1"),
 		totalRewrites: Number(totalRewrites?.count ?? -1),
@@ -738,6 +734,7 @@ if (
 	!result.rebuildMatches ||
 	result.redactedCount !== 1 ||
 	result.cardInEvents ||
+	result.aliceFound.length !== 0 ||
 	!result.positionAndVersionKept ||
 	result.bobNote !== null ||
 	!result.aliceErased ||

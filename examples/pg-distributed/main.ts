@@ -48,6 +48,7 @@ import {
 } from "@lemol/framework/monolith-pg";
 import { encrypted, layerLocalKeyWrap } from "@lemol/framework/privacy";
 import {
+	findPgValues,
 	installPgErasure,
 	installPgSubjectKeys,
 	layerPgSubjectKeys,
@@ -726,9 +727,8 @@ const result = await api.runPromise(
 
 		const waiting = yield* signupRows;
 
-		const inClear = waiting.some(
-			(row) => row.element.includes("Heidi") || row.element.includes("Ivan"),
-		);
+		// In no table of the schema: the queue holds them sealed.
+		const inClear = (yield* findPgValues(["Heidi", "Ivan"])).length > 0;
 
 		// No source of this application is encrypted: the queue is.
 		const erasure = yield* makePgErasure({
@@ -750,6 +750,7 @@ const result = await api.runPromise(
 
 		const left = (yield* signupRows).map((row) => row.id);
 		const verified = yield* erasure.verifyForgotten("cus-heidi");
+		const heidiFound = yield* findPgValues(["Heidi"]);
 
 		yield* say(
 			`    ${waiting.length} waiting, ${inClear ? "a name in the clear" : "no name in the clear"}; signed up: ${signedUp.join()}; left of Heidi's: ${left.length === 0 && verified.remaining.length === 0 ? "nothing" : left.join()}`,
@@ -760,6 +761,7 @@ const result = await api.runPromise(
 			inClear,
 			left,
 			remaining: verified.remaining.length,
+			heidiFound,
 		};
 
 		return { resumed, first, repeat, rows, timedOut, bonus, signup };
@@ -791,7 +793,8 @@ if (
 	result.signup.inClear ||
 	signedUp.join() !== "Ivan" ||
 	result.signup.left.length > 0 ||
-	result.signup.remaining > 0
+	result.signup.remaining > 0 ||
+	result.signup.heidiFound.length > 0
 ) {
 	throw new Error(
 		`Unexpected outcome: ${dispatches} dispatches, ${formatBalances(result.resumed)}, mail to ${delivered.join()}, queue rows ${JSON.stringify(result.rows)}, timeouts withdrawn ${withdrawn.join()}, orders cancelled ${result.timedOut.join()}, bonus metadata ${JSON.stringify(result.bonus)}, signups ${signedUp.join()} ${JSON.stringify(result.signup)}`,

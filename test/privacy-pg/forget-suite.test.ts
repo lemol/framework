@@ -267,7 +267,9 @@ for (const driver of pgDrivers) {
 				report.remaining.find(
 					(each) => each.table === "subscription_parked_aggregates",
 				),
-			).toMatchObject({
+			).toEqual({
+				value: HOLDER,
+				table: "subscription_parked_aggregates",
 				column: "error",
 				key: {
 					subscription: "statements",

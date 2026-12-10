@@ -46,6 +46,7 @@ import {
 } from "@lemol/framework/monolith-pg";
 import { KeptValues, keptApart } from "@lemol/framework/privacy";
 import {
+	findPgValues,
 	installPgErasure,
 	installPgKeptValues,
 	layerPgKeptValues,
@@ -340,21 +341,11 @@ const AppLayer = makePgCommandBusLayer<
 	Layer.provideMerge(KeptValuesLive),
 );
 
-// Every table the framework or the read models write to.
-const everyTable = Effect.gen(function* () {
-	const sql = yield* SqlClient;
+// What each customer gave, as they gave it. A value as short as "Bob" can
+// turn up in a random reference by chance; a whole address cannot.
+const aliceGave = ["Alice", "alice@example.com", "alice+2@example.com"];
 
-	return yield* sql<{ readonly text: string }>`
-		SELECT payload::text AS text FROM events
-		UNION ALL SELECT payload::text FROM snapshots
-		UNION ALL SELECT fields::text FROM personal_values
-		UNION ALL SELECT name || ' ' || email FROM customer_directory
-		UNION ALL SELECT name FROM mailing_list
-	`;
-});
-
-const holds = (rows: ReadonlyArray<{ readonly text: string }>, value: string) =>
-	rows.some((row) => row.text.includes(value));
+const bobGave = ["bob@example.com", "bob+2@example.com", "bob+3@example.com"];
 
 const program = Effect.gen(function* () {
 	const sql = yield* SqlClient;
@@ -400,18 +391,15 @@ const program = Effect.gen(function* () {
 		SELECT payload::text AS payload FROM events ORDER BY global_seq
 	`;
 
+	const inEvents = yield* findPgValues([...aliceGave, ...bobGave], {
+		tables: ["events"],
+	});
+
 	const [values] = yield* sql<{ readonly count: string }>`
 		SELECT count(*)::text AS count FROM personal_values
 	`;
 
-	// A whole JSON string, or an address with its @: random base64url
-	// ciphertext or reference can hold "Bob" by chance, never a quote or @.
-	const eventsHoldPersonal = rawEvents.some(
-		(row) =>
-			row.payload.includes('"Alice"') ||
-			row.payload.includes('"Bob"') ||
-			row.payload.includes("@example.com"),
-	);
+	const eventsHoldPersonal = inEvents.length > 0;
 
 	yield* say(`    the first event as stored: ${rawEvents[0]?.payload}`);
 	yield* say(
@@ -513,17 +501,13 @@ const program = Effect.gen(function* () {
 	yield* mailing.rebuild;
 
 	const rebuilt = yield* readMailingList;
-	const tables = yield* everyTable;
+	// Every table of the schema, the read models among them.
+	const oldNameAnywhere = (yield* findPgValues(["Alice"])).length > 0;
+	const bobAnywhere = (yield* findPgValues(bobGave)).length > 0;
 
-	const oldNameAnywhere = holds(tables, "Alice");
-	const bobAnywhere = holds(tables, "Bob") || holds(tables, "bob");
-
-	const logged = yield* sql<{ readonly text: string }>`
-		SELECT payload::text AS text FROM events
-		UNION ALL SELECT payload::text FROM snapshots
-	`;
-
-	const newNameInLog = holds(logged, "Ada King");
+	const newNameInLog =
+		(yield* findPgValues(["Ada King"], { tables: ["events", "snapshots"] }))
+			.length > 0;
 
 	yield* say(`    rebuilt mailing list: ${formatRows(rebuilt)}`);
 	yield* say(
