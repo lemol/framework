@@ -54,9 +54,15 @@ export interface PolicyRetention {
 	readonly minimum?: RetentionDuration | undefined;
 }
 
-/** What one category of data requires. */
+/**
+ * What one category of data requires. A protection given as a list is met
+ * by any name in it.
+ */
 export interface CategoryPolicy {
-	readonly protection?: PolicyProtection | undefined;
+	readonly protection?:
+		| PolicyProtection
+		| ReadonlyArray<PolicyProtection>
+		| undefined;
 	readonly failureText?: PolicyFailureText | undefined;
 	readonly reads?: PolicyReads | undefined;
 	readonly retention?: PolicyRetention | undefined;
@@ -80,6 +86,11 @@ export interface PolicyDefinition {
 	readonly strict?: boolean | undefined;
 	/** Erasure for every category that states none of its own. */
 	readonly erasure?: PolicyErasure | undefined;
+	/**
+	 * What a declared category with no entry of its own requires. Without it,
+	 * such a category is reported `unknown-category`.
+	 */
+	readonly declared?: CategoryPolicy | undefined;
 	readonly categories: Readonly<Record<string, CategoryPolicy>>;
 	/**
 	 * Checks of the application's own, run after the framework's: each is
@@ -93,6 +104,7 @@ export interface Policy {
 	readonly _tag: "Policy";
 	readonly strict: boolean;
 	readonly erasure?: PolicyErasure | undefined;
+	readonly declared?: CategoryPolicy | undefined;
 	readonly categories: Readonly<Record<string, CategoryPolicy>>;
 	readonly rules: ReadonlyArray<PolicyCheck>;
 }
@@ -247,6 +259,7 @@ const refuse = (detail: string): never => {
 const policyKeys: ReadonlySet<string> = new Set([
 	"strict",
 	"erasure",
+	"declared",
 	"categories",
 	"rules",
 ]);
@@ -326,10 +339,52 @@ const settingsOf = (
 	return settings;
 };
 
-const normalizeCategory = (name: string, input: unknown): CategoryPolicy => {
-	if (name === "") refuse("a category name must not be empty");
+const refuseProtectionName = (at: string, name: unknown): void => {
+	if (typeof name !== "string" || name === "") {
+		refuse(`${at} protection must be a non-empty name`);
+	}
 
-	const at = `category "${name}"`;
+	if (name === "unnamed") {
+		refuse(
+			`${at} protection "unnamed" names a protection given no name, which a policy cannot require; name the protection where it is wired`,
+		);
+	}
+};
+
+const normalizeProtection = (at: string, protection: unknown): unknown => {
+	if (protection === undefined) return undefined;
+
+	if (!Array.isArray(protection)) {
+		refuseProtectionName(at, protection);
+
+		return protection;
+	}
+
+	const names = [...(protection as ReadonlyArray<unknown>)];
+
+	if (names.length === 0) {
+		refuse(`${at} protection must name at least one protection`);
+	}
+
+	for (const name of names) {
+		refuseProtectionName(at, name);
+
+		if (reservedProtections.has(name as string)) {
+			refuse(
+				`${at} protection lists "${name as string}", which is a policy's own word and no protection's name`,
+			);
+		}
+	}
+
+	return Object.freeze(names);
+};
+
+const normalizeCategory = (
+	name: string,
+	input: unknown,
+	at = `category "${name}"`,
+): CategoryPolicy => {
+	if (name === "") refuse("a category name must not be empty");
 
 	if (!isPlainObject(input)) refuse(`${at} must be a plain object of settings`);
 
@@ -381,17 +436,8 @@ const normalizeCategory = (name: string, input: unknown): CategoryPolicy => {
 		);
 	}
 
-	if (
-		entry.protection !== undefined &&
-		(typeof entry.protection !== "string" || entry.protection === "")
-	) {
-		refuse(`${at} protection must be a non-empty name`);
-	}
-
-	if (entry.protection === "unnamed") {
-		refuse(
-			`${at} protection "unnamed" names a protection given no name, which a policy cannot require; name the protection where it is wired`,
-		);
+	if (entry.protection !== undefined) {
+		entry.protection = normalizeProtection(at, entry.protection);
 	}
 
 	if (
@@ -449,6 +495,7 @@ export const definePolicy = (definition: PolicyDefinition): Policy => {
 	const {
 		strict,
 		erasure,
+		declared: givenDeclared,
 		categories: given,
 		rules: givenRules,
 	} = settingsOf(definition, policyKeys);
@@ -467,6 +514,17 @@ export const definePolicy = (definition: PolicyDefinition): Policy => {
 		refuse(`erasure must be "allowed", "deferred" or "never"`);
 	}
 
+	const declared =
+		givenDeclared === undefined
+			? undefined
+			: normalizeCategory("declared", givenDeclared, "declared");
+
+	if (declared?.forbidden === true) {
+		refuse(
+			"declared may not be forbidden; forbid a category by name, so a declared field is a decision someone made",
+		);
+	}
+
 	const categories = Object.fromEntries(
 		Object.getOwnPropertyNames(given).map((name) => [
 			name,
@@ -478,6 +536,7 @@ export const definePolicy = (definition: PolicyDefinition): Policy => {
 		_tag: "Policy",
 		strict: strict === true,
 		...(erasure !== undefined ? { erasure: erasure as PolicyErasure } : {}),
+		...(declared !== undefined ? { declared } : {}),
 		categories: Object.freeze(categories),
 		rules: normalizeRules(givenRules),
 	});
@@ -564,11 +623,15 @@ const wiredProtection = (source: PolicySource): Wired => {
 	return { name, phrase: `its source is protected by ${name}` };
 };
 
+type RequiredProtection = CategoryPolicy["protection"];
+
 const meetsProtection = (
-	required: PolicyProtection | undefined,
+	required: RequiredProtection,
 	wired: string,
 ): boolean => {
 	if (required === undefined || required === "none") return true;
+
+	if (typeof required !== "string") return required.includes(wired);
 
 	if (required === "either") {
 		return wired === "encrypted" || wired === "kept-apart";
@@ -577,8 +640,26 @@ const meetsProtection = (
 	return wired === required;
 };
 
-const requirementPhrase = (required: PolicyProtection): string =>
-	required === "either" ? "encrypted or kept-apart" : required;
+const requirementPhrase = (
+	required: Exclude<RequiredProtection, undefined>,
+): string => {
+	if (typeof required !== "string") {
+		return required.length === 1
+			? (required[0] as string)
+			: `${required.slice(0, -1).join(", ")} or ${required.at(-1) as string}`;
+	}
+
+	return required === "either" ? "encrypted or kept-apart" : required;
+};
+
+/** The entry a category is held to: its own, else the policy's `declared`. */
+const entryOf = (
+	policy: Policy,
+	category: string,
+): CategoryPolicy | undefined =>
+	Object.hasOwn(policy.categories, category)
+		? policy.categories[category]
+		: policy.declared;
 
 interface Place {
 	readonly source: string;
@@ -643,9 +724,7 @@ const schemaFindings = (
 	})) {
 		const event = eventOf(field.event);
 		const where = placeOf(place.source, place.schema, event, field.path);
-		const entry = Object.hasOwn(policy.categories, field.category)
-			? policy.categories[field.category]
-			: undefined;
+		const entry = entryOf(policy, field.category);
 
 		const base = {
 			source: place.source,
@@ -695,7 +774,7 @@ const schemaFindings = (
 			findings.push({
 				...base,
 				rule: "protection",
-				message: `${where} is declared ${field.category}, which this policy requires ${requirementPhrase(entry.protection as PolicyProtection)}; ${place.wired.phrase} (protection)`,
+				message: `${where} is declared ${field.category}, which this policy requires ${requirementPhrase(entry.protection as Exclude<RequiredProtection, undefined>)}; ${place.wired.phrase} (protection)`,
 			});
 		}
 
@@ -733,9 +812,7 @@ const wiringFindings = (
 	};
 
 	for (const field of fields) {
-		const category = Object.hasOwn(policy.categories, field.category)
-			? policy.categories[field.category]
-			: undefined;
+		const category = entryOf(policy, field.category);
 
 		if (category === undefined || category.forbidden) continue;
 
