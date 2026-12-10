@@ -516,10 +516,18 @@ const program = Effect.gen(function* () {
 	const oldNameAnywhere = holds(tables, "Alice");
 	const bobAnywhere = holds(tables, "Bob") || holds(tables, "bob");
 
+	const logged = yield* sql<{ readonly text: string }>`
+		SELECT payload::text AS text FROM events
+		UNION ALL SELECT payload::text FROM snapshots
+	`;
+
+	const newNameInLog = holds(logged, "Ada King");
+
 	yield* say(`    rebuilt mailing list: ${formatRows(rebuilt)}`);
 	yield* say(
 		`    old name in any table: ${oldNameAnywhere}; cust-2 in any table: ${bobAnywhere}`,
 	);
+	yield* say(`    new name in the events or snapshots: ${newNameInLog}`);
 
 	const verified = yield* erasure.verifyForgotten("cust-2");
 
@@ -546,6 +554,7 @@ const program = Effect.gen(function* () {
 		rebuilt: formatRows(rebuilt),
 		oldNameAnywhere,
 		bobAnywhere,
+		newNameInLog,
 		remaining: verified.remaining.length,
 	};
 });
@@ -587,6 +596,7 @@ if (
 	result.rebuilt !== "cust-1 (Ada King)" ||
 	result.oldNameAnywhere ||
 	result.bobAnywhere ||
+	result.newNameInLog ||
 	result.remaining !== 0
 ) {
 	throw new Error(`Unexpected outcome: ${JSON.stringify(result)}`);

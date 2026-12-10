@@ -294,6 +294,9 @@ describe("examples", () => {
 					"rebuilt mailing list: cust-1 (Ada King)",
 				);
 				expect(result.output).toContain("old name in any table: false");
+				expect(result.output).toContain(
+					"new name in the events or snapshots: false",
+				);
 				expect(result.exitCode).toBe(0);
 			}, 60_000);
 

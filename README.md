@@ -361,8 +361,13 @@ import {
 } from "@lemol/framework/privacy-pg";
 
 // The same source as under encryption; only `protect` changes.
-const customerSource = { aggregateType: "Customer", events: CustomerEvents,
-  schemaVersion: 1, subject: "id", protect: keptApart() } as const;
+const customerSource = {
+	aggregateType: "Customer",
+	events: CustomerEvents,
+	schemaVersion: 1,
+	subject: "id",
+	protect: keptApart(),
+} as const;
 
 yield* installPgKeptValues();
 
@@ -418,7 +423,7 @@ the subject's id, the labels and the erased values in the clear.
 | | `encrypted()` | `keptApart()` |
 | --- | --- | --- |
 | **A read** | One lookup of the subjects' keys per load or page, cached for `cacheFor`, and a decryption per value. | One query on the values table per load or page, never cached: it reads the values as they are now. |
-| **A backup of the events** | Ciphertext: readable with a backup of the keys table taken before the key was destroyed, and with nothing else. | References only: no values at all. Without a backup of the values table taken with it, every declared field restores as erased. |
+| **A backup of the events** | Ciphertext: readable with a backup of the keys table taken before the key was destroyed and the master key. | References only: no values at all. Without a backup of the values table taken with it, every declared field restores as erased. |
 | **A backup of the second table** | Wrapped keys: of no use without the master key. | The values, in the clear, until the backup ages out. |
 | **A broken cipher or a leaked key** | Every copy of the log — backups, replicas, exports of the events — becomes readable, a forgotten subject's included: erasure lasts as long as the cipher does. | Nothing in the log to break: an erased value is gone from the database once its rows are deleted, and from backups once they age out. |
 | **Erasure** | `forget` destroys the key; the events are not touched. | `forget` deletes the rows: a `DELETE`. |
@@ -874,14 +879,17 @@ index names, deletes the subject's personal tags (`tagsDeleted`; see
 [Pseudonyms and opaque ids](#pseudonyms-and-opaque-ids)), and closes the
 request in the ledger. On
 Postgres it takes the subject's key row before it writes anything: an append
-of a protected source reads that row in its own transaction, so it either
+of an encrypted source reads that row in its own transaction, so it either
 commits before the marker or fails with `SubjectForgotten`, on every instance,
-whatever key an instance still holds in memory. On SQLite the transaction
-holds the write lock, and on D1 an append's batch checks the key row. Run
-again, `forget` appends no second marker and changes nothing. A subject never
-seen is recorded all the same: the marker is appended and a fence keeps a key
-from ever being made for them, so an erasure asked before any data arrives
-keeps it from arriving.
+whatever key an instance still holds in memory. For a kept-apart source there
+is no key row: `forget` takes the subject's lock exclusively, and an append
+holds the same lock shared and reads the marker in its own transaction, with
+the same outcome. On SQLite the transaction holds the write lock, and on D1 an
+append's batch checks the key row. Run again, `forget` appends no second
+marker and changes nothing. A subject never seen is recorded all the same: the
+marker is appended and, under encryption, a fence keeps a key from ever being
+made for them; under kept-apart the marker itself refuses the write. Either
+way an erasure asked before any data arrives keeps it from arriving.
 
 What it asks of the application, and refuses otherwise:
 
