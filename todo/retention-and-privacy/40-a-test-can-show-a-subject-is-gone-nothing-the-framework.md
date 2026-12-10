@@ -66,6 +66,33 @@ Record the choices in this task before building.
   `testing` cannot name the `SubjectKeys` service, which lives in `privacy`,
   without breaking "testing imports nothing but core".
 
+## Decisions revised after review#1 (2026-12-10)
+
+- **Postgres reads in one read-only `REPEATABLE READ` transaction, a cursor
+  per relation**, in place of pages by `ctid`, which re-sorted the heap for
+  every page and had no snapshot across tables. Inside a caller's
+  transaction it reads in that one. Relations are `r`, `m` and leaf
+  partitions, read `FROM ONLY` by schema-qualified name; `tables` naming a
+  parent (through `pg_inherits`) selects its partitions and children.
+- **A selector that names no table fails the scan**, on both stores, so a
+  misspelt `eventsTable` cannot read as clean.
+- **SQLite reads `table_xinfo` of `main`**, generated columns included, and
+  each number as SQLite's text, so D1 integers past 2^53 are exact. It
+  leaves out D1's `_cf_KV` and `_cf_METADATA` only (D1 refuses to create any
+  other `_cf_` table). SQLite keeps no snapshot across tables; the README
+  says an absence there holds for a database nothing writes to meanwhile.
+- **The suite asks for evidence, not plaintext.** The guard that failed a
+  scenario writing no value in the clear is gone; `heldIn` names places
+  that must hold one before the forget, and each step fails when it did not
+  do its part. The log is scanned before the steps, after each, after
+  `forget` and after `settle`; `eventsTable` may list several tables.
+- **Memory keys follow the stored service** except where they hold no rows:
+  unknown key ids and versions past the held one fail, expiry destroys,
+  and an instance that has not seen a subject opens any version of its id.
+  `testing` imports `storageError` from `core` for the unknown-key failure.
+- **The D1 example scans from the test, not through a Worker route:** a
+  scan of every table is for a test or an operator, never a request.
+
 **Tests first.**
 - A value planted in each table in turn is found there, by name.
 - A value stored only as ciphertext or as a reference is not found.

@@ -179,7 +179,7 @@ A model with [declared fields](#personal-data) is specified the same way:
 other. A projection over a source that is `encrypted()` needs `SubjectKeys`;
 `makeMemorySubjectKeys()` is one in memory, with fixed bytes, so the spec
 still needs no store. It has the shape of `privacy`'s service, built from
-`effect` alone:
+`core` and `effect` alone:
 
 ```ts
 import { SubjectKeys } from "@lemol/framework/privacy";
@@ -195,8 +195,13 @@ yield* keys.destroy("acc-1"); // the subject's fields now read erased
 ```
 
 Every subject's key is the same 32 bytes (`{ key }` gives others), and its
-id is made from the subject, so another instance opens what one sealed. The
-bytes are known: it is for tests only.
+id is made from the subject, whatever its characters, so another instance
+opens what one sealed. As the stored service does, it fails a destroyed or
+expired subject with `SubjectForgotten`, destroys a key past its
+`expiresAt` on use or in `sweepExpired`, and refuses a key id it never gave
+or a version past the one it holds; an instance that has not seen the
+subject opens any version of its id. The bytes are known: it is for tests
+only.
 
 ### A subject is gone: looking for their values in every table
 
@@ -222,44 +227,64 @@ expect(found).toEqual([]);
 //    key: { subscription: "mailing_list", aggregate_type: "Customer", aggregate_id: "cus-1" } }]
 ```
 
-It reads every table the database's catalog lists — the schema the client is
-on for Postgres, the main database for SQLite but SQLite's own tables and D1's
-`_cf_` ones — so the framework's tables are covered whatever their names, and
-so are the application's read models, with no list to keep. `{ tables }`
-narrows it to some, `{ except }` leaves some out. Every column is read as
-text, and bytes (`bytea`, `BLOB`) as UTF-8, so a value written in bytes in the
-clear is found and ciphertext is not. A match is the value as given, case
-and all, also behind a JSON string's escapes: `\"`, a value split across
-`\u` sequences, and JSON held in a JSON string. A row is named by its primary
-key, or by `ctid` (Postgres) or `rowid` (SQLite) when it has none.
+It reads every relation the database's catalog lists — for Postgres the
+tables, partitions and materialized views of the schema the client is on,
+each partition or inheriting table once, as itself; for SQLite the main
+database, all but SQLite's own tables and D1's `_cf_KV` and `_cf_METADATA` —
+so the framework's tables are covered whatever their names, and so are the
+application's read models, with no list to keep. `{ tables }` narrows it to
+some (a partitioned table's name selects its partitions), `{ except }` leaves
+some out, and a name in either that is no table fails the scan rather than
+read as clean. Every column is read, generated ones too: as text, a number
+as the database writes it, and bytes (`bytea` or a domain over it, `BLOB`) as
+UTF-8, so a value written in bytes in the clear is found and ciphertext is
+not. A match is the value as given, case and all, also behind a JSON
+string's escapes: `\"`, a value split across `\u` sequences, and JSON held in
+a JSON string, at any depth. A row is named by its primary key's own
+columns, or by `ctid` (Postgres) or `rowid` (SQLite) when it has none.
 
-Run before an erasure, the same scan over the events table shows that a
-declared field never reached the log in the clear:
+Run before an erasure, the same scan over the events table shows that no
+declared field was in the log in the clear at that moment:
 `findPgValues(values, { tables: ["events", "snapshots"] })`.
 
 **A scan proves that the strings it was given are absent, not that no
 personal data is.** A value nobody named, a value stored in another form —
 hashed, base64, upper-cased, split across rows — and anything outside the
 database (backups, logs, other systems) is not looked for. And give it whole
-values: a value as short as `"Bob"` can turn up in random ciphertext by
-chance, a whole address cannot.
+values: a value as short as `"Bob"` can turn up in random ciphertext or
+random bytes by chance; the longer the value, the less likely that is.
 
 It is not only for tests. An operator can run it after an erasure, but it
-reads every row of every table it is pointed at, Postgres in pages of 1000
-with no snapshot across them: narrow it with `tables` and run it off-peak. It
-is never run over a sample: the row a sample skips is the one that still holds
-the subject.
+reads every row of every table it is pointed at: narrow it with `tables`,
+and keep it out of any route a request reaches. On Postgres it reads in one
+read-only `REPEATABLE READ` transaction, through a cursor per table, 1000
+rows a fetch: every table as of one moment, so a value a writer moves from
+one table to another mid-scan is not missed — and that transaction holds
+back vacuum for as long as it runs. Inside a transaction of the caller's it
+reads in that one. SQLite reads a table a query with no transaction around
+them: there an absence holds only for a database nothing writes to while it
+runs. It is never run over a sample: the row a sample skips is the one that
+still holds the subject.
 
 #### A conformance suite for a forget
 
 The suite runs a forget over the application's own model and wiring, as
 SQLite drivers run theirs: it does what the application does with a subject —
 the steps it is given: append, snapshot, project, queue, fail a handler —
-and scans the events table after each step; then it forgets, brings read
-models behind a checkpoint up to the marker (`settle`), and scans everything.
-It holds that no declared value was ever in the events table, and that no
-table still holds one; it also fails when the steps wrote the values nowhere,
-which would make a clean scan prove nothing.
+and scans the log (`eventsTable`: `events`, or every table the log is in)
+before the steps and after each; then it forgets, brings read models behind
+a checkpoint up to the marker (`settle`), scanning the log after each of
+those too, and scans everything. It holds that no declared value was in the
+log at any of those moments, and that no table still holds one. A scan sees
+the database between two operations: a value written and removed within one
+step is not seen. A log table that does not exist fails the check.
+
+A clean scan after the forget proves something only of what the steps did.
+Each step should fail when it did not do its part — no event, no snapshot
+written, a handler that failed some other way — and `heldIn` names the
+places that must hold a value in the clear before the forget, a read model
+say, so a projection that wrote nothing is not taken for one that forgot. A
+model that seals everything has nowhere to name, and passes without.
 
 ```ts
 import { runPgForgetSuite } from "@lemol/framework/privacy-pg/forget-suite";
@@ -270,8 +295,10 @@ runPgForgetSuite("customers", {
 	steps: [
 		{ name: "register", run: bus.dispatch(register("cus-1", "Ada Lovelace", "ada@example.org")) },
 		{ name: "snapshot", run: customers.load("cus-1") },
+		{ name: "queue", run: enqueueWelcome("cus-1") },
 		{ name: "fail a handler", run: parkOne },
 	],
+	heldIn: [{ table: "customer_directory", column: "name" }],
 	forget: forget("cus-1", { reason: "test", actor: "dpo" }),
 	settle: mailing.catchUp,
 });
