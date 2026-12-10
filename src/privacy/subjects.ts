@@ -4,8 +4,12 @@ import type {
 	Projection,
 	ReadMetadata,
 } from "@lemol/framework/core";
-import { personalFields, selectSubjectPaths } from "@lemol/framework/core";
-import type { Effect, Schema } from "effect";
+import {
+	personalFields,
+	selectSubjectPaths,
+	serializationError,
+} from "@lemol/framework/core";
+import { Effect, Schema } from "effect";
 
 /**
  * The subject index answers what the log holds about one subject: which
@@ -48,9 +52,15 @@ export interface SubjectEventRecord {
 	readonly at: string;
 	readonly aggregate: readonly [string, string];
 	readonly metadata: ReadMetadata;
-	/** The declared paths that are this subject's. Empty for actor-only events. */
+	/**
+	 * The declared paths that are this subject's, computed from the current
+	 * declarations over the decoded event. Empty for actor-only events.
+	 */
 	readonly paths: ReadonlyArray<string>;
-	/** The decoded payload, with erased values where its key is gone. */
+	/**
+	 * The event encoded back through its source's codec: JSON, with erased
+	 * values where its key is gone.
+	 */
 	readonly event: Schema.Json;
 	readonly erased: ReadonlyArray<string>;
 }
@@ -78,13 +88,32 @@ export interface SubjectReport {
 }
 
 /**
- * Decoded values are not JSON: a `Date` stays a `Date` through the codec.
- * The export is one JSON document, so it crosses that boundary here.
+ * The decoded event back in JSON, through its source's codec — the form the
+ * export hands over. A decoded value is not JSON: a `Date` stays a `Date`
+ * through the codec and a `BigInt` cannot cross `JSON.stringify` at all. An
+ * unencodable value is a storage fault, not a defect.
  */
-const jsonSafe = (value: Schema.Json): Schema.Json =>
-	JSON.parse(JSON.stringify(value)) as Schema.Json;
+export const encodeExportEvent = (
+	codec: Schema.Codec<any, Schema.Json>,
+	event: unknown,
+	eventId: string,
+): Effect.Effect<Schema.Json, DataError> =>
+	Effect.try({
+		try: () => Schema.encodeSync(codec)(event) as Schema.Json,
+		catch: (error) =>
+			serializationError(
+				`Failed to encode event ${eventId} for the subject export`,
+				error,
+			),
+	});
 
-/** What `subjectEvents` hands to `exportSubject`: one row per event. */
+/**
+ * What `subjectEvents` hands to `exportSubject`: one row per event. The
+ * record's event already crossed into JSON when it was read — encoded
+ * through its source's codec, so a `Date` reads as its instant and a
+ * `BigInt` as its digits — and the default hands over only the subject's
+ * own paths.
+ */
 export const exportEventsOf = (
 	records: ReadonlyArray<SubjectEventRecord>,
 	full: boolean,
@@ -94,8 +123,8 @@ export const exportEventsOf = (
 		at: record.at,
 		aggregate: record.aggregate,
 		data: full
-			? jsonSafe(record.event)
-			: jsonSafe(selectSubjectPaths(record.event, record.paths)),
+			? structuredClone(record.event)
+			: selectSubjectPaths(record.event, record.paths),
 	}));
 
 /**

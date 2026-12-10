@@ -573,11 +573,18 @@ answer is scattered: an event of someone else's aggregate may name them, and
 nothing lists which. Every repository and tagged event store therefore keeps
 a subject index beside the events — one row per event and subject, with the
 paths that are the subject's — written with the event in its transaction or
-batch. An event of one customer's aggregate that names a second customer is
-in both exports, each with its own fields only. Create the table with
+batch. The index finds the events; the export computes each event's paths
+from the current declarations over the decoded event, so a field an upcaster
+renamed still reads as the subject's. An event of one customer's aggregate
+that names a second customer is in both exports, each with its own fields
+only. Create the table with
 `makeEventSubjectsTableSql()` on SQLite (D1 included) or
 `makePgEventSubjectsTableSql()` on Postgres; a store without it still writes
-its events, and reads fail naming the builder. An export after `forget` still
+its events, and reads fail naming the builder. A table created after events
+were already written covers only the events written after it: earlier events
+were never indexed, so reads succeed with partial data. Indexing those older
+events belongs to rewriting stored payloads — adopting protection writes each
+rewritten event's index row. An export after `forget` still
 lists the subject's events, but every field of the subject reads as its
 declared erased value: what is still readable is handed over, and no live
 value of the subject leaves.
@@ -609,8 +616,8 @@ name, so the document says plainly what it does not cover.
 Data the application keeps outside events and declared read models — a
 hand-rolled table, a search index, a log file — is its own to add: the export
 covers the log and the read models that state an `export`, nothing else. The
-same holds after `forget`: erasing a read model follows the forget in the
-task on forgetting as an event, so plan the read-model side the same way.
+same holds after `forget`: erasing a read model follows the forget, so plan
+the read-model side the same way.
 
 ## Archiving and tombstoning an aggregate
 

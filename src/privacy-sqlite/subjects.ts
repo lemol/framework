@@ -4,6 +4,7 @@ import {
 	type EventPayloadContext,
 	type EventSource,
 	type PayloadDecoder,
+	type PersonalSubject,
 	type Projection,
 	type StoredEvent,
 	type SyncPayloadDecoder,
@@ -15,6 +16,7 @@ import {
 	eventPayloadContext,
 	readablePayload,
 	storageError,
+	subjectPaths,
 	toSafeInteger,
 } from "@lemol/framework/core";
 import {
@@ -25,6 +27,7 @@ import {
 import {
 	type SubjectKeys,
 	type SyncSubjectKeys,
+	encodeExportEvent,
 	exportEventsOf,
 	notCoveredProjections,
 	type ProjectionExportServices,
@@ -71,13 +74,6 @@ interface EventRow {
 const EVENT_COLUMNS =
 	"global_seq, event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at";
 
-const INDEXED_COLUMNS =
-	"e.global_seq, e.event_id, e.aggregate_type, e.aggregate_id, e.version, e.event_type, e.schema_version, e.payload, e.metadata, e.occurred_at, s.paths AS paths";
-
-interface IndexedRow extends EventRow {
-	readonly paths: string;
-}
-
 const toStoredEvent = (row: EventRow): StoredEvent => ({
 	globalSeq: toSafeInteger(row.global_seq, "global_seq"),
 	eventId: row.event_id,
@@ -101,6 +97,7 @@ interface SyncSourceReader {
 	readonly aggregateType: string;
 	readonly events: Schema.Codec<any, Schema.Json>;
 	readonly schemaVersion: number;
+	readonly subject: PersonalSubject | undefined;
 	readonly upcasters: UpcasterRegistry;
 	readonly decode: (
 		payload: Schema.Json,
@@ -125,6 +122,7 @@ const syncReadersOf = (
 					aggregateType: source.aggregateType,
 					events: source.events,
 					schemaVersion: source.schemaVersion,
+					subject: source.subject,
 					upcasters: source.upcasters ?? {},
 					decode:
 						decoder === undefined
@@ -161,6 +159,7 @@ const syncReadersOf = (
 						aggregateType: source.aggregateType,
 						events: source.events,
 						schemaVersion: source.schemaVersion,
+						subject: source.subject,
 						upcasters: source.upcasters ?? {},
 						decode: (payload: Schema.Json, context: EventPayloadContext) =>
 							decoder.decode(payload, context),
@@ -177,7 +176,7 @@ const syncReadersOf = (
 const decodeSyncRow = (
 	reader: SyncSourceReader,
 	row: EventRow,
-	paths: ReadonlyArray<string>,
+	target: string,
 ): Effect.Effect<SubjectEventRecord | undefined, DataError> =>
 	Effect.try({
 		try: () => toStoredEvent(row),
@@ -203,17 +202,33 @@ const decodeSyncRow = (
 
 			if (Result.isFailure(decoded)) return Effect.fail(decoded.failure);
 
-			return Effect.succeed({
-				eventId: stored.eventId,
-				globalSeq: stored.globalSeq,
-				type: stored.eventType,
-				at: stored.occurredAt.toISOString(),
-				aggregate: [stored.aggregateType, stored.aggregateId] as const,
-				metadata: eventMetadata(stored),
-				paths,
-				event: decoded.success as Schema.Json,
-				erased: readable.erased,
-			} satisfies SubjectEventRecord);
+			// The paths come from the current declarations over the decoded,
+			// upcast event — never from what the index stored at write time,
+			// which names the fields as an older declaration did.
+			const paths = subjectPaths({
+				events: reader.events,
+				subject: reader.subject,
+				eventType: stored.eventType,
+				payload: decoded.success,
+				aggregateId: stored.aggregateId,
+				target,
+			});
+
+			return Effect.map(
+				encodeExportEvent(reader.events, decoded.success, stored.eventId),
+				(event) =>
+					({
+						eventId: stored.eventId,
+						globalSeq: stored.globalSeq,
+						type: stored.eventType,
+						at: stored.occurredAt.toISOString(),
+						aggregate: [stored.aggregateType, stored.aggregateId] as const,
+						metadata: eventMetadata(stored),
+						paths,
+						event,
+						erased: readable.erased,
+					}) satisfies SubjectEventRecord,
+			);
 		}),
 	);
 
@@ -221,7 +236,7 @@ const recordOf = (
 	reader: SyncSourceReader | undefined,
 	aggregateType: string,
 	row: EventRow,
-	paths: ReadonlyArray<string>,
+	target: string,
 ): Effect.Effect<SubjectEventRecord | undefined, DataError> => {
 	if (reader === undefined) {
 		return Effect.fail(
@@ -232,7 +247,7 @@ const recordOf = (
 		);
 	}
 
-	return decodeSyncRow(reader, row, paths);
+	return decodeSyncRow(reader, row, target);
 };
 
 /**
@@ -260,43 +275,45 @@ export const makeSqliteSubjectIndex = <
 		const readers = yield* syncReadersOf(options.sources);
 		const projections = options.projections ?? [];
 
+		// A positive probe is cached: every read would otherwise pay a round
+		// trip to `sqlite_master`. An absence is probed again, so a table
+		// created later starts serving reads without a new index.
+		let tablePresent = false;
+
 		const requireTable = (): DataError | undefined => {
+			if (tablePresent) return undefined;
+
 			try {
 				const found = db.get(
 					"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
 					subjectsTable,
 				) as unknown;
 
-				return found == null ? missingTable(subjectsTable) : undefined;
+				if (found == null) return missingTable(subjectsTable);
+
+				tablePresent = true;
+
+				return undefined;
 			} catch (error) {
 				return storageError("Failed to read the subject index", error);
 			}
 		};
 
-		const indexedRows = (
+		// The subject's events in log order, in one query: the index finds
+		// them, and `actedAs` unions what the subject did, without a second
+		// read and a re-sort.
+		const eventRows = (
 			subject: string,
-		): Effect.Effect<ReadonlyArray<IndexedRow>, DataError> =>
-			Effect.try({
-				try: () =>
-					db.all(
-						`SELECT ${INDEXED_COLUMNS} FROM ${eventsTable} AS e JOIN ${subjectsTable} AS s ON s.event_id = e.event_id WHERE s.subject = ? ORDER BY e.global_seq ASC`,
-						subject,
-					) as ReadonlyArray<IndexedRow>,
-				catch: (error): DataError =>
-					storageError("Failed to read the subject index", error),
-			});
-
-		const actorRows = (
-			subject: string,
+			actedAs: boolean,
 		): Effect.Effect<ReadonlyArray<EventRow>, DataError> =>
 			Effect.try({
 				try: () =>
 					db.all(
-						`SELECT ${EVENT_COLUMNS} FROM ${eventsTable} WHERE json_extract(metadata, '$.actor') = ? ORDER BY global_seq ASC`,
-						subject,
+						`SELECT ${EVENT_COLUMNS} FROM ${eventsTable} WHERE event_id IN (SELECT event_id FROM ${subjectsTable} WHERE subject = ?)${actedAs ? " OR json_extract(metadata, '$.actor') = ?" : ""} ORDER BY global_seq ASC`,
+						...(actedAs ? [subject, subject] : [subject]),
 					) as ReadonlyArray<EventRow>,
 				catch: (error): DataError =>
-					storageError("Failed to read the subject's events", error),
+					storageError("Failed to read the subject index", error),
 			});
 
 		const actorsIn = (
@@ -327,65 +344,58 @@ export const makeSqliteSubjectIndex = <
 
 				if (missing !== undefined) return yield* Effect.fail(missing);
 
-				const rows = yield* indexedRows(subject);
-
+				const rows = yield* eventRows(subject, query.actedAs === true);
 				const records: Array<SubjectEventRecord> = [];
-				const seen = new Set<string>();
 
 				for (const row of rows) {
 					const record = yield* recordOf(
 						readers.get(row.aggregate_type),
 						row.aggregate_type,
 						row,
-						JSON.parse(row.paths) as ReadonlyArray<string>,
+						subject,
 					);
 
-					if (record !== undefined) {
-						seen.add(row.event_id);
-						records.push(record);
-					}
-				}
-
-				if (query.actedAs === true) {
-					const acted = yield* actorRows(subject);
-
-					for (const row of acted) {
-						if (seen.has(row.event_id)) continue;
-
-						const record = yield* recordOf(
-							readers.get(row.aggregate_type),
-							row.aggregate_type,
-							row,
-							[],
-						);
-
-						if (record !== undefined) records.push(record);
-					}
-
-					records.sort((a, b) => a.globalSeq - b.globalSeq);
+					if (record !== undefined) records.push(record);
 				}
 
 				return records;
 			});
 
+		// No decoding: an aggregate counts whether or not its events still
+		// decode — a forgotten event reads as erased, but it still names the
+		// aggregate the erasure has to sweep. `MIN(global_seq)` keeps log
+		// order without reading the events.
 		const aggregatesOf = (
 			subject: string,
 			query: SubjectQueryOptions = {},
 		): Effect.Effect<ReadonlyArray<readonly [string, string]>, DataError> =>
-			Effect.map(subjectEvents(subject, query), (records) => {
-				const seen = new Set<string>();
-				const aggregates: Array<readonly [string, string]> = [];
+			Effect.gen(function* () {
+				const missing = requireTable();
 
-				for (const record of records) {
-					const key = `${record.aggregate[0]}:${record.aggregate[1]}`;
+				if (missing !== undefined) return yield* Effect.fail(missing);
 
-					if (seen.has(key)) continue;
+				const actedAs = query.actedAs === true;
 
-					seen.add(key);
-					aggregates.push(record.aggregate);
-				}
+				const rows = yield* Effect.try({
+					try: () =>
+						db.all(
+							`SELECT aggregate_type, aggregate_id FROM ${eventsTable} WHERE event_id IN (SELECT event_id FROM ${subjectsTable} WHERE subject = ?)${actedAs ? " OR json_extract(metadata, '$.actor') = ?" : ""} GROUP BY aggregate_type, aggregate_id ORDER BY MIN(global_seq) ASC`,
+							...(actedAs ? [subject, subject] : [subject]),
+						) as ReadonlyArray<{
+							readonly aggregate_type: string;
+							readonly aggregate_id: string;
+						}>,
+					catch: (error): DataError =>
+						storageError("Failed to read the subject index", error),
+				});
 
-				return aggregates;
+				return rows.map(
+					(row) =>
+						[row.aggregate_type, row.aggregate_id] as unknown as readonly [
+							string,
+							string,
+						],
+				);
 			});
 
 		const subjectsIn = (
@@ -450,6 +460,7 @@ interface AsyncSourceReader {
 	readonly aggregateType: string;
 	readonly events: Schema.Codec<any, Schema.Json>;
 	readonly schemaVersion: number;
+	readonly subject: PersonalSubject | undefined;
 	readonly upcasters: UpcasterRegistry;
 	readonly decoder: PayloadDecoder | undefined;
 }
@@ -470,6 +481,7 @@ const asyncReadersOf = (
 					aggregateType: source.aggregateType,
 					events: source.events,
 					schemaVersion: source.schemaVersion,
+					subject: source.subject,
 					upcasters: source.upcasters ?? {},
 					decoder,
 				} satisfies AsyncSourceReader);
@@ -488,6 +500,7 @@ const asyncReadersOf = (
 						aggregateType: source.aggregateType,
 						events: source.events,
 						schemaVersion: source.schemaVersion,
+						subject: source.subject,
 						upcasters: source.upcasters ?? {},
 						decoder,
 					}) satisfies AsyncSourceReader,
@@ -542,41 +555,58 @@ export const makeSqliteAsyncSubjectIndex = <
 				catch: (error): DataError => storageError(message, error),
 			});
 
-		const requireTable = (): Effect.Effect<void, DataError> =>
-			attempt("Failed to read the subject index", () =>
+		// A positive probe is cached: every read would otherwise pay a round
+		// trip to `sqlite_master`. An absence is probed again, so a table
+		// created later starts serving reads without a new index.
+		let tablePresent = false;
+
+		const requireTable = (): Effect.Effect<void, DataError> => {
+			if (tablePresent) return Effect.void;
+
+			return attempt("Failed to read the subject index", () =>
 				db.get<{ readonly name: string } | undefined>(
 					"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
 					subjectsTable,
 				),
 			).pipe(
-				Effect.flatMap((found) =>
-					found == null
-						? Effect.fail(missingTable(subjectsTable))
-						: Effect.void,
-				),
+				Effect.flatMap((found) => {
+					if (found == null) {
+						return Effect.fail(missingTable(subjectsTable));
+					}
+
+					tablePresent = true;
+
+					return Effect.void;
+				}),
 			);
+		};
 
 		const decodeRows = (
 			rows: ReadonlyArray<EventRow>,
-			pathsById: ReadonlyMap<string, ReadonlyArray<string>>,
+			target: string,
 		): Effect.Effect<ReadonlyArray<SubjectEventRecord>, DataError> =>
 			Effect.gen(function* () {
-				const byType = new Map<string, Array<StoredEvent>>();
+				const byType = new Map<
+					string,
+					Array<{ readonly stored: StoredEvent; readonly position: number }>
+				>();
 
-				for (const row of rows) {
+				for (const [position, row] of rows.entries()) {
 					const stored = toStoredEvent(row);
 					const group = byType.get(stored.aggregateType);
 
 					if (group === undefined) {
-						byType.set(stored.aggregateType, [stored]);
+						byType.set(stored.aggregateType, [{ stored, position }]);
 					} else {
-						group.push(stored);
+						group.push({ stored, position });
 					}
 				}
 
-				const records: Array<SubjectEventRecord> = [];
+				const placed: Array<SubjectEventRecord | undefined> = Array.from({
+					length: rows.length,
+				});
 
-				for (const [aggregateType, storedEvents] of byType) {
+				for (const [aggregateType, group] of byType) {
 					const reader = readers.get(aggregateType);
 
 					if (reader === undefined) {
@@ -588,9 +618,12 @@ export const makeSqliteAsyncSubjectIndex = <
 						);
 					}
 
-					const decoded = yield* decodePayloads(reader.decoder, storedEvents);
+					const decoded = yield* decodePayloads(
+						reader.decoder,
+						group.map((entry) => entry.stored),
+					);
 
-					for (const [index, stored] of storedEvents.entries()) {
+					for (const [index, entry] of group.entries()) {
 						const readable = decoded[index];
 
 						if (readable === undefined) continue;
@@ -606,40 +639,57 @@ export const makeSqliteAsyncSubjectIndex = <
 							return yield* Effect.fail(event.failure);
 						}
 
-						records.push({
-							eventId: stored.eventId,
-							globalSeq: stored.globalSeq,
-							type: stored.eventType,
-							at: stored.occurredAt.toISOString(),
-							aggregate: [stored.aggregateType, stored.aggregateId] as const,
-							metadata: eventMetadata(stored),
-							paths: pathsById.get(stored.eventId) ?? [],
-							event: event.success as Schema.Json,
+						// The paths come from the current declarations over the
+						// decoded, upcast event — never from what the index
+						// stored at write time.
+						const paths = subjectPaths({
+							events: reader.events,
+							subject: reader.subject,
+							eventType: entry.stored.eventType,
+							payload: event.success,
+							aggregateId: entry.stored.aggregateId,
+							target,
+						});
+
+						placed[entry.position] = {
+							eventId: entry.stored.eventId,
+							globalSeq: entry.stored.globalSeq,
+							type: entry.stored.eventType,
+							at: entry.stored.occurredAt.toISOString(),
+							aggregate: [
+								entry.stored.aggregateType,
+								entry.stored.aggregateId,
+							] as const,
+							metadata: eventMetadata(entry.stored),
+							paths,
+							event: yield* encodeExportEvent(
+								reader.events,
+								event.success,
+								entry.stored.eventId,
+							),
 							erased: readable.erased ?? [],
-						} satisfies SubjectEventRecord);
+						} satisfies SubjectEventRecord;
 					}
 				}
 
-				return records.toSorted((a, b) => a.globalSeq - b.globalSeq);
+				// The rows arrived in log order and each record kept its
+				// position, so no re-sort can disturb it.
+				return placed.filter(
+					(record): record is SubjectEventRecord => record !== undefined,
+				);
 			});
 
-		const indexedRows = (
+		// The subject's events in log order, in one query: the index finds
+		// them, and `actedAs` unions what the subject did, without a second
+		// read and a re-sort.
+		const eventRows = (
 			subject: string,
-		): Effect.Effect<ReadonlyArray<IndexedRow>, DataError> =>
-			attempt("Failed to read the subject index", () =>
-				db.all<IndexedRow>(
-					`SELECT ${INDEXED_COLUMNS} FROM ${eventsTable} AS e JOIN ${subjectsTable} AS s ON s.event_id = e.event_id WHERE s.subject = ? ORDER BY e.global_seq ASC`,
-					subject,
-				),
-			);
-
-		const actorRows = (
-			subject: string,
+			actedAs: boolean,
 		): Effect.Effect<ReadonlyArray<EventRow>, DataError> =>
-			attempt("Failed to read the subject's events", () =>
+			attempt("Failed to read the subject index", () =>
 				db.all<EventRow>(
-					`SELECT ${EVENT_COLUMNS} FROM ${eventsTable} WHERE json_extract(metadata, '$.actor') = ? ORDER BY global_seq ASC`,
-					subject,
+					`SELECT ${EVENT_COLUMNS} FROM ${eventsTable} WHERE event_id IN (SELECT event_id FROM ${subjectsTable} WHERE subject = ?)${actedAs ? " OR json_extract(metadata, '$.actor') = ?" : ""} ORDER BY global_seq ASC`,
+					...(actedAs ? [subject, subject] : [subject]),
 				),
 			);
 
@@ -650,48 +700,41 @@ export const makeSqliteAsyncSubjectIndex = <
 			Effect.gen(function* () {
 				yield* requireTable();
 
-				const rows = yield* indexedRows(subject);
+				const rows = yield* eventRows(subject, query.actedAs === true);
 
-				const pathsById = new Map(
-					rows.map((row) => [
-						row.event_id,
-						JSON.parse(row.paths) as ReadonlyArray<string>,
-					]),
-				);
-
-				const records = yield* decodeRows(rows, pathsById);
-
-				if (query.actedAs !== true) return records;
-
-				const seen = new Set(records.map((record) => record.eventId));
-				const extra = yield* decodeRows(
-					(yield* actorRows(subject)).filter((row) => !seen.has(row.event_id)),
-					new Map(),
-				);
-
-				return [...records, ...extra].toSorted(
-					(a, b) => a.globalSeq - b.globalSeq,
-				);
+				return yield* decodeRows(rows, subject);
 			});
 
+		// No decoding: an aggregate counts whether or not its events still
+		// decode — a forgotten event reads as erased, but it still names the
+		// aggregate the erasure has to sweep. `MIN(global_seq)` keeps log
+		// order without reading the events.
 		const aggregatesOf = (
 			subject: string,
 			query: SubjectQueryOptions = {},
 		): Effect.Effect<ReadonlyArray<readonly [string, string]>, DataError> =>
-			Effect.map(subjectEvents(subject, query), (records) => {
-				const seen = new Set<string>();
-				const aggregates: Array<readonly [string, string]> = [];
+			Effect.gen(function* () {
+				yield* requireTable();
 
-				for (const record of records) {
-					const key = `${record.aggregate[0]}:${record.aggregate[1]}`;
+				const actedAs = query.actedAs === true;
 
-					if (seen.has(key)) continue;
+				const rows = yield* attempt("Failed to read the subject index", () =>
+					db.all<{
+						readonly aggregate_type: string;
+						readonly aggregate_id: string;
+					}>(
+						`SELECT aggregate_type, aggregate_id FROM ${eventsTable} WHERE event_id IN (SELECT event_id FROM ${subjectsTable} WHERE subject = ?)${actedAs ? " OR json_extract(metadata, '$.actor') = ?" : ""} GROUP BY aggregate_type, aggregate_id ORDER BY MIN(global_seq) ASC`,
+						...(actedAs ? [subject, subject] : [subject]),
+					),
+				);
 
-					seen.add(key);
-					aggregates.push(record.aggregate);
-				}
-
-				return aggregates;
+				return rows.map(
+					(row) =>
+						[row.aggregate_type, row.aggregate_id] as unknown as readonly [
+							string,
+							string,
+						],
+				);
 			});
 
 		const subjectsIn = (

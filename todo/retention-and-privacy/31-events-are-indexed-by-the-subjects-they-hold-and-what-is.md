@@ -25,6 +25,7 @@ Record the choices in this task before building.
 - An export after `forget` still lists the subject's events, but every field of the subject reads as its declared erased value: what is still readable is handed over, and no live value of the subject leaves. The document is never empty for a forgotten subject that has events.
 - The export holds the subject's own declared fields by default and leaves everyone else's out (Art. 15(4)); the whole decoded event only when asked (`{ full: true }`).
 - Actor membership is read from metadata, not stored: `subjectEvents`, `aggregatesOf` and `exportSubject` take `{ actedAs: true }` to include events whose `actor` is the subject (with no declared paths); `subjectsIn({ from, to, actedAs })` unions the actors of the range.
+- The index finds the events; each read computes the subject's paths from the current declarations over the decoded, upcast event, so a field an upcaster renamed still reads as the subject's. The stored paths stay in the row but no read uses them.
 - `defineProjection` gains an optional `export: (subject) => …`; a read model over a source with declared fields and no `export` is listed in `notCovered` by name.
 - Ranges for `subjectsIn` are `global_seq` intervals on every store, the one order SQLite, D1 and Postgres share.
 

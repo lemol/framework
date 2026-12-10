@@ -1,6 +1,7 @@
 export * from "./errors";
 export * from "./schema";
 export * from "./position";
+export * from "./rows";
 export * from "./repository";
 export * from "./reader";
 export * from "./query";

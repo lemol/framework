@@ -2,6 +2,7 @@ import {
 	type DataError,
 	type EventSource,
 	type PayloadDecoder,
+	type PersonalSubject,
 	type Projection,
 	type StoredEvent,
 	type UpcasterRegistry,
@@ -10,11 +11,18 @@ import {
 	effectPayloadDecoder,
 	eventMetadata,
 	storageError,
-	toSafeInteger,
+	subjectPaths,
 } from "@lemol/framework/core";
 import { subjectsTableName } from "@lemol/framework/eventstore-pg";
 import {
+	EVENT_COLUMNS,
+	decodeRows,
+	toPgStoredEvent,
+	type EventRow,
+} from "@lemol/framework/eventstore-pg";
+import {
 	type SubjectKeys,
+	encodeExportEvent,
 	exportEventsOf,
 	notCoveredProjections,
 	type ProjectionExportServices,
@@ -52,31 +60,11 @@ const missingTable = (subjectsTable: string): DataError =>
 		undefined,
 	);
 
-interface SubjectEventRow {
-	readonly global_seq: string;
-	readonly event_id: string;
-	readonly aggregate_type: string;
-	readonly aggregate_id: string;
-	readonly version: string;
-	readonly event_type: string;
-	readonly schema_version: string;
-	/** JSONB parsed or as text: one driver parses, the other does not. */
-	readonly payload: unknown;
-	readonly metadata: unknown;
-	readonly occurred_at: string;
-	readonly paths: unknown;
-}
-
-const INDEXED_COLUMNS =
-	"e.global_seq::text AS global_seq, e.event_id::text AS event_id, e.aggregate_type, e.aggregate_id, e.version::text AS version, e.event_type, e.schema_version::text AS schema_version, e.payload, e.metadata, e.occurred_at::text AS occurred_at, s.paths AS paths";
-
-const EVENT_COLUMNS =
-	"global_seq::text AS global_seq, event_id::text AS event_id, aggregate_type, aggregate_id, version::text AS version, event_type, schema_version::text AS schema_version, payload, metadata, occurred_at::text AS occurred_at";
-
 interface SourceReader {
 	readonly aggregateType: string;
 	readonly events: Schema.Codec<any, Schema.Json>;
 	readonly schemaVersion: number;
+	readonly subject: PersonalSubject | undefined;
 	readonly upcasters: UpcasterRegistry;
 	readonly decoder: PayloadDecoder | undefined;
 }
@@ -92,6 +80,7 @@ const readersOf = (
 					aggregateType: source.aggregateType,
 					events: source.events,
 					schemaVersion: source.schemaVersion,
+					subject: source.subject,
 					upcasters: source.upcasters ?? {},
 					decoder:
 						source.payload === undefined
@@ -113,6 +102,7 @@ const readersOf = (
 						aggregateType: source.aggregateType,
 						events: source.events,
 						schemaVersion: source.schemaVersion,
+						subject: source.subject,
 						upcasters: source.upcasters ?? {},
 						decoder,
 					}) satisfies SourceReader,
@@ -153,74 +143,66 @@ export const makePgSubjectIndex = <P extends Projection<any, any, any> = never>(
 
 		const readers = yield* readersOf(options.sources);
 		const projections = options.projections ?? [];
+		const columns = sql.literal(EVENT_COLUMNS);
 
 		const asDataError =
 			(message: string) =>
 			(error: unknown): DataError =>
 				storageError(message, error);
 
-		const requireTable = (): Effect.Effect<void, DataError> =>
-			sql<{ readonly present: boolean }>`
+		// A positive probe is cached: every read would otherwise pay a round
+		// trip to `to_regclass`. An absence is probed again, so a table
+		// created later starts serving reads without a new index.
+		let tablePresent = false;
+
+		const requireTable = (): Effect.Effect<void, DataError> => {
+			if (tablePresent) return Effect.void;
+
+			return sql<{ readonly present: boolean }>`
 				SELECT to_regclass(${subjectsLiteral}) IS NOT NULL AS present
 			`.pipe(
 				Effect.mapError(asDataError("Failed to read the subject index")),
-				Effect.flatMap((rows) =>
-					rows[0]?.present === true
-						? Effect.void
-						: Effect.fail(missingTable(subjectsTable)),
-				),
-			);
+				Effect.flatMap((rows) => {
+					if (rows[0]?.present !== true) {
+						return Effect.fail(missingTable(subjectsTable));
+					}
 
-		const jsonOf = (value: unknown): Schema.Json =>
-			typeof value === "string"
-				? (JSON.parse(value) as Schema.Json)
-				: (value as Schema.Json);
+					tablePresent = true;
 
-		const storedOf = (
-			row: SubjectEventRow,
-		): Effect.Effect<StoredEvent, DataError> =>
-			Effect.try({
-				try: (): StoredEvent => ({
-					globalSeq: toSafeInteger(row.global_seq, "global_seq"),
-					eventId: row.event_id,
-					aggregateType: row.aggregate_type,
-					aggregateId: row.aggregate_id,
-					version: toSafeInteger(row.version, "version"),
-					eventType: row.event_type,
-					schemaVersion: toSafeInteger(row.schema_version, "schema_version"),
-					payload: jsonOf(row.payload),
-					metadata: jsonOf(row.metadata),
-					occurredAt: new Date(row.occurred_at),
+					return Effect.void;
 				}),
-				catch: (error) =>
-					storageError(`Failed to read event ${row.event_id}`, error),
-			});
-
-		const pathsOf = (row: SubjectEventRow): ReadonlyArray<string> =>
-			jsonOf(row.paths) as ReadonlyArray<string>;
+			);
+		};
 
 		const decodePage = (
-			rows: ReadonlyArray<SubjectEventRow>,
-			withPaths: (row: SubjectEventRow) => ReadonlyArray<string>,
+			rows: ReadonlyArray<EventRow>,
+			target: string,
 		): Effect.Effect<ReadonlyArray<SubjectEventRecord>, DataError> =>
 			Effect.gen(function* () {
+				const stored = yield* decodeRows(
+					rows,
+					toPgStoredEvent,
+					"Failed to read the subject index",
+				);
+
 				const byType = new Map<
 					string,
-					Array<{ readonly stored: StoredEvent; readonly row: SubjectEventRow }>
+					Array<{ readonly stored: StoredEvent; readonly position: number }>
 				>();
 
-				for (const row of rows) {
-					const stored = yield* storedOf(row);
-					const group = byType.get(stored.aggregateType);
+				for (const [position, event] of stored.entries()) {
+					const group = byType.get(event.aggregateType);
 
 					if (group === undefined) {
-						byType.set(stored.aggregateType, [{ stored, row }]);
+						byType.set(event.aggregateType, [{ stored: event, position }]);
 					} else {
-						group.push({ stored, row });
+						group.push({ stored: event, position });
 					}
 				}
 
-				const records: Array<SubjectEventRecord> = [];
+				const placed: Array<SubjectEventRecord | undefined> = Array.from({
+					length: stored.length,
+				});
 
 				for (const [aggregateType, group] of byType) {
 					const reader = readers.get(aggregateType);
@@ -255,7 +237,10 @@ export const makePgSubjectIndex = <P extends Projection<any, any, any> = never>(
 							return yield* Effect.fail(event.failure);
 						}
 
-						records.push({
+						// The paths come from the current declarations over the
+						// decoded, upcast event — never from what the index
+						// stored at write time.
+						placed[entry.position] = {
 							eventId: entry.stored.eventId,
 							globalSeq: entry.stored.globalSeq,
 							type: entry.stored.eventType,
@@ -265,15 +250,46 @@ export const makePgSubjectIndex = <P extends Projection<any, any, any> = never>(
 								entry.stored.aggregateId,
 							] as const,
 							metadata: eventMetadata(entry.stored),
-							paths: withPaths(entry.row),
-							event: event.success as Schema.Json,
+							paths: subjectPaths({
+								events: reader.events,
+								subject: reader.subject,
+								eventType: entry.stored.eventType,
+								payload: event.success,
+								aggregateId: entry.stored.aggregateId,
+								target,
+							}),
+							event: yield* encodeExportEvent(
+								reader.events,
+								event.success,
+								entry.stored.eventId,
+							),
 							erased: readable.erased ?? [],
-						} satisfies SubjectEventRecord);
+						} satisfies SubjectEventRecord;
 					}
 				}
 
-				return records.toSorted((a, b) => a.globalSeq - b.globalSeq);
+				// The rows arrived in log order and each record kept its
+				// position, so no re-sort can disturb it.
+				return placed.filter(
+					(record): record is SubjectEventRecord => record !== undefined,
+				);
 			});
+
+		// The subject's events in the log's own order — `transaction_id`,
+		// then `global_seq` — in one query: the index finds them, and
+		// `actedAs` unions what the subject did.
+		const indexedEvents = (
+			subject: string,
+			actedAs: boolean,
+		): Effect.Effect<ReadonlyArray<EventRow>, DataError> =>
+			(actedAs
+				? sql<EventRow>`
+					SELECT ${columns} FROM ${events} WHERE event_id IN (SELECT event_id FROM ${index} WHERE subject = ${subject}) OR metadata->>'actor' = ${subject} ORDER BY transaction_id, global_seq ASC
+				`
+				: sql<EventRow>`
+					SELECT ${columns} FROM ${events} WHERE event_id IN (SELECT event_id FROM ${index} WHERE subject = ${subject}) ORDER BY transaction_id, global_seq ASC
+				`
+			).pipe(Effect.mapError(asDataError("Failed to read the subject index")));
 
 		const subjectEvents = (
 			subject: string,
@@ -282,51 +298,49 @@ export const makePgSubjectIndex = <P extends Projection<any, any, any> = never>(
 			Effect.gen(function* () {
 				yield* requireTable();
 
-				const rows = yield* sql<SubjectEventRow>`
-					SELECT ${sql.literal(INDEXED_COLUMNS)} FROM ${events} AS e JOIN ${index} AS s ON s.event_id = e.event_id WHERE s.subject = ${subject} ORDER BY e.transaction_id, e.global_seq ASC
-				`.pipe(
-					Effect.mapError(asDataError("Failed to read the subject index")),
-				);
+				const rows = yield* indexedEvents(subject, query.actedAs === true);
 
-				const records = yield* decodePage(rows, pathsOf);
-
-				if (query.actedAs !== true) return records;
-
-				const acted = yield* sql<SubjectEventRow>`
-					SELECT ${sql.literal(EVENT_COLUMNS)}, '' AS paths FROM ${events} WHERE metadata->>'actor' = ${subject} ORDER BY transaction_id, global_seq ASC
-				`.pipe(
-					Effect.mapError(asDataError("Failed to read the subject's events")),
-				);
-
-				const seen = new Set(records.map((record) => record.eventId));
-				const extra = yield* decodePage(
-					acted.filter((row) => !seen.has(row.event_id)),
-					() => [],
-				);
-
-				return [...records, ...extra].toSorted(
-					(a, b) => a.globalSeq - b.globalSeq,
-				);
+				return yield* decodePage(rows, subject);
 			});
 
+		// No decoding: an aggregate counts whether or not its events still
+		// decode — a forgotten event reads as erased, but it still names the
+		// aggregate the erasure has to sweep. `MIN(global_seq)` keeps log
+		// order without reading the events.
 		const aggregatesOf = (
 			subject: string,
 			query: SubjectQueryOptions = {},
 		): Effect.Effect<ReadonlyArray<readonly [string, string]>, DataError> =>
-			Effect.map(subjectEvents(subject, query), (records) => {
-				const seen = new Set<string>();
-				const aggregates: Array<readonly [string, string]> = [];
+			Effect.gen(function* () {
+				yield* requireTable();
 
-				for (const record of records) {
-					const key = `${record.aggregate[0]}:${record.aggregate[1]}`;
+				const actedAs = query.actedAs === true;
 
-					if (seen.has(key)) continue;
+				const rows = yield* (
+					actedAs
+						? sql<{
+								readonly aggregate_type: string;
+								readonly aggregate_id: string;
+							}>`
+							SELECT aggregate_type, aggregate_id FROM ${events} WHERE event_id IN (SELECT event_id FROM ${index} WHERE subject = ${subject}) OR metadata->>'actor' = ${subject} GROUP BY aggregate_type, aggregate_id ORDER BY MIN(global_seq) ASC
+						`
+						: sql<{
+								readonly aggregate_type: string;
+								readonly aggregate_id: string;
+							}>`
+							SELECT aggregate_type, aggregate_id FROM ${events} WHERE event_id IN (SELECT event_id FROM ${index} WHERE subject = ${subject}) GROUP BY aggregate_type, aggregate_id ORDER BY MIN(global_seq) ASC
+						`
+				).pipe(
+					Effect.mapError(asDataError("Failed to read the subject index")),
+				);
 
-					seen.add(key);
-					aggregates.push(record.aggregate);
-				}
-
-				return aggregates;
+				return rows.map(
+					(row) =>
+						[row.aggregate_type, row.aggregate_id] as unknown as readonly [
+							string,
+							string,
+						],
+				);
 			});
 
 		const subjectsIn = (

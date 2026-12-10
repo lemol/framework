@@ -145,6 +145,11 @@ const makePgTaggedStore = Effect.fnUntraced(function* <Event>(
 
 	const reader = yield* makePgEventStoreReader(tableName);
 	const tables = { events: tableName, tags: tagsTableName(tableName) };
+
+	// A positive probe is cached: every append would otherwise pay a round
+	// trip to `to_regclass`. An absence is probed again, so a table created
+	// later is indexed from then on without rebuilding the store.
+	let subjectIndexPresent = false;
 	const table = sql(tableName);
 	const tags = sql(tables.tags);
 	const locks = sql(tagLocksTableName(tableName));
@@ -351,27 +356,47 @@ const makePgTaggedStore = Effect.fnUntraced(function* <Event>(
 			// The index commits with the events, in the same transaction, or
 			// not at all: a failed append leaves none. An old store without
 			// the table still appends its events.
-			const indexCheck = yield* sql<{ readonly present: boolean }>`
-				SELECT to_regclass(${subjectsNameLiteral}) IS NOT NULL AS present
-			`.pipe(Effect.mapError(mapError("Failed to read the subject index")));
+			if (!subjectIndexPresent) {
+				const indexCheck = yield* sql<{ readonly present: boolean }>`
+					SELECT to_regclass(${subjectsNameLiteral}) IS NOT NULL AS present
+				`.pipe(Effect.mapError(mapError("Failed to read the subject index")));
 
-			if (indexCheck[0]?.present === true) {
+				subjectIndexPresent = indexCheck[0]?.present === true;
+			}
+
+			if (subjectIndexPresent) {
+				// One statement for the whole append: N events with K subjects
+				// cost one round trip, not N times K.
+				const indexed: Array<{
+					readonly event_id: string;
+					readonly subject: string;
+					readonly paths: ReadonlyArray<string>;
+				}> = [];
+
 				for (const event of pending) {
-					const entries = subjectsOfEvent({
+					for (const entry of subjectsOfEvent({
 						events: config.events,
 						subject: config.subject,
 						eventType: event.event_type,
 						payload: event.payload,
 						aggregateId: event.event_id,
-					});
-
-					for (const entry of entries) {
-						yield* sql`
-							INSERT INTO ${subjects} (event_id, subject, paths)
-							VALUES (${event.event_id}::uuid, ${entry.subject}, ${JSON.stringify(entry.paths)}::jsonb)
-							ON CONFLICT DO NOTHING
-						`.pipe(Effect.mapError(mapError("Failed to index the subjects")));
+					})) {
+						indexed.push({
+							event_id: event.event_id,
+							subject: entry.subject,
+							paths: entry.paths,
+						});
 					}
+				}
+
+				if (indexed.length > 0) {
+					yield* sql`
+						INSERT INTO ${subjects} (event_id, subject, paths)
+						SELECT r.event_id, r.subject, r.paths
+						FROM jsonb_to_recordset(${JSON.stringify(indexed)}::text::jsonb)
+							AS r(event_id uuid, subject text, paths jsonb)
+						ON CONFLICT DO NOTHING
+					`.pipe(Effect.mapError(mapError("Failed to index the subjects")));
 				}
 			}
 

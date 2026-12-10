@@ -3,6 +3,7 @@ import {
 	type EventMetadata,
 	defineProjection,
 	on,
+	personal,
 } from "@lemol/framework/core";
 import {
 	installPgEventStore,
@@ -18,11 +19,13 @@ import {
 	layerPgSubjectKeys,
 	makePgSubjectIndex,
 } from "@lemol/framework/privacy-pg";
-import { Effect, Layer } from "effect";
+import { Effect, Layer, Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import {
 	type CustomerEvent,
 	customerSource,
+	customerUpcastersV2,
+	CustomerEventV2Codec,
 	evolveCustomer,
 	initialCustomer,
 	metadata,
@@ -48,6 +51,42 @@ const referred = (id: string, referrerId: string): CustomerEvent => ({
 	referrerName: "Ada Lovelace",
 	comment: "say hello",
 });
+
+const emailChanged = (id: string, email: string): CustomerEvent => ({
+	_tag: "EmailChanged",
+	id,
+	email,
+});
+
+// Version 2 renames the changed email: an event written at version 1 reads
+// through the upcaster, and the export follows the current declaration.
+const customerV2Source = {
+	aggregateType: "Customer",
+	events: CustomerEventV2Codec,
+	schemaVersion: 2,
+	subject: "id",
+	protect: encrypted(),
+	upcasters: customerUpcastersV2,
+} as const;
+
+// A decoded value that is not JSON: the counter stays a `BigInt` through
+// the codec and would die on `JSON.stringify`.
+const BigCounted = Schema.TaggedStruct("BigCounted", {
+	id: Schema.String,
+	count: personal(Schema.BigInt, { category: "identifier", erased: 0n }),
+});
+
+const bigSource = {
+	aggregateType: "Big",
+	events: Schema.toCodecJson(BigCounted),
+	schemaVersion: 1,
+	subject: "id",
+} as const;
+
+const refuseIndexTrigger = [
+	"CREATE FUNCTION refuse_subject_index() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no index writes'; END; $$",
+	"CREATE TRIGGER refuse_subject_index BEFORE INSERT ON events_subjects FOR EACH ROW EXECUTE FUNCTION refuse_subject_index()",
+];
 
 const customers = defineProjection({
 	name: "customers",
@@ -136,9 +175,10 @@ describe.skipIf(!pgAvailable)("the Postgres subject index", () => {
 							[referred("cus-2", "cus-1")],
 							metadata,
 						);
-						yield* tagged.appendIf([
+						const appended = yield* tagged.appendIf([
 							{ event: referred("t-9", "cus-1"), tags: [] },
 						]);
+
 						yield* repo.save(
 							"cus-1",
 							1,
@@ -169,11 +209,13 @@ describe.skipIf(!pgAvailable)("the Postgres subject index", () => {
 								actedAs: true,
 							}),
 							aggregates: yield* index.aggregatesOf("op-9", { actedAs: true }),
+							cus1Aggregates: yield* index.aggregatesOf("cus-1"),
 							subjects: yield* index.subjectsIn({
 								from: 1,
 								to: 1_000_000,
 								actedAs: true,
 							}),
+							taggedId: appended[0]?.stored.aggregateId ?? "",
 							forgotten: yield* index.exportSubject("cus-1"),
 						};
 					}),
@@ -211,6 +253,12 @@ describe.skipIf(!pgAvailable)("the Postgres subject index", () => {
 				expect(report.withActedAs[0]?.type).toBe("EmailChanged");
 				expect(report.withActedAs[0]?.paths).toEqual([]);
 				expect(report.aggregates).toEqual([["Customer", "cus-1"]]);
+				// Two events in cus-1's aggregate, named once.
+				expect(report.cus1Aggregates).toEqual([
+					["Customer", "cus-1"],
+					["Customer", "cus-2"],
+					["TaggedCustomer", report.taggedId],
+				]);
 				expect(report.subjects).toEqual(["cus-1", "cus-2", "op-9", "t-9"]);
 
 				// The log holds no value of the subject anymore. The customers
@@ -288,6 +336,229 @@ describe.skipIf(!pgAvailable)("the Postgres subject index", () => {
 						expect(yield* index.aggregatesOf("cus-9")).toEqual([]);
 					}),
 				);
+
+				await pg.closeNodes();
+			} finally {
+				await pg.teardown();
+			}
+		});
+
+		it(`fails the whole save when the index insert fails on ${driver}`, async () => {
+			const pg = await makePgFixture({ driver });
+
+			try {
+				await pg.run(installPgEventStore());
+				await pg.run(installSchema(makePgEventSubjectsTableSql()));
+				await pg.run(installPgSubjectKeys());
+				await pg.run(installSchema(refuseIndexTrigger));
+
+				const node = await pg.node(
+					layerPgSubjectKeys().pipe(Layer.provideMerge(wrapLayer)),
+				);
+
+				await node.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+						const repo = yield* makePgRepository({
+							...customerSource,
+							protect: encrypted(),
+							evolve: evolveCustomer,
+							initial: initialCustomer,
+						});
+
+						const failed = yield* Effect.flip(
+							repo.save(
+								"cus-1",
+								0,
+								[registered("cus-1", "Ada Lovelace", "ada@example.org")],
+								metadata,
+							),
+						);
+
+						expect(failed._tag).toBe("StorageError");
+
+						const events = yield* sql<{ readonly count: string }>`
+							SELECT count(*)::text AS count FROM events
+						`;
+
+						expect(events[0]?.count).toBe("0");
+
+						const indexed = yield* sql<{ readonly count: string }>`
+							SELECT count(*)::text AS count FROM events_subjects
+						`;
+
+						expect(indexed[0]?.count).toBe("0");
+					}),
+				);
+
+				await pg.closeNodes();
+			} finally {
+				await pg.teardown();
+			}
+		});
+
+		it(`fails the whole tagged append when the index insert fails on ${driver}`, async () => {
+			const pg = await makePgFixture({ driver });
+
+			try {
+				await pg.run(installPgEventStore());
+				await pg.run(installSchema(makePgEventSubjectsTableSql()));
+				await pg.run(installPgSubjectKeys());
+				await pg.run(installSchema(refuseIndexTrigger));
+
+				const node = await pg.node(
+					layerPgSubjectKeys().pipe(Layer.provideMerge(wrapLayer)),
+				);
+
+				await node.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+						const tagged = yield* makePgTaggedEventStore({
+							...protectedTagged,
+						});
+
+						const failed = yield* Effect.flip(
+							tagged.appendIf([{ event: referred("t-9", "cus-1"), tags: [] }]),
+						);
+
+						expect(failed._tag).toBe("StorageError");
+
+						const events = yield* sql<{ readonly count: string }>`
+							SELECT count(*)::text AS count FROM events
+						`;
+
+						expect(events[0]?.count).toBe("0");
+
+						const indexed = yield* sql<{ readonly count: string }>`
+							SELECT count(*)::text AS count FROM events_subjects
+						`;
+
+						expect(indexed[0]?.count).toBe("0");
+					}),
+				);
+
+				await pg.closeNodes();
+			} finally {
+				await pg.teardown();
+			}
+		});
+
+		it(`reads renamed fields through an upcaster on ${driver}`, async () => {
+			const pg = await makePgFixture({ driver });
+
+			try {
+				await pg.run(installPgEventStore());
+				await pg.run(installSchema(makePgEventSubjectsTableSql()));
+				await pg.run(installPgSubjectKeys());
+
+				const node = await pg.node(
+					layerPgSubjectKeys().pipe(Layer.provideMerge(wrapLayer)),
+				);
+
+				const report = await node.run(
+					Effect.gen(function* () {
+						const repo = yield* makePgRepository({
+							...customerSource,
+							protect: encrypted(),
+							evolve: evolveCustomer,
+							initial: initialCustomer,
+						});
+
+						// Written at version 1, read at version 2: the stored
+						// index paths name `email`, the current declaration
+						// names `contactEmail`.
+						const index = yield* makePgSubjectIndex({
+							sources: [customerV2Source],
+						});
+
+						yield* repo.save(
+							"cus-1",
+							0,
+							[registered("cus-1", "Ada Lovelace", "ada@example.org")],
+							metadata,
+						);
+						yield* repo.save(
+							"cus-1",
+							1,
+							[emailChanged("cus-1", "ada.new@example.org")],
+							metadata,
+						);
+
+						const events = yield* index.subjectEvents("cus-1");
+
+						return {
+							events,
+							exported: yield* index.exportSubject("cus-1"),
+						};
+					}),
+				);
+
+				expect(report.events.map((event) => event.type)).toEqual([
+					"CustomerRegistered",
+					"EmailChanged",
+				]);
+				expect(report.events[1]?.paths).toEqual(["contactEmail"]);
+				expect(report.events[1]?.event).toMatchObject({
+					contactEmail: "ada.new@example.org",
+				});
+				expect(report.exported.events[1]?.data).toEqual({
+					contactEmail: "ada.new@example.org",
+				});
+
+				await pg.closeNodes();
+			} finally {
+				await pg.teardown();
+			}
+		});
+
+		it(`exports a decoded value that is not JSON on ${driver}`, async () => {
+			const pg = await makePgFixture({ driver });
+
+			try {
+				await pg.run(installPgEventStore());
+				await pg.run(installSchema(makePgEventSubjectsTableSql()));
+				await pg.run(installPgSubjectKeys());
+
+				const node = await pg.node(
+					layerPgSubjectKeys().pipe(Layer.provideMerge(wrapLayer)),
+				);
+
+				const report = await node.run(
+					Effect.gen(function* () {
+						const repo = yield* makePgRepository({
+							...bigSource,
+							evolve: (state) => state,
+							initial: (id: string) => ({ id }),
+						});
+
+						const index = yield* makePgSubjectIndex({
+							sources: [bigSource],
+						});
+
+						yield* repo.save(
+							"big-1",
+							0,
+							[{ _tag: "BigCounted", id: "big-1", count: 5n }],
+							metadata,
+						);
+
+						const events = yield* index.subjectEvents("big-1");
+
+						return {
+							events,
+							exported: yield* index.exportSubject("big-1"),
+						};
+					}),
+				);
+
+				expect(report.events).toHaveLength(1);
+				expect(report.events[0]?.paths).toEqual(["count"]);
+				expect(report.events[0]?.event).toEqual({
+					_tag: "BigCounted",
+					id: "big-1",
+					count: "5",
+				});
+				expect(report.exported.events[0]?.data).toEqual({ count: "5" });
 
 				await pg.closeNodes();
 			} finally {

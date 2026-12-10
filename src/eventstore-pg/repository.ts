@@ -209,6 +209,11 @@ const makeRepository = Effect.fnUntraced(function* <
 		`'${subjectsTableName(eventsTableName).replaceAll("'", "''")}'`,
 	);
 
+	// A positive probe is cached: every save would otherwise pay a round trip
+	// to `to_regclass`. An absence is probed again, so a table created later
+	// is indexed from then on without rebuilding the repository.
+	let subjectIndexPresent = false;
+
 	/**
 	 * One aggregate's turn: an exclusive lock for `tombstone`, a shared one
 	 * for writers. The lock is taken in the transaction, before the statement,
@@ -679,35 +684,54 @@ const makeRepository = Effect.fnUntraced(function* <
 				// the protection reads its declarations, so an event is
 				// indexed whether or not its fields are sealed. An old store
 				// without the table still writes its events.
-				const indexCheck = yield* sql<{ readonly present: boolean }>`
-					SELECT to_regclass(${subjectsNameLiteral}) IS NOT NULL AS present
-				`.pipe(
-					Effect.mapError(toDataError(`Failed to read the subject index`)),
-				);
+				if (!subjectIndexPresent) {
+					const indexCheck = yield* sql<{ readonly present: boolean }>`
+						SELECT to_regclass(${subjectsNameLiteral}) IS NOT NULL AS present
+					`.pipe(
+						Effect.mapError(toDataError(`Failed to read the subject index`)),
+					);
 
-				if (indexCheck[0]?.present === true) {
+					subjectIndexPresent = indexCheck[0]?.present === true;
+				}
+
+				if (subjectIndexPresent) {
+					// One statement for the whole append, the way the events
+					// themselves go in: N events with K subjects cost one
+					// round trip, not N times K.
+					const indexed: Array<{
+						readonly event_id: string;
+						readonly subject: string;
+						readonly paths: ReadonlyArray<string>;
+					}> = [];
+
 					for (const event of pending) {
-						const entries = subjectsOfEvent({
+						for (const entry of subjectsOfEvent({
 							events: config.events,
 							subject: config.subject,
 							eventType: event.event_type,
 							payload: event.payload,
 							aggregateId: id,
-						});
-
-						for (const entry of entries) {
-							yield* sql`
-								INSERT INTO ${subjects} (event_id, subject, paths)
-								VALUES (${event.event_id}::uuid, ${entry.subject}, ${JSON.stringify(entry.paths)}::jsonb)
-								ON CONFLICT DO NOTHING
-							`.pipe(
-								Effect.mapError(
-									toDataError(
-										`Failed to index the subjects of ${event.event_id}`,
-									),
-								),
-							);
+						})) {
+							indexed.push({
+								event_id: event.event_id,
+								subject: entry.subject,
+								paths: entry.paths,
+							});
 						}
+					}
+
+					if (indexed.length > 0) {
+						yield* sql`
+							INSERT INTO ${subjects} (event_id, subject, paths)
+							SELECT r.event_id, r.subject, r.paths
+							FROM jsonb_to_recordset(${JSON.stringify(indexed)}::text::jsonb)
+								AS r(event_id uuid, subject text, paths jsonb)
+							ON CONFLICT DO NOTHING
+						`.pipe(
+							Effect.mapError(
+								toDataError(`Failed to index the subjects of ${id}`),
+							),
+						);
 					}
 				}
 
@@ -802,13 +826,17 @@ const makeRepository = Effect.fnUntraced(function* <
 					Effect.mapError(toDataError(`Failed to tombstone aggregate ${id}`)),
 				);
 
-				const [indexPresent] = yield* sql<{ readonly present: boolean }>`
-					SELECT to_regclass(${subjectsNameLiteral}) IS NOT NULL AS present
-				`.pipe(
-					Effect.mapError(toDataError(`Failed to tombstone aggregate ${id}`)),
-				);
+				if (!subjectIndexPresent) {
+					const [indexPresent] = yield* sql<{ readonly present: boolean }>`
+						SELECT to_regclass(${subjectsNameLiteral}) IS NOT NULL AS present
+					`.pipe(
+						Effect.mapError(toDataError(`Failed to tombstone aggregate ${id}`)),
+					);
 
-				if (indexPresent?.present === true) {
+					subjectIndexPresent = indexPresent?.present === true;
+				}
+
+				if (subjectIndexPresent) {
 					yield* sql`
 						DELETE FROM ${subjects}
 						WHERE event_id IN (

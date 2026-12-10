@@ -470,6 +470,10 @@ export class SQLiteRepository<
 	Event,
 > implements Repository<Id, State, Event> {
 	private readonly upcasters: UpcasterRegistry;
+	// A positive subject-table probe is cached: every save would otherwise
+	// pay a round trip to `sqlite_master`. An absence is probed again, so a
+	// table created later is indexed from then on.
+	private subjectsTablePresent = false;
 
 	constructor(
 		private readonly db: SqliteDatabase,
@@ -691,12 +695,16 @@ export class SQLiteRepository<
 			const indexed = Result.try({
 				try: () => {
 					const subjects = eventSubjectsTableName(this.config.tableName);
-					const present = this.db.get(
-						"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-						subjects,
-					);
+					const present =
+						this.subjectsTablePresent ||
+						this.db.get(
+							"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+							subjects,
+						) != null;
 
-					if (present == null) return;
+					if (!present) return;
+
+					this.subjectsTablePresent = true;
 
 					this.db.run(
 						`DELETE FROM ${subjects}
@@ -779,15 +787,19 @@ export class SQLiteRepository<
 	): RepositoryResult<void> {
 		const metadataJson = JSON.stringify(metadata);
 		const subjectsTable = eventSubjectsTableName(this.config.tableName);
-		const indexPresent = Result.try({
-			try: () => hasEventSubjectsTable(this.db, subjectsTable),
-			catch: (err): DataError =>
-				storageError(`Failed to read the subject index`, err),
-		});
+		const indexPresent = this.subjectsTablePresent
+			? Result.succeed(true)
+			: Result.try({
+					try: () => hasEventSubjectsTable(this.db, subjectsTable),
+					catch: (err): DataError =>
+						storageError(`Failed to read the subject index`, err),
+				});
 
 		if (Result.isFailure(indexPresent)) {
 			return Result.fail(indexPresent.failure);
 		}
+
+		if (indexPresent.success) this.subjectsTablePresent = true;
 
 		let version = expectedVersion;
 
@@ -1254,6 +1266,10 @@ export interface AsyncSQLiteRepositoryConfig<
 export class AsyncSQLiteRepository<Id extends string, State, Event> {
 	private readonly upcasters: UpcasterRegistry;
 	private readonly formatId: AggregateIdFormatter;
+	// A positive subject-table probe is cached: every append would otherwise
+	// pay a round trip to `sqlite_master`. An absence is probed again, so a
+	// table created later is indexed from then on.
+	private subjectsTablePresent = false;
 
 	constructor(
 		private readonly db: SqliteAsyncDatabase,
@@ -1542,33 +1558,43 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 		): Effect.Effect<
 			ReadonlyMap<string, ReadonlyArray<BatchStatement>>,
 			DataError
-		> =>
-			Effect.tryPromise({
+		> => {
+			const statementsOf = (): ReadonlyMap<
+				string,
+				ReadonlyArray<BatchStatement>
+			> =>
+				new Map(
+					items.map((item) => [
+						item.eventId,
+						subjectIndexStatements(
+							subjectsTable,
+							subjectsOfEvent({
+								events: config.events,
+								subject: config.subject,
+								eventType: eventTypeOf(item.event),
+								payload: item.payload,
+								aggregateId: id,
+							}).map((entry) => ({ ...entry, eventId: item.eventId })),
+						),
+					]),
+				);
+
+			if (this.subjectsTablePresent) return Effect.succeed(statementsOf());
+
+			return Effect.tryPromise({
 				try: () => hasEventSubjectsTableAsync(db, subjectsTable),
 				catch: (err): DataError =>
 					storageError("Failed to read the subject index", err),
 			}).pipe(
-				Effect.map(
-					(present): ReadonlyMap<string, ReadonlyArray<BatchStatement>> =>
-						present
-							? new Map(
-									items.map((item) => [
-										item.eventId,
-										subjectIndexStatements(
-											subjectsTable,
-											subjectsOfEvent({
-												events: config.events,
-												subject: config.subject,
-												eventType: eventTypeOf(item.event),
-												payload: item.payload,
-												aggregateId: id,
-											}).map((entry) => ({ ...entry, eventId: item.eventId })),
-										),
-									]),
-								)
-							: new Map(),
-				),
+				Effect.map((present) => {
+					if (!present) return new Map<string, ReadonlyArray<BatchStatement>>();
+
+					this.subjectsTablePresent = true;
+
+					return statementsOf();
+				}),
 			);
+		};
 
 		if (transform === undefined) {
 			return Effect.gen(function* () {
@@ -1913,17 +1939,27 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 		const config = this.config;
 		const ensureLifecycleSchema = this.ensureLifecycleSchema();
 
+		const indexSeen = this.subjectsTablePresent;
+
+		const noteIndexSeen = (): void => {
+			this.subjectsTablePresent = true;
+		};
+
 		return Effect.gen(function* () {
 			yield* ensureLifecycleSchema;
 
 			const tombstones = tombstonesTableName(config.tableName);
 
 			const subjectsTable = eventSubjectsTableName(config.tableName);
-			const indexPresent = yield* Effect.tryPromise({
-				try: () => hasEventSubjectsTableAsync(db, subjectsTable),
-				catch: (err): DataError =>
-					storageError(`Failed to read the subject index`, err),
-			});
+			const indexPresent = indexSeen
+				? true
+				: yield* Effect.tryPromise({
+						try: () => hasEventSubjectsTableAsync(db, subjectsTable),
+						catch: (err): DataError =>
+							storageError(`Failed to read the subject index`, err),
+					});
+
+			if (indexPresent) noteIndexSeen();
 
 			const statements: Array<BatchStatement> = [
 				{
@@ -2921,6 +2957,11 @@ function makeSqliteTaggedStore<Event>(
 		const upcasters = config.upcasters ?? {};
 		const aggregateType = config.aggregateType;
 
+		// A positive probe is cached: every append would otherwise pay a
+		// round trip to `sqlite_master`, once per event. An absence is
+		// probed again, so a table created later is indexed from then on.
+		let subjectIndexPresent = false;
+
 		const present = yield* Effect.try({
 			try: () =>
 				db.get(
@@ -3228,6 +3269,26 @@ function makeSqliteTaggedStore<Event>(
 
 					const sequenced: Array<TaggedSequencedEvent<Event, number>> = [];
 
+					// One probe for the whole append, cached while positive:
+					// the per-event probe it replaces cost a `sqlite_master`
+					// round trip for every event.
+					const subjectsTable = eventSubjectsTableName(tableName);
+					const indexPresent = Result.try({
+						try: () => {
+							if (!subjectIndexPresent) {
+								subjectIndexPresent = hasEventSubjectsTable(db, subjectsTable);
+							}
+
+							return subjectIndexPresent;
+						},
+						catch: (err): DataError =>
+							storageError("Failed to append tagged events", err),
+					});
+
+					if (Result.isFailure(indexPresent)) {
+						return Result.fail(indexPresent.failure);
+					}
+
 					for (const each of pending) {
 						const payload =
 							config.payload === undefined
@@ -3294,12 +3355,12 @@ function makeSqliteTaggedStore<Event>(
 							}
 						}
 
-						if (hasEventSubjectsTable(db, eventSubjectsTableName(tableName))) {
+						if (indexPresent.success) {
 							const indexed = Result.try({
 								try: () =>
 									insertEventSubjects(
 										db,
-										eventSubjectsTableName(tableName),
+										subjectsTable,
 										each.event_id,
 										subjectsOfEvent({
 											events: config.events,
@@ -3450,6 +3511,12 @@ function makeSqliteAsyncTaggedStore<Event>(
 		const tables: SqliteTaggedTables = { events: tableName, tags: tagsTable };
 		const upcasters = config.upcasters ?? {};
 		const aggregateType = config.aggregateType;
+
+		// A positive probe is cached: every append would otherwise pay a
+		// round trip to `sqlite_master`. An absence is probed again, so a
+		// table created later is indexed from then on.
+		let subjectIndexPresent = false;
+
 		const maxParams = config.maxStatementParams ?? CONDITION_BINDING_BUDGET;
 
 		const present = yield* Effect.tryPromise({
@@ -3796,12 +3863,19 @@ function makeSqliteAsyncTaggedStore<Event>(
 					}
 				}
 
-				const indexPresent = yield* Effect.tryPromise({
-					try: () =>
-						hasEventSubjectsTableAsync(db, eventSubjectsTableName(tableName)),
-					catch: (err): DataError =>
-						storageError("Failed to read the subject index", err),
-				});
+				const indexPresent = subjectIndexPresent
+					? true
+					: yield* Effect.tryPromise({
+							try: () =>
+								hasEventSubjectsTableAsync(
+									db,
+									eventSubjectsTableName(tableName),
+								),
+							catch: (err): DataError =>
+								storageError("Failed to read the subject index", err),
+						});
+
+				if (indexPresent) subjectIndexPresent = true;
 
 				const statements: Array<BatchStatement> = [...guards];
 

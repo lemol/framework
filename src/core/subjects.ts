@@ -17,20 +17,30 @@ export interface EventSubject {
 	readonly paths: ReadonlyArray<string>;
 }
 
-/**
- * Which subjects an event's decoded payload holds declared data of, as the
- * declarations resolve them: a field about the aggregate reads as the
- * aggregate's id, a field about someone else as the id its subject field
- * holds. Fields whose subject cannot be read — no id where one belongs —
- * are left out, the way an unsealed payload leaves out what it cannot seal.
- */
-export const subjectsOfEvent = (options: {
+/** What `subjectsOfEvent` needs to resolve an event's subjects. */
+export interface SubjectsOfEventOptions {
 	readonly events: Schema.Top;
 	readonly subject?: PersonalSubject | undefined;
 	readonly eventType: string;
-	readonly payload: Schema.Json;
+	/**
+	 * The event to read the subjects from: the codec-encoded payload at
+	 * write time, the decoded, upcast event at read time. A subject field
+	 * reads from the top level either way.
+	 */
+	readonly payload: unknown;
 	readonly aggregateId: string;
-}): ReadonlyArray<EventSubject> => {
+}
+
+/**
+ * Which subjects an event holds declared data of, as the declarations
+ * resolve them: a field about the aggregate reads as the aggregate's id, a
+ * field about someone else as the id its subject field holds. Fields whose
+ * subject cannot be read — no id where one belongs — are left out, the way
+ * an unsealed payload leaves out what it cannot seal.
+ */
+export const subjectsOfEvent = (
+	options: SubjectsOfEventOptions,
+): ReadonlyArray<EventSubject> => {
 	const fields = declaredPersonalFields(options.events, {
 		subject: options.subject,
 	}).filter((field) => field.event === options.eventType);
@@ -56,6 +66,24 @@ export const subjectsOfEvent = (options: {
 	}
 
 	return [...pathsBySubject].map(([subject, paths]) => ({ subject, paths }));
+};
+
+/**
+ * The target's own paths in the event, computed from the current
+ * declarations over the decoded, upcast event — not from what the index
+ * stored at write time. A field an upcaster renames still reads as the
+ * subject's, because the declarations name where it lives now. Fields whose
+ * subject cannot be read contribute nothing, and an unknown target reads as
+ * no paths.
+ */
+export const subjectPaths = (
+	options: SubjectsOfEventOptions & { readonly target: string },
+): ReadonlyArray<string> => {
+	for (const entry of subjectsOfEvent(options)) {
+		if (entry.subject === options.target) return entry.paths;
+	}
+
+	return [];
 };
 
 interface PathStep {

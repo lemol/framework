@@ -3,6 +3,7 @@ import {
 	type EventMetadata,
 	defineProjection,
 	onSync,
+	personal,
 	storageError,
 } from "@lemol/framework/core";
 import {
@@ -31,6 +32,8 @@ import { Effect, Layer, Result, Schema } from "effect";
 import {
 	type CustomerEvent,
 	customerSource,
+	customerUpcastersV2,
+	CustomerEventV2Codec,
 	evolveCustomer,
 	initialCustomer,
 	metadata,
@@ -55,6 +58,37 @@ const referred = (id: string, referrerId: string): CustomerEvent => ({
 	note: "met at the conference",
 	referrerName: "Ada Lovelace",
 	comment: "say hello",
+});
+
+// Version 2 renames the changed email: an event written at version 1 reads
+// through the upcaster, and the export follows the current declaration.
+const customerV2Source = {
+	aggregateType: "Customer",
+	events: CustomerEventV2Codec,
+	schemaVersion: 2,
+	subject: "id",
+	protect: encrypted(),
+	upcasters: customerUpcastersV2,
+} as const;
+
+// A decoded value that is not JSON: the counter stays a `BigInt` through
+// the codec and would die on `JSON.stringify`.
+const BigCounted = Schema.TaggedStruct("BigCounted", {
+	id: Schema.String,
+	count: personal(Schema.BigInt, { category: "identifier", erased: 0n }),
+});
+
+const bigSource = {
+	aggregateType: "Big",
+	events: Schema.toCodecJson(BigCounted),
+	schemaVersion: 1,
+	subject: "id",
+} as const;
+
+const emailChanged = (id: string, email: string): CustomerEvent => ({
+	_tag: "EmailChanged",
+	id,
+	email,
 });
 
 const PingEvent = Schema.TaggedStruct("Ping", { id: Schema.String });
@@ -205,6 +239,7 @@ describe("the synchronous subject index", () => {
 
 						const before = yield* index.exportSubject("cus-2");
 						const aggregates = yield* index.aggregatesOf("cus-1");
+						const cus2Aggregates = yield* index.aggregatesOf("cus-2");
 						const subjects = yield* index.subjectsIn({
 							from: 1,
 							to: 1_000_000,
@@ -219,6 +254,7 @@ describe("the synchronous subject index", () => {
 						return {
 							before,
 							aggregates,
+							cus2Aggregates,
 							subjects,
 							narrow,
 							taggedId: appended[0]?.stored.aggregateId ?? "",
@@ -255,6 +291,8 @@ describe("the synchronous subject index", () => {
 					["Customer", "cus-2"],
 					["TaggedCustomer", report.taggedId],
 				]);
+				// Two events in cus-2's aggregate, named once.
+				expect(report.cus2Aggregates).toEqual([["Customer", "cus-2"]]);
 				expect(report.subjects).toEqual(["cus-1", "cus-2", "t-9"]);
 				expect(report.narrow).toEqual(["cus-2"]);
 
@@ -342,6 +380,249 @@ describe("the synchronous subject index", () => {
 					(handle.db.all("SELECT * FROM events") as ReadonlyArray<unknown>)
 						.length,
 				).toBe(1);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`fails the whole save when the index insert fails on ${name}`, async () => {
+			const handle = open();
+
+			try {
+				handle.db.exec(makeEventsTableSql());
+				handle.db.exec(makeSqliteTombstonesTableSql());
+				handle.db.exec(makeEventSubjectsTableSql());
+				handle.db.exec(
+					"CREATE TRIGGER refuse_subject_index BEFORE INSERT ON events_subjects BEGIN SELECT RAISE(ABORT, 'no index writes'); END",
+				);
+
+				const db = Layer.succeed(SqliteDatabase, handle.db);
+
+				await Effect.runPromise(
+					installSqliteSubjectKeys().pipe(Effect.provide(db)),
+				);
+
+				const layer = layerSqliteSubjectKeys().pipe(
+					Layer.provideMerge(Layer.merge(db, wrapLayer)),
+				);
+
+				await runWith(layer)(
+					Effect.gen(function* () {
+						const repo = yield* makeSQLiteRepository({
+							...customerSource,
+							tableName: "events",
+							protect: encrypted(),
+							evolve: evolveCustomer,
+							initial: initialCustomer,
+						});
+
+						const failed = repo.save(
+							"cus-1",
+							0,
+							[registered("cus-1", "Ada Lovelace", "ada@example.org")],
+							metadata,
+						);
+
+						expect(Result.isFailure(failed)).toBe(true);
+					}),
+				);
+
+				expect(
+					handle.db.all("SELECT * FROM events") as ReadonlyArray<unknown>,
+				).toHaveLength(0);
+				expect(
+					handle.db.all(
+						"SELECT * FROM events_subjects",
+					) as ReadonlyArray<unknown>,
+				).toHaveLength(0);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`fails the whole tagged append when the index insert fails on ${name}`, async () => {
+			const handle = open();
+
+			try {
+				handle.db.exec(makeEventsTableSql());
+				handle.db.exec(makeSqliteTombstonesTableSql());
+				handle.db.exec(makeEventTagsTableSql());
+				handle.db.exec(makeEventSubjectsTableSql());
+				handle.db.exec(
+					"CREATE TRIGGER refuse_subject_index BEFORE INSERT ON events_subjects BEGIN SELECT RAISE(ABORT, 'no index writes'); END",
+				);
+
+				const db = Layer.succeed(SqliteDatabase, handle.db);
+
+				await Effect.runPromise(
+					installSqliteSubjectKeys().pipe(Effect.provide(db)),
+				);
+
+				const layer = layerSqliteSubjectKeys().pipe(
+					Layer.provideMerge(Layer.merge(db, wrapLayer)),
+				);
+
+				await runWith(layer)(
+					Effect.gen(function* () {
+						const tagged = yield* makeSqliteTaggedEventStore({
+							...protectedTagged,
+						});
+
+						const failed = yield* Effect.flip(
+							tagged.appendIf([{ event: referred("t-9", "cus-1"), tags: [] }]),
+						);
+
+						expect(failed._tag).toBe("StorageError");
+					}),
+				);
+
+				expect(
+					handle.db.all("SELECT * FROM events") as ReadonlyArray<unknown>,
+				).toHaveLength(0);
+				expect(
+					handle.db.all(
+						"SELECT * FROM events_subjects",
+					) as ReadonlyArray<unknown>,
+				).toHaveLength(0);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`reads renamed fields through an upcaster on ${name}`, async () => {
+			const handle = open();
+
+			try {
+				handle.db.exec(makeEventsTableSql());
+				handle.db.exec(makeSqliteTombstonesTableSql());
+				handle.db.exec(makeEventSubjectsTableSql());
+
+				const db = Layer.succeed(SqliteDatabase, handle.db);
+
+				await Effect.runPromise(
+					installSqliteSubjectKeys().pipe(Effect.provide(db)),
+				);
+
+				const layer = layerSqliteSubjectKeys().pipe(
+					Layer.provideMerge(Layer.merge(db, wrapLayer)),
+				);
+
+				const report = await runWith(layer)(
+					Effect.gen(function* () {
+						const repo = yield* makeSQLiteRepository({
+							...customerSource,
+							tableName: "events",
+							protect: encrypted(),
+							evolve: evolveCustomer,
+							initial: initialCustomer,
+						});
+
+						// Written at version 1, read at version 2: the stored
+						// index paths name `email`, the current declaration
+						// names `contactEmail`.
+						const index = yield* makeSqliteSubjectIndex({
+							sources: [customerV2Source],
+						});
+
+						Result.getOrThrow(
+							repo.save(
+								"cus-1",
+								0,
+								[registered("cus-1", "Ada Lovelace", "ada@example.org")],
+								metadata,
+							),
+						);
+						Result.getOrThrow(
+							repo.save(
+								"cus-1",
+								1,
+								[emailChanged("cus-1", "ada.new@example.org")],
+								metadata,
+							),
+						);
+
+						const events = yield* index.subjectEvents("cus-1");
+
+						return {
+							events,
+							exported: yield* index.exportSubject("cus-1"),
+						};
+					}),
+				);
+
+				expect(report.events.map((event) => event.type)).toEqual([
+					"CustomerRegistered",
+					"EmailChanged",
+				]);
+				expect(report.events[1]?.paths).toEqual(["contactEmail"]);
+				expect(report.events[1]?.event).toMatchObject({
+					contactEmail: "ada.new@example.org",
+				});
+				expect(report.exported.events[1]?.data).toEqual({
+					contactEmail: "ada.new@example.org",
+				});
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`exports a decoded value that is not JSON on ${name}`, async () => {
+			const handle = open();
+
+			try {
+				handle.db.exec(makeEventsTableSql());
+				handle.db.exec(makeSqliteTombstonesTableSql());
+				handle.db.exec(makeEventSubjectsTableSql());
+
+				const db = Layer.succeed(SqliteDatabase, handle.db);
+
+				await Effect.runPromise(
+					installSqliteSubjectKeys().pipe(Effect.provide(db)),
+				);
+
+				const layer = layerSqliteSubjectKeys().pipe(
+					Layer.provideMerge(Layer.merge(db, wrapLayer)),
+				);
+
+				const report = await runWith(layer)(
+					Effect.gen(function* () {
+						const repo = yield* makeSQLiteRepository({
+							...bigSource,
+							tableName: "events",
+							evolve: (state) => state,
+							initial: (id: string) => ({ id }),
+						});
+
+						const index = yield* makeSqliteSubjectIndex({
+							sources: [bigSource],
+						});
+
+						Result.getOrThrow(
+							repo.save(
+								"big-1",
+								0,
+								[{ _tag: "BigCounted", id: "big-1", count: 5n }],
+								metadata,
+							),
+						);
+
+						const events = yield* index.subjectEvents("big-1");
+
+						return {
+							events,
+							exported: yield* index.exportSubject("big-1"),
+						};
+					}),
+				);
+
+				expect(report.events).toHaveLength(1);
+				expect(report.events[0]?.paths).toEqual(["count"]);
+				expect(report.events[0]?.event).toEqual({
+					_tag: "BigCounted",
+					id: "big-1",
+					count: "5",
+				});
+				expect(report.exported.events[0]?.data).toEqual({ count: "5" });
 			} finally {
 				handle.close();
 			}
@@ -539,9 +820,10 @@ describe("the asynchronous subject index", () => {
 							[referred("cus-2", "cus-1")],
 							metadata,
 						);
-						yield* tagged.appendIf([
+						const appended = yield* tagged.appendIf([
 							{ event: referred("t-9", "cus-1"), tags: [] },
 						]);
+
 						yield* repo.save(
 							"cus-1",
 							1,
@@ -572,11 +854,13 @@ describe("the asynchronous subject index", () => {
 								actedAs: true,
 							}),
 							aggregates: yield* index.aggregatesOf("op-9", { actedAs: true }),
+							cus1Aggregates: yield* index.aggregatesOf("cus-1"),
 							subjects: yield* index.subjectsIn({
 								from: 1,
 								to: 1_000_000,
 								actedAs: true,
 							}),
+							taggedId: appended[0]?.stored.aggregateId ?? "",
 							forgotten: yield* index.exportSubject("cus-1"),
 						};
 					}),
@@ -617,6 +901,12 @@ describe("the asynchronous subject index", () => {
 				expect(report.withActedAs[0]?.type).toBe("EmailChanged");
 				expect(report.withActedAs[0]?.paths).toEqual([]);
 				expect(report.aggregates).toEqual([["Customer", "cus-1"]]);
+				// Two events in cus-1's aggregate, named once.
+				expect(report.cus1Aggregates).toEqual([
+					["Customer", "cus-1"],
+					["Customer", "cus-2"],
+					["TaggedCustomer", report.taggedId],
+				]);
 				expect(report.subjects).toEqual(["cus-1", "cus-2", "op-9", "t-9"]);
 
 				// The log holds no value of the subject anymore. The customers
@@ -627,6 +917,258 @@ describe("the asynchronous subject index", () => {
 				expect(forgotten).not.toContain("Ada Lovelace");
 				expect(forgotten).not.toContain("ada@example.org");
 				expect(forgotten).not.toContain("ada.new@example.org");
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`fails the whole save when the index insert fails on ${name}`, async () => {
+			const handle = await open();
+
+			try {
+				await handle.db.batch(
+					[
+						makeEventsTableSql(),
+						makeSqliteTombstonesTableSql(),
+						makeEventSubjectsTableSql(),
+						"CREATE TRIGGER refuse_subject_index BEFORE INSERT ON events_subjects BEGIN SELECT RAISE(ABORT, 'no index writes'); END",
+					].map((sql) => ({ sql })),
+				);
+
+				const db = Layer.succeed(SqliteAsyncDatabase, handle.db);
+
+				await Effect.runPromise(
+					installSqliteAsyncSubjectKeys().pipe(Effect.provide(db)),
+				);
+
+				const layer = layerSqliteAsyncSubjectKeys().pipe(
+					Layer.provideMerge(Layer.merge(db, wrapLayer)),
+				);
+
+				await runWith(layer)(
+					Effect.gen(function* () {
+						const repo = yield* makeAsyncSQLiteRepository({
+							...customerSource,
+							tableName: "events",
+							protect: encrypted(),
+							evolve: evolveCustomer,
+							initial: initialCustomer,
+						});
+
+						const failed = yield* Effect.flip(
+							repo.save(
+								"cus-1",
+								0,
+								[registered("cus-1", "Ada Lovelace", "ada@example.org")],
+								metadata,
+							),
+						);
+
+						expect(failed._tag).toBe("StorageError");
+					}),
+				);
+
+				expect(
+					(await handle.db.all(
+						"SELECT * FROM events",
+					)) as ReadonlyArray<unknown>,
+				).toHaveLength(0);
+				expect(
+					(await handle.db.all(
+						"SELECT * FROM events_subjects",
+					)) as ReadonlyArray<unknown>,
+				).toHaveLength(0);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`fails the whole tagged append when the index insert fails on ${name}`, async () => {
+			const handle = await open();
+
+			try {
+				await handle.db.batch(
+					[
+						makeEventsTableSql(),
+						makeSqliteTombstonesTableSql(),
+						makeEventTagsTableSql(),
+						makeEventSubjectsTableSql(),
+						"CREATE TRIGGER refuse_subject_index BEFORE INSERT ON events_subjects BEGIN SELECT RAISE(ABORT, 'no index writes'); END",
+					].map((sql) => ({ sql })),
+				);
+
+				const db = Layer.succeed(SqliteAsyncDatabase, handle.db);
+
+				await Effect.runPromise(
+					installSqliteAsyncSubjectKeys().pipe(Effect.provide(db)),
+				);
+
+				const layer = layerSqliteAsyncSubjectKeys().pipe(
+					Layer.provideMerge(Layer.merge(db, wrapLayer)),
+				);
+
+				await runWith(layer)(
+					Effect.gen(function* () {
+						const tagged = yield* makeSqliteAsyncTaggedEventStore({
+							...protectedTagged,
+						});
+
+						const failed = yield* Effect.flip(
+							tagged.appendIf([{ event: referred("t-9", "cus-1"), tags: [] }]),
+						);
+
+						expect(failed._tag).toBe("StorageError");
+					}),
+				);
+
+				expect(
+					(await handle.db.all(
+						"SELECT * FROM events",
+					)) as ReadonlyArray<unknown>,
+				).toHaveLength(0);
+				expect(
+					(await handle.db.all(
+						"SELECT * FROM events_subjects",
+					)) as ReadonlyArray<unknown>,
+				).toHaveLength(0);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`reads renamed fields through an upcaster on ${name}`, async () => {
+			const handle = await open();
+
+			try {
+				await handle.db.batch(
+					[
+						makeEventsTableSql(),
+						makeSqliteTombstonesTableSql(),
+						makeEventSubjectsTableSql(),
+					].map((sql) => ({ sql })),
+				);
+
+				const db = Layer.succeed(SqliteAsyncDatabase, handle.db);
+
+				await Effect.runPromise(
+					installSqliteAsyncSubjectKeys().pipe(Effect.provide(db)),
+				);
+
+				const layer = layerSqliteAsyncSubjectKeys().pipe(
+					Layer.provideMerge(Layer.merge(db, wrapLayer)),
+				);
+
+				const report = await runWith(layer)(
+					Effect.gen(function* () {
+						const repo = yield* makeAsyncSQLiteRepository({
+							...customerSource,
+							tableName: "events",
+							protect: encrypted(),
+							evolve: evolveCustomer,
+							initial: initialCustomer,
+						});
+
+						const index = yield* makeSqliteAsyncSubjectIndex({
+							sources: [customerV2Source],
+						});
+
+						yield* repo.save(
+							"cus-1",
+							0,
+							[registered("cus-1", "Ada Lovelace", "ada@example.org")],
+							metadata,
+						);
+						yield* repo.save(
+							"cus-1",
+							1,
+							[emailChanged("cus-1", "ada.new@example.org")],
+							metadata,
+						);
+
+						const events = yield* index.subjectEvents("cus-1");
+
+						return {
+							events,
+							exported: yield* index.exportSubject("cus-1"),
+						};
+					}),
+				);
+
+				expect(report.events.map((event) => event.type)).toEqual([
+					"CustomerRegistered",
+					"EmailChanged",
+				]);
+				expect(report.events[1]?.paths).toEqual(["contactEmail"]);
+				expect(report.events[1]?.event).toMatchObject({
+					contactEmail: "ada.new@example.org",
+				});
+				expect(report.exported.events[1]?.data).toEqual({
+					contactEmail: "ada.new@example.org",
+				});
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`exports a decoded value that is not JSON on ${name}`, async () => {
+			const handle = await open();
+
+			try {
+				await handle.db.batch(
+					[
+						makeEventsTableSql(),
+						makeSqliteTombstonesTableSql(),
+						makeEventSubjectsTableSql(),
+					].map((sql) => ({ sql })),
+				);
+
+				const db = Layer.succeed(SqliteAsyncDatabase, handle.db);
+
+				await Effect.runPromise(
+					installSqliteAsyncSubjectKeys().pipe(Effect.provide(db)),
+				);
+
+				const layer = layerSqliteAsyncSubjectKeys().pipe(
+					Layer.provideMerge(Layer.merge(db, wrapLayer)),
+				);
+
+				const report = await runWith(layer)(
+					Effect.gen(function* () {
+						const repo = yield* makeAsyncSQLiteRepository({
+							...bigSource,
+							tableName: "events",
+							evolve: (state) => state,
+							initial: (id: string) => ({ id }),
+						});
+
+						const index = yield* makeSqliteAsyncSubjectIndex({
+							sources: [bigSource],
+						});
+
+						yield* repo.save(
+							"big-1",
+							0,
+							[{ _tag: "BigCounted", id: "big-1", count: 5n }],
+							metadata,
+						);
+
+						const events = yield* index.subjectEvents("big-1");
+
+						return {
+							events,
+							exported: yield* index.exportSubject("big-1"),
+						};
+					}),
+				);
+
+				expect(report.events).toHaveLength(1);
+				expect(report.events[0]?.paths).toEqual(["count"]);
+				expect(report.events[0]?.event).toEqual({
+					_tag: "BigCounted",
+					id: "big-1",
+					count: "5",
+				});
+				expect(report.exported.events[0]?.data).toEqual({ count: "5" });
 			} finally {
 				handle.close();
 			}

@@ -44,11 +44,26 @@ const Registered = Schema.TaggedStruct("Registered", {
 	name,
 });
 
-type Event = Schema.Schema.Type<typeof Registered>;
+// An event of one customer's aggregate that names another: `friendName`
+// is the friend's, `note` the aggregate owner's.
+const Referral = Schema.TaggedStruct("Referral", {
+	id: Schema.String,
+	friendId: Schema.String,
+	friendName: personal(Schema.String, {
+		category: "name",
+		erased: "",
+		subject: "friendId",
+	}),
+	note: personal(Schema.String, { category: "free-text", erased: "" }),
+});
+
+const CustomerEvent = Schema.Union([Registered, Referral]);
+
+type Event = Schema.Schema.Type<typeof CustomerEvent>;
 const State = Schema.toCodecJson(Schema.Struct({ id: Schema.String, name }));
 const source = {
 	aggregateType: "Customer",
-	events: Schema.toCodecJson(Registered),
+	events: Schema.toCodecJson(CustomerEvent),
 	schemaVersion: 1,
 	subject: "id",
 	protect: encrypted(),
@@ -103,7 +118,10 @@ const program = Effect.gen(function* () {
 			...source,
 			tableName: "events",
 			initial: (id: string) => ({ id, name: "" }),
-			evolve: (_state, event: Event) => ({ id: event.id, name: event.name }),
+			evolve: (state, event: Event) =>
+				event._tag === "Registered"
+					? { id: event.id, name: event.name }
+					: state,
 			snapshots: {
 				tableName: "snapshots",
 				codec: State,
@@ -127,6 +145,24 @@ const program = Effect.gen(function* () {
 				"b",
 				0,
 				[{ _tag: "Registered", id: "b", name: "Bob" }],
+				emptyMetadata,
+			),
+		);
+		// An event of b's aggregate that names a, carrying each one's own
+		// field: the export hands a only the friend's.
+		Result.getOrThrow(
+			repository.save(
+				"b",
+				1,
+				[
+					{
+						_tag: "Referral",
+						id: "b",
+						friendId: "a",
+						friendName: "Alice",
+						note: "met at the conference",
+					},
+				],
 				emptyMetadata,
 			),
 		);
@@ -166,8 +202,12 @@ const program = Effect.gen(function* () {
 		) as Array<{ aggregate_id: string; event_id: string; payload: string }>;
 
 		const snapshotRows = database.all(
-			"SELECT aggregate_id, payload FROM snapshots",
-		) as Array<{ aggregate_id: string; payload: string }>;
+			"SELECT aggregate_id, version, payload FROM snapshots",
+		) as Array<{
+			aggregate_id: string;
+			version: number | bigint;
+			payload: string;
+		}>;
 
 		if (
 			snapshotRows.length !== 2 ||
@@ -178,7 +218,8 @@ const program = Effect.gen(function* () {
 
 		const checkName = (
 			name: unknown,
-			aggregateId: string,
+			field: string,
+			cleartext: string,
 			context:
 				| {
 						readonly kind: "event";
@@ -206,15 +247,15 @@ const program = Effect.gen(function* () {
 				throw new Error(`malformed protected value: ${parsed}`);
 			}
 
-			const cleartext = bytesJson(
+			const opened = bytesJson(
 				cipher.openSync(
 					syncKeys.open(parsed.keyId, parsed.version),
 					{ nonce: parsed.nonce, ciphertext: parsed.ciphertext },
-					associatedDataOf(parsed, ["name"], context),
+					associatedDataOf(parsed, [field], context),
 				),
 			);
 
-			if (cleartext !== expected.get(aggregateId)) {
+			if (opened !== cleartext) {
 				throw new Error("Protected value does not round-trip");
 			}
 		};
@@ -222,15 +263,34 @@ const program = Effect.gen(function* () {
 		const checkRow = (
 			payload: Record<string, unknown>,
 			aggregateId: string,
-			name: unknown,
-			context: Parameters<typeof checkName>[2],
+			sealed: ReadonlyArray<{
+				readonly field: string;
+				readonly value: unknown;
+				readonly cleartext: string;
+			}>,
+			context: Parameters<typeof checkName>[3],
 		): void => {
-			checkName(name, aggregateId, context);
+			const sealedValues = new Set<unknown>();
+
+			for (const { field, value, cleartext } of sealed) {
+				checkName(value, field, cleartext, context);
+				sealedValues.add(value);
+			}
+
+			// The row's own tag, the aggregate it belongs to, and an id it
+			// names are in the clear; every other string is allowlisted.
+			const allowed = new Set([
+				payload["_tag"],
+				aggregateId,
+				...(typeof payload["friendId"] === "string"
+					? [payload["friendId"]]
+					: []),
+			]);
 
 			for (const value of Object.values(payload)) {
-				if (typeof value !== "string" || value === name) continue;
+				if (typeof value !== "string" || sealedValues.has(value)) continue;
 
-				if (value !== "Registered" && value !== aggregateId) {
+				if (!allowed.has(value)) {
 					throw new Error(`Unexpected cleartext: ${value}`);
 				}
 			}
@@ -238,27 +298,67 @@ const program = Effect.gen(function* () {
 
 		for (const row of eventRows) {
 			const payload = JSON.parse(row.payload) as Record<string, unknown>;
+			const tag = payload["_tag"];
 
-			checkRow(payload, row.aggregate_id, payload["name"], {
-				kind: "event",
-				aggregateType: "Customer",
-				aggregateId: row.aggregate_id,
-				eventType: "Registered",
-				schemaVersion: 1,
-				eventId: row.event_id,
-			});
+			if (tag !== "Registered" && tag !== "Referral") {
+				throw new Error(`Unexpected event: ${String(tag)}`);
+			}
+
+			checkRow(
+				payload,
+				row.aggregate_id,
+				tag === "Referral"
+					? [
+							{
+								field: "friendName",
+								value: payload["friendName"],
+								cleartext: "Alice",
+							},
+							{
+								field: "note",
+								value: payload["note"],
+								cleartext: "met at the conference",
+							},
+						]
+					: [
+							{
+								field: "name",
+								value: payload["name"],
+								cleartext: expected.get(row.aggregate_id) ?? "",
+							},
+						],
+				{
+					kind: "event",
+					aggregateType: "Customer",
+					aggregateId: row.aggregate_id,
+					eventType: tag,
+					schemaVersion: 1,
+					eventId: row.event_id,
+				},
+			);
 		}
 
 		for (const row of snapshotRows) {
 			const payload = JSON.parse(row.payload) as Record<string, unknown>;
 
-			checkRow(payload, row.aggregate_id, payload["name"], {
-				kind: "snapshot",
-				aggregateType: "Customer",
-				aggregateId: row.aggregate_id,
-				schemaVersion: 1,
-				version: 1,
-			});
+			checkRow(
+				payload,
+				row.aggregate_id,
+				[
+					{
+						field: "name",
+						value: payload["name"],
+						cleartext: expected.get(row.aggregate_id) ?? "",
+					},
+				],
+				{
+					kind: "snapshot",
+					aggregateType: "Customer",
+					aggregateId: row.aggregate_id,
+					schemaVersion: 1,
+					version: Number(row.version),
+				},
+			);
 		}
 
 		const tagged = yield* makeSqliteTaggedEventStore({
@@ -279,15 +379,24 @@ const program = Effect.gen(function* () {
 		});
 
 		const exported = yield* index.exportSubject("a");
-		const names = exported.events.map(
-			(event) => (event.data as { readonly name?: unknown }).name,
-		);
+		const [registeredA, referral, registeredTagged] = exported.events;
 
 		if (
-			exported.events.length !== 2 ||
-			!exported.events.every((event) => event.type === "Registered") ||
-			!names.every((name) => name === "Alice") ||
-			Object.keys(exported.events[0]?.data ?? {}).join() !== "name" ||
+			exported.events.length !== 3 ||
+			registeredA === undefined ||
+			referral === undefined ||
+			registeredTagged === undefined ||
+			registeredA.type !== "Registered" ||
+			registeredA.aggregate[1] !== "a" ||
+			(registeredA.data as { readonly name?: unknown }).name !== "Alice" ||
+			Object.keys(registeredA.data ?? {}).join() !== "name" ||
+			referral.type !== "Referral" ||
+			referral.aggregate[1] !== "b" ||
+			JSON.stringify(referral.data) !==
+				JSON.stringify({ friendName: "Alice" }) ||
+			registeredTagged.type !== "Registered" ||
+			registeredTagged.aggregate[0] !== "TaggedCustomer" ||
+			(registeredTagged.data as { readonly name?: unknown }).name !== "Alice" ||
 			exported.readModels.directory === undefined ||
 			exported.notCovered.length !== 0
 		) {
@@ -300,7 +409,8 @@ const program = Effect.gen(function* () {
 		const subjects = yield* index.subjectsIn({ from: 1, to: 1_000_000 });
 
 		if (
-			aggregates.length !== 2 ||
+			aggregates.length !== 3 ||
+			!aggregates.some(([type, id]) => type === "Customer" && id === "b") ||
 			!subjects.includes("a") ||
 			!subjects.includes("b")
 		) {
@@ -311,9 +421,11 @@ const program = Effect.gen(function* () {
 
 		yield* keys.destroy("a");
 		const taggedRead = yield* tagged.query({ items: [{ tags: ["customer"] }] });
+		const taggedEvent = taggedRead.events[0]?.event;
 
 		if (
-			taggedRead.events[0]?.event.name !== "" ||
+			taggedEvent?._tag !== "Registered" ||
+			taggedEvent.name !== "" ||
 			!taggedRead.events[0]?.stored?.erased?.includes("name")
 		) {
 			throw new Error("Expected the tagged customer to be erased");
@@ -337,13 +449,23 @@ const program = Effect.gen(function* () {
 		}
 
 		const after = yield* index.exportSubject("a");
-		const erased = after.events.map(
-			(event) => (event.data as { readonly name?: unknown }).name,
+		const names = after.events.map((event) =>
+			event.type === "Referral"
+				? (event.data as { readonly friendName?: unknown }).friendName
+				: (event.data as { readonly name?: unknown }).name,
+		);
+
+		// b's own field survives a's forget: erasure is per subject.
+		const bobExport = yield* index.exportSubject("b");
+		const bobReferral = bobExport.events.find(
+			(event) => event.type === "Referral",
 		);
 
 		if (
-			after.events.length !== 2 ||
-			!erased.every((name) => name === "") ||
+			after.events.length !== 3 ||
+			!names.every((name) => name === "") ||
+			JSON.stringify(bobReferral?.data) !==
+				JSON.stringify({ note: "met at the conference" }) ||
 			JSON.stringify(after).includes("Alice")
 		) {
 			throw new Error(
