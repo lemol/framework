@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import {
 	installPgMessageSubjects,
 	installPgQueues,
@@ -6,22 +7,37 @@ import {
 } from "@lemol/framework/distributed-pg";
 import {
 	installPgEventStore,
+	makePgRepository,
 	quoteIdentifier,
 } from "@lemol/framework/eventstore-pg";
 import { installPgEventRewrites } from "@lemol/framework/eventstore-pg/rewrite";
 import { installPgLogSealer } from "@lemol/framework/integrity-pg";
 import { installPgCommandBus } from "@lemol/framework/monolith-pg";
 import {
+	encrypted,
+	keptApart,
+	layerLocalKeyWrap,
+} from "@lemol/framework/privacy";
+import {
 	findPgValues,
 	installPgErasure,
 	installPgKeptValues,
 	installPgSubjectAccess,
 	installPgSubjectKeys,
+	layerPgKeptValues,
+	layerPgSubjectKeys,
 } from "@lemol/framework/privacy-pg";
 import { installPgSubscriptions } from "@lemol/framework/utils-pg";
-import { Effect } from "effect";
+import { Config, Effect, Layer, Redacted } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
-import { customerSource } from "../support/customer";
+import {
+	CustomerState,
+	customerSource,
+	evolveCustomer,
+	initialCustomer,
+	metadata,
+	registered,
+} from "../support/customer";
 import {
 	type PgFixture,
 	makePgFixture,
@@ -30,6 +46,11 @@ import {
 } from "../support/pg";
 
 const NEEDLE = "Ada Lovelace of 12 Marylebone";
+
+const wrap = layerLocalKeyWrap(
+	Config.succeed(Redacted.make(randomBytes(32).toString("base64"))),
+	"master",
+).pipe(Layer.orDie);
 
 /** What the task names, by the default names its tables take. */
 const named = [
@@ -274,44 +295,340 @@ for (const driver of pgDrivers) {
 			expect(without.map((each) => each.table)).toEqual(["customers"]);
 		});
 
-		test("reads a table across pages", async () => {
-			await fixture.run(
+		test("reads a table across pages, on both sides of each boundary", async () => {
+			const at = [1, 1000, 1001, 2000, 2001, 2500];
+
+			const physical = await fixture.run(
 				Effect.gen(function* () {
 					const sql = yield* SqlClient;
 
 					yield* sql`CREATE TABLE many (n INTEGER PRIMARY KEY, note TEXT)`;
-					yield* sql`INSERT INTO many SELECT g, 'nothing' FROM generate_series(1, 2500) g`;
-					yield* sql`UPDATE many SET note = ${NEEDLE} WHERE n IN (1, 1500, 2500)`;
+					yield* sql.unsafe(
+						`INSERT INTO many SELECT g, CASE WHEN g IN (${at.join(", ")}) THEN $1 ELSE 'nothing' END FROM generate_series(1, 2500) g`,
+						[NEEDLE],
+					);
+
+					// Where the rows are on disk, read apart from the scan.
+					return yield* sql<{ readonly position: string }>`
+						SELECT position::text AS position FROM (
+							SELECT note, row_number() OVER (ORDER BY ctid) AS position FROM many
+						) placed WHERE note = ${NEEDLE} ORDER BY position
+					`;
 				}).pipe(Effect.orDie),
 			);
+
+			expect(physical.map((row) => Number(row.position))).toEqual(at);
 
 			const found = await fixture.run(
 				findPgValues([NEEDLE], { tables: ["many"] }),
 			);
 
-			expect(found.map((each) => each.key.n).toSorted()).toEqual([
-				"1",
-				"1500",
-				"2500",
-			]);
+			expect(found.map((each) => Number(each.key.n))).toEqual(at);
 		});
 
-		test("a value stored only as ciphertext or a reference is not found", async () => {
+		test("a table named but not in the schema fails the scan", async () => {
+			const result = await fixture.run(
+				Effect.result(findPgValues([NEEDLE], { tables: ["events_typo"] })),
+			);
+
+			expect(result._tag).toBe("Failure");
+			expect(String(JSON.stringify(result))).toContain("events_typo");
+		});
+
+		test("a partitioned table is read in its partitions, once, and can be named", async () => {
 			await fixture.run(
 				Effect.gen(function* () {
 					const sql = yield* SqlClient;
-					const sealed = Buffer.from(NEEDLE).toString("base64url");
 
-					yield* sql`CREATE TABLE sealed (id TEXT PRIMARY KEY, payload JSONB, bytes BYTEA)`;
-					yield* sql`INSERT INTO sealed VALUES ('a', ${JSON.stringify({ name: { $enc: sealed }, ref: { $ref: "pv_01" } })}::jsonb, ${new Uint8Array(32).fill(7)})`;
+					yield* sql`CREATE TABLE partitioned (id INTEGER, name TEXT) PARTITION BY RANGE (id)`;
+					yield* sql`CREATE TABLE partition_piece PARTITION OF partitioned FOR VALUES FROM (0) TO (100)`;
+					yield* sql`INSERT INTO partitioned VALUES (1, ${`${NEEDLE} partitioned`})`;
+				}).pipe(Effect.orDie),
+			);
+
+			const everywhere = await fixture.run(
+				findPgValues([`${NEEDLE} partitioned`]),
+			);
+
+			const named = await fixture.run(
+				findPgValues([`${NEEDLE} partitioned`], { tables: ["partitioned"] }),
+			);
+
+			const left = await fixture.run(
+				findPgValues([`${NEEDLE} partitioned`], {
+					tables: ["partitioned"],
+					except: ["partition_piece"],
+				}),
+			);
+
+			const piece = [
+				{
+					value: `${NEEDLE} partitioned`,
+					table: "partition_piece",
+					column: "name",
+					key: { ctid: "(0,1)" },
+				},
+			];
+
+			expect(everywhere).toEqual(piece);
+			expect(named).toEqual(piece);
+			expect(left).toEqual([]);
+		});
+
+		test("an inherited row is found once, in the table that holds it", async () => {
+			await fixture.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					yield* sql`CREATE TABLE parent (name TEXT)`;
+					yield* sql`CREATE TABLE child (extra TEXT) INHERITS (parent)`;
+					yield* sql`INSERT INTO parent VALUES (${`${NEEDLE} parent`})`;
+					yield* sql`INSERT INTO child VALUES (${`${NEEDLE} child`}, 'x')`;
+				}).pipe(Effect.orDie),
+			);
+
+			const needles = [`${NEEDLE} parent`, `${NEEDLE} child`];
+			const found = await fixture.run(findPgValues(needles));
+			const named = await fixture.run(
+				findPgValues(needles, { tables: ["parent"] }),
+			);
+
+			const both = [
+				{
+					value: `${NEEDLE} child`,
+					table: "child",
+					column: "name",
+					key: { ctid: "(0,1)" },
+				},
+				{
+					value: `${NEEDLE} parent`,
+					table: "parent",
+					column: "name",
+					key: { ctid: "(0,1)" },
+				},
+			];
+
+			expect(found).toEqual(both);
+			expect(named).toEqual(both);
+		});
+
+		test("a materialized read model is read", async () => {
+			await fixture.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					yield* sql.unsafe(
+						`CREATE MATERIALIZED VIEW read_model AS SELECT 'Ada Lovelace materialized'::text AS name`,
+					);
 				}).pipe(Effect.orDie),
 			);
 
 			const found = await fixture.run(
-				findPgValues([NEEDLE], { tables: ["sealed"] }),
+				findPgValues(["Ada Lovelace materialized"]),
 			);
 
-			expect(found).toEqual([]);
+			expect(found).toEqual([
+				{
+					value: "Ada Lovelace materialized",
+					table: "read_model",
+					column: "name",
+					key: { ctid: "(0,1)" },
+				},
+			]);
+		});
+
+		test("a temporary table of the same name hides nothing", async () => {
+			await fixture.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					yield* sql`CREATE TABLE shadowed (name TEXT)`;
+					yield* sql`INSERT INTO shadowed VALUES ('Ada Lovelace shadowed')`;
+				}).pipe(Effect.orDie),
+			);
+
+			const found = await fixture.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					return yield* sql.withTransaction(
+						Effect.gen(function* () {
+							yield* sql`CREATE TEMP TABLE shadowed (name TEXT) ON COMMIT DROP`;
+
+							return yield* findPgValues(["Ada Lovelace shadowed"], {
+								tables: ["shadowed"],
+							});
+						}),
+					);
+				}).pipe(Effect.orDie),
+			);
+
+			expect(found.map((each) => each.table)).toEqual(["shadowed"]);
+		});
+
+		test("names with dots and quotes are read as they are", async () => {
+			await fixture.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					yield* sql.unsafe(
+						`CREATE TABLE "dotted.table" ("a.b" TEXT PRIMARY KEY, "say ""hi""" TEXT)`,
+					);
+					yield* sql.unsafe(
+						`INSERT INTO "dotted.table" VALUES ('k.1', 'Ada Lovelace dotted')`,
+					);
+				}).pipe(Effect.orDie),
+			);
+
+			const found = await fixture.run(
+				findPgValues(["Ada Lovelace dotted"], { tables: ["dotted.table"] }),
+			);
+
+			expect(found).toEqual([
+				{
+					value: "Ada Lovelace dotted",
+					table: "dotted.table",
+					column: 'say "hi"',
+					key: { "a.b": "k.1" },
+				},
+			]);
+		});
+
+		test("a key is the primary key's own columns, whatever they are called", async () => {
+			await fixture.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					yield* sql`CREATE TABLE covering (id TEXT, extra TEXT, name TEXT, PRIMARY KEY (id) INCLUDE (extra))`;
+					yield* sql`INSERT INTO covering VALUES ('one', 'included', 'Ada Lovelace covered')`;
+					yield* sql.unsafe(
+						`CREATE TABLE proto ("__proto__" TEXT PRIMARY KEY, name TEXT)`,
+					);
+					yield* sql`INSERT INTO proto VALUES ('p-1', 'Ada Lovelace proto')`;
+				}).pipe(Effect.orDie),
+			);
+
+			const covered = await fixture.run(
+				findPgValues(["Ada Lovelace covered"], { tables: ["covering"] }),
+			);
+
+			const proto = await fixture.run(
+				findPgValues(["Ada Lovelace proto"], { tables: ["proto"] }),
+			);
+
+			expect(covered.map((each) => each.key)).toEqual([{ id: "one" }]);
+			expect(proto).toHaveLength(1);
+			expect(Object.keys(proto[0]?.key ?? {})).toEqual(["__proto__"]);
+			expect(
+				Object.getOwnPropertyDescriptor(proto[0]?.key, "__proto__")?.value,
+			).toBe("p-1");
+		});
+
+		test("a domain over bytea is read as bytes", async () => {
+			await fixture.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					yield* sql`CREATE DOMAIN octets AS bytea`;
+					yield* sql`CREATE DOMAIN more_octets AS octets`;
+					yield* sql`CREATE TABLE binary_domain (id TEXT PRIMARY KEY, one octets, two more_octets)`;
+					yield* sql`INSERT INTO binary_domain VALUES ('b', convert_to('Ada Lovelace octets', 'UTF8'), convert_to('Ada Lovelace more', 'UTF8'))`;
+				}).pipe(Effect.orDie),
+			);
+
+			const found = await fixture.run(
+				findPgValues(["Ada Lovelace octets", "Ada Lovelace more"], {
+					tables: ["binary_domain"],
+				}),
+			);
+
+			expect(found.map((each) => [each.value, each.column])).toEqual([
+				["Ada Lovelace octets", "one"],
+				["Ada Lovelace more", "two"],
+			]);
+		});
+
+		test("a value stored only as ciphertext or a reference is not found", async () => {
+			const sealedName = "Ada Lovelace sealed under her key";
+			const keptName = "Ada Lovelace kept apart from the log";
+
+			const node = await fixture.node(
+				Layer.mergeAll(
+					layerPgKeptValues(),
+					layerPgSubjectKeys({ notifications: false }).pipe(
+						Layer.provideMerge(wrap),
+					),
+				),
+			);
+
+			await node.run(
+				Effect.gen(function* () {
+					const sealed = yield* makePgRepository({
+						...customerSource,
+						protect: encrypted(),
+						evolve: evolveCustomer,
+						initial: initialCustomer,
+						snapshots: { codec: CustomerState, schemaVersion: 1, every: 1 },
+					});
+
+					const kept = yield* makePgRepository({
+						...customerSource,
+						protect: keptApart(),
+						evolve: evolveCustomer,
+						initial: initialCustomer,
+						snapshots: { codec: CustomerState, schemaVersion: 1, every: 1 },
+					});
+
+					yield* sealed.save(
+						"cus-sealed",
+						0,
+						[registered("cus-sealed", sealedName, "sealed@example.org")],
+						metadata,
+					);
+					yield* kept.save(
+						"cus-kept",
+						0,
+						[registered("cus-kept", keptName, "kept@example.org")],
+						metadata,
+					);
+					yield* sealed.load("cus-sealed");
+					yield* kept.load("cus-kept");
+				}).pipe(Effect.orDie),
+			);
+
+			// The rows were written, and a snapshot of each: what the scan read.
+			const written = await fixture.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					return yield* sql<{ readonly table: string; readonly id: string }>`
+						SELECT 'events' AS "table", aggregate_id AS id FROM events
+						WHERE aggregate_id IN ('cus-sealed', 'cus-kept')
+						UNION ALL
+						SELECT 'snapshots', aggregate_id FROM snapshots
+						WHERE aggregate_id IN ('cus-sealed', 'cus-kept')
+						ORDER BY 1, 2
+					`;
+				}).pipe(Effect.orDie),
+			);
+
+			expect(written.map((row) => `${row.table}:${row.id}`)).toEqual([
+				"events:cus-kept",
+				"events:cus-sealed",
+				"snapshots:cus-kept",
+				"snapshots:cus-sealed",
+			]);
+
+			const found = await fixture.run(
+				findPgValues([sealedName, keptName, "sealed@example.org"]),
+			);
+
+			// The value kept apart is in the values table, where it belongs, and
+			// nowhere else; the sealed one is nowhere.
+			expect(found.length).toBeGreaterThan(0);
+			expect(
+				new Set(found.map((each) => `${each.value} in ${each.table}`)),
+			).toEqual(new Set([`${keptName} in personal_values`]));
 		});
 	});
 }

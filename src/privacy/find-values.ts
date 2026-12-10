@@ -26,9 +26,6 @@ export interface FindValuesOptions {
 	readonly except?: ReadonlyArray<string> | undefined;
 }
 
-/** How many layers of JSON-in-a-JSON-string are decoded. */
-const MAX_DEPTH = 8;
-
 const escape = /\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/g;
 
 const simple: Readonly<Record<string, string>> = {
@@ -65,24 +62,30 @@ export const findInText = (
 	text: string,
 	needles: ReadonlyArray<string>,
 ): ReadonlyArray<string> => {
-	const forms = [text];
+	const wanted = needles.filter(
+		(needle, i) => needle !== "" && needles.indexOf(needle) === i,
+	);
+
+	const seen = new Set<string>();
 	let current = text;
 
-	for (let depth = 0; depth < MAX_DEPTH && current.includes("\\"); depth++) {
+	// Every round that changes the text shortens it, so this ends, at the
+	// depth the text has: there is no depth past which a value hides.
+	for (;;) {
+		for (const needle of wanted) {
+			if (current.includes(needle)) seen.add(needle);
+		}
+
+		if (seen.size === wanted.length || !current.includes("\\")) break;
+
 		const next = unescapeJson(current);
 
 		if (next === current) break;
 
-		forms.push(next);
 		current = next;
 	}
 
-	return needles.filter(
-		(needle, i) =>
-			needle !== "" &&
-			needles.indexOf(needle) === i &&
-			forms.some((form) => form.includes(needle)),
-	);
+	return wanted.filter((needle) => seen.has(needle));
 };
 
 const decoder = new TextDecoder("utf-8", { fatal: false });
@@ -134,13 +137,51 @@ export const cellText = (cell: unknown): string | undefined => {
 	}
 };
 
-/** Whether a table is scanned, given the options. */
-export const scansTable = (
-	table: string,
+/** A relation a scan can read: its name, and every name that selects it. */
+export interface ScannableTable {
+	readonly name: string;
+	/**
+	 * The names `tables` and `except` select it by: its own, and those of the
+	 * tables it is a partition or child of.
+	 */
+	readonly selectedBy: ReadonlyArray<string>;
+}
+
+/**
+ * The tables a scan reads, given the options, and the names in `tables` or
+ * `except` that are no table at all: a store fails the scan on those, since
+ * a misspelt table would otherwise read as clean. `known` is every name a
+ * selector may use, tables that hold no rows of their own among them.
+ */
+export const selectTables = <T extends ScannableTable>(
+	tables: ReadonlyArray<T>,
+	known: ReadonlyArray<string>,
 	options: FindValuesOptions = {},
-): boolean =>
-	(options.tables === undefined || options.tables.includes(table)) &&
-	(options.except === undefined || !options.except.includes(table));
+): {
+	readonly selected: ReadonlyArray<T>;
+	readonly unknown: ReadonlyArray<string>;
+} => {
+	const names = new Set(known);
+
+	const unknown = [...(options.tables ?? []), ...(options.except ?? [])].filter(
+		(name, i, all) => !names.has(name) && all.indexOf(name) === i,
+	);
+
+	const selected = tables.filter(
+		(table) =>
+			(options.tables === undefined ||
+				table.selectedBy.some((name) => options.tables?.includes(name))) &&
+			(options.except === undefined ||
+				!table.selectedBy.some((name) => options.except?.includes(name))),
+	);
+
+	return { selected, unknown };
+};
+
+/** A row's key, column by column; a column may be called anything. */
+export const rowKey = (
+	entries: ReadonlyArray<readonly [column: string, value: string]>,
+): Readonly<Record<string, string>> => Object.fromEntries(entries);
 
 /**
  * Everything one row holds of the needles: a `FoundValue` per value and

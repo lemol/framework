@@ -2,11 +2,13 @@ import { afterAll, describe, expect, test } from "bun:test";
 import {
 	SqliteAsyncDatabase,
 	SqliteDatabase,
+	makeAsyncSQLiteRepository,
 	makeEventPersonalTagsTableSql,
 	makeEventSubjectsTableSql,
 } from "@lemol/framework/eventstore-sqlite";
 import { installSqliteAsyncEventRewrites } from "@lemol/framework/eventstore-sqlite/rewrite";
 import { installSqliteAsyncLogSealer } from "@lemol/framework/integrity-sqlite";
+import { encrypted, keptApart } from "@lemol/framework/privacy";
 import {
 	findSqliteAsyncValues,
 	findSqliteValues,
@@ -14,11 +16,21 @@ import {
 	installSqliteAsyncKeptValues,
 	installSqliteAsyncSubjectAccess,
 	installSqliteAsyncSubjectKeys,
+	layerSqliteAsyncKeptValues,
+	layerSqliteAsyncSubjectKeys,
 } from "@lemol/framework/privacy-sqlite";
 import { makeSqliteEventStoreSchemaSql } from "@lemol/framework/utils-sqlite";
-import { Effect } from "effect";
-import { customerSource } from "../support/customer";
+import { Effect, Layer } from "effect";
+import {
+	CustomerState,
+	customerSource,
+	evolveCustomer,
+	initialCustomer,
+	metadata,
+	registered,
+} from "../support/customer";
 import { asyncSqliteDrivers, closeD1, sqliteDrivers } from "../support/sqlite";
+import { wrapLayer } from "../support/subject-keys-suite";
 
 afterAll(closeD1);
 
@@ -241,27 +253,287 @@ for (const [name, open] of asyncSqliteDrivers) {
 
 		test("a value stored only as ciphertext or a reference is not found", async () => {
 			const { db, close } = await open();
+			const sealedName = "Ada Lovelace sealed under her key";
+			const keptName = "Ada Lovelace kept apart from the log";
 
 			try {
-				const sealed = Buffer.from(NEEDLE).toString("base64url");
+				const schema = makeSqliteEventStoreSchemaSql({
+					snapshotTables: ["snapshots"],
+				});
 
-				await db.exec(
-					"CREATE TABLE sealed (id TEXT PRIMARY KEY, payload TEXT, bytes BLOB)",
-				);
-				await db.batch([
-					{
-						sql: "INSERT INTO sealed VALUES ('a', ?, ?)",
-						params: [
-							JSON.stringify({
-								name: { $enc: sealed },
-								ref: { $ref: "pv_01" },
+				const layer = Layer.mergeAll(
+					layerSqliteAsyncSubjectKeys({ cacheFor: "1 hour" }),
+					layerSqliteAsyncKeptValues(),
+				).pipe(
+					Layer.provideMerge(
+						Layer.effectDiscard(
+							Effect.gen(function* () {
+								yield* Effect.promise(() =>
+									db.batch(schema.map((sql) => ({ sql }))),
+								);
+								yield* installSqliteAsyncSubjectKeys();
+								yield* installSqliteAsyncKeptValues();
 							}),
-							new Uint8Array(32).fill(7),
-						],
+						),
+					),
+					Layer.provideMerge(
+						Layer.merge(Layer.succeed(SqliteAsyncDatabase, db), wrapLayer),
+					),
+				);
+
+				const config = {
+					...customerSource,
+					tableName: "events",
+					evolve: evolveCustomer,
+					initial: initialCustomer,
+					snapshots: {
+						tableName: "snapshots",
+						codec: CustomerState,
+						schemaVersion: 1,
+						every: 1,
 					},
+				} as const;
+
+				const found = await Effect.runPromise(
+					Effect.gen(function* () {
+						const sealed = yield* makeAsyncSQLiteRepository({
+							...config,
+							protect: encrypted(),
+						});
+
+						const kept = yield* makeAsyncSQLiteRepository({
+							...config,
+							protect: keptApart(),
+						});
+
+						yield* sealed.save(
+							"cus-sealed",
+							0,
+							[registered("cus-sealed", sealedName, "sealed@example.org")],
+							metadata,
+						);
+						yield* kept.save(
+							"cus-kept",
+							0,
+							[registered("cus-kept", keptName, "kept@example.org")],
+							metadata,
+						);
+						yield* sealed.load("cus-sealed");
+						yield* kept.load("cus-kept");
+
+						return yield* findSqliteAsyncValues([
+							sealedName,
+							keptName,
+							"sealed@example.org",
+						]);
+					}).pipe(Effect.provide(layer)),
+				);
+
+				// The rows were written, and a snapshot of each: what the scan read.
+				const written = await db.all<{ readonly row: string }>(
+					`SELECT 'events:' || aggregate_id AS "row" FROM events
+					UNION ALL SELECT 'snapshots:' || aggregate_id FROM snapshots
+					ORDER BY 1`,
+				);
+
+				expect(written.map((each) => each.row)).toEqual([
+					"events:cus-kept",
+					"events:cus-sealed",
+					"snapshots:cus-kept",
+					"snapshots:cus-sealed",
 				]);
 
-				expect(await runAsync(db, findSqliteAsyncValues([NEEDLE]))).toEqual([]);
+				// The value kept apart is in the values table, where it belongs, and
+				// nowhere else; the sealed one is nowhere.
+				expect(found.length).toBeGreaterThan(0);
+				expect(
+					new Set(found.map((each) => `${each.value} in ${each.table}`)),
+				).toEqual(new Set([`${keptName} in personal_values`]));
+			} finally {
+				close();
+			}
+		});
+
+		test("a stored generated column is read", async () => {
+			const { db, close } = await open();
+
+			try {
+				await db.exec(
+					"CREATE TABLE people (id INTEGER PRIMARY KEY, payload BLOB, name TEXT GENERATED ALWAYS AS ('Ada Lovelace generated') STORED)",
+				);
+				await db.exec("INSERT INTO people (id, payload) VALUES (1, x'00')");
+
+				const found = await runAsync(
+					db,
+					findSqliteAsyncValues(["Ada Lovelace generated"]),
+				);
+
+				expect(found).toEqual([
+					{
+						value: "Ada Lovelace generated",
+						table: "people",
+						column: "name",
+						key: { id: "1" },
+					},
+				]);
+			} finally {
+				close();
+			}
+		});
+
+		test("an integer past 2^53 is read exactly", async () => {
+			const { db, close } = await open();
+
+			try {
+				await db.exec(
+					"CREATE TABLE counted (id INTEGER PRIMARY KEY, name TEXT)",
+				);
+				await db.exec(
+					`INSERT INTO counted VALUES (9007199254740993, '${NEEDLE}')`,
+				);
+
+				const found = await runAsync(
+					db,
+					findSqliteAsyncValues([
+						NEEDLE,
+						"9007199254740993",
+						"9007199254740992",
+					]),
+				);
+
+				expect(found).toEqual([
+					{
+						value: "9007199254740993",
+						table: "counted",
+						column: "id",
+						key: { id: "9007199254740993" },
+					},
+					{
+						value: NEEDLE,
+						table: "counted",
+						column: "name",
+						key: { id: "9007199254740993" },
+					},
+				]);
+			} finally {
+				close();
+			}
+		});
+
+		// D1 refuses to create such a table: there, every `_cf_` table is its own.
+		test.skipIf(name === "Cloudflare D1")(
+			"a table of the application's whose name starts _cf_ is read",
+			async () => {
+				const { db, close } = await open();
+
+				try {
+					await db.exec(
+						"CREATE TABLE _cf_customer_model (id TEXT PRIMARY KEY, name TEXT)",
+					);
+					await db.exec(
+						`INSERT INTO _cf_customer_model VALUES ('c', '${NEEDLE}')`,
+					);
+
+					const everywhere = await runAsync(
+						db,
+						findSqliteAsyncValues([NEEDLE]),
+					);
+
+					const named = await runAsync(
+						db,
+						findSqliteAsyncValues([NEEDLE], { tables: ["_cf_customer_model"] }),
+					);
+
+					expect(everywhere.map((each) => each.table)).toEqual([
+						"_cf_customer_model",
+					]);
+					expect(named.map((each) => each.table)).toEqual([
+						"_cf_customer_model",
+					]);
+				} finally {
+					close();
+				}
+			},
+		);
+
+		test("a table named but not in the database fails the scan", async () => {
+			const { db, close } = await open();
+
+			try {
+				const result = await runAsync(
+					db,
+					Effect.result(
+						findSqliteAsyncValues([NEEDLE], { tables: ["events_typo"] }),
+					),
+				);
+
+				expect(result._tag).toBe("Failure");
+				expect(JSON.stringify(result)).toContain("events_typo");
+			} finally {
+				close();
+			}
+		});
+
+		test("a row without a key is named by its rowid, whatever its columns are called", async () => {
+			const { db, close } = await open();
+
+			try {
+				await db.exec("CREATE TABLE heap (rowid TEXT, name TEXT)");
+				await db.exec(
+					`INSERT INTO heap VALUES ('wrong row address', '${NEEDLE}')`,
+				);
+				await db.exec(
+					"CREATE TABLE hidden (rowid TEXT, _rowid_ TEXT, oid TEXT, name TEXT)",
+				);
+				await db.exec(`INSERT INTO hidden VALUES ('a', 'b', 'c', '${NEEDLE}')`);
+
+				const found = await runAsync(
+					db,
+					findSqliteAsyncValues([NEEDLE], { tables: ["heap"] }),
+				);
+
+				expect(found.map((each) => each.key)).toEqual([{ rowid: "1" }]);
+
+				const hidden = await runAsync(
+					db,
+					Effect.result(
+						findSqliteAsyncValues([NEEDLE], { tables: ["hidden"] }),
+					),
+				);
+
+				expect(hidden._tag).toBe("Failure");
+				expect(JSON.stringify(hidden)).toContain("hidden");
+			} finally {
+				close();
+			}
+		});
+
+		test("names with dots and quotes, and a key called __proto__, are read as they are", async () => {
+			const { db, close } = await open();
+
+			try {
+				await db.exec(
+					`CREATE TABLE "dotted.table" ("a.b" TEXT PRIMARY KEY, "say ""hi""" TEXT)`,
+				);
+				await db.exec(`INSERT INTO "dotted.table" VALUES ('k.1', '${NEEDLE}')`);
+				await db.exec(
+					`CREATE TABLE proto ("__proto__" TEXT PRIMARY KEY, name TEXT)`,
+				);
+				await db.exec(`INSERT INTO proto VALUES ('p-1', '${NEEDLE}')`);
+
+				const found = await runAsync(db, findSqliteAsyncValues([NEEDLE]));
+
+				expect(found[0]).toEqual({
+					value: NEEDLE,
+					table: "dotted.table",
+					column: 'say "hi"',
+					key: { "a.b": "k.1" },
+				});
+				expect(found[1]?.table).toBe("proto");
+				expect(Object.keys(found[1]?.key ?? {})).toEqual(["__proto__"]);
+				expect(
+					Object.getOwnPropertyDescriptor(found[1]?.key, "__proto__")?.value,
+				).toBe("p-1");
 			} finally {
 				close();
 			}
@@ -295,6 +567,34 @@ for (const [name, open] of sqliteDrivers) {
 					column: "name",
 					key: { id: "cus-1" },
 				},
+			]);
+		} finally {
+			handle.close();
+		}
+	});
+}
+
+for (const [name, open] of sqliteDrivers) {
+	test(`findSqliteValues [${name}] reads the main table a temporary one shadows`, async () => {
+		const handle = open();
+
+		try {
+			handle.db.exec("CREATE TABLE shadowed (id TEXT PRIMARY KEY, name TEXT)");
+			handle.db.run("INSERT INTO shadowed VALUES ('s', ?)", NEEDLE);
+			handle.db.exec(
+				"CREATE TEMP TABLE shadowed (id TEXT PRIMARY KEY, name TEXT)",
+			);
+
+			const found = await Effect.runPromise(
+				Effect.provideService(
+					findSqliteValues([NEEDLE]),
+					SqliteDatabase,
+					handle.db,
+				),
+			);
+
+			expect(found.map((each) => [each.table, each.key])).toEqual([
+				["shadowed", { id: "s" }],
 			]);
 		} finally {
 			handle.close();

@@ -41,6 +41,26 @@ describe("findInText", () => {
 		]);
 	});
 
+	test("finds a value however deep the JSON in JSON strings goes", () => {
+		// Past the eight levels the scan once stopped at. A, then a backslash and
+		// u0064, then "a Lovelace": "Ada Lovelace" once
+		// the escape is read.
+		let stored = `A${"\\"}u0064a Lovelace`;
+
+		for (let depth = 0; depth < 12; depth++) {
+			stored = JSON.stringify({ wrapped: stored });
+		}
+
+		expect(stored.length).toBeGreaterThan(4000);
+		expect(findInText(stored, ["Ada Lovelace"])).toEqual(["Ada Lovelace"]);
+	});
+
+	test("a value given twice is named once", () => {
+		expect(
+			findInText("Ada Lovelace", ["Ada Lovelace", "Ada Lovelace"]),
+		).toEqual(["Ada Lovelace"]);
+	});
+
 	test("names each value found once, in the order given", () => {
 		expect(
 			findInText("ada@example.org, Ada Lovelace, ada@example.org", [
