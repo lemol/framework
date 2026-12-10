@@ -17,6 +17,15 @@ depends_on: [30, 32]
 
 Record the choices in this task before building.
 
+**Decisions (recorded do#1, visit 1).**
+- A forgotten subject's failed messages are deleted, with its waiting ones and its scheduled ones still pending, in `forget`'s transaction. Kept, a failed row would hold the queue's row and `last_failure`, whose text is the application's (`fail` in `src/distributed-pg/queue-store.ts` writes the formatted cause, `"full"` by default), and nothing reads a failed row but an operator. What failed is evidence only while the subject is not forgotten. A completed message is left for the cleanup: it holds ciphertext under a destroyed key, and its row is what drops a second publish of its id.
+- Declaring a field in a command is not required when the event it leads to declares one, and it is not checked. Which events a command leads to is decided by a function (`grep -rn "readonly decide" src/core/` → `src/core/types.ts:395: readonly decide: Decide<State, Command, Event, Error>;`), so no declaration says which command fields land in which event fields; a field can be renamed, derived or dropped on the way. The README says to declare a command's field as the event declares the value it becomes.
+- A message's declared fields name their subject: a field that falls back to an aggregate's subject is refused when the queue or outbox is made, since a message has no aggregate.
+- A message whose subject is forgotten — any of its declared fields reads as erased — is not delivered, and neither is the rest of it.
+- Protection on a queue takes `encrypted()`. `keptApart()` is refused when the queue is made: its values would outlive the delivered message in the values table, which the queue's cleanup does not reach. Filed as a follow-up.
+- A publish of a protected message seals, offers and indexes in one transaction: `keyFor` reads the key row `FOR SHARE` there (`grep -n "FOR SHARE" src/privacy-pg/store.ts` → lines 134 and 182), so a publish either commits before `forget` takes the row or reads it destroyed and is refused with `SubjectForgotten`.
+- The subject index of messages is distributed-pg's table, `<queue table>_subjects` (`effect_queue_subjects`), made by `installPgQueues`; `makePgErasure` deletes through it when it is there, and `verifyForgotten` reports what is left as `kind: "message"`.
+
 **Tests first.**
 - A queued command's declared fields are not readable in `effect_queue`; a worker on another node still dispatches it.
 - After `forget`, none of the subject's waiting or failed messages remain, another subject's do, and a worker that had already taken one resolves it as rejected without dispatching.
