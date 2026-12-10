@@ -27,6 +27,7 @@ const subpaths = [
 	"eventstore-pg",
 	"eventstore-pg/bun-sql",
 	"eventstore-pg/effect-pg",
+	"eventstore-pg/rewrite",
 	"monolith-pg",
 	"utils-pg",
 	"distributed-pg",

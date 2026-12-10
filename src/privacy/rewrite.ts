@@ -1,13 +1,21 @@
 import {
+	type DataError,
+	type EventSubject,
 	type PersonalSubject,
+	type RewriteResult,
+	type StoredEvent,
 	aggregateSubject,
 	declaredPersonalFields,
 	isAggregateSubject,
+	rewriteRunName,
 	serializationError,
 	type SerializationError,
+	storageError,
+	subjectsOfEvent,
 } from "@lemol/framework/core";
-import { Predicate, type Schema } from "effect";
+import { Clock, Effect, Predicate, type Schema } from "effect";
 import { keptValuePrefix } from "./kept-apart";
+import { SubjectKeys } from "./keys";
 import {
 	type Location,
 	childOf,
@@ -255,4 +263,177 @@ export const redactPayload = (
 	}
 
 	return { payload: out };
+};
+
+/** A source whose stored events adopt the protection it now states. */
+export interface AdoptableSource<P> {
+	readonly aggregateType: string;
+	readonly events: Schema.Codec<any, Schema.Json>;
+	readonly subject?: PersonalSubject | undefined;
+	readonly protect: P;
+}
+
+export interface AdoptProtectionResult extends RewriteResult {
+	/**
+	 * Events of a type that declares fields whose stored payload holds none
+	 * at a place the declarations name, or names no subject to seal under:
+	 * left as they were. Only those this start of the run read.
+	 */
+	readonly left: ReadonlyArray<string>;
+}
+
+/** The subjects whose key is gone: destroyed, or past its end. */
+export const keyGoneSubjects = (
+	subjects: ReadonlyArray<string>,
+): Effect.Effect<ReadonlySet<string>, DataError, SubjectKeys> =>
+	Effect.gen(function* () {
+		const keys = yield* SubjectKeys;
+		const now = yield* Clock.currentTimeMillis;
+		const gone = new Set<string>();
+
+		for (const subject of new Set(subjects)) {
+			const status = yield* keys.status(subject);
+
+			if (
+				status.state === "destroyed" ||
+				(status.state === "active" &&
+					status.expiresAt !== undefined &&
+					status.expiresAt <= now)
+			) {
+				gone.add(subject);
+			}
+		}
+
+		return gone;
+	});
+
+/** What adopting one event needs of the store it is stored in. */
+export interface AdoptStoredEventOptions<A, R, G> {
+	/** Which of these subjects are forgotten, so not sealed but erased. */
+	readonly gone: (
+		subjects: ReadonlyArray<string>,
+	) => Effect.Effect<ReadonlySet<string>, DataError, G>;
+	/** Seals a payload as the source's protection seals a new event's. */
+	readonly seal: (payload: Schema.Json) => Effect.Effect<A, DataError, R>;
+	/** Where an event left as it was is reported; a set reports each once. */
+	readonly left: Set<string>;
+}
+
+/**
+ * One stored event's adoption, the same on every store: its declared fields
+ * sealed by the protection as a new event's are, under the event's own
+ * schema version, never upcast. A value a protection already holds stays as
+ * it is; only what is in the clear is sealed. A field of a subject already
+ * forgotten is set aside before sealing and written back as its erased
+ * value: there is no key to seal it under, and minting one would bring the
+ * subject back.
+ *
+ * Answers the payload to store, what `seal` answered (whatever the store
+ * commits beside it), and the event's rows for the subject index, the
+ * forgotten left out; `undefined` to leave the event.
+ */
+export const adoptStoredEvent = <
+	A extends { readonly payload: Schema.Json },
+	R,
+	G,
+>(
+	source: AdoptableSource<unknown>,
+	event: StoredEvent,
+	options: AdoptStoredEventOptions<A, R, G>,
+): Effect.Effect<
+	| {
+			readonly payload: Schema.Json;
+			readonly sealed: A;
+			readonly subjects: ReadonlyArray<EventSubject>;
+	  }
+	| undefined,
+	DataError,
+	R | G
+> =>
+	Effect.gen(function* () {
+		const locations = declaredLocations(
+			source,
+			event.payload,
+			event.aggregateId,
+		);
+
+		if (
+			locations.length === 0 ||
+			locations.some((location) => location.subject === undefined)
+		) {
+			if (declaresEventFields(source, event.eventType)) {
+				options.left.add(event.eventId);
+			}
+
+			return undefined;
+		}
+
+		const { kept, clear, mixed } = splitProtected(event.payload, locations);
+
+		if (mixed) options.left.add(event.eventId);
+
+		const gone = yield* options.gone(
+			clear.map((location) => location.subject!),
+		);
+
+		const erased = clear.filter((location) => gone.has(location.subject!));
+		const aside = setLocationsAside(event.payload, [...erased, ...kept]);
+		const sealed = yield* options.seal(aside.payload);
+
+		const subjects = subjectsOfEvent({
+			events: source.events,
+			subject: source.subject,
+			eventType: event.eventType,
+			payload: event.payload,
+			aggregateId: event.aggregateId,
+		}).filter((row) => !gone.has(row.subject));
+
+		return { payload: aside.restore(sealed.payload), sealed, subjects };
+	});
+
+/**
+ * The name a redaction keeps its place under. The paths are in it, so a
+ * second redaction of the same event, for the same reason, is not taken for
+ * the first one resumed.
+ */
+export const redactRunName = (
+	eventId: string,
+	paths: ReadonlyArray<string>,
+	reason: string,
+): string =>
+	rewriteRunName({
+		select: { eventIds: [eventId] },
+		reason: JSON.stringify([reason, paths.toSorted()]),
+	});
+
+/**
+ * One stored event redacted at `paths`, by the declarations of the source
+ * that wrote it: see `redactPayload`. An event of an aggregate type no
+ * source names is refused, since its declared erased values are unknown.
+ */
+export const redactStoredEvent = (
+	sources: ReadonlyArray<
+		RewriteDeclarations & { readonly aggregateType: string }
+	>,
+	event: StoredEvent,
+	paths: ReadonlyArray<string>,
+): Effect.Effect<Schema.Json, DataError> => {
+	const source = sources.find(
+		(each) => each.aggregateType === event.aggregateType,
+	);
+
+	if (source === undefined) {
+		return Effect.fail(
+			storageError(
+				`No source registered for aggregate type ${event.aggregateType}: its declared erased values are unknown`,
+				undefined,
+			) as DataError,
+		);
+	}
+
+	const redacted = redactPayload(source, event.eventType, event.payload, paths);
+
+	return "_tag" in redacted
+		? Effect.fail(redacted as DataError)
+		: Effect.succeed(redacted.payload);
 };

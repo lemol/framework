@@ -3,7 +3,6 @@ import {
 	type BatchProtection,
 	type BatchStatement,
 	type DataError,
-	type PersonalSubject,
 	type Projection,
 	type RewriteResult,
 	type StoredEvent,
@@ -11,10 +10,8 @@ import {
 	type SyncProtection,
 	eventPayloadContext,
 	isForgotten,
-	rewriteRunName,
 	storageError,
 	subjectForgotten,
-	subjectsOfEvent,
 } from "@lemol/framework/core";
 import {
 	SqliteAsyncDatabase,
@@ -31,16 +28,17 @@ import {
 	rewriteSqliteEventsWith,
 } from "@lemol/framework/eventstore-sqlite/rewrite";
 import {
+	type AdoptProtectionResult,
+	type AdoptableSource,
 	BatchSubjectKeys,
 	type RewriteDeclarations,
-	SubjectKeys,
-	declaredLocations,
-	declaresEventFields,
-	redactPayload,
-	setLocationsAside,
-	splitProtected,
+	type SubjectKeys,
+	adoptStoredEvent,
+	keyGoneSubjects,
+	redactRunName,
+	redactStoredEvent,
 } from "@lemol/framework/privacy";
-import { Clock, Effect, Option, type Schema } from "effect";
+import { Effect, Option, type Schema } from "effect";
 
 /**
  * Rewriting stored payloads for privacy on SQLite, synchronous and
@@ -71,22 +69,7 @@ export interface SqlitePrivacyRewriteOptions extends SqliteRewriteTables {
 	readonly snapshots?: Readonly<Record<string, string>> | undefined;
 }
 
-/** A source whose stored events adopt the protection it now states. */
-export interface AdoptableSource<P> {
-	readonly aggregateType: string;
-	readonly events: Schema.Codec<any, Schema.Json>;
-	readonly subject?: PersonalSubject | undefined;
-	readonly protect: P;
-}
-
-export interface AdoptProtectionResult extends RewriteResult {
-	/**
-	 * Events of a type that declares fields whose stored payload holds none
-	 * at a place the declarations name, or names no subject to seal under:
-	 * left as they were. Only those this start of the run read.
-	 */
-	readonly left: ReadonlyArray<string>;
-}
+export type { AdoptProtectionResult, AdoptableSource };
 
 /** What adopting needs of one event, whichever face seals it. */
 type Seal<R> = (
@@ -101,37 +84,9 @@ type Seal<R> = (
 	R
 >;
 
-/** Whether a subject's key is gone: destroyed, or past its end. */
-const goneSubjects = (
-	subjects: ReadonlyArray<string>,
-): Effect.Effect<ReadonlySet<string>, DataError, SubjectKeys> =>
-	Effect.gen(function* () {
-		const keys = yield* SubjectKeys;
-		const now = yield* Clock.currentTimeMillis;
-		const gone = new Set<string>();
-
-		for (const subject of new Set(subjects)) {
-			const status = yield* keys.status(subject);
-
-			if (
-				status.state === "destroyed" ||
-				(status.state === "active" &&
-					status.expiresAt !== undefined &&
-					status.expiresAt <= now)
-			) {
-				gone.add(subject);
-			}
-		}
-
-		return gone;
-	});
-
 /**
- * One event's adoption: its declared fields sealed by the protection as a
- * new event's are, under the event's own schema version, and its rows in
- * the subject index. A field of a subject already forgotten is set aside
- * before sealing and written back as its erased value: there is no key to
- * seal it under, and minting one would bring the subject back.
+ * One event's adoption (see `adoptStoredEvent`), with its rows in the
+ * subject index as statements of the same commit.
  */
 const adoptOne =
 	<R>(
@@ -147,61 +102,31 @@ const adoptOne =
 		DataError,
 		R | SubjectKeys
 	> =>
-		Effect.gen(function* () {
-			const locations = declaredLocations(
-				source,
-				event.payload,
-				event.aggregateId,
-			);
-
-			if (
-				locations.length === 0 ||
-				locations.some((location) => location.subject === undefined)
-			) {
-				if (declaresEventFields(source, event.eventType)) {
-					left.add(event.eventId);
-				}
-
-				return undefined;
-			}
-
-			// A value a protection holds already stays as it is; only what is
-			// in the clear is sealed.
-			const { kept, clear, mixed } = splitProtected(event.payload, locations);
-
-			if (mixed) left.add(event.eventId);
-
-			const gone = yield* goneSubjects(
-				clear.map((location) => location.subject!),
-			);
-
-			const erased = clear.filter((location) => gone.has(location.subject!));
-
-			const aside = setLocationsAside(event.payload, [...erased, ...kept]);
-
-			const sealed = yield* seal(aside.payload, event);
-
-			const rows = subjectsOfEvent({
-				events: source.events,
-				subject: source.subject,
-				eventType: event.eventType,
-				payload: event.payload,
-				aggregateId: event.aggregateId,
-			}).filter((row) => !gone.has(row.subject));
-
-			return {
-				payload: aside.restore(sealed.payload),
-				statements: [
-					...sealed.statements,
-					...(subjectsTable === undefined || rows.length === 0
-						? []
-						: subjectIndexStatements(
-								subjectsTable,
-								rows.map((row) => ({ eventId: event.eventId, ...row })),
-							)),
-				],
-			};
-		});
+		Effect.map(
+			adoptStoredEvent(source, event, {
+				gone: keyGoneSubjects,
+				seal: (payload) => seal(payload, event),
+				left,
+			}),
+			(adopted) =>
+				adopted === undefined
+					? undefined
+					: {
+							payload: adopted.payload,
+							statements: [
+								...adopted.sealed.statements,
+								...(subjectsTable === undefined || adopted.subjects.length === 0
+									? []
+									: subjectIndexStatements(
+											subjectsTable,
+											adopted.subjects.map((row) => ({
+												eventId: event.eventId,
+												...row,
+											})),
+										)),
+							],
+						},
+		);
 
 /**
  * Each subject's key prepared once for the whole run. The protection
@@ -402,47 +327,16 @@ const redactRunOptions = (
 	eventId: string,
 	paths: ReadonlyArray<string>,
 	options: SqliteRedactOptions,
-) => {
-	const select = { eventIds: [eventId] };
-
-	return {
-		...options,
-		select,
-		// The paths are in the name, so a second redaction of the same event,
-		// for the same reason, is not taken for the first one resumed.
-		run:
-			options.run ??
-			rewriteRunName({
-				select,
-				reason: JSON.stringify([options.reason, paths.toSorted()]),
-			}),
-		transform: (event: StoredEvent) => {
-			const source = options.sources.find(
-				(each) => each.aggregateType === event.aggregateType,
-			);
-
-			if (source === undefined) {
-				return Effect.fail(
-					storageError(
-						`No source registered for aggregate type ${event.aggregateType}: its declared erased values are unknown`,
-						undefined,
-					) as DataError,
-				);
-			}
-
-			const redacted = redactPayload(
-				source,
-				event.eventType,
-				event.payload,
-				paths,
-			);
-
-			return "_tag" in redacted
-				? Effect.fail(redacted as DataError)
-				: Effect.succeed<SqliteRewriteAnswer>({ payload: redacted.payload });
-		},
-	};
-};
+) => ({
+	...options,
+	select: { eventIds: [eventId] },
+	run: options.run ?? redactRunName(eventId, paths, options.reason),
+	transform: (event: StoredEvent) =>
+		Effect.map(
+			redactStoredEvent(options.sources, event, paths),
+			(payload): SqliteRewriteAnswer => ({ payload }),
+		),
+});
 
 const missingEvent = (eventId: string): DataError =>
 	storageError(`No event ${eventId} to redact`, undefined);
