@@ -14,6 +14,7 @@ import {
 	projectionVersionName,
 	storageError,
 	subjectsNamedBy,
+	registerPrivacyConsumer,
 } from "@lemol/framework/core";
 import {
 	DEFAULT_CHECKPOINTS_TABLE,
@@ -146,6 +147,14 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 			),
 	});
 
+	// Held to the preset in force, if any, before anything else is made.
+	yield* registerPrivacyConsumer({
+		place: name,
+		kind: "projection",
+		sources: projection.sources,
+		forget: projection.forget,
+	});
+
 	// The version's state is the projection's, whatever the checkpoint is
 	// called: the bus knows the projection, not this projector's options.
 	const state = projectionVersionName(projection.name, version);
@@ -237,6 +246,7 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 			checkpointsTable: options.checkpointsTable,
 			deadLettersTable: options.deadLettersTable,
 			parkedAggregatesTable: options.parkedAggregatesTable,
+			consumer: { kind: "projection", sources: projection.sources },
 		});
 
 	const subscription = yield* lane(options.partition);

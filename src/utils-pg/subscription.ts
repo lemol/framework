@@ -7,7 +7,11 @@ import {
 	Spans,
 	type SubscriptionRemoved,
 	aggregateIdFormatterOf,
+	consumerPrivacy,
 	count,
+	type PrivacyConsumerKind,
+	type PrivacyConsumerSource,
+	registerPrivacyConsumer,
 	formatFailure,
 	isSubscriptionRemoved,
 	setSeconds,
@@ -196,6 +200,17 @@ export interface PgSubscriptionConfig<E, R> {
 	readonly checkpointsTable?: string | undefined;
 	readonly deadLettersTable?: string | undefined;
 	readonly parkedAggregatesTable?: string | undefined;
+	/**
+	 * What the subscription is to a preset in force: a projector names
+	 * itself, its sources and its `forget` hook. A subscription of its own
+	 * reads the aggregate types of its filter, or every source.
+	 */
+	readonly consumer?:
+		| {
+				readonly kind: PrivacyConsumerKind;
+				readonly sources?: ReadonlyArray<PrivacyConsumerSource> | undefined;
+		  }
+		| undefined;
 }
 
 export type StepOutcome =
@@ -267,6 +282,11 @@ export interface RunOptions {
 	 * message; pass `"safe"` or a custom formatter to keep values out.
 	 */
 	readonly failureText?: FailureText | undefined;
+	/**
+	 * Why `failureText` is weaker than the preset in force asks: required
+	 * for it under a preset, and listed by `describePrivacy` with it.
+	 */
+	readonly failureTextReason?: string | undefined;
 	/**
 	 * Called with the full failure `cause` and the event that failed (when
 	 * known) on each failed attempt, so the application can report it to a sink
@@ -640,8 +660,26 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 ): Effect.fn.Return<PgSubscription<E, R>, DataError, SqlClient> {
 	const client = yield* SqlClient;
 	// The store's policy, read once, for what a parked aggregate's log names.
-	const formatId = aggregateIdFormatterOf(client);
+	const storeIds = aggregateIdFormatterOf(client);
 	const sql = client.withoutTransforms();
+
+	const consumer = {
+		place: config.name,
+		kind: config.consumer?.kind ?? ("subscription" as const),
+		sources:
+			config.consumer?.sources ??
+			config.filter?.aggregateTypes?.map((aggregateType) => ({
+				aggregateType,
+			})),
+	};
+
+	// A projector registers itself when it is built, before its lanes are.
+	if (config.consumer === undefined) {
+		yield* registerPrivacyConsumer({
+			...consumer,
+			sources: consumer.sources ?? [],
+		});
+	}
 
 	const reader = yield* makePgEventStoreReader(
 		config.eventsTable ?? DEFAULT_EVENTS_TABLE,
@@ -1223,7 +1261,13 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			/** Whether its checkpoint was gone at the last look: then it waits. */
 			let removed = false;
 
-			const failureText = options.failureText ?? "full";
+			// Held to the preset in force before anything is delivered.
+			const { failureText, aggregateIds: formatId } = yield* consumerPrivacy({
+				...consumer,
+				failureText: options.failureText,
+				failureTextReason: options.failureTextReason,
+				aggregateIds: storeIds,
+			});
 
 			const describeAggregate = (
 				aggregateType: string,
