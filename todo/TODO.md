@@ -26,5 +26,4 @@
 
 ## Audit and integrity
 
-- [ ] [43 - Reading a subject's protected data is recorded: who, when and why](./audit-and-integrity/43-reading-a-subject-s-protected-data-is-recorded-who-when-and.md)
 - [ ] [48 - The access record is sealed by the tamper-evident log](./audit-and-integrity/48-the-access-record-is-sealed-by-the-tamper-evident-log.md)
