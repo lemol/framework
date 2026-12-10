@@ -262,6 +262,8 @@ const normalizeCategory = (name: string, input: unknown): CategoryPolicy => {
 
 		if (retention.minimum !== undefined) {
 			try {
+				if (typeof retention.minimum !== "string") throw new TypeError();
+
 				parseRetentionDuration(retention.minimum as RetentionDuration);
 			} catch {
 				refuse(

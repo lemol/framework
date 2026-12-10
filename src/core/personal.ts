@@ -742,13 +742,34 @@ interface UndeclaredState {
 	readonly ancestors: Set<SchemaAST.AST>;
 }
 
+const undeclaredTagOf = (
+	ast: SchemaAST.AST,
+	seen = new Set<SchemaAST.AST>(),
+): string | undefined => {
+	if (seen.has(ast)) return undefined;
+
+	seen.add(ast);
+
+	if (ast._tag === "Suspend") return undeclaredTagOf(ast.thunk(), seen);
+
+	if (ast._tag === "Declaration") {
+		for (const parameter of ast.typeParameters) {
+			const tag = undeclaredTagOf(parameter, seen);
+
+			if (tag !== undefined) return tag;
+		}
+	}
+
+	return literalTagOf(ast);
+};
+
 const eventStateOf = (
 	ast: SchemaAST.AST,
 	state: UndeclaredState,
 ): UndeclaredState => {
 	if (state.hasEvent) return state;
 
-	const tag = literalTagOf(peekSuspend(ast));
+	const tag = undeclaredTagOf(ast);
 
 	return tag === undefined ? state : { ...state, event: tag, hasEvent: true };
 };
@@ -756,11 +777,13 @@ const eventStateOf = (
 /**
  * A segment of an undeclared field's path: escaped as `joinPath` escapes it,
  * and an opening bracket escaped as well, so a property named `tags[]` is
- * `tags\[]` and never the elements of `tags`. Ordinary names read the same
+ * `tags\[]` and never the elements of `tags`. An empty name is `\`.
+ * Ordinary names read the same
  * as in `personalFields`.
  */
 const joinUndeclaredPath = (path: string, name: string): string => {
-	const segment = escapeSegment(name).replace(/\[/g, "\\[");
+	const segment =
+		name === "" ? "\\" : escapeSegment(name).replace(/\[/g, "\\[");
 
 	return path === "" ? segment : `${path}.${segment}`;
 };
@@ -805,7 +828,12 @@ const walkUndeclared = (
 				}
 
 				for (const parameter of ast.typeParameters) {
-					walkUndeclared(parameter, path, state, found);
+					walkUndeclared(
+						parameter,
+						path,
+						eventStateOf(parameter, state),
+						found,
+					);
 				}
 
 				return;
@@ -814,8 +842,6 @@ const walkUndeclared = (
 			case "Objects": {
 				if (ast.indexSignatures.length > 0) {
 					report();
-
-					return;
 				}
 
 				for (const signature of ast.propertySignatures) {
@@ -877,7 +903,8 @@ const walkUndeclared = (
  * everything beneath it. The walk passes through what `personalFields`
  * passes through and names paths as it does, except that a literal `[` in a
  * property name is escaped so it cannot read as an array step (`"tags[]"`
- * is `tags\[]`, the elements of `tags` are `tags[]`); a field is reported
+ * is `tags\[]`, the elements of `tags` are `tags[]`), and an empty name
+ * is `\` instead of the root `""`; a field is reported
  * once, at the first path that reaches it, and a recursive schema is not
  * followed back into itself.
  */
@@ -886,7 +913,7 @@ export const undeclaredFields = (
 ): ReadonlyArray<UndeclaredField> => {
 	const found: Array<UndeclaredField> = [];
 	const resolved = peekSuspend(codec.ast);
-	const tag = literalTagOf(resolved);
+	const tag = undeclaredTagOf(resolved);
 
 	walkUndeclared(
 		codec.ast,

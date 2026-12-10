@@ -60,6 +60,27 @@ describe("definePolicy", () => {
 		expect(own.categories["card-verification"]?.forbidden).toBe(true);
 	});
 
+	for (const [name, minimum] of [
+		["a boxed string", new String("30 days")],
+		["a trim object", { trim: () => "30 days" }],
+	] as const) {
+		test(`retention minimum refuses ${name}`, () => {
+			expect(() =>
+				definePolicy({
+					categories: { health: { retention: { minimum: minimum as never } } },
+				}),
+			).toThrow(/health.*retention minimum.*not a duration/);
+		});
+	}
+
+	test("retention minimum accepts a primitive duration string", () => {
+		expect(
+			definePolicy({
+				categories: { health: { retention: { minimum: "30 days" } } },
+			}).categories.health?.retention?.minimum,
+		).toBe("30 days");
+	});
+
 	test("takes the whole per-category shape", () => {
 		const full = definePolicy({
 			erasure: "allowed",
@@ -555,6 +576,56 @@ describe("checkPolicy: completeness in strict mode", () => {
 			"PatientAdmitted packed.inner",
 			"PatientDischarged reason",
 		]);
+	});
+
+	test("tagged class variants retain their event names", () => {
+		class First extends Schema.TaggedClass<First>()("First", {
+			note: Schema.String,
+		}) {}
+		class Second extends Schema.TaggedClass<Second>()("Second", {
+			note: Schema.String,
+		}) {}
+
+		for (const [schema, expected] of [
+			[
+				Schema.Union([First, Second]),
+				[
+					["First", "note"],
+					["Second", "note"],
+				],
+			],
+			[First, [["First", "note"]]],
+			[Schema.suspend(() => First), [["First", "note"]]],
+		] as const) {
+			expect(
+				policyFindings(policy, { sources: [sourceOf(schema)] }).map((f) => [
+					f.event,
+					f.path,
+				]),
+			).toEqual(expected.map((pair) => [...pair]));
+		}
+	});
+
+	test("a record rest does not hide explicit properties", () => {
+		const Mixed = Schema.StructWithRest(
+			Schema.Struct({ note: Schema.String }),
+			[Schema.Record(Schema.String, Schema.Number)],
+		);
+
+		expect(
+			policyFindings(policy, { sources: [sourceOf(Mixed)] }).map((f) => f.path),
+		).toEqual(["", "note"]);
+	});
+
+	test("an empty property stays distinct from the root", () => {
+		const Mixed = Schema.Struct({
+			"": Schema.Struct({ note: Schema.String }),
+			note: Schema.String,
+		});
+
+		expect(
+			policyFindings(policy, { sources: [sourceOf(Mixed)] }).map((f) => f.path),
+		).toEqual(["\\.note", "note"]);
 	});
 
 	test("a literal key that reads like an array step is a field of its own", () => {
