@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
 	type BusError,
-	type Protection,
 	isSubjectForgotten,
 	personal,
 } from "@lemol/framework/core";
@@ -24,6 +23,8 @@ import {
 import { SubjectKeys, encrypted, keptApart } from "@lemol/framework/privacy";
 import {
 	installPgErasure,
+	installPgKeptValues,
+	layerPgKeptValues,
 	installPgSubjectKeys,
 	layerPgSubjectKeys,
 	makePgErasure,
@@ -178,6 +179,7 @@ const install = (pg: PgFixture) =>
 		Effect.gen(function* () {
 			yield* installPgEventStore();
 			yield* installPgSubjectKeys();
+			yield* installPgKeptValues();
 			yield* installPgErasure({ sources: [protectedCustomer] });
 			yield* installPgSubscriptions();
 			yield* installPgCommandBus();
@@ -185,7 +187,7 @@ const install = (pg: PgFixture) =>
 	);
 
 describe.skipIf(!pgAvailable)("protected queues on Postgres", () => {
-	it("refuses a declared field that names no subject, and kept-apart values", async () => {
+	it("refuses a declared field that names no subject", async () => {
 		const Anonymous = Schema.Struct({
 			name: personal(Schema.String, { category: "name", erased: "" }),
 		});
@@ -205,14 +207,7 @@ describe.skipIf(!pgAvailable)("protected queues on Postgres", () => {
 						}),
 					);
 
-					const kept = yield* Effect.exit(
-						makeCommandQueue({
-							commands: Command,
-							protect: keptApart() as unknown as Protection,
-						}),
-					);
-
-					return { unnamed, kept };
+					return { unnamed };
 				}),
 			);
 
@@ -220,10 +215,6 @@ describe.skipIf(!pgAvailable)("protected queues on Postgres", () => {
 			expect(
 				Exit.isFailure(made.unnamed) && Cause.pretty(made.unnamed.cause),
 			).toContain("names no subject");
-			expect(Exit.isFailure(made.kept)).toBe(true);
-			expect(
-				Exit.isFailure(made.kept) && Cause.pretty(made.kept.cause),
-			).toContain("keptApart");
 		} finally {
 			await pg.teardown();
 		}
@@ -239,6 +230,144 @@ describe.skipIf(!pgAvailable)("protected queues on Postgres", () => {
 			});
 
 			afterEach(() => pg.teardown());
+
+			it("keeps outbox values under the message owner until delivery", async () => {
+				const node = await pg.node(
+					queuesLayer.pipe(Layer.provideMerge(layerPgKeptValues())),
+				);
+
+				const delivered: Array<string> = [];
+
+				await node.run(
+					Effect.gen(function* () {
+						const outbox = yield* makeOutbox({
+							name: "kept-welcomes",
+							schema: Welcome,
+							protect: keptApart(),
+						});
+
+						const sql = yield* SqlClient;
+
+						yield* Effect.result(
+							sql.withTransaction(
+								Effect.andThen(
+									outbox.publish(
+										{ customerId: "cus-1", email: "rollback@example.org" },
+										{ id: "rollback" },
+									),
+									Effect.fail("rollback"),
+								),
+							),
+						);
+						expect(yield* sql`SELECT owner FROM personal_values`).toEqual([]);
+						yield* outbox.publish(
+							{ customerId: "cus-1", email: "ada@example.org" },
+							{ id: "w-1" },
+						);
+						yield* outbox.publish(
+							{ customerId: "cus-2", email: "other@example.org" },
+							{ id: "w-1" },
+						);
+						yield* outbox.publish(
+							{ customerId: "cus-1", email: "later@example.org" },
+							{ id: "cancel", deliverAt: new Date(Date.now() + 3600000) },
+						);
+						expect(yield* outbox.cancel("cancel")).toBe(true);
+						const rows = yield* sql<{
+							readonly owner: string;
+						}>`SELECT owner FROM personal_values`;
+
+						expect(rows.map((row) => row.owner)).toEqual([
+							"message:kept-welcomes:w-1",
+						]);
+						yield* Effect.forkScoped(
+							outbox.relay((message) =>
+								Effect.sync(() => delivered.push(message.email)),
+							),
+						);
+						yield* eventually(
+							sql<{
+								readonly count: string;
+							}>`SELECT count(*)::text AS count FROM personal_values`,
+							(rows) => rows[0]?.count === "0",
+						);
+					}).pipe(Effect.scoped),
+				);
+
+				expect(delivered).toEqual(["ada@example.org"]);
+			});
+
+			it("keeps command values transactionally and removes cancelled and forgotten values", async () => {
+				const node = await pg.node(
+					queuesLayer.pipe(Layer.provideMerge(layerPgKeptValues())),
+				);
+
+				const seen: Array<Command> = [];
+
+				await node.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+						const queue = yield* makeCommandQueue({
+							commands: Command,
+							protect: keptApart(),
+						});
+
+						const command = {
+							_tag: "RegisterCustomer",
+							id: "cus-1",
+							name: "Ada",
+						} as const;
+
+						const rows = () =>
+							sql<{
+								readonly owner: string;
+							}>`SELECT owner FROM personal_values ORDER BY owner`;
+
+						yield* Effect.result(
+							sql.withTransaction(
+								Effect.andThen(
+									queue.enqueue(command, { id: "rollback" }),
+									Effect.fail("rollback"),
+								),
+							),
+						);
+						expect(yield* rows()).toEqual([]);
+						yield* queue.enqueue(command, { id: "one" });
+						yield* queue.enqueue({ ...command, name: "Other" }, { id: "one" });
+						expect((yield* rows()).map((row) => row.owner)).toEqual([
+							"message:commands:one",
+						]);
+						yield* queue.enqueue(command, {
+							id: "cancel",
+							deliverAt: new Date(Date.now() + 3600000),
+						});
+						expect(yield* queue.cancel("cancel")).toBe(true);
+						expect((yield* rows()).map((row) => row.owner)).toEqual([
+							"message:commands:one",
+						]);
+						yield* Effect.forkScoped(queue.work(recordingBus(seen)));
+						yield* eventually(rows(), (found) => found.length === 0);
+						yield* queue.enqueue(
+							{ ...command, id: "cus-2" },
+							{ id: "forgotten", deliverAt: new Date(Date.now() + 3600000) },
+						);
+						const erasure = yield* makePgErasure({
+							sources: [{ ...customerSource, protect: keptApart() }],
+							queues: {},
+						});
+
+						yield* erasure.forget("cus-2", forgetOptions);
+						expect((yield* erasure.verifyForgotten("cus-2")).remaining).toEqual(
+							[],
+						);
+						expect(yield* rows()).toEqual([]);
+					}).pipe(Effect.scoped),
+				);
+
+				expect(seen).toEqual([
+					{ _tag: "RegisterCustomer", id: "cus-1", name: "Ada" },
+				]);
+			});
 
 			it("stores a queued command's declared fields sealed, and a worker on another node dispatches it", async () => {
 				const producer = await pg.node(nodeLayer);

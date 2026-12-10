@@ -202,7 +202,8 @@ export interface OutboxOptions<A, R = never> {
 	readonly schema: Schema.Codec<A, any>;
 	/**
 	 * How the message's declared fields are stored: `encrypted()` seals each
-	 * under its subject's key, as an event's are. Every declared field names
+	 * under its subject's key; `keptApart()` stores it in the values table until
+	 * completion or cancellation. Every declared field names
 	 * the field of the message that holds its subject's id. A message is
 	 * indexed by its subjects when it is published, `forget` deletes the
 	 * subject's messages not yet delivered, and one whose subject is
@@ -370,6 +371,14 @@ export const makeOutboxOf = Effect.fnUntraced(function* <A, R = never>(
 
 	if (
 		sealer !== undefined &&
+		Option.isSome(store) &&
+		isPgQueueStore(store.value)
+	) {
+		store.value.registerCleanup(options.name, sealer.remove);
+	}
+
+	if (
+		sealer !== undefined &&
 		(!managedStore ||
 			Option.isNone(client) ||
 			Option.isNone(subjects) ||
@@ -434,7 +443,17 @@ export const makeOutboxOf = Effect.fnUntraced(function* <A, R = never>(
 				storageError(message, error);
 
 		return Effect.gen(function* () {
-			if (deliverAt === undefined && custom !== undefined) {
+			if (custom !== undefined) {
+				yield* sql`SELECT pg_advisory_xact_lock(hashtext(${options.name}), hashtext(${id}))`;
+				const queueStore = Option.getOrThrow(store);
+
+				if (
+					isPgQueueStore(queueStore) &&
+					(yield* queueStore.exists(options.name, id))
+				) {
+					return id;
+				}
+
 				const seen = yield* schedule
 					.exists({ queue: options.name, id })
 					.pipe(
@@ -563,13 +582,26 @@ export const makeOutboxOf = Effect.fnUntraced(function* <A, R = never>(
 			);
 		}
 
-		return scheduled.value
-			.cancel({ queue: options.name, id })
-			.pipe(
-				Effect.mapError((error) =>
-					storageError(`Failed to cancel ${id} on ${options.name}`, error),
-				),
-			);
+		const cancelling = Effect.gen(function* () {
+			const cancelled = yield* scheduled.value.cancel({
+				queue: options.name,
+				id,
+			});
+
+			if (cancelled && sealer !== undefined) yield* sealer.remove(id);
+
+			return cancelled;
+		});
+
+		return (
+			Option.isSome(client)
+				? client.value.withTransaction(cancelling)
+				: cancelling
+		).pipe(
+			Effect.mapError((error) =>
+				storageError(`Failed to cancel ${id} on ${options.name}`, error),
+			),
+		);
 	};
 
 	const relay = <E, R>(

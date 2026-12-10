@@ -10,7 +10,11 @@ import {
 	readingAs,
 	subjectForgotten,
 } from "@lemol/framework/core";
-import { isKeptApartProtection } from "@lemol/framework/privacy";
+import {
+	KeptValues,
+	isKeptApartProtection,
+	messageOwner,
+} from "@lemol/framework/privacy";
 import { Effect, Predicate, type Schema } from "effect";
 
 /**
@@ -50,6 +54,7 @@ export interface OpenedMessage {
 }
 
 export interface MessageSealer {
+	readonly remove: (id: string) => Effect.Effect<void, DataError>;
 	readonly seal: (
 		message: Schema.Json,
 		id: string,
@@ -80,8 +85,7 @@ const tagOf = (part: Schema.Json): string | undefined => {
 /**
  * Binds `protect` to a queue's messages, refusing what it cannot stand
  * behind: a declared field whose subject is not a field of the message — a
- * message has no aggregate to fall back on — and values kept apart, which
- * would outlive the message in the values table.
+ * message has no aggregate to fall back on.
  */
 export const bindMessageProtection = <R>(
 	queue: string,
@@ -89,12 +93,6 @@ export const bindMessageProtection = <R>(
 	part: MessagePart,
 ): Effect.Effect<MessageSealer, never, R> =>
 	Effect.suspend(() => {
-		if (isKeptApartProtection(protect)) {
-			throw new Error(
-				`${queue} cannot keep a message's values apart: keptApart() would keep them past the message's delivery. Protect a queue with encrypted()`,
-			);
-		}
-
 		const fields = declaredPersonalFields(part.schema, {});
 
 		for (const field of fields) {
@@ -113,7 +111,7 @@ export const bindMessageProtection = <R>(
 			aggregateId: id,
 			eventType: tagOf(payload) ?? queue,
 			schemaVersion: 1,
-			eventId: id,
+			eventId: isKeptApartProtection(protect) ? messageOwner(queue, id) : id,
 		});
 
 		const subjectsOf = (payload: Schema.Json): ReadonlyArray<string> => {
@@ -135,43 +133,54 @@ export const bindMessageProtection = <R>(
 			return [...subjects];
 		};
 
-		return Effect.map(bound.transform, (transform): MessageSealer => ({
-			seal: (message, id) =>
-				Effect.gen(function* () {
-					const payload = part.read(message);
-					const encoded = yield* transform.encode(
-						payload,
-						contextOf(payload, id),
-					);
+		return Effect.gen(function* () {
+			const transform = yield* bound.transform;
+			const values = isKeptApartProtection(protect)
+				? yield* Effect.serviceOption(KeptValues)
+				: undefined;
 
-					if (isForgotten(encoded)) {
-						return yield* Effect.fail(messageForgotten(queue, id));
-					}
+			return {
+				remove: (id) =>
+					values !== undefined && values._tag === "Some"
+						? values.value.replace(messageOwner(queue, id), [])
+						: Effect.void,
+				seal: (message, id) =>
+					Effect.gen(function* () {
+						const payload = part.read(message);
+						const encoded = yield* transform.encode(
+							payload,
+							contextOf(payload, id),
+						);
 
-					return {
-						element: part.write(message, encoded),
-						subjects: subjectsOf(payload),
-					};
-				}),
-			// Opened for delivery: the system reading on behalf of the
-			// command, as a dispatch does.
-			open: (element, id) =>
-				Effect.gen(function* () {
-					const payload = part.read(element);
-					const decoded = yield* readingAs("dispatch")(
-						transform.decode(payload, contextOf(payload, id)),
-					);
+						if (isForgotten(encoded)) {
+							return yield* Effect.fail(messageForgotten(queue, id));
+						}
 
-					const readable = readablePayload(decoded);
+						return {
+							element: part.write(message, encoded),
+							subjects: subjectsOf(payload),
+						};
+					}),
+				// Opened for delivery: the system reading on behalf of the
+				// command, as a dispatch does.
+				open: (element, id) =>
+					Effect.gen(function* () {
+						const payload = part.read(element);
+						const decoded = yield* readingAs("dispatch")(
+							transform.decode(payload, contextOf(payload, id)),
+						);
 
-					if (readable === undefined) {
-						return { payload: undefined, forgotten: true };
-					}
+						const readable = readablePayload(decoded);
 
-					return {
-						payload: part.write(element, readable.payload),
-						forgotten: readable.erased.length > 0,
-					};
-				}),
-		}));
+						if (readable === undefined) {
+							return { payload: undefined, forgotten: true };
+						}
+
+						return {
+							payload: part.write(element, readable.payload),
+							forgotten: readable.erased.length > 0,
+						};
+					}),
+			} satisfies MessageSealer;
+		});
 	});

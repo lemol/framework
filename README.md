@@ -1098,9 +1098,11 @@ const welcomes = yield* makeOutbox({ name: "welcomes", schema: Welcome, protect:
   checks that a command declares what the events it leads to declare: a
   `decide` function maps one to the other, so no declaration can say which
   command field becomes which event field.
-- **`keptApart()` is refused for a queue.** Its values would outlive the
-  delivered message in the values table, which the queue's cleanup does not
-  reach.
+- **`keptApart()` stores a message's values separately.** Install and provide
+  `layerPgKeptValues()` as for events. Values are written with the message and
+  deleted in the transaction that marks it completed, or cancels its schedule.
+  Failed messages keep their values until forgotten. Completed message rows
+  retain references until queue cleanup prunes them.
 - **The idempotency table is not protected.** `command_idempotency` holds a
   key and an aggregate's id. A queued command's key is `<queue>:<message
   id>`; a caller's key is the caller's. Never derive either from a personal

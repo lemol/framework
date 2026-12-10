@@ -32,8 +32,18 @@ const DeliveryFailureSymbol = Symbol.for(
 	"@lemol/framework/distributed-pg/DeliveryFailure",
 );
 
-export const isPgQueueStore = (value: unknown): boolean =>
-	Predicate.isObject(value) && PgQueueStoreSymbol in value;
+export const isPgQueueStore = (
+	value: unknown,
+): value is PersistedQueue.PersistedQueueStore["Service"] & {
+	readonly registerCleanup: (
+		name: string,
+		cleanup: (id: string) => Effect.Effect<void, unknown>,
+	) => void;
+	readonly exists: (
+		name: string,
+		id: string,
+	) => Effect.Effect<boolean, import("effect/sql/SqlError").SqlError>;
+} => Predicate.isObject(value) && PgQueueStoreSymbol in value;
 
 export interface DeliveryFailurePayload {
 	readonly text: string | undefined;
@@ -262,6 +272,10 @@ export const makePgQueueStore = Effect.fnUntraced(function* (
 
 	const expiresAt = secondsAgo(Duration.toSeconds(lockExpiration));
 	const elementIds = new Set<number | string>();
+	const cleanups = new Map<
+		string,
+		(id: string) => Effect.Effect<void, unknown>
+	>();
 
 	const refreshLocks = Effect.suspend(() => {
 		if (elementIds.size === 0) return Effect.void;
@@ -293,14 +307,22 @@ export const makePgQueueStore = Effect.fnUntraced(function* (
 			Effect.asVoid,
 		);
 
-	const complete = (sequence: number | string) =>
+	const complete = (sequence: number | string, name: string, id: string) =>
 		ack(
-			sql`
-				UPDATE ${tableNameSql}
-				SET acquired_at = NULL, acquired_by = NULL, updated_at = ${sqlNow}, state = 'completed'
-				WHERE sequence = ${sequence}
-				AND acquired_by = ${workerIdSql}
-			`,
+			sql.withTransaction(
+				Effect.gen(function* () {
+					const rows = yield* sql<{ readonly id: string }>`
+					UPDATE ${tableNameSql}
+					SET acquired_at = NULL, acquired_by = NULL, updated_at = ${sqlNow}, state = 'completed'
+					WHERE sequence = ${sequence} AND acquired_by = ${workerIdSql}
+					RETURNING id
+				`;
+
+					const cleanup = cleanups.get(name);
+
+					if (rows.length > 0 && cleanup !== undefined) yield* cleanup(id);
+				}),
+			),
 			[sequence],
 		);
 
@@ -565,7 +587,11 @@ export const makePgQueueStore = Effect.fnUntraced(function* (
 							return Effect.as(
 								Effect.addFinalizer((exit) => {
 									if (exit._tag === "Success") {
-										return complete(element.sequence);
+										return complete(
+											element.sequence,
+											takeOptions.name,
+											element.id,
+										);
 									}
 
 									const delivery = deliveryFailureFromCause(exit.cause);
@@ -655,6 +681,18 @@ export const makePgQueueStore = Effect.fnUntraced(function* (
 	});
 
 	Object.defineProperty(service, PgQueueStoreSymbol, { value: true });
+	Object.defineProperty(service, "exists", {
+		value: (name: string, id: string) =>
+			sql`SELECT 1 FROM ${tableNameSql} WHERE queue_name = ${name} AND id = ${id}`.pipe(
+				Effect.map((rows) => rows.length > 0),
+			),
+	});
+	Object.defineProperty(service, "registerCleanup", {
+		value: (
+			name: string,
+			cleanup: (id: string) => Effect.Effect<void, unknown>,
+		) => cleanups.set(name, cleanup),
+	});
 
 	return service;
 });
