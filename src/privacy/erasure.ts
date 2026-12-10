@@ -1,4 +1,5 @@
 import {
+	type CategoryRetentionRules,
 	type CorrectionTarget,
 	type DataError,
 	type EventSource,
@@ -275,6 +276,8 @@ export interface ErasureOptions<P> {
 	readonly projections?: ReadonlyArray<P> | undefined;
 	/** The ledger table; `erasure_requests` by default. */
 	readonly ledgerTable?: string | undefined;
+	/** Category-level retention rules applied across `sources`. */
+	readonly retention?: CategoryRetentionRules | undefined;
 	/**
 	 * Told once the forgetting transaction has committed — never from inside
 	 * another, which `forget` refuses — with the ledger's entry: keep it where

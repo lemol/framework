@@ -4,7 +4,6 @@ import type { EventSource } from "./projection";
 import {
 	type CategoryRetentionRules,
 	type RetentionRule,
-	isScopedSourceRetention,
 	resolveRetentionRule,
 	validateCategoryRetentionRules,
 	validateSourceRetention,
@@ -826,40 +825,20 @@ export const warnUnretainedSources = Effect.fnUntraced(function* (
 	sources: ReadonlyArray<PersonalDataSource<any>>,
 	options?: DescribePersonalDataOptions | undefined,
 ): Effect.fn.Return<void> {
+	validateCategoryRetentionRules(options?.retention);
+
 	for (const source of sources) {
-		const outcome = (() => {
-			try {
-				return {
-					ok: true as const,
-					fields: declaredPersonalFields(source.events, {
-						subject: source.subject,
-					}),
-				};
-			} catch {
-				return { ok: false as const };
-			}
-		})();
+		validateSourceRetention(source.retention);
 
-		if (!outcome.ok) {
-			const hasSourceDefault =
-				source.retention !== undefined &&
-				(!isScopedSourceRetention(source.retention) ||
-					source.retention.default !== undefined);
+		const fields = declaredPersonalFields(source.events, {
+			subject: source.subject,
+		});
 
-			if (!hasSourceDefault) {
-				yield* Effect.logWarning(
-					`${source.aggregateType} declares personal fields and has no retention rule`,
-				);
-			}
-
-			continue;
-		}
-
-		if (outcome.fields.length === 0) continue;
+		if (fields.length === 0) continue;
 
 		const uncovered = new Set<string>();
 
-		for (const field of outcome.fields) {
+		for (const field of fields) {
 			const rule = resolveRetentionRule(
 				source.retention,
 				field.category,

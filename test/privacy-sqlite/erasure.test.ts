@@ -48,6 +48,7 @@ import {
 } from "../support/customer";
 import { asyncSqliteDrivers, closeD1, sqliteDrivers } from "../support/sqlite";
 import { wrapLayer } from "../support/subject-keys-suite";
+import { makeTelemetry } from "../support/telemetry";
 
 afterAll(closeD1);
 
@@ -854,6 +855,67 @@ describe("forget on synchronous SQLite", () => {
 				handle.close();
 			}
 		});
+
+		it(`logs one warning at start for a source with declared fields and no retention rule, on ${name}`, async () => {
+			const { handle, run } = await setup();
+
+			const rule = {
+				after: "7 years",
+				from: "last-event",
+				then: "forget-subject",
+			} as const;
+
+			try {
+				const unretained = makeTelemetry();
+
+				await run(
+					makeSqliteErasure({ sources: [customerConfig] }).pipe(
+						Effect.provide(unretained.layer),
+					),
+				);
+
+				const unretainedWarnings = unretained.logs.filter(
+					(log) => log.level === "Warn",
+				);
+
+				expect(unretainedWarnings).toHaveLength(1);
+				expect(unretainedWarnings[0]?.message).toBe(
+					"Customer declares personal fields and has no retention rule",
+				);
+
+				const retained = makeTelemetry();
+
+				await run(
+					makeSqliteErasure({
+						sources: [{ ...customerConfig, retention: rule }],
+					}).pipe(Effect.provide(retained.layer)),
+				);
+
+				expect(
+					retained.logs.filter((log) => log.level === "Warn"),
+				).toHaveLength(0);
+
+				const byCategory = makeTelemetry();
+
+				await run(
+					makeSqliteErasure({
+						sources: [customerConfig],
+						retention: {
+							name: rule,
+							contact: rule,
+							identifier: rule,
+							"free-text": rule,
+						},
+					}).pipe(Effect.provide(byCategory.layer)),
+				);
+
+				expect(
+					byCategory.logs.filter((log) => log.level === "Warn"),
+				).toHaveLength(0);
+			} finally {
+				handle.close();
+			}
+		});
 	}
 });
 
@@ -1500,6 +1562,67 @@ describe("forget on asynchronous SQLite", () => {
 					requestedAt: kept[0]!.requestedAt,
 					forgottenAt: kept[0]!.forgottenAt,
 				});
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`logs one warning at start for a source with declared fields and no retention rule, on ${name}`, async () => {
+			const { handle, run } = await setup();
+
+			const rule = {
+				after: "7 years",
+				from: "last-event",
+				then: "forget-subject",
+			} as const;
+
+			try {
+				const unretained = makeTelemetry();
+
+				await run(
+					makeSqliteAsyncErasure({ sources: [customerConfig] }).pipe(
+						Effect.provide(unretained.layer),
+					),
+				);
+
+				const unretainedWarnings = unretained.logs.filter(
+					(log) => log.level === "Warn",
+				);
+
+				expect(unretainedWarnings).toHaveLength(1);
+				expect(unretainedWarnings[0]?.message).toBe(
+					"Customer declares personal fields and has no retention rule",
+				);
+
+				const retained = makeTelemetry();
+
+				await run(
+					makeSqliteAsyncErasure({
+						sources: [{ ...customerConfig, retention: rule }],
+					}).pipe(Effect.provide(retained.layer)),
+				);
+
+				expect(
+					retained.logs.filter((log) => log.level === "Warn"),
+				).toHaveLength(0);
+
+				const byCategory = makeTelemetry();
+
+				await run(
+					makeSqliteAsyncErasure({
+						sources: [customerConfig],
+						retention: {
+							name: rule,
+							contact: rule,
+							identifier: rule,
+							"free-text": rule,
+						},
+					}).pipe(Effect.provide(byCategory.layer)),
+				);
+
+				expect(
+					byCategory.logs.filter((log) => log.level === "Warn"),
+				).toHaveLength(0);
 			} finally {
 				handle.close();
 			}

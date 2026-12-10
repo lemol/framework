@@ -3,6 +3,7 @@ import { DateTime, Effect, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import {
 	type CategoryRetentionRules,
+	PersonalDeclarationError,
 	type PersonalDataSource,
 	type RetentionRule,
 	RetentionRuleError,
@@ -97,6 +98,41 @@ describe("retention rule durations and validation", () => {
 		expect(() => parseRetentionDuration("7 centuries" as never)).toThrow(
 			RetentionRuleError,
 		);
+
+		expect(() => parseRetentionDuration("1 constructor" as never)).toThrow(
+			RetentionRuleError,
+		);
+
+		expect(() => parseRetentionDuration("1 toString" as never)).toThrow(
+			RetentionRuleError,
+		);
+
+		expect(() => parseRetentionDuration("99999999999 years" as never)).toThrow(
+			RetentionRuleError,
+		);
+
+		expect(() =>
+			parseRetentionDuration("9999999999999999 millis" as never),
+		).toThrow(RetentionRuleError);
+
+		expect(() =>
+			evaluateRetention(
+				{
+					after: "99999999999 years",
+					from: "event",
+					then: "archive",
+				},
+				{ eventAt: utc("2026-01-01T00:00:00.000Z") },
+				utc("2026-01-01T00:00:00.000Z"),
+			),
+		).toThrow(RetentionRuleError);
+
+		expect(() =>
+			addRetentionDuration(
+				DateTime.makeUnsafe(8_600_000_000_000_000),
+				"2000 years",
+			),
+		).toThrow(RetentionRuleError);
 
 		expect(() =>
 			validateRetentionRule({
@@ -354,6 +390,45 @@ describe("pure retention evaluation", () => {
 		expect(result.atDay30?.due).toBe(true);
 		expect(result.atDay30?.anchorSource).toBe("closing-event");
 	});
+
+	test("clamps dueAt to keepUntil when keepAtLeast exceeds after", () => {
+		const rule: RetentionRule = {
+			keepAtLeast: "10 years",
+			after: "1 year",
+			from: "event",
+			then: "forget-subject",
+		};
+
+		const eventAt = utc("2026-01-01T00:00:00.000Z");
+
+		const duringMinimum = evaluateRetention(
+			rule,
+			{ eventAt },
+			utc("2028-01-01T00:00:00.000Z"),
+		);
+
+		expect(duringMinimum).toBeDefined();
+		expect(DateTime.formatIso(duringMinimum!.keepUntil!)).toBe(
+			"2036-01-01T00:00:00.000Z",
+		);
+		expect(DateTime.formatIso(duringMinimum!.dueAt)).toBe(
+			"2036-01-01T00:00:00.000Z",
+		);
+		expect(duringMinimum?.withinMinimum).toBe(true);
+		expect(duringMinimum?.due).toBe(false);
+
+		const atMinimumEnd = evaluateRetention(
+			rule,
+			{ eventAt },
+			utc("2036-01-01T00:00:00.000Z"),
+		);
+
+		expect(DateTime.formatIso(atMinimumEnd!.dueAt)).toBe(
+			"2036-01-01T00:00:00.000Z",
+		);
+		expect(atMinimumEnd?.withinMinimum).toBe(false);
+		expect(atMinimumEnd?.due).toBe(true);
+	});
 });
 
 describe("warnUnretainedSources", () => {
@@ -367,9 +442,9 @@ describe("warnUnretainedSources", () => {
 			subject: "id",
 		};
 
-		const retainedCustomer: PersonalDataSource<typeof CustomerEvent.Type> = {
+		const retainedInvoice: PersonalDataSource<typeof CustomerEvent.Type> = {
 			...unretainedCustomer,
-			aggregateType: "RetainedCustomer",
+			aggregateType: "Invoice",
 			retention: sevenYearRule,
 		};
 
@@ -382,7 +457,7 @@ describe("warnUnretainedSources", () => {
 		await Effect.runPromise(
 			warnUnretainedSources([
 				unretainedCustomer,
-				retainedCustomer,
+				retainedInvoice,
 				plainSource,
 			]).pipe(Effect.provide(telemetry.layer)),
 		);
@@ -390,7 +465,36 @@ describe("warnUnretainedSources", () => {
 		const warnings = telemetry.logs.filter((log) => log.level === "Warn");
 
 		expect(warnings).toHaveLength(1);
-		expect(warnings[0]?.message).toContain("Customer");
+		expect(warnings[0]?.message).toBe(
+			"Customer declares personal fields and has no retention rule",
+		);
+	});
+
+	test("surfaces PersonalDeclarationError instead of turning a refused declaration into a warning", async () => {
+		const telemetry = makeTelemetry();
+
+		const NoSubject = Schema.TaggedStruct("NoSubject", {
+			id: Schema.String,
+			name: personal(Schema.String, { category: "name", erased: "" }),
+		});
+
+		const brokenSource: PersonalDataSource<typeof NoSubject.Type> = {
+			aggregateType: "Broken",
+			events: Schema.toCodecJson(NoSubject),
+			schemaVersion: 1,
+		};
+
+		await expect(
+			Effect.runPromise(
+				warnUnretainedSources([brokenSource]).pipe(
+					Effect.provide(telemetry.layer),
+				),
+			),
+		).rejects.toThrow(PersonalDeclarationError);
+
+		expect(telemetry.logs.filter((log) => log.level === "Warn")).toHaveLength(
+			0,
+		);
 	});
 
 	test("does not warn when category rules cover all declared fields, and warns once when a category is uncovered", async () => {

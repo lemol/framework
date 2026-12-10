@@ -69,6 +69,7 @@ import {
 	pgDrivers,
 } from "../support/pg";
 import { wrapLayer } from "../support/subject-keys-suite";
+import { makeTelemetry } from "../support/telemetry";
 
 const protectedCustomer = { ...customerSource, protect: encrypted() } as const;
 
@@ -665,6 +666,63 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 				expect(Result.isFailure(made) && made.failure.message).toMatch(
 					/Customer declares personal fields and is not protected/,
 				);
+			});
+
+			it("logs one warning at start for a source with declared fields and no retention rule", async () => {
+				const node = await pg.node(keysLayer());
+
+				const rule = {
+					after: "7 years",
+					from: "last-event",
+					then: "forget-subject",
+				} as const;
+
+				const unretained = makeTelemetry();
+
+				await node.run(
+					makePgErasure({ sources: [customerConfig] }).pipe(
+						Effect.provide(unretained.layer),
+					),
+				);
+
+				const unretainedWarnings = unretained.logs.filter(
+					(log) => log.level === "Warn",
+				);
+
+				expect(unretainedWarnings).toHaveLength(1);
+				expect(unretainedWarnings[0]?.message).toBe(
+					"Customer declares personal fields and has no retention rule",
+				);
+
+				const retained = makeTelemetry();
+
+				await node.run(
+					makePgErasure({
+						sources: [{ ...customerConfig, retention: rule }],
+					}).pipe(Effect.provide(retained.layer)),
+				);
+
+				expect(
+					retained.logs.filter((log) => log.level === "Warn"),
+				).toHaveLength(0);
+
+				const byCategory = makeTelemetry();
+
+				await node.run(
+					makePgErasure({
+						sources: [customerConfig],
+						retention: {
+							name: rule,
+							contact: rule,
+							identifier: rule,
+							"free-text": rule,
+						},
+					}).pipe(Effect.provide(byCategory.layer)),
+				);
+
+				expect(
+					byCategory.logs.filter((log) => log.level === "Warn"),
+				).toHaveLength(0);
 			});
 
 			it("names an event written in the clear before its source was protected, and a readable snapshot put back", async () => {

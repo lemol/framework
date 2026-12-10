@@ -127,28 +127,29 @@ export interface RetentionEvaluation {
 	readonly then: RetentionThen;
 }
 
-const unitToPart: Readonly<
-	Record<RetentionUnit, keyof DateTime.DateTime.PartsForMath>
-> = {
-	milli: "milliseconds",
-	millis: "milliseconds",
-	millisecond: "milliseconds",
-	milliseconds: "milliseconds",
-	second: "seconds",
-	seconds: "seconds",
-	minute: "minutes",
-	minutes: "minutes",
-	hour: "hours",
-	hours: "hours",
-	day: "days",
-	days: "days",
-	week: "weeks",
-	weeks: "weeks",
-	month: "months",
-	months: "months",
-	year: "years",
-	years: "years",
-};
+const unitToPart: ReadonlyMap<string, keyof DateTime.DateTime.PartsForMath> =
+	new Map<RetentionUnit, keyof DateTime.DateTime.PartsForMath>([
+		["milli", "milliseconds"],
+		["millis", "milliseconds"],
+		["millisecond", "milliseconds"],
+		["milliseconds", "milliseconds"],
+		["second", "seconds"],
+		["seconds", "seconds"],
+		["minute", "minutes"],
+		["minutes", "minutes"],
+		["hour", "hours"],
+		["hours", "hours"],
+		["day", "days"],
+		["days", "days"],
+		["week", "weeks"],
+		["weeks", "weeks"],
+		["month", "months"],
+		["months", "months"],
+		["year", "years"],
+		["years", "years"],
+	]);
+
+const referenceInstant = DateTime.makeUnsafe("2000-01-01T00:00:00.000Z");
 
 const durationPattern = /^(\d+)\s+([a-z]+)$/;
 
@@ -175,8 +176,8 @@ export const parseRetentionDuration = (
 	}
 
 	const amount = Number(match[1]);
-	const unit = match[2] as RetentionUnit;
-	const part = unitToPart[unit];
+	const unit = match[2]!;
+	const part = unitToPart.get(unit);
 
 	if (!Number.isSafeInteger(amount) || amount < 0) {
 		throw new RetentionRuleError(
@@ -190,14 +191,33 @@ export const parseRetentionDuration = (
 		);
 	}
 
-	return { [part]: amount };
+	const parts: Partial<DateTime.DateTime.PartsForMath> = { [part]: amount };
+	const shifted = DateTime.add(referenceInstant, parts);
+
+	if (!Number.isFinite(DateTime.toEpochMillis(shifted))) {
+		throw new RetentionRuleError(
+			`duration "${String(input)}" overflows representable dates`,
+		);
+	}
+
+	return parts;
 };
 
 /** Add a `RetentionDuration` to a UTC instant using calendar arithmetic. */
 export const addRetentionDuration = (
 	instant: DateTime.Utc,
 	duration: RetentionDuration,
-): DateTime.Utc => DateTime.add(instant, parseRetentionDuration(duration));
+): DateTime.Utc => {
+	const shifted = DateTime.add(instant, parseRetentionDuration(duration));
+
+	if (!Number.isFinite(DateTime.toEpochMillis(shifted))) {
+		throw new RetentionRuleError(
+			`duration "${String(duration)}" overflows representable dates`,
+		);
+	}
+
+	return shifted;
+};
 
 /** Validate a retention rule and return a clean JSON-safe copy. */
 export const validateRetentionRule = (rule: RetentionRule): RetentionRule => {
@@ -286,14 +306,22 @@ export const resolveRetentionRule = (
 		sourceRetention !== undefined &&
 		isScopedSourceRetention(sourceRetention)
 	) {
-		const sourceCategoryRule = sourceRetention.byCategory[category];
+		const sourceCategoryRule = Object.hasOwn(
+			sourceRetention.byCategory,
+			category,
+		)
+			? sourceRetention.byCategory[category]
+			: undefined;
 
 		if (sourceCategoryRule !== undefined) {
 			return validateRetentionRule(sourceCategoryRule);
 		}
 	}
 
-	const globalCategoryRule = categoryRules?.[category];
+	const globalCategoryRule =
+		categoryRules !== undefined && Object.hasOwn(categoryRules, category)
+			? categoryRules[category]
+			: undefined;
 
 	if (globalCategoryRule !== undefined) {
 		return validateRetentionRule(globalCategoryRule);
@@ -409,7 +437,7 @@ export const evaluateRetention = (
 
 	if (anchor === undefined) return undefined;
 
-	const dueAt = addRetentionDuration(anchor.at, validated.after);
+	const afterDueAt = addRetentionDuration(anchor.at, validated.after);
 
 	const keepUntil =
 		validated.keepAtLeast === undefined
@@ -419,12 +447,12 @@ export const evaluateRetention = (
 	const withinMinimum =
 		keepUntil !== undefined && DateTime.isLessThan(at, keepUntil);
 
-	const effectiveDueAt =
-		keepUntil !== undefined && DateTime.isGreaterThan(keepUntil, dueAt)
+	const dueAt =
+		keepUntil !== undefined && DateTime.isGreaterThan(keepUntil, afterDueAt)
 			? keepUntil
-			: dueAt;
+			: afterDueAt;
 
-	const due = DateTime.isGreaterThanOrEqualTo(at, effectiveDueAt);
+	const due = DateTime.isGreaterThanOrEqualTo(at, dueAt);
 
 	return {
 		anchor: anchor.at,

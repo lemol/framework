@@ -15,6 +15,7 @@ import {
 	storageError,
 	subjectForgotten,
 	toSafeInteger,
+	warnUnretainedSources,
 } from "@lemol/framework/core";
 import {
 	deletePgMessagesOf,
@@ -404,6 +405,10 @@ export const makePgErasure = <
 					error instanceof Error ? error.message : String(error),
 					error,
 				),
+		});
+
+		yield* warnUnretainedSources(options.sources, {
+			retention: options.retention,
 		});
 
 		const needsKeys =

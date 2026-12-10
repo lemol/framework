@@ -12,6 +12,7 @@ import {
 	storageError,
 	subjectForgotten,
 	toSafeInteger,
+	warnUnretainedSources,
 } from "@lemol/framework/core";
 import {
 	SqliteAsyncDatabase,
@@ -815,6 +816,9 @@ export const makeSqliteErasure = <
 > =>
 	Effect.gen(function* () {
 		yield* refuseUnprotected(options.sources);
+		yield* warnUnretainedSources(options.sources, {
+			retention: options.retention,
+		});
 
 		const db = yield* SqliteDatabase;
 		const keys = yield* SubjectKeys;
@@ -1357,6 +1361,9 @@ export const makeSqliteAsyncErasure = <
 > =>
 	Effect.gen(function* () {
 		yield* refuseUnprotected(options.sources);
+		yield* warnUnretainedSources(options.sources, {
+			retention: options.retention,
+		});
 
 		const db = yield* SqliteAsyncDatabase;
 		const keys = yield* SubjectKeys;
