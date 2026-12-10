@@ -10,10 +10,21 @@ import type { FindValuesOptions, FoundValue } from "./find-values";
  * @module privacy/forget-check
  */
 
-/** One thing the application does that writes a subject's values. */
+/**
+ * One thing the application does that writes a subject's values. Its `run`
+ * should fail when it did not do what its name says — no event appended, no
+ * snapshot written, no message queued, a handler that failed some other way
+ * — so a clean scan is a scan of something.
+ */
 export interface ForgetStep<R> {
 	readonly name: string;
 	readonly run: Effect.Effect<unknown, unknown, R>;
+}
+
+/** Where a value must be before the forget, in the clear: a read model. */
+export interface HeldIn {
+	readonly table: string;
+	readonly column?: string | undefined;
 }
 
 export interface ForgetScenario<R> {
@@ -32,18 +43,33 @@ export interface ForgetScenario<R> {
 	 * checkpoint up to the marker.
 	 */
 	readonly settle?: Effect.Effect<unknown, unknown, R> | undefined;
-	/** The events table; `events` by default. */
-	readonly eventsTable?: string | undefined;
+	/**
+	 * The tables the log is in: `events` by default. Each must exist; a name
+	 * that is no table fails the check rather than read as clean.
+	 */
+	readonly eventsTable?: string | ReadonlyArray<string> | undefined;
+	/**
+	 * Where the steps put a value in the clear, to be found before the
+	 * forget: a read model, a failure kept in full. Each must hold one, or
+	 * its clean scan after the forget proves nothing. None by default: a
+	 * model that seals everything holds no value in the clear anywhere.
+	 */
+	readonly heldIn?: ReadonlyArray<HeldIn> | undefined;
 	/** Tables the last scan leaves out: one kept by law, say. */
 	readonly except?: ReadonlyArray<string> | undefined;
 }
 
 /** What the check saw. */
 export interface ForgetReport {
-	/** A value in the events table, and the step after which it was there. */
+	/**
+	 * A value in the log, and the moment it was seen there: after a step, by
+	 * its name, or after `forget` or `settle`.
+	 */
 	readonly inEvents: ReadonlyArray<FoundValue & { readonly step: string }>;
 	/** Where the values were once every step had run, before `forget`. */
 	readonly held: ReadonlyArray<FoundValue>;
+	/** Each place `heldIn` names that held no value before `forget`. */
+	readonly notHeld: ReadonlyArray<HeldIn>;
 	/** Where the values still are after `forget`. */
 	readonly remaining: ReadonlyArray<FoundValue>;
 }
@@ -55,57 +81,81 @@ export type FindValues<R> = (
 ) => Effect.Effect<ReadonlyArray<FoundValue>, DataError, R>;
 
 /**
- * Runs the steps, scanning the events table after each, then forgets and
- * scans every table.
+ * Runs the steps, scanning the log after each, then forgets and settles,
+ * scanning the log after each of those too, and scans every table before
+ * the forget and after it. A scan sees the database between two of these
+ * operations: a value written and removed within one is not seen.
  */
 export const checkForgotten = <R, F>(
 	find: FindValues<F>,
 	scenario: ForgetScenario<R>,
 ): Effect.Effect<ForgetReport, unknown, R | F> =>
 	Effect.gen(function* () {
-		const events = scenario.eventsTable ?? "events";
+		const events =
+			typeof scenario.eventsTable === "string"
+				? [scenario.eventsTable]
+				: (scenario.eventsTable ?? ["events"]);
+
 		const inEvents: Array<FoundValue & { readonly step: string }> = [];
+
+		const scanLog = (step: string) =>
+			Effect.map(find(scenario.values, { tables: events }), (found) => {
+				inEvents.push(...found.map((each) => ({ ...each, step })));
+			});
+
+		// Before anything: a log that is not where the scenario says fails here.
+		yield* scanLog("nothing");
 
 		for (const step of scenario.steps) {
 			yield* step.run;
-
-			const found = yield* find(scenario.values, { tables: [events] });
-
-			inEvents.push(...found.map((each) => ({ ...each, step: step.name })));
+			yield* scanLog(step.name);
 		}
 
 		const held = yield* find(scenario.values, { except: scenario.except });
 
-		yield* scenario.forget;
+		const notHeld = (scenario.heldIn ?? []).filter(
+			(place) =>
+				!held.some(
+					(found) =>
+						found.table === place.table &&
+						(place.column === undefined || found.column === place.column),
+				),
+		);
 
-		if (scenario.settle !== undefined) yield* scenario.settle;
+		yield* scenario.forget;
+		yield* scanLog("forget");
+
+		if (scenario.settle !== undefined) {
+			yield* scenario.settle;
+			yield* scanLog("settle");
+		}
 
 		const remaining = yield* find(scenario.values, {
 			except: scenario.except,
 		});
 
-		return { inEvents, held, remaining };
+		return { inEvents, held, notHeld, remaining };
 	});
 
 const where = (found: FoundValue) =>
 	`${JSON.stringify(found.value)} in ${found.table}.${found.column} at ${JSON.stringify(found.key)}`;
 
-/** Each declared value the events table held, a line each; none when sound. */
+/** Each declared value the log held, a line each; none when sound. */
 export const eventsProblems = (report: ForgetReport): ReadonlyArray<string> =>
 	report.inEvents.map((found) => `${where(found)}, after ${found.step}`);
 
 /**
- * Each value still held after `forget`, a line each; and one when the steps
- * wrote the values nowhere, which would make a clean scan prove nothing.
+ * Each value still held after `forget`, a line each; and one for each place
+ * `heldIn` names that held nothing before it, where a clean scan after it
+ * would prove nothing.
  */
 export const remainingProblems = (
 	report: ForgetReport,
 ): ReadonlyArray<string> => [
-	...(report.held.length === 0
-		? [
-				"the steps wrote none of the values anywhere before forget: a clean scan after it proves nothing",
-			]
-		: []),
+	...report.notHeld.map(
+		(place) =>
+			`no value in ${place.table}${place.column === undefined ? "" : `.${place.column}`} before forget: a clean scan of it after proves nothing`,
+	),
 	...report.remaining.map(where),
 ];
 

@@ -42,6 +42,14 @@ import {
 	accountRepositoryConfig,
 	accountSource,
 } from "../../examples/bank/domain";
+import {
+	CustomerState,
+	customerSource,
+	evolveCustomer,
+	initialCustomer,
+	metadata,
+	registered,
+} from "../support/customer";
 import { asyncSqliteDrivers, closeD1, sqliteDrivers } from "../support/sqlite";
 import { wrapLayer } from "../support/subject-keys-suite";
 
@@ -85,13 +93,34 @@ const schema = [
 	BALANCES_TABLE_SQL,
 ];
 
+// A customer whose name and email are declared, sealed in the log and in a
+// snapshot of her state that holds both: what the bank's snapshot lacks.
+const NAME = "Grace Hopper of Arlington";
+const EMAIL = "grace.hopper@example.org";
+
+const protectedCustomer = {
+	...customerSource,
+	protect: encrypted(),
+	tableName: "events",
+	evolve: evolveCustomer,
+	initial: initialCustomer,
+	snapshots: {
+		tableName: "snapshots",
+		codec: CustomerState,
+		schemaVersion: 1,
+		every: 1,
+	},
+} as const;
+
 /** The wiring of one database: its schema, then the keys over it. */
 const wiring = (db: SqliteAsyncDatabase) => {
 	const installed = Layer.effectDiscard(
 		Effect.gen(function* () {
 			yield* Effect.promise(() => db.batch(schema.map((sql) => ({ sql }))));
 			yield* installSqliteAsyncSubjectKeys();
-			yield* installSqliteAsyncErasure({ sources: [protectedAccount] });
+			yield* installSqliteAsyncErasure({
+				sources: [protectedAccount, protectedCustomer],
+			});
 		}),
 	);
 
@@ -105,6 +134,18 @@ const wiring = (db: SqliteAsyncDatabase) => {
 
 type Services = Layer.Success<ReturnType<typeof wiring>>;
 
+/** Fails unless `query` counts at least one row: the step did its part. */
+const evidence = (what: string, query: string) =>
+	Effect.flatMap(Effect.service(SqliteAsyncDatabase), (db) =>
+		Effect.flatMap(
+			Effect.promise(() => db.all<{ readonly n: number }>(query)),
+			(rows) =>
+				Number(rows[0]?.n ?? 0) > 0
+					? Effect.void
+					: Effect.fail(new Error(`no ${what} was written`)),
+		),
+	);
+
 const scenario = (
 	projection: Projection<any, any, any>,
 ): ForgetScenario<any> => {
@@ -115,6 +156,8 @@ const scenario = (
 
 	return {
 		values: [HOLDER],
+		// The balances read the holder opened: before the forget, they hold her.
+		heldIn: [{ table: "account_balances", column: "owner" }],
 		steps: [
 			{
 				name: "append",
@@ -136,14 +179,33 @@ const scenario = (
 				name: "snapshot",
 				run: Effect.flatMap(
 					makeAsyncSQLiteRepository(protectedAccount),
-					(accounts) => accounts.load("acc-1"),
+					(accounts) =>
+						Effect.andThen(
+							accounts.load("acc-1"),
+							evidence(
+								"snapshot",
+								"SELECT count(*) AS n FROM snapshots WHERE aggregate_id = 'acc-1'",
+							),
+						),
 				),
 			},
 			{ name: "project", run: catchUp },
 			{
 				name: "fail a handler",
 				run: Effect.flatMap(makeSqliteBatchProjector(statements), (projector) =>
-					Effect.flip(projector.catchUp),
+					Effect.flip(projector.catchUp).pipe(
+						// The handler's own failure, not one of storage or setup.
+						Effect.flatMap((failure) =>
+							JSON.stringify(failure).includes("no address on file") ||
+							String(failure).includes("no address on file")
+								? Effect.void
+								: Effect.fail(
+										new Error(
+											`the handler failed some other way: ${String(failure)}`,
+										),
+									),
+						),
+					),
 				),
 			},
 		],
@@ -160,6 +222,56 @@ const scenario = (
 	};
 };
 
+const customerScenario: ForgetScenario<any> = {
+	values: [NAME, EMAIL],
+	steps: [
+		{
+			name: "append",
+			run: Effect.flatMap(
+				makeAsyncSQLiteRepository(protectedCustomer),
+				(customers) =>
+					Effect.andThen(
+						customers.save(
+							"cus-1",
+							0,
+							[registered("cus-1", NAME, EMAIL)],
+							metadata,
+						),
+						evidence(
+							"event",
+							"SELECT count(*) AS n FROM events WHERE aggregate_id = 'cus-1'",
+						),
+					),
+			),
+		},
+		{
+			name: "snapshot",
+			run: Effect.gen(function* () {
+				const customers = yield* makeAsyncSQLiteRepository(protectedCustomer);
+				const loaded = yield* customers.load("cus-1");
+
+				// The state the snapshot holds has both values in it.
+				if (loaded.state.name !== NAME || loaded.state.email !== EMAIL) {
+					return yield* Effect.fail(new Error("the state lost a value"));
+				}
+
+				yield* evidence(
+					"snapshot",
+					"SELECT count(*) AS n FROM snapshots WHERE aggregate_id = 'cus-1'",
+				);
+			}),
+		},
+	],
+	forget: Effect.gen(function* () {
+		const erasure = yield* makeSqliteAsyncErasure({
+			sources: [protectedCustomer],
+			snapshots: [{ aggregateType: "Customer", table: "snapshots" }],
+		});
+
+		yield* erasure.forget("cus-1", { reason: "test", actor: "dpo" });
+	}),
+};
+
 const handles: Array<{ readonly close: () => void }> = [];
 
 afterAll(() => {
@@ -170,6 +282,20 @@ for (const [name, open] of asyncSqliteDrivers) {
 	describe(`the bank's forget [${name}]`, () => {
 		runSqliteAsyncForgetSuite(`bank on ${name}`, {
 			...scenario(balances),
+			layer: () =>
+				Layer.unwrap(
+					Effect.promise(async () => {
+						const handle = await open();
+
+						handles.push(handle);
+
+						return wiring(handle.db);
+					}),
+				),
+		});
+
+		runSqliteAsyncForgetSuite(`a customer, snapshotted, on ${name}`, {
+			...customerScenario,
 			layer: () =>
 				Layer.unwrap(
 					Effect.promise(async () => {
