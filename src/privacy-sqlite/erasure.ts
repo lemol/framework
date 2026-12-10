@@ -39,12 +39,16 @@ import {
 	type Restricted,
 	type RestrictionLifted,
 	type RestrictionOptions,
+	type RetentionCandidate,
+	type RetentionPlan,
+	type RetentionStore,
 	type SubjectKeyEvidence,
 	SubjectKeyStore,
 	SubjectKeys,
 	erasureRequestOf,
 	forgottenMarker,
 	inlineForgetFailed,
+	makeRetentionSweeper,
 	reapplyReason,
 	refuseUnprotectedSources,
 	restrictedMarker,
@@ -445,6 +449,155 @@ interface LedgerDates {
 	readonly forgottenAt?: string | undefined;
 }
 
+/** One page of what the sweeper reads, as either face reads it. */
+interface RetentionPageRow {
+	readonly aggregate_id: string;
+	readonly first_at: string;
+	readonly last_at: string;
+}
+
+/**
+ * The sweeper's statements: a page of candidates, then their closing
+ * events, their subjects not yet forgotten and whether they are live, each
+ * over the page's ids, and the archive of one aggregate.
+ */
+const retentionStatements = (eventsTable: string, subjectsTable: string) => {
+	const forgotten = `EXISTS (SELECT 1 FROM ${eventsTable} AS m WHERE m.aggregate_type = '${forgottenStream}' AND m.aggregate_id = x.subject AND m.event_type = 'SubjectForgotten')`;
+	const inPage = "(SELECT value FROM json_each(?))";
+
+	return {
+		retentionPage: (
+			plan: RetentionPlan,
+			cutoff: Date,
+			afterId: string | undefined,
+			limit: number,
+		): BatchStatement => {
+			const forgets = plan.forgets
+				? `EXISTS (SELECT 1 FROM ${eventsTable} AS s JOIN ${subjectsTable} AS x ON x.event_id = s.event_id WHERE s.aggregate_type = ? AND s.aggregate_id = g.aggregate_id AND NOT ${forgotten})`
+				: "0";
+
+			const archives = plan.archives
+				? `EXISTS (SELECT 1 FROM ${eventsTable} AS a WHERE a.aggregate_type = ? AND a.aggregate_id = g.aggregate_id AND a.archived = 0)`
+				: "0";
+
+			return {
+				sql: `SELECT g.aggregate_id, g.first_at, g.last_at FROM (SELECT e.aggregate_id AS aggregate_id, min(e.occurred_at) AS first_at, max(e.occurred_at) AS last_at FROM ${eventsTable} AS e WHERE e.aggregate_type = ?${afterId === undefined ? "" : " AND e.aggregate_id > ?"} GROUP BY e.aggregate_id HAVING min(e.occurred_at) <= ?) AS g WHERE ${forgets} OR ${archives} ORDER BY g.aggregate_id LIMIT ?`,
+				params: [
+					plan.aggregateType,
+					...(afterId === undefined ? [] : [afterId]),
+					cutoff.toISOString(),
+					...(plan.forgets ? [plan.aggregateType] : []),
+					...(plan.archives ? [plan.aggregateType] : []),
+					limit,
+				],
+			};
+		},
+		retentionClosing: (
+			plan: RetentionPlan,
+			ids: ReadonlyArray<string>,
+		): BatchStatement => ({
+			sql: `SELECT aggregate_id, event_type, max(occurred_at) AS at FROM ${eventsTable} WHERE aggregate_type = ? AND aggregate_id IN ${inPage} AND event_type IN ${inPage} GROUP BY aggregate_id, event_type`,
+			params: [
+				plan.aggregateType,
+				JSON.stringify(ids),
+				JSON.stringify(plan.closingEvents),
+			],
+		}),
+		retentionSubjects: (
+			plan: RetentionPlan,
+			ids: ReadonlyArray<string>,
+		): BatchStatement => ({
+			sql: `SELECT DISTINCT s.aggregate_id, s.event_type, x.subject, x.paths FROM ${eventsTable} AS s JOIN ${subjectsTable} AS x ON x.event_id = s.event_id WHERE s.aggregate_type = ? AND s.aggregate_id IN ${inPage} AND NOT ${forgotten}`,
+			params: [plan.aggregateType, JSON.stringify(ids)],
+		}),
+		retentionLive: (
+			plan: RetentionPlan,
+			ids: ReadonlyArray<string>,
+		): BatchStatement => ({
+			sql: `SELECT DISTINCT aggregate_id FROM ${eventsTable} WHERE aggregate_type = ? AND aggregate_id IN ${inPage} AND archived = 0`,
+			params: [plan.aggregateType, JSON.stringify(ids)],
+		}),
+		archive: (aggregateType: string, aggregateId: string): BatchStatement => ({
+			sql: `UPDATE ${eventsTable} SET archived = 1 WHERE aggregate_type = ? AND aggregate_id = ? AND archived = 0`,
+			params: [aggregateType, aggregateId],
+		}),
+	};
+};
+
+/**
+ * The sweeper's reads and its archive over one face: `all` answers a
+ * statement's rows, `change` how many rows it changed.
+ */
+const retentionStoreOf = (
+	statements: ReturnType<typeof retentionStatements>,
+	all: (
+		statement: BatchStatement,
+	) => Effect.Effect<ReadonlyArray<unknown>, DataError>,
+	change: (statement: BatchStatement) => Effect.Effect<number, DataError>,
+): Omit<RetentionStore<never>, "forget"> => ({
+	candidates: (plan, cutoff, afterId, limit) =>
+		Effect.gen(function* () {
+			const page = (yield* all(
+				statements.retentionPage(plan, cutoff, afterId, limit),
+			)) as ReadonlyArray<RetentionPageRow>;
+
+			if (page.length === 0) return [];
+
+			const ids = page.map((row) => row.aggregate_id);
+
+			const closing = (
+				plan.closingEvents.length === 0
+					? []
+					: yield* all(statements.retentionClosing(plan, ids))
+			) as ReadonlyArray<{
+				readonly aggregate_id: string;
+				readonly event_type: string;
+				readonly at: string;
+			}>;
+
+			const subjects = (
+				plan.forgets ? yield* all(statements.retentionSubjects(plan, ids)) : []
+			) as ReadonlyArray<{
+				readonly aggregate_id: string;
+				readonly event_type: string;
+				readonly subject: string;
+				readonly paths: string;
+			}>;
+
+			const live = new Set(
+				(
+					(plan.archives
+						? yield* all(statements.retentionLive(plan, ids))
+						: []) as ReadonlyArray<{ readonly aggregate_id: string }>
+				).map((row) => row.aggregate_id),
+			);
+
+			return page.map((row): RetentionCandidate => ({
+				aggregateId: row.aggregate_id,
+				firstAt: new Date(row.first_at),
+				lastAt: new Date(row.last_at),
+				closing: new Map(
+					closing
+						.filter((entry) => entry.aggregate_id === row.aggregate_id)
+						.map((entry) => [entry.event_type, new Date(entry.at)]),
+				),
+				live: live.has(row.aggregate_id),
+				subjects: subjects
+					.filter((entry) => entry.aggregate_id === row.aggregate_id)
+					.map((entry) => ({
+						subject: entry.subject,
+						eventType: entry.event_type,
+						paths: JSON.parse(entry.paths) as ReadonlyArray<string>,
+					})),
+			}));
+		}),
+	archive: (aggregateType, aggregateId) =>
+		Effect.map(
+			change(statements.archive(aggregateType, aggregateId)),
+			(changed) => changed > 0,
+		),
+});
+
 /**
  * Every statement of one `forget`, the same on either face: the key, the
  * marker, the snapshots and the ledger. The marker goes in with a plain
@@ -581,6 +734,7 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 						: ""
 			} ORDER BY requested_at, subject`,
 		indexedEvents: `SELECT e.event_id, e.aggregate_type, e.aggregate_id, e.event_type, e.schema_version, e.payload, x.paths FROM ${eventsTable} AS e JOIN ${subjectsTable} AS x ON x.event_id = e.event_id WHERE x.subject = ? ORDER BY e.global_seq`,
+		...retentionStatements(eventsTable, subjectsTable),
 		snapshotRows: (snapshot: SqliteSnapshotTable) =>
 			`SELECT aggregate_id, payload FROM ${snapshot.table} WHERE aggregate_id IN (${aggregatesOf}) ORDER BY aggregate_id, version`,
 	};
@@ -1050,6 +1204,17 @@ export const makeSqliteErasure = <
 			});
 
 		return makeErasure({
+			sources: options.sources,
+			retention: options.retention,
+			retentionStore: retentionStoreOf(
+				statements,
+				(statement) =>
+					attempt("Failed to read what retention makes due", () =>
+						db.all(statement.sql, ...(statement.params ?? [])),
+					),
+				(statement) =>
+					attempt("Failed to archive by retention", () => run(statement)),
+			),
 			forgetOnce,
 			onForgotten: options.onForgotten,
 			requestErasure: (subject, receivedAt) =>
@@ -1594,6 +1759,22 @@ export const makeSqliteAsyncErasure = <
 			});
 
 		return makeErasure({
+			sources: options.sources,
+			retention: options.retention,
+			retentionStore: retentionStoreOf(
+				statements,
+				(statement) =>
+					attempt("Failed to read what retention makes due", () =>
+						db.all(statement.sql, ...(statement.params ?? [])),
+					),
+				(statement) =>
+					Effect.map(
+						attempt("Failed to archive by retention", () =>
+							db.batch([statement]),
+						),
+						(results) => results[0]?.affectedRows ?? 0,
+					),
+			),
 			forgetOnce,
 			onForgotten: options.onForgotten,
 			requestErasure: (subject, receivedAt) =>
@@ -1910,6 +2091,9 @@ const makeErasure = <R>(parts: {
 	readonly subjectStatus: (
 		subject: string,
 	) => Effect.Effect<SubjectStatus, DataError>;
+	readonly sources: ReadonlyArray<ErasureSource>;
+	readonly retention: CategoryRetentionRules | undefined;
+	readonly retentionStore: Omit<RetentionStore<never>, "forget">;
 }): Erasure<R> => {
 	const forgetWith = (
 		subject: string,
@@ -1928,7 +2112,17 @@ const makeErasure = <R>(parts: {
 			return forgotten;
 		});
 
+	const sweeper = makeRetentionSweeper(parts.sources, parts.retention, {
+		...parts.retentionStore,
+		forget: (subject, forgetOptions) =>
+			Effect.map(
+				forgetWith(subject, forgetOptions, {}),
+				(forgotten) => forgotten.appended,
+			),
+	});
+
 	return {
+		...sweeper,
 		forget: (subject, forgetOptions) => forgetWith(subject, forgetOptions, {}),
 		requestErasure: (subject, requestOptions) =>
 			Effect.gen(function* () {

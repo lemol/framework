@@ -53,6 +53,8 @@ import {
 	type Restricted,
 	type RestrictionLifted,
 	type RestrictionOptions,
+	type RetentionCandidate,
+	type RetentionStore,
 	SubjectKeyStore,
 	SubjectKeys,
 	correctedMarker,
@@ -64,6 +66,7 @@ import {
 	inlineCorrectFailed,
 	inlineForgetFailed,
 	isKeptApartProtection,
+	makeRetentionSweeper,
 	reapplyReason,
 	refuseUnprotectedSources,
 	restrictedMarker,
@@ -77,6 +80,7 @@ import {
 } from "@lemol/framework/privacy";
 import { Clock, Effect, Option, type Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
+import type { Fragment } from "effect/sql/Statement";
 import { DEFAULT_KEPT_VALUES_TABLE } from "./kept-apart";
 import {
 	DEFAULT_SUBJECT_KEYS_TABLE,
@@ -1703,6 +1707,160 @@ export const makePgErasure = <
 				);
 			}) as Effect.Effect<Corrected, DataError, InlineProjectionServices<P>>;
 
+		const forgottenSubject = (subject: Fragment) => sql`
+			EXISTS (
+				SELECT 1 FROM ${events} AS m
+				WHERE m.aggregate_type = ${forgottenStream}
+					AND m.aggregate_id = ${subject}
+					AND m.event_type = 'SubjectForgotten'
+			)
+		`;
+
+		const retentionStore: RetentionStore<InlineProjectionServices<P>> = {
+			candidates: (plan, cutoff, afterId, limit) =>
+				Effect.gen(function* () {
+					const type = plan.aggregateType;
+
+					const after =
+						afterId === undefined
+							? sql``
+							: sql`AND e.aggregate_id > ${afterId}`;
+
+					const forgets = plan.forgets
+						? sql`EXISTS (
+								SELECT 1 FROM ${events} AS s
+								JOIN ${index} AS x ON x.event_id = s.event_id
+								WHERE s.aggregate_type = ${type}
+									AND s.aggregate_id = g.aggregate_id
+									AND NOT ${forgottenSubject(sql`x.subject`)}
+							)`
+						: sql`false`;
+
+					const archives = plan.archives
+						? sql`EXISTS (
+								SELECT 1 FROM ${events} AS a
+								WHERE a.aggregate_type = ${type}
+									AND a.aggregate_id = g.aggregate_id
+									AND a.archived = false
+							)`
+						: sql`false`;
+
+					const page = yield* sql<{
+						readonly aggregate_id: string;
+						readonly first_at: Date | string;
+						readonly last_at: Date | string;
+					}>`
+						SELECT g.aggregate_id, g.first_at, g.last_at
+						FROM (
+							SELECT e.aggregate_id, min(e.occurred_at) AS first_at,
+								max(e.occurred_at) AS last_at
+							FROM ${events} AS e
+							WHERE e.aggregate_type = ${type} ${after}
+							GROUP BY e.aggregate_id
+							HAVING min(e.occurred_at) <= ${cutoff.toISOString()}::timestamptz
+						) AS g
+						WHERE ${forgets} OR ${archives}
+						ORDER BY g.aggregate_id
+						LIMIT ${limit}
+					`;
+
+					if (page.length === 0) return [];
+
+					const ids = JSON.stringify(page.map((row) => row.aggregate_id));
+					const inPage = sql`(SELECT jsonb_array_elements_text(${ids}::text::jsonb))`;
+
+					const closing =
+						plan.closingEvents.length === 0
+							? []
+							: yield* sql<{
+									readonly aggregate_id: string;
+									readonly event_type: string;
+									readonly at: Date | string;
+								}>`
+									SELECT aggregate_id, event_type, max(occurred_at) AS at
+									FROM ${events}
+									WHERE aggregate_type = ${type}
+										AND aggregate_id IN ${inPage}
+										AND event_type IN (SELECT jsonb_array_elements_text(${JSON.stringify(plan.closingEvents)}::text::jsonb))
+									GROUP BY aggregate_id, event_type
+								`;
+
+					const subjects = plan.forgets
+						? yield* sql<{
+								readonly aggregate_id: string;
+								readonly event_type: string;
+								readonly subject: string;
+								readonly paths: string;
+							}>`
+								SELECT DISTINCT s.aggregate_id, s.event_type, x.subject,
+									x.paths::text AS paths
+								FROM ${events} AS s
+								JOIN ${index} AS x ON x.event_id = s.event_id
+								WHERE s.aggregate_type = ${type}
+									AND s.aggregate_id IN ${inPage}
+									AND NOT ${forgottenSubject(sql`x.subject`)}
+							`
+						: [];
+
+					const live = plan.archives
+						? yield* sql<{ readonly aggregate_id: string }>`
+								SELECT DISTINCT aggregate_id FROM ${events}
+								WHERE aggregate_type = ${type}
+									AND aggregate_id IN ${inPage}
+									AND archived = false
+							`
+						: [];
+
+					const liveIds = new Set(live.map((row) => row.aggregate_id));
+
+					return page.map((row): RetentionCandidate => ({
+						aggregateId: row.aggregate_id,
+						firstAt: new Date(row.first_at),
+						lastAt: new Date(row.last_at),
+						closing: new Map(
+							closing
+								.filter((entry) => entry.aggregate_id === row.aggregate_id)
+								.map((entry) => [entry.event_type, new Date(entry.at)]),
+						),
+						live: liveIds.has(row.aggregate_id),
+						subjects: subjects
+							.filter((entry) => entry.aggregate_id === row.aggregate_id)
+							.map((entry) => ({
+								subject: entry.subject,
+								eventType: entry.event_type,
+								paths: JSON.parse(entry.paths) as ReadonlyArray<string>,
+							})),
+					}));
+				}).pipe(asDataError("Failed to read what retention makes due")),
+			forget: (subject, forgetOptions) =>
+				Effect.map(forget(subject, forgetOptions), (done) => done.appended),
+			archive: (aggregateType, aggregateId) =>
+				sql`
+					UPDATE ${events} SET archived = true
+					WHERE aggregate_type = ${aggregateType}
+						AND aggregate_id = ${aggregateId}
+						AND archived = false
+					RETURNING 1 AS archived
+				`.pipe(
+					Effect.map((rows) => rows.length > 0),
+					asDataError(`Failed to archive ${aggregateType} ${aggregateId}`),
+				),
+		};
+
+		const sweeper = yield* Effect.try({
+			try: () =>
+				makeRetentionSweeper(
+					options.sources,
+					options.retention,
+					retentionStore,
+				),
+			catch: (error) =>
+				storageError(
+					error instanceof Error ? error.message : String(error),
+					error,
+				),
+		});
+
 		return {
 			forget,
 			correct,
@@ -1713,5 +1871,6 @@ export const makePgErasure = <
 			restrict,
 			liftRestriction,
 			subjectStatus,
+			...sweeper,
 		};
 	});

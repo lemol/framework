@@ -20,6 +20,7 @@ import {
 } from "@lemol/framework/core";
 import { Duration, Effect, Predicate, Result, Schema } from "effect";
 import { parseProtectedValue, protectedValuePrefix } from "./protected-value";
+import type { RetentionSweeper } from "./retention";
 
 /**
  * Forgetting a subject everywhere the framework stores or feeds: the key,
@@ -177,7 +178,7 @@ export interface ErasureVerification {
  * Forgetting, on one store. `R` is what the inline projections' `forget`
  * hooks need: they run in the forgetting transaction.
  */
-export interface Erasure<R = never> {
+export interface Erasure<R = never> extends RetentionSweeper<R> {
 	/**
 	 * In one transaction: takes the subject's key row, appends the
 	 * `SubjectForgotten` marker to the subject's `$subject` stream, destroys
