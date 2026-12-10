@@ -36,8 +36,11 @@ import { Deferred, Duration, Effect, Fiber, Layer, Result } from "effect";
 import {
 	type Customer,
 	type CustomerEvent,
+	CustomerEventUndeclaredCodec,
+	CustomerEventV2Codec,
 	CustomerState,
 	customerSource,
+	customerUpcastersV2,
 	evolveCustomer,
 	initialCustomer,
 	metadata,
@@ -582,6 +585,229 @@ describe("forget on synchronous SQLite", () => {
 			}
 		});
 
+		it(`refuses to forget over a source the index was not swept for, until it is, on ${name}`, async () => {
+			const { handle, run } = await setup();
+
+			try {
+				const result = await run(
+					Effect.gen(function* () {
+						const db = yield* sqliteDb;
+
+						db.exec(
+							"DROP TABLE events_subjects; DROP TABLE events_subjects_coverage",
+						);
+
+						yield* seed;
+
+						// Installed, but with the customer left out.
+						yield* installSqliteErasure({ sources: [] });
+
+						const erasure = yield* makeSqliteErasure({
+							sources: [customerConfig],
+							snapshots,
+						});
+
+						const before = yield* Effect.result(
+							erasure.forget("cus-1", forgetOptions),
+						);
+
+						const verifiedBefore = yield* Effect.result(
+							erasure.verifyForgotten("cus-1"),
+						);
+
+						const markersBefore = yield* markers;
+
+						yield* installSqliteErasure({ sources: [customerConfig] });
+
+						const forgotten = yield* erasure.forget("cus-1", forgetOptions);
+
+						return {
+							before,
+							verifiedBefore,
+							markersBefore,
+							forgotten,
+							snapshots: yield* snapshotIds,
+							verified: yield* erasure.verifyForgotten("cus-1"),
+						};
+					}),
+				);
+
+				expect(
+					Result.isFailure(result.before) && result.before.failure.message,
+				).toMatch(/not known to cover the log for Customer/);
+				expect(
+					Result.isFailure(result.verifiedBefore) &&
+						result.verifiedBefore.failure.message,
+				).toMatch(/not known to cover the log for Customer/);
+				expect(result.markersBefore).toBe(0);
+				expect(result.forgotten.snapshotsDeleted).toBe(1);
+				expect(result.snapshots).toEqual(["cus-2"]);
+				expect(result.verified.remaining).toEqual([]);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`sweeps a source again when its declarations change, reading old events through its upcasters, on ${name}`, async () => {
+			const { handle, run } = await setup();
+
+			const customerConfigV2 = {
+				...customerConfig,
+				events: CustomerEventV2Codec,
+				schemaVersion: 2,
+				upcasters: customerUpcastersV2,
+			} as const;
+
+			try {
+				const result = await run(
+					Effect.gen(function* () {
+						const db = yield* sqliteDb;
+
+						yield* seed;
+
+						const erasure = yield* makeSqliteErasure({
+							sources: [customerConfigV2],
+							snapshots,
+						});
+
+						// Covered under version 1's declarations, not these.
+						const before = yield* Effect.result(
+							erasure.forget("cus-1", forgetOptions),
+						);
+
+						const unreadable = yield* Effect.result(
+							installSqliteErasure({
+								sources: [{ ...customerConfigV2, upcasters: {} }],
+							}),
+						);
+
+						yield* installSqliteErasure({ sources: [customerConfigV2] });
+
+						const indexed = (
+							db.all(
+								"SELECT x.paths FROM events_subjects x JOIN events e ON e.event_id = x.event_id WHERE x.subject = 'cus-1' ORDER BY e.global_seq",
+							) as ReadonlyArray<{ readonly paths: string }>
+						).map((row) => JSON.parse(row.paths) as unknown);
+
+						const forgotten = yield* erasure.forget("cus-1", forgetOptions);
+						const verified = yield* erasure.verifyForgotten("cus-1");
+
+						// A version-1 event put back by hand, in the clear.
+						const eventId = crypto.randomUUID();
+
+						db.run(
+							"INSERT INTO events (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at) VALUES (?, 'Customer', 'cus-1', 3, 'EmailChanged', 1, ?, '{}', ?)",
+							eventId,
+							JSON.stringify({
+								_tag: "EmailChanged",
+								id: "cus-1",
+								email: "ada@example.org",
+							}),
+							new Date().toISOString(),
+						);
+
+						yield* installSqliteErasure({ sources: [customerConfigV2] });
+
+						return {
+							before,
+							unreadable,
+							indexed,
+							forgotten,
+							verified,
+							putBack: yield* erasure.verifyForgotten("cus-1"),
+							eventId,
+						};
+					}),
+				);
+
+				expect(
+					Result.isFailure(result.before) && result.before.failure.message,
+				).toMatch(/not known to cover the log for Customer/);
+				expect(
+					Result.isFailure(result.unreadable) &&
+						result.unreadable.failure.message,
+				).toMatch(/Failed to install the erasure/);
+				expect(result.indexed).toEqual([
+					["name", "email", "since"],
+					["contactEmail"],
+				]);
+				expect(result.forgotten.snapshotsDeleted).toBe(1);
+				expect(result.verified.remaining).toEqual([]);
+				expect(result.putBack.remaining).toEqual([
+					{
+						kind: "event",
+						eventId: result.eventId,
+						aggregate: ["Customer", "cus-1"],
+						reason: "readable",
+					},
+				]);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`indexes, when installed again, what a node still writing without the declarations left, on ${name}`, async () => {
+			const { handle, run } = await setup();
+
+			try {
+				const result = await run(
+					Effect.gen(function* () {
+						yield* seed;
+
+						// A node that has not taken the declarations yet.
+						const stale = yield* makeSQLiteRepository({
+							...customerSource,
+							events: CustomerEventUndeclaredCodec,
+							tableName: "events",
+							evolve: evolveCustomer,
+							initial: initialCustomer,
+						});
+
+						Result.getOrThrow(
+							stale.save(
+								"cus-3",
+								0,
+								[registered("cus-3", "Cy", "cy@example.org")],
+								metadata,
+							),
+						);
+
+						const customers = yield* makeSQLiteRepository(customerConfig);
+
+						Result.getOrThrow(
+							customers.save(
+								"cus-3",
+								1,
+								[emailChanged("cus-3", "cy+2@example.org")],
+								metadata,
+							),
+						);
+
+						yield* installSqliteErasure({ sources: [customerConfig] });
+
+						const erasure = yield* makeSqliteErasure({
+							sources: [customerConfig],
+							snapshots,
+						});
+
+						yield* erasure.forget("cus-3", forgetOptions);
+
+						return yield* erasure.verifyForgotten("cus-3");
+					}),
+				);
+
+				expect(result.remaining).toEqual([
+					expect.objectContaining({
+						kind: "event",
+						aggregate: ["Customer", "cus-3"],
+						reason: "readable",
+					}),
+				]);
+			} finally {
+				handle.close();
+			}
+		});
+
 		it(`keeps the marker's stream to itself on ${name}`, async () => {
 			const { handle, run } = await setup();
 
@@ -1111,6 +1337,116 @@ describe("forget on asynchronous SQLite", () => {
 				expect(result.forgotten.snapshotsDeleted).toBe(1);
 				expect(result.snapshots).toEqual(["cus-2"]);
 				expect(result.verified.remaining).toEqual([]);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`refuses to forget over a source the index was not swept for, until it is, on ${name}`, async () => {
+			const { handle, run } = await setup();
+
+			try {
+				await handle.db.exec("DROP TABLE events_subjects");
+				await handle.db.exec("DROP TABLE events_subjects_coverage");
+
+				const result = await run(
+					Effect.gen(function* () {
+						yield* seed;
+
+						// Installed, but with the customer left out.
+						yield* installSqliteAsyncErasure({ sources: [] });
+
+						const erasure = yield* makeSqliteAsyncErasure({
+							sources: [customerConfig],
+							snapshots,
+						});
+
+						const before = yield* Effect.result(
+							erasure.forget("cus-1", forgetOptions),
+						);
+
+						const markersBefore = yield* markers;
+
+						yield* installSqliteAsyncErasure({ sources: [customerConfig] });
+
+						const forgotten = yield* erasure.forget("cus-1", forgetOptions);
+
+						return {
+							before,
+							markersBefore,
+							forgotten,
+							snapshots: yield* snapshotIds,
+							verified: yield* erasure.verifyForgotten("cus-1"),
+						};
+					}),
+				);
+
+				expect(
+					Result.isFailure(result.before) && result.before.failure.message,
+				).toMatch(/not known to cover the log for Customer/);
+				expect(result.markersBefore).toBe(0);
+				expect(result.forgotten.snapshotsDeleted).toBe(1);
+				expect(result.snapshots).toEqual(["cus-2"]);
+				expect(result.verified.remaining).toEqual([]);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`indexes, when installed again, what a writer that had not seen the index left, on ${name}`, async () => {
+			const { handle, run } = await setup();
+
+			try {
+				const result = await run(
+					Effect.gen(function* () {
+						yield* seed;
+
+						// A node still writing without the declarations: what
+						// a writer that missed the index leaves, too.
+						const stale = yield* makeAsyncSQLiteRepository({
+							...customerSource,
+							events: CustomerEventUndeclaredCodec,
+							tableName: "events",
+							evolve: evolveCustomer,
+							initial: initialCustomer,
+						});
+
+						yield* stale.save(
+							"cus-3",
+							0,
+							[registered("cus-3", "Cy", "cy@example.org")],
+							metadata,
+						);
+
+						const customers = yield* repository;
+
+						yield* customers.save(
+							"cus-3",
+							1,
+							[emailChanged("cus-3", "cy+2@example.org")],
+							metadata,
+						);
+
+						yield* installSqliteAsyncErasure({ sources: [customerConfig] });
+
+						const erasure = yield* makeSqliteAsyncErasure({
+							sources: [customerConfig],
+							snapshots,
+						});
+
+						yield* erasure.forget("cus-3", forgetOptions);
+
+						return yield* erasure.verifyForgotten("cus-3");
+					}),
+				);
+
+				expect(result.remaining).toEqual([
+					expect.objectContaining({
+						kind: "event",
+						aggregate: ["Customer", "cus-3"],
+						reason: "readable",
+					}),
+				]);
 			} finally {
 				handle.close();
 			}

@@ -1,15 +1,18 @@
 import {
 	type DataError,
 	type EventSource,
+	type EventSubject,
 	type PersonalSubject,
 	type SubjectForgottenEvent,
 	aggregateSubject,
 	declaredPersonalFields,
 	isAggregateSubject,
 	storageError,
+	subjectsOfEvent,
+	upcast,
 	valuesAtSubjectPath,
 } from "@lemol/framework/core";
-import { Duration, Effect, Predicate, Schema } from "effect";
+import { Duration, Effect, Predicate, Result, Schema } from "effect";
 import { parseProtectedValue, protectedValuePrefix } from "./protected-value";
 
 /**
@@ -486,15 +489,168 @@ export const inlineForgetFailed =
 		);
 
 /**
- * Refused until the subject index covers the whole log: events written
- * before it would be found by nothing, and `verifyForgotten` would answer
- * for them with an empty remainder.
+ * Refused until the subject index covers the whole log for every declared
+ * source, under the declarations it has now: events of a source left out of
+ * the sweep, or written before a field was declared, would be found by
+ * nothing, and `verifyForgotten` would answer for them with an empty
+ * remainder.
  */
 export const uncoveredIndex = (
 	subjectsTable: string,
 	install: string,
+	aggregateTypes: ReadonlyArray<string>,
 ): DataError =>
 	storageError(
-		`The subject index ${subjectsTable} is not known to cover the log: run ${install}({ sources }), which indexes what was written before it`,
+		`The subject index ${subjectsTable} is not known to cover the log for ${aggregateTypes.join(", ")} under its current declarations: run ${install}({ sources }), which indexes what was written before them`,
 		undefined,
 	);
+
+/** Whether a source's events can hold declared data: only those are indexed. */
+export const declaresFields = (source: EventSource<any, any>): boolean => {
+	try {
+		return (
+			declaredPersonalFields(source.events, { subject: source.subject })
+				.length > 0
+		);
+	} catch {
+		return false;
+	}
+};
+
+/**
+ * What a source's coverage is recorded under: its schema version and the
+ * event, path and subject of every field it declares. Declaring a field, or
+ * moving to a new schema version, changes it, and the source is swept again
+ * before `forget` takes it as covered.
+ */
+export const coverageFingerprint = (source: EventSource<any, any>): string =>
+	JSON.stringify({
+		schemaVersion: source.schemaVersion,
+		fields: declaredPersonalFields(source.events, { subject: source.subject })
+			.map((field) =>
+				JSON.stringify([
+					field.event,
+					field.path,
+					isAggregateSubject(field.subject) ? null : field.subject,
+				]),
+			)
+			.toSorted(),
+	});
+
+/** Each declared source, with the fingerprint its coverage must be under. */
+export const coverageOf = (
+	sources: ReadonlyArray<ErasureSource>,
+): ReadonlyArray<{
+	readonly source: ErasureSource;
+	readonly fingerprint: string;
+}> =>
+	sources
+		.filter(declaresFields)
+		.map((source) => ({ source, fingerprint: coverageFingerprint(source) }));
+
+/** The aggregate types not covered under their current declarations. */
+export const uncoveredTypes = (
+	expected: ReadonlyArray<{
+		readonly source: ErasureSource;
+		readonly fingerprint: string;
+	}>,
+	recorded: ReadonlyArray<{
+		readonly aggregate_type: string;
+		readonly fingerprint: string;
+	}>,
+): ReadonlyArray<string> => {
+	const covered = new Set(
+		recorded.map((row) =>
+			JSON.stringify([row.aggregate_type, row.fingerprint]),
+		),
+	);
+
+	return [
+		...new Set(
+			expected
+				.filter(
+					(entry) =>
+						!covered.has(
+							JSON.stringify([entry.source.aggregateType, entry.fingerprint]),
+						),
+				)
+				.map((entry) => entry.source.aggregateType),
+		),
+	];
+};
+
+/**
+ * A stored payload as the source's current declarations read it: upcast from
+ * the schema version it was written at, since they name where a field lives
+ * now. Fails for an event no upcaster brings up.
+ */
+export const currentPayload = (
+	source: EventSource<any, any>,
+	eventType: string,
+	schemaVersion: number,
+	payload: Schema.Json,
+): Result.Result<Schema.Json, DataError> =>
+	schemaVersion === source.schemaVersion
+		? Result.succeed(payload)
+		: upcast(
+				source.upcasters ?? {},
+				eventType,
+				schemaVersion,
+				source.schemaVersion,
+				payload,
+			);
+
+/**
+ * The subjects of a stored event by the source's current declarations, with
+ * their paths in the payload as it reads once upcast: how the index records
+ * an event the sweep finds, whatever version it was written at.
+ */
+export const storedEventSubjects = (
+	source: EventSource<any, any>,
+	row: {
+		readonly eventType: string;
+		readonly schemaVersion: number;
+		readonly payload: Schema.Json;
+		readonly aggregateId: string;
+	},
+): Result.Result<ReadonlyArray<EventSubject>, DataError> =>
+	Result.map(
+		currentPayload(source, row.eventType, row.schemaVersion, row.payload),
+		(payload) =>
+			subjectsOfEvent({
+				events: source.events,
+				subject: source.subject,
+				eventType: row.eventType,
+				payload,
+				aggregateId: row.aggregateId,
+			}),
+	);
+
+/**
+ * `eventRemainder` over an event as it is stored: the index's paths are in
+ * the payload once upcast, so it is read that way, and one no upcaster
+ * brings up cannot be told.
+ */
+export const storedEventRemainder = (
+	source: EventSource<any, any> | undefined,
+	row: {
+		readonly eventType: string;
+		readonly schemaVersion: number;
+		readonly payload: Schema.Json;
+	},
+	paths: ReadonlyArray<string>,
+	keys: SubjectKeyEvidence,
+): RemainderReason | undefined => {
+	if (source === undefined) return eventRemainder(row.payload, paths, keys);
+
+	const payload = currentPayload(
+		source,
+		row.eventType,
+		row.schemaVersion,
+		row.payload,
+	);
+
+	return Result.isFailure(payload)
+		? "unverifiable"
+		: eventRemainder(payload.success, paths, keys);
+};

@@ -745,7 +745,8 @@ const customers = defineProjection({
 // Every source that writes to the log, with its snapshots' codec.
 const sources = [{ ...customerSource, snapshots: { codec: CustomerState } }];
 
-// Indexes what was written before the index, once, then records it covered.
+// Indexes what the index does not hold, then records each source covered
+// under its declarations. Run it at every deploy.
 yield* installPgErasure({ sources });
 
 const erasure = yield* makePgErasure({
@@ -784,12 +785,25 @@ What it asks of the application, and refuses otherwise:
 - **Every source with declared fields is protected.** An erasure made over
   one without `protect: encrypted()` is refused: its events would stay
   readable and nothing would hold off a write of them after the marker.
-- **The index covers the log.** `installPgErasure({ sources })` (and the
-  SQLite ones) indexes every event written before the subject index existed,
-  then records that the index covers the log; until then `forget` and
-  `verifyForgotten` fail rather than miss what the index does not know. On
-  Postgres the first run holds writers off the events table while it reads;
-  on D1 it sweeps again after recording, and is safe to run again.
+- **The index covers the log, source by source.** `installPgErasure({ sources })`
+  (and the SQLite ones) indexes every event of each declared source by what
+  it declares now, and records the source covered under a fingerprint of its
+  declarations and schema version. `forget` and `verifyForgotten` fail, naming
+  the aggregate types, for a declared source in the erasure's `sources` that
+  is not covered under the declarations it has now — one left out of the
+  install, or one that declared a field or moved to a new schema version
+  since — rather than miss what the index does not know. Run the install
+  again then: it sweeps such a source whole, reading an event written at an
+  older schema version through the source's upcasters (and failing for one
+  none brings up). For a source already covered it indexes only what was
+  written since its last sweep and left unindexed, so run it at every deploy,
+  once every node writes with the current declarations: what a node still
+  running without them wrote in between is indexed then, and until then it
+  is not found. On Postgres each run holds writers off the events table while
+  it reads — a first sweep of 200,000 events of one source took about 3 s on
+  a laptop, measured at commit 77cdba3. On D1, Durable Objects and libSQL
+  nothing holds writers off: an append that looked for the index before it
+  existed and commits after the sweep is left for the next run.
 - **The marker's stream is the framework's.** No repository or tagged store
   writes an aggregate type that starts with `$`, and `forget` takes only a
   version-1 `SubjectForgotten` naming the subject for an earlier marker: any
@@ -809,7 +823,8 @@ What it asks of the application, and refuses otherwise:
   bus feeds it, and `forget` reaches it inline once it has gone live. Every
   partition of a partitioned projector reaches the marker, after its own
   events before it — so a hook runs once per partition, and must be safe to
-  run again. A parked aggregate's retry, or a dead letter's, runs the hook
+  run again (the projector asks for it with the filter's
+  `markersInEveryPartition`). A parked aggregate's retry, or a dead letter's, runs the hook
   again for every subject it names whose marker the projector has passed. On
   synchronous SQLite an inline hook must run synchronously: one that suspends
   is stopped, and the erasure rolled back.
@@ -817,6 +832,8 @@ What it asks of the application, and refuses otherwise:
   a source, so a process manager answers it with commands — which is how a
   system the subject's data was sent to is told (GDPR Art. 19):
   `react(forgottenSource, { SubjectForgotten: (event) => [notifyPartner(event.subject)] })`.
+  A partitioned process manager answers a marker once, in the lane its
+  subject's id hashes to, like any event of that stream.
 - **The ledger.** `requestErasure` records when a request came in; `forget`
   records when it was met. `erasureRequests({ status: "open" })` lists what is
   open with its `age`, so a deadline of a month can be watched. The ledger holds
@@ -838,7 +855,8 @@ What it asks of the application, and refuses otherwise:
 What `forget` cannot reach:
 
 - **Events written in the clear** before their source was protected stay
-  readable; `verifyForgotten` names every one.
+  readable; `verifyForgotten` names every one the index holds, which is
+  every one once the install has run since they were written.
 - **Backups, replicas, WAL and D1 Time Travel** hold the key until they age
   out (see [Backups, replicas, WAL and D1 Time
   Travel](#backups-replicas-wal-and-d1-time-travel)).

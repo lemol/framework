@@ -3,13 +3,11 @@ import {
 	type Projection,
 	type StoredEvent,
 	applyProjection,
-	declaredPersonalFields,
 	forgottenStream,
 	isForgottenMarker,
 	makeEventMetadata,
 	projectionVersionName,
 	storageError,
-	subjectsOfEvent,
 	toSafeInteger,
 } from "@lemol/framework/core";
 import {
@@ -37,14 +35,17 @@ import {
 	SubjectKeyStore,
 	SubjectKeys,
 	erasureRequestOf,
-	eventRemainder,
 	forgottenMarker,
 	inlineForgetFailed,
 	reapplyReason,
 	refuseUnprotectedSources,
 	snapshotCodecs,
 	snapshotRemainder,
+	storedEventRemainder,
+	storedEventSubjects,
 	uncoveredIndex,
+	uncoveredTypes,
+	coverageOf,
 } from "@lemol/framework/privacy";
 import { Clock, Effect, Option, type Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
@@ -90,38 +91,46 @@ export const makePgErasureLedgerSql = (
 export const subjectsCoverageTableName = (eventsTable: string): string =>
 	derivedName(eventsTable, "_subjects_coverage");
 
-/** One row, once the subject index covers every event before it. */
+/**
+ * One row per source the subject index covers: its aggregate type, the
+ * fingerprint of the declarations it was swept under, and the position it
+ * was swept through, from which the next install sweeps on.
+ */
 export const makePgSubjectsCoverageSql = (
 	eventsTable: string = DEFAULT_EVENTS_TABLE,
 ): ReadonlyArray<string> => [
 	`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(subjectsCoverageTableName(eventsTable))} (
-		covered boolean PRIMARY KEY DEFAULT true CHECK (covered),
-		covered_at timestamptz NOT NULL DEFAULT now()
+		aggregate_type text NOT NULL,
+		fingerprint text NOT NULL,
+		swept_through bigint NOT NULL,
+		covered_at timestamptz NOT NULL DEFAULT now(),
+		PRIMARY KEY (aggregate_type, fingerprint)
 	)`,
 ];
 
 const BACKFILL_PAGE = 500;
 
-/** Whether a source's events can hold declared data: only those are indexed. */
-const declares = (source: ErasureSource): boolean => {
-	try {
-		return (
-			declaredPersonalFields(source.events, { subject: source.subject })
-				.length > 0
-		);
-	} catch {
-		return false;
-	}
-};
+interface CoverageRow {
+	readonly aggregate_type: string;
+	readonly fingerprint: string;
+	readonly swept_through: string | number | bigint;
+}
 
 /**
  * Creates the ledger and the subject index `forget` finds a subject's events
- * and snapshots by, if they are missing, and indexes every event written
- * before the index was: a log that began without it is covered from then on.
- * The first run holds writers off the events table while it reads it, so no
- * event lands between the reading and the covering; later runs find the
- * coverage recorded and do nothing more. `sources` are every source that
- * writes to the log, as `makePgErasure` is given them.
+ * and snapshots by, if they are missing, and indexes the log for every
+ * declared source in `sources` — every source that writes to the log, as
+ * `makePgErasure` is given them — so that `forget` takes it as covered.
+ *
+ * A source is covered under its declarations: one not swept before, or
+ * whose declarations or schema version changed since, has every event of
+ * its aggregate type indexed again by what it declares now, an event
+ * written at an older schema version read through the source's upcasters
+ * (one none brings up fails the install). A source covered under the same
+ * declarations has what was written since its last sweep and left
+ * unindexed — by a node still running without them — indexed. Each run
+ * holds writers off the events table while it reads it, so no event lands
+ * between the reading and the covering.
  */
 export const installPgErasure = (options: {
 	readonly sources: ReadonlyArray<ErasureSource>;
@@ -136,6 +145,7 @@ export const installPgErasure = (options: {
 		const events = sql(eventsTableName);
 		const index = sql(subjectsTable);
 		const coverage = sql(coverageTable);
+		const expected = coverageOf(options.sources);
 
 		const literal = (name: string) =>
 			sql.literal(`'${quoteIdentifier(name).replaceAll("'", "''")}'`);
@@ -146,77 +156,128 @@ export const installPgErasure = (options: {
 			...makePgErasureLedgerSql(options.ledgerTable),
 		];
 
+		const sweep = (
+			source: ErasureSource,
+			from: number,
+			onlyUnindexed: boolean,
+		) =>
+			Effect.gen(function* () {
+				let after = from;
+
+				const unindexed = onlyUnindexed
+					? sql`AND NOT EXISTS (SELECT 1 FROM ${index} AS x WHERE x.event_id = e.event_id)`
+					: sql``;
+
+				for (;;) {
+					const rows = yield* sql<{
+						readonly global_seq: string | number | bigint;
+						readonly event_id: string;
+						readonly aggregate_id: string;
+						readonly event_type: string;
+						readonly schema_version: number;
+						readonly payload: string;
+					}>`
+						SELECT e.global_seq, e.event_id::text AS event_id, e.aggregate_id,
+							e.event_type, e.schema_version, e.payload::text AS payload
+						FROM ${events} AS e
+						WHERE e.aggregate_type = ${source.aggregateType}
+							AND e.global_seq > ${after}
+							${unindexed}
+						ORDER BY e.global_seq
+						LIMIT ${BACKFILL_PAGE}
+					`;
+
+					if (rows.length === 0) return;
+
+					const indexed: Array<{
+						readonly event_id: string;
+						readonly subject: string;
+						readonly paths: ReadonlyArray<string>;
+					}> = [];
+
+					for (const row of rows) {
+						const subjects = yield* Effect.fromResult(
+							storedEventSubjects(source, {
+								eventType: row.event_type,
+								schemaVersion: Number(row.schema_version),
+								payload: JSON.parse(row.payload) as Schema.Json,
+								aggregateId: row.aggregate_id,
+							}),
+						);
+
+						for (const entry of subjects) {
+							indexed.push({
+								event_id: row.event_id,
+								subject: entry.subject,
+								paths: entry.paths,
+							});
+						}
+					}
+
+					if (indexed.length > 0) {
+						yield* sql`
+							INSERT INTO ${index} (event_id, subject, paths)
+							SELECT r.event_id, r.subject, r.paths
+							FROM jsonb_to_recordset(${JSON.stringify(indexed)}::text::jsonb)
+								AS r(event_id uuid, subject text, paths jsonb)
+							ON CONFLICT (event_id, subject) DO UPDATE SET paths = excluded.paths
+						`;
+					}
+
+					after = toSafeInteger(rows.at(-1)!.global_seq, "global_seq");
+				}
+			});
+
 		const backfill = Effect.gen(function* () {
 			for (const statement of statements) yield* sql.unsafe(statement);
-
-			const covered = yield* sql`SELECT 1 FROM ${coverage} LIMIT 1`;
-
-			if (covered.length > 0) return;
 
 			const [table] = yield* sql<{ readonly present: boolean }>`
 				SELECT to_regclass(${literal(eventsTableName)}) IS NOT NULL AS present
 			`;
 
-			if (table?.present === true) {
-				// Writers wait until the coverage commits: one already writing
-				// is waited for and read, one after indexes its own events.
-				yield* sql`LOCK TABLE ${events} IN SHARE MODE`;
+			const present = table?.present === true;
 
-				for (const source of options.sources.filter(declares)) {
-					let after = 0;
+			// Writers wait until the coverage commits: one already writing is
+			// waited for and read, one after indexes its own events.
+			if (present) yield* sql`LOCK TABLE ${events} IN SHARE MODE`;
 
-					for (;;) {
-						const rows = yield* sql<{
-							readonly global_seq: string | number | bigint;
-							readonly event_id: string;
-							readonly aggregate_id: string;
-							readonly event_type: string;
-							readonly payload: string;
-						}>`
-							SELECT e.global_seq, e.event_id::text AS event_id, e.aggregate_id,
-								e.event_type, e.payload::text AS payload
-							FROM ${events} AS e
-							WHERE e.aggregate_type = ${source.aggregateType}
-								AND e.global_seq > ${after}
-								AND NOT EXISTS (
-									SELECT 1 FROM ${index} AS x WHERE x.event_id = e.event_id
-								)
-							ORDER BY e.global_seq
-							LIMIT ${BACKFILL_PAGE}
-						`;
+			const through = present
+				? toSafeInteger(
+						(yield* sql<{ readonly seq: string | number | bigint }>`
+							SELECT coalesce(max(global_seq), 0) AS seq FROM ${events}
+						`)[0]!.seq,
+						"global_seq",
+					)
+				: 0;
 
-						if (rows.length === 0) break;
+			const recorded = yield* sql<CoverageRow>`
+				SELECT aggregate_type, fingerprint, swept_through FROM ${coverage}
+			`;
 
-						const indexed = rows.flatMap((row) =>
-							subjectsOfEvent({
-								events: source.events,
-								subject: source.subject,
-								eventType: row.event_type,
-								payload: JSON.parse(row.payload) as Schema.Json,
-								aggregateId: row.aggregate_id,
-							}).map((entry) => ({
-								event_id: row.event_id,
-								subject: entry.subject,
-								paths: entry.paths,
-							})),
-						);
+			for (const { source, fingerprint } of expected) {
+				const row = recorded.find(
+					(entry) =>
+						entry.aggregate_type === source.aggregateType &&
+						entry.fingerprint === fingerprint,
+				);
 
-						if (indexed.length > 0) {
-							yield* sql`
-								INSERT INTO ${index} (event_id, subject, paths)
-								SELECT r.event_id, r.subject, r.paths
-								FROM jsonb_to_recordset(${JSON.stringify(indexed)}::text::jsonb)
-									AS r(event_id uuid, subject text, paths jsonb)
-								ON CONFLICT DO NOTHING
-							`;
-						}
-
-						after = toSafeInteger(rows.at(-1)!.global_seq, "global_seq");
-					}
+				if (present) {
+					yield* row === undefined
+						? sweep(source, 0, false)
+						: sweep(
+								source,
+								toSafeInteger(row.swept_through, "swept_through"),
+								true,
+							);
 				}
-			}
 
-			yield* sql`INSERT INTO ${coverage} (covered) VALUES (true) ON CONFLICT DO NOTHING`;
+				yield* sql`
+					INSERT INTO ${coverage} (aggregate_type, fingerprint, swept_through)
+					VALUES (${source.aggregateType}, ${fingerprint}, ${through})
+					ON CONFLICT (aggregate_type, fingerprint)
+					DO UPDATE SET swept_through = excluded.swept_through, covered_at = now()
+				`;
+			}
 		});
 
 		yield* withSchemaLock(backfill).pipe(
@@ -308,6 +369,10 @@ export const makePgErasure = <
 
 		const codecs = snapshotCodecs(options.sources);
 
+		const sourceOf = new Map(
+			options.sources.map((source) => [source.aggregateType, source] as const),
+		);
+
 		const inline = (options.projections ?? []).map((projection) => ({
 			projection,
 			version: projectionVersionName(projection.name, projection.version),
@@ -324,8 +389,10 @@ export const makePgErasure = <
 		const literal = (name: string) =>
 			sql.literal(`'${quoteIdentifier(name).replaceAll("'", "''")}'`);
 
+		const expected = coverageOf(options.sources);
+
 		// A positive answer is cached; an absence is asked again.
-		let covered = false;
+		let covered = expected.length === 0;
 
 		const requireCoverage = Effect.suspend(() => {
 			if (covered) return Effect.void;
@@ -337,16 +404,20 @@ export const makePgErasure = <
 				Effect.flatMap((rows) =>
 					rows[0]?.present === true
 						? Effect.map(
-								sql`SELECT 1 FROM ${coverage} LIMIT 1`,
-								(found) => found.length > 0,
+								sql<CoverageRow>`
+									SELECT aggregate_type, fingerprint, swept_through FROM ${coverage}
+								`,
+								(recorded) => uncoveredTypes(expected, recorded),
 							)
-						: Effect.succeed(false),
+						: Effect.succeed(
+								expected.map((entry) => entry.source.aggregateType),
+							),
 				),
 				asDataError("Failed to read the subject index"),
-				Effect.flatMap((found) => {
-					if (!found) {
+				Effect.flatMap((missing) => {
+					if (missing.length > 0) {
 						return Effect.fail(
-							uncoveredIndex(subjectsTable, "installPgErasure"),
+							uncoveredIndex(subjectsTable, "installPgErasure", missing),
 						);
 					}
 
@@ -669,11 +740,14 @@ export const makePgErasure = <
 					readonly event_id: string;
 					readonly aggregate_type: string;
 					readonly aggregate_id: string;
+					readonly event_type: string;
+					readonly schema_version: number;
 					readonly payload: string;
 					readonly paths: string;
 				}>`
 					SELECT e.event_id::text AS event_id, e.aggregate_type, e.aggregate_id,
-						e.payload::text AS payload, x.paths::text AS paths
+						e.event_type, e.schema_version, e.payload::text AS payload,
+						x.paths::text AS paths
 					FROM ${events} AS e
 					JOIN ${index} AS x ON x.event_id = e.event_id
 					WHERE x.subject = ${subject}
@@ -692,8 +766,13 @@ export const makePgErasure = <
 				const remaining: Array<ErasureRemainder> = [];
 
 				for (const row of indexed) {
-					const reason = eventRemainder(
-						JSON.parse(row.payload) as Schema.Json,
+					const reason = storedEventRemainder(
+						sourceOf.get(row.aggregate_type),
+						{
+							eventType: row.event_type,
+							schemaVersion: Number(row.schema_version),
+							payload: JSON.parse(row.payload) as Schema.Json,
+						},
 						JSON.parse(row.paths) as ReadonlyArray<string>,
 						evidence,
 					);

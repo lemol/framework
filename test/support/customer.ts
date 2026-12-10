@@ -184,3 +184,34 @@ export const customerUpcastersV2 = {
 		},
 	},
 };
+
+/**
+ * The customer's events as an app wrote them before it declared anything:
+ * the same shapes, with no field marked personal. A node still running it
+ * writes in the clear and indexes nothing.
+ */
+export const CustomerEventUndeclared = Schema.Union([
+	Schema.TaggedStruct("CustomerRegistered", {
+		id: Schema.String,
+		name: Schema.String,
+		email: Schema.String,
+		since: Schema.Date,
+	}),
+	Schema.TaggedStruct("EmailChanged", {
+		id: Schema.String,
+		email: Schema.String,
+	}),
+	Schema.TaggedStruct("CustomerReferred", {
+		id: Schema.String,
+		referrerId: Schema.String,
+		note: Schema.String,
+		referrerName: Schema.String,
+		comment: Schema.String,
+	}),
+	CustomerDeactivated,
+]);
+
+export const CustomerEventUndeclaredCodec: Schema.Codec<
+	CustomerEvent,
+	Schema.Json
+> = Schema.toCodecJson(CustomerEventUndeclared) as never;

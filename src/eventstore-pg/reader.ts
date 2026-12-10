@@ -54,11 +54,18 @@ export interface EventFilter {
 	 * whose output may change between major versions and would silently move
 	 * aggregates between partitions with different checkpoints.
 	 *
-	 * A `SubjectForgotten` marker falls in every partition: the subject's
-	 * data may sit in aggregates of any of them, and each reaches the marker
-	 * after its own events that came before it.
+	 * A `SubjectForgotten` marker falls in the partition of its subject's id,
+	 * like any event, unless `markersInEveryPartition` asks otherwise.
 	 */
 	readonly partition?: EventPartition | undefined;
+	/**
+	 * With a `partition`, takes every `SubjectForgotten` marker into each
+	 * one, whatever its hash: the subject's data may sit in aggregates of
+	 * any partition, and each reaches the marker after its own events that
+	 * came before it. A projector asks for it; a process manager does not,
+	 * so it answers a marker once, in one lane.
+	 */
+	readonly markersInEveryPartition?: boolean | undefined;
 }
 
 export interface ReadOptions {
@@ -324,8 +331,12 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 		}
 
 		if (filter?.partition) {
+			const lane = sql`mod(('x' || substr(md5(aggregate_id), 1, 8))::bit(32)::bigint, ${filter.partition.count}::bigint) = ${filter.partition.index}::bigint`;
+
 			clauses.push(
-				sql`(aggregate_type = ${forgottenStream} OR mod(('x' || substr(md5(aggregate_id), 1, 8))::bit(32)::bigint, ${filter.partition.count}::bigint) = ${filter.partition.index}::bigint)`,
+				filter.markersInEveryPartition === true
+					? sql`(aggregate_type = ${forgottenStream} OR ${lane})`
+					: lane,
 			);
 		}
 

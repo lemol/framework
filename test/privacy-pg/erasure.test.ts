@@ -50,8 +50,11 @@ import { SqlClient } from "effect/sql/SqlClient";
 import {
 	type Customer,
 	type CustomerEvent,
+	CustomerEventUndeclaredCodec,
+	CustomerEventV2Codec,
 	CustomerState,
 	customerSource,
+	customerUpcastersV2,
 	evolveCustomer,
 	initialCustomer,
 	metadata,
@@ -846,6 +849,276 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 				expect(result.verified.remaining).toEqual([]);
 			});
 
+			it("refuses to forget over a source the index was not swept for, until it is", async () => {
+				const node = await pg.node(keysLayer());
+
+				const result = await node.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+
+						yield* sql`DROP TABLE events_subjects, events_subjects_coverage`;
+						yield* seed;
+
+						// Installed, but with the customer left out.
+						yield* installPgErasure({ sources: [] });
+
+						const erasure = yield* makePgErasure({
+							sources: [customerConfig],
+						});
+
+						const before = yield* Effect.result(
+							erasure.forget("cus-1", forgetOptions),
+						);
+
+						const verifiedBefore = yield* Effect.result(
+							erasure.verifyForgotten("cus-1"),
+						);
+
+						yield* installPgErasure({ sources: [customerConfig] });
+
+						const forgotten = yield* erasure.forget("cus-1", forgetOptions);
+
+						return {
+							before,
+							verifiedBefore,
+							markers: yield* markerCount("cus-1"),
+							forgotten,
+							snapshots: yield* snapshotIds,
+							verified: yield* erasure.verifyForgotten("cus-1"),
+						};
+					}),
+				);
+
+				expect(
+					Result.isFailure(result.before) && result.before.failure.message,
+				).toMatch(/not known to cover the log for Customer/);
+				expect(
+					Result.isFailure(result.verifiedBefore) &&
+						result.verifiedBefore.failure.message,
+				).toMatch(/not known to cover the log for Customer/);
+				expect(result.markers).toBe(1);
+				expect(result.forgotten.snapshotsDeleted).toBe(1);
+				expect(result.snapshots).toEqual(["cus-2"]);
+				expect(result.verified.remaining).toEqual([]);
+			});
+
+			it("sweeps a source again when its declarations change, reading old events through its upcasters", async () => {
+				const node = await pg.node(keysLayer());
+
+				const customerConfigV2 = {
+					...customerConfig,
+					events: CustomerEventV2Codec,
+					schemaVersion: 2,
+					upcasters: customerUpcastersV2,
+				} as const;
+
+				const result = await node.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+
+						yield* seed;
+
+						const erasure = yield* makePgErasure({
+							sources: [customerConfigV2],
+						});
+
+						// Covered under version 1's declarations, not these.
+						const before = yield* Effect.result(
+							erasure.forget("cus-1", forgetOptions),
+						);
+
+						const unreadable = yield* Effect.result(
+							installPgErasure({
+								sources: [{ ...customerConfigV2, upcasters: {} }],
+							}),
+						);
+
+						yield* installPgErasure({ sources: [customerConfigV2] });
+
+						const indexed = yield* sql<{ readonly paths: string }>`
+							SELECT x.paths::text AS paths
+							FROM events_subjects x JOIN events e ON e.event_id = x.event_id
+							WHERE x.subject = 'cus-1' ORDER BY e.global_seq
+						`;
+
+						const forgotten = yield* erasure.forget("cus-1", forgetOptions);
+						const verified = yield* erasure.verifyForgotten("cus-1");
+
+						// A version-1 event put back by hand, in the clear: the
+						// next install indexes it through the upcaster, and the
+						// evidence reads it the same way.
+						const eventId = crypto.randomUUID();
+
+						yield* sql`
+							INSERT INTO events (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
+							VALUES (${eventId}::uuid, 'Customer', 'cus-1', 3, 'EmailChanged', 1,
+								${JSON.stringify({ _tag: "EmailChanged", id: "cus-1", email: "ada@example.org" })}::text::jsonb,
+								'{}'::jsonb, now())
+						`;
+
+						yield* installPgErasure({ sources: [customerConfigV2] });
+
+						return {
+							before,
+							unreadable,
+							indexed: indexed.map((row) => JSON.parse(row.paths) as unknown),
+							forgotten,
+							verified,
+							putBack: yield* erasure.verifyForgotten("cus-1"),
+							eventId,
+						};
+					}),
+				);
+
+				expect(
+					Result.isFailure(result.before) && result.before.failure.message,
+				).toMatch(/not known to cover the log.*Customer/);
+				expect(
+					Result.isFailure(result.unreadable) &&
+						result.unreadable.failure.message,
+				).toMatch(/Failed to install the erasure/);
+				expect(result.indexed).toEqual([
+					["name", "email", "since"],
+					["contactEmail"],
+				]);
+				expect(result.forgotten.snapshotsDeleted).toBe(1);
+				expect(result.verified.remaining).toEqual([]);
+				expect(result.putBack.remaining).toEqual([
+					{
+						kind: "event",
+						eventId: result.eventId,
+						aggregate: ["Customer", "cus-1"],
+						reason: "readable",
+					},
+				]);
+			});
+
+			it("indexes, when installed again, what a node still writing without the declarations left", async () => {
+				const node = await pg.node(keysLayer());
+
+				const result = await node.run(
+					Effect.gen(function* () {
+						yield* seed;
+
+						// A node that has not taken the declarations yet.
+						const stale = yield* makePgRepository({
+							...customerSource,
+							events: CustomerEventUndeclaredCodec,
+							evolve: evolveCustomer,
+							initial: initialCustomer,
+						});
+
+						yield* stale.save(
+							"cus-3",
+							0,
+							[registered("cus-3", "Cy", "cy@example.org")],
+							metadata,
+						);
+
+						const customers = yield* makeCustomerRepository;
+
+						yield* customers.save(
+							"cus-3",
+							1,
+							[emailChanged("cus-3", "cy+2@example.org")],
+							metadata,
+						);
+
+						yield* installPgErasure({ sources: [customerConfig] });
+
+						const erasure = yield* makePgErasure({
+							sources: [customerConfig],
+						});
+
+						yield* erasure.forget("cus-3", forgetOptions);
+
+						return {
+							verified: yield* erasure.verifyForgotten("cus-3"),
+							loaded: (yield* customers.load("cus-3")).state,
+						};
+					}),
+				);
+
+				expect(result.loaded.name).toBe("Cy");
+				expect(result.verified.remaining).toEqual([
+					expect.objectContaining({
+						kind: "event",
+						aggregate: ["Customer", "cus-3"],
+						reason: "readable",
+					}),
+				]);
+			});
+
+			it("tells a partitioned process manager once, in the subject's own lane", async () => {
+				const node = await pg.node(
+					keysLayer().pipe(
+						Layer.provideMerge(
+							Layer.orDie(layerPgQueues({ pollInterval: "20 millis" })),
+						),
+					),
+				);
+
+				const NotifyPartner = Schema.TaggedStruct("NotifyPartner", {
+					subject: Schema.String,
+				});
+
+				const reactions: Array<number> = [];
+
+				const result = await node.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+
+						yield* seed;
+
+						const queue = yield* makeCommandQueue({ commands: NotifyPartner });
+						const lanes = yield* Effect.forEach([0, 1], (index) =>
+							makeProcessManager({
+								name: "partners",
+								queue,
+								partition: { index, count: 2 },
+								on: [
+									react(forgottenSource, {
+										SubjectForgotten: (event) => {
+											reactions.push(index);
+
+											return [
+												{
+													_tag: "NotifyPartner",
+													subject: event.subject,
+												} as const,
+											];
+										},
+									}),
+								],
+							}),
+						);
+
+						const erasure = yield* makePgErasure({
+							sources: [customerConfig],
+						});
+
+						yield* erasure.forget("cus-1", forgetOptions);
+						yield* lanes[0]!.catchUp;
+						// What the queue's cleanup does to delivered commands.
+						yield* sql`DELETE FROM effect_queue`;
+						yield* lanes[1]!.catchUp;
+
+						return yield* sql<{
+							readonly count: string;
+						}>`SELECT count(*)::text AS count FROM effect_queue`;
+					}),
+				);
+
+				const lane =
+					Number.parseInt(
+						createHash("md5").update("cus-1").digest("hex").slice(0, 8),
+						16,
+					) % 2;
+
+				expect(reactions).toEqual([lane]);
+				expect(Number(result[0]?.count)).toBe(lane === 1 ? 1 : 0);
+			});
+
 			it("refuses forget inside a caller's transaction, before it writes or tells anyone", async () => {
 				const told: Array<string> = [];
 				const node = await pg.node(keysLayer());
@@ -1170,107 +1443,116 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 				).toBe(true);
 			});
 
-			it("forgets again what a parked aggregate's retry writes after the marker went by", async () => {
-				const node = await pg.node(keysLayer());
+			for (const park of ["aggregate", "event"] as const) {
+				it(`forgets again what a ${park === "aggregate" ? "parked aggregate's" : "dead letter's"} retry writes after the marker went by`, async () => {
+					const node = await pg.node(keysLayer());
 
-				const result = await node.run(
-					Effect.gen(function* () {
-						const sql = yield* SqlClient;
+					const result = await node.run(
+						Effect.gen(function* () {
+							const sql = yield* SqlClient;
 
-						yield* sql`CREATE TABLE referrals (customer_id TEXT PRIMARY KEY, referrer_id TEXT NOT NULL, referrer_name TEXT NOT NULL)`;
+							yield* sql`CREATE TABLE referrals (customer_id TEXT PRIMARY KEY, referrer_id TEXT NOT NULL, referrer_name TEXT NOT NULL)`;
 
-						const customers = yield* makeCustomerRepository;
+							const customers = yield* makeCustomerRepository;
 
-						yield* customers.save(
-							"cus-1",
-							0,
-							[registered("cus-1", "Ada", "ada@example.org")],
-							metadata,
-						);
-						yield* customers.save(
-							"cus-2",
-							0,
-							[
-								registered("cus-2", "Bob", "bob@example.org"),
-								{
-									_tag: "CustomerReferred",
-									id: "cus-2",
-									referrerId: "cus-1",
-									note: "",
-									referrerName: "Ada",
-									comment: "",
-								},
-							],
-							metadata,
-						);
+							yield* customers.save(
+								"cus-1",
+								0,
+								[registered("cus-1", "Ada", "ada@example.org")],
+								metadata,
+							);
+							yield* customers.save(
+								"cus-2",
+								0,
+								[
+									registered("cus-2", "Bob", "bob@example.org"),
+									{
+										_tag: "CustomerReferred",
+										id: "cus-2",
+										referrerId: "cus-1",
+										note: "",
+										referrerName: "Ada",
+										comment: "",
+									},
+								],
+								metadata,
+							);
 
-						let poisoned = true;
+							let poisoned = true;
 
-						const referrals = defineProjection({
-							name: "referrals",
-							on: [
-								on(protectedCustomer, {
-									CustomerReferred: (event) =>
-										poisoned
-											? Effect.fail(new Error("not yet"))
-											: Effect.flatMap(
-													sqlClient,
-													(client) =>
-														client`INSERT INTO referrals VALUES (${event.id}, ${event.referrerId}, ${event.referrerName})`,
-												),
+							const referrals = defineProjection({
+								name: "referrals",
+								on: [
+									on(protectedCustomer, {
+										CustomerReferred: (event) =>
+											poisoned
+												? Effect.fail(new Error("not yet"))
+												: Effect.flatMap(
+														sqlClient,
+														(client) =>
+															client`INSERT INTO referrals VALUES (${event.id}, ${event.referrerId}, ${event.referrerName})`,
+													),
+									}),
+								],
+								forget: (subject) =>
+									Effect.flatMap(
+										sqlClient,
+										(client) =>
+											client`DELETE FROM referrals WHERE referrer_id = ${subject} OR customer_id = ${subject}`,
+									),
+							});
+
+							const projector = yield* makePgProjector(referrals);
+
+							const running = yield* Effect.forkChild(
+								projector.run({
+									pollInterval: "10 millis",
+									retrySchedule: Schedule.spaced("2 millis"),
+									deadLetterAfter: 2,
+									park,
 								}),
-							],
-							forget: (subject) =>
-								Effect.flatMap(
-									sqlClient,
-									(client) =>
-										client`DELETE FROM referrals WHERE referrer_id = ${subject} OR customer_id = ${subject}`,
-								),
-						});
+							);
 
-						const projector = yield* makePgProjector(referrals);
+							const parked = yield* eventually(
+								park === "aggregate"
+									? Effect.map(projector.parked, (list) => list.map(() => ""))
+									: Effect.map(projector.deadLetters, (list) =>
+											list.map((letter) => letter.eventId),
+										),
+								(list) => list.length === 1,
+							);
 
-						const running = yield* Effect.forkChild(
-							projector.run({
-								pollInterval: "10 millis",
-								retrySchedule: Schedule.spaced("2 millis"),
-								deadLetterAfter: 2,
-								park: "aggregate",
-							}),
-						);
+							const erasure = yield* makePgErasure({
+								sources: [customerConfig],
+							});
 
-						const parked = yield* eventually(
-							projector.parked,
-							(list) => list.length === 1,
-						);
+							yield* erasure.forget("cus-1", forgetOptions);
 
-						const erasure = yield* makePgErasure({
-							sources: [customerConfig],
-						});
+							// The marker goes by while cus-2 waits.
+							yield* projector.catchUp;
+							yield* Fiber.interrupt(running);
 
-						yield* erasure.forget("cus-1", forgetOptions);
+							poisoned = false;
 
-						// The marker goes by while cus-2 waits.
-						yield* projector.catchUp;
-						yield* Fiber.interrupt(running);
+							const retried =
+								park === "aggregate"
+									? yield* projector.retryParked("Customer", "cus-2")
+									: yield* projector.retryDeadLetter(parked[0]!);
 
-						poisoned = false;
+							const rows = yield* sql<{
+								readonly customer_id: string;
+								readonly referrer_id: string;
+							}>`SELECT customer_id, referrer_id FROM referrals`;
 
-						const retried = yield* projector.retryParked("Customer", "cus-2");
+							return { parked: parked.length, retried, rows };
+						}),
+					);
 
-						const rows = yield* sql<{
-							readonly customer_id: string;
-							readonly referrer_id: string;
-						}>`SELECT customer_id, referrer_id FROM referrals`;
-
-						return { parked: parked.length, retried, rows };
-					}),
-				);
-
-				expect(result.parked).toBe(1);
-				expect(result.retried).toBe(true);
-				expect(result.rows).toEqual([]);
-			});
+					expect(result.parked).toBe(1);
+					expect(result.retried).toBe(true);
+					expect(result.rows).toEqual([]);
+				});
+			}
 
 			it("hands each entry to onForgotten, and reapplies it with its own dates after a restore from before the request", async () => {
 				const kept: Array<ErasureRequest> = [];

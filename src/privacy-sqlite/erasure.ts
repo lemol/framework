@@ -5,11 +5,9 @@ import {
 	type StoredEvent,
 	applyProjection,
 	constraintViolation,
-	declaredPersonalFields,
 	forgottenStream,
 	isForgottenMarker,
 	storageError,
-	subjectsOfEvent,
 	toSafeInteger,
 } from "@lemol/framework/core";
 import {
@@ -18,7 +16,6 @@ import {
 	eventSubjectsTableName,
 	makeEventSubjectsTableSql,
 	runSqliteImmediateTransaction,
-	subjectIndexStatements,
 	uniqueConstraintOf,
 } from "@lemol/framework/eventstore-sqlite";
 import {
@@ -36,14 +33,17 @@ import {
 	SubjectKeyStore,
 	SubjectKeys,
 	erasureRequestOf,
-	eventRemainder,
 	forgottenMarker,
 	inlineForgetFailed,
 	reapplyReason,
 	refuseUnprotectedSources,
 	snapshotCodecs,
 	snapshotRemainder,
+	storedEventRemainder,
+	storedEventSubjects,
 	uncoveredIndex,
+	uncoveredTypes,
+	coverageOf,
 } from "@lemol/framework/privacy";
 import {
 	Cause,
@@ -94,15 +94,22 @@ export const makeSqliteErasureLedgerSql = (
 	`CREATE INDEX IF NOT EXISTS ${tableOf(`${table}_open`)} ON ${tableOf(table)} (requested_at) WHERE forgotten_at IS NULL`,
 ];
 
-/** Where an events table records that its subject index covers it. */
+/** Where an events table records which sources its subject index covers. */
 export const sqliteSubjectsCoverageTableName = (eventsTable = "events") =>
 	`${eventsTable}_subjects_coverage`;
 
-/** One row, once the subject index covers every event before it. */
+/**
+ * One row per source the subject index covers: its aggregate type, the
+ * fingerprint of the declarations it was swept under, and the position it
+ * was swept through, from which the next install sweeps on.
+ */
 export const makeSqliteSubjectsCoverageSql = (eventsTable = "events") =>
 	`CREATE TABLE IF NOT EXISTS ${sqliteSubjectsCoverageTableName(eventsTable)} (
-		covered INTEGER PRIMARY KEY CHECK (covered = 1),
-		covered_at TEXT NOT NULL
+		aggregate_type TEXT NOT NULL,
+		fingerprint TEXT NOT NULL,
+		swept_through INTEGER NOT NULL,
+		covered_at TEXT NOT NULL,
+		PRIMARY KEY (aggregate_type, fingerprint)
 	)`;
 
 interface InstallOptions {
@@ -114,29 +121,32 @@ interface InstallOptions {
 
 const BACKFILL_PAGE = 500;
 
-const declares = (source: ErasureSource): boolean => {
-	try {
-		return (
-			declaredPersonalFields(source.events, { subject: source.subject })
-				.length > 0
-		);
-	} catch {
-		return false;
-	}
-};
-
 interface UnindexedRow {
 	readonly global_seq: number | bigint;
 	readonly event_id: string;
 	readonly aggregate_id: string;
 	readonly event_type: string;
+	readonly schema_version: number | bigint;
 	readonly payload: string;
+}
+
+interface CoverageRow {
+	readonly aggregate_type: string;
+	readonly fingerprint: string;
+	readonly swept_through: number | bigint;
 }
 
 const installStatements = (options: InstallOptions) => {
 	const eventsTable = options.eventsTable ?? "events";
 	const subjectsTable = eventSubjectsTableName(eventsTable);
 	const coverageTable = sqliteSubjectsCoverageTableName(eventsTable);
+
+	const page = (unindexed: boolean) =>
+		`SELECT e.global_seq, e.event_id, e.aggregate_id, e.event_type, e.schema_version, e.payload FROM ${eventsTable} AS e WHERE e.aggregate_type = ? AND e.global_seq > ?${
+			unindexed
+				? ` AND NOT EXISTS (SELECT 1 FROM ${subjectsTable} AS x WHERE x.event_id = e.event_id)`
+				: ""
+		} ORDER BY e.global_seq LIMIT ${BACKFILL_PAGE}`;
 
 	return {
 		subjectsTable,
@@ -145,75 +155,141 @@ const installStatements = (options: InstallOptions) => {
 			makeSqliteSubjectsCoverageSql(eventsTable),
 			...makeSqliteErasureLedgerSql(options.ledgerTable),
 		],
-		covered: `SELECT 1 AS found FROM ${coverageTable} LIMIT 1`,
+		recorded: `SELECT aggregate_type, fingerprint, swept_through FROM ${coverageTable}`,
 		eventsPresent: `SELECT name FROM sqlite_master WHERE type = 'table' AND name = '${eventsTable.replaceAll("'", "''")}'`,
 		maxSeq: `SELECT coalesce(max(global_seq), 0) AS seq FROM ${eventsTable}`,
-		unindexed: `SELECT e.global_seq, e.event_id, e.aggregate_id, e.event_type, e.payload FROM ${eventsTable} AS e WHERE e.aggregate_type = ? AND e.global_seq > ? AND NOT EXISTS (SELECT 1 FROM ${subjectsTable} AS x WHERE x.event_id = e.event_id) ORDER BY e.global_seq LIMIT ${BACKFILL_PAGE}`,
-		cover: (at: string): BatchStatement => ({
-			sql: `INSERT OR IGNORE INTO ${coverageTable} (covered, covered_at) VALUES (1, ?)`,
-			params: [at],
+		all: page(false),
+		unindexed: page(true),
+		cover: (
+			aggregateType: string,
+			fingerprint: string,
+			through: number,
+			at: string,
+		): BatchStatement => ({
+			sql: `INSERT INTO ${coverageTable} (aggregate_type, fingerprint, swept_through, covered_at) VALUES (?, ?, ?, ?) ON CONFLICT(aggregate_type, fingerprint) DO UPDATE SET swept_through = excluded.swept_through, covered_at = excluded.covered_at`,
+			params: [aggregateType, fingerprint, through, at],
 		}),
-		indexRows: (source: ErasureSource, rows: ReadonlyArray<UnindexedRow>) =>
-			subjectIndexStatements(
-				subjectsTable,
-				rows.flatMap((row) =>
-					subjectsOfEvent({
-						events: source.events,
-						subject: source.subject,
+		/** The index rows of a page, by what the source declares now. */
+		indexRows: (
+			source: ErasureSource,
+			rows: ReadonlyArray<UnindexedRow>,
+		): ReadonlyArray<BatchStatement> =>
+			rows.flatMap((row) =>
+				Result.getOrThrow(
+					storedEventSubjects(source, {
 						eventType: row.event_type,
+						schemaVersion: Number(row.schema_version),
 						payload: JSON.parse(row.payload) as Schema.Json,
 						aggregateId: row.aggregate_id,
-					}).map((entry) => ({ eventId: row.event_id, ...entry })),
-				),
+					}),
+				).map((entry) => ({
+					sql: `INSERT INTO ${subjectsTable} (event_id, subject, paths) VALUES (?, ?, ?) ON CONFLICT(event_id, subject) DO UPDATE SET paths = excluded.paths`,
+					params: [row.event_id, entry.subject, JSON.stringify(entry.paths)],
+				})),
 			),
 	};
 };
 
+/** Where a covered source's sweep starts, and whether it reads only what is unindexed. */
+const sweepStart = (
+	recorded: ReadonlyArray<CoverageRow>,
+	source: ErasureSource,
+	fingerprint: string,
+) => {
+	const row = recorded.find(
+		(entry) =>
+			entry.aggregate_type === source.aggregateType &&
+			entry.fingerprint === fingerprint,
+	);
+
+	return row === undefined
+		? { from: 0, unindexed: false }
+		: {
+				from: toSafeInteger(row.swept_through, "swept_through"),
+				unindexed: true,
+			};
+};
+
 /**
  * Creates the ledger and the subject index `forget` finds a subject's events
- * and snapshots by, if they are missing, and indexes every event written
- * before the index was, in one immediate transaction that holds every writer
- * off until the coverage is recorded. Later runs find it recorded and do
- * nothing more.
+ * and snapshots by, if they are missing, and indexes the log for every
+ * declared source in `sources`, in one immediate transaction that holds
+ * every writer off until the coverage is recorded.
+ *
+ * A source is covered under its declarations: one not swept before, or
+ * whose declarations or schema version changed since, has every event of
+ * its aggregate type indexed again by what it declares now, an event
+ * written at an older schema version read through the source's upcasters
+ * (one none brings up fails the install). A source covered under the same
+ * declarations has what was written since its last sweep and left
+ * unindexed — by a node still running without them — indexed.
  */
 export const installSqliteErasure = (
 	options: InstallOptions,
 ): Effect.Effect<void, DataError, SqliteDatabase> =>
 	Effect.flatMap(SqliteDatabase, (db) => {
 		const statements = installStatements(options);
+		const expected = coverageOf(options.sources);
+
+		const run = (statement: BatchStatement) =>
+			db.run(statement.sql, ...(statement.params ?? []));
+
+		const sweep = (
+			source: ErasureSource,
+			start: { readonly from: number; readonly unindexed: boolean },
+		) => {
+			let after = start.from;
+
+			for (;;) {
+				const rows = db.all(
+					start.unindexed ? statements.unindexed : statements.all,
+					source.aggregateType,
+					after,
+				) as ReadonlyArray<UnindexedRow>;
+
+				if (rows.length === 0) return;
+
+				for (const statement of statements.indexRows(source, rows)) {
+					run(statement);
+				}
+
+				after = toSafeInteger(rows.at(-1)!.global_seq, "global_seq");
+			}
+		};
 
 		return Effect.fromResult(
 			runSqliteImmediateTransaction(db, () => {
 				try {
 					for (const ddl of statements.ddl) db.exec(ddl);
 
-					if (db.get(statements.covered) != null) return Result.void;
+					const present = db.get(statements.eventsPresent) != null;
+					const recorded = db.all(
+						statements.recorded,
+					) as ReadonlyArray<CoverageRow>;
 
-					if (db.get(statements.eventsPresent) != null) {
-						for (const source of options.sources.filter(declares)) {
-							let after = 0;
+					const through = present
+						? toSafeInteger(
+								(
+									db.get(statements.maxSeq) as {
+										readonly seq: number | bigint;
+									}
+								).seq,
+								"global_seq",
+							)
+						: 0;
 
-							for (;;) {
-								const rows = db.all(
-									statements.unindexed,
-									source.aggregateType,
-									after,
-								) as ReadonlyArray<UnindexedRow>;
+					const at = new Date().toISOString();
 
-								if (rows.length === 0) break;
-
-								for (const statement of statements.indexRows(source, rows)) {
-									db.run(statement.sql, ...(statement.params ?? []));
-								}
-
-								after = toSafeInteger(rows.at(-1)!.global_seq, "global_seq");
-							}
+					for (const { source, fingerprint } of expected) {
+						// An events table not made yet holds nothing to sweep.
+						if (present) {
+							sweep(source, sweepStart(recorded, source, fingerprint));
 						}
+
+						run(
+							statements.cover(source.aggregateType, fingerprint, through, at),
+						);
 					}
-
-					const cover = statements.cover(new Date().toISOString());
-
-					db.run(cover.sql, ...(cover.params ?? []));
 
 					return Result.void;
 				} catch (error) {
@@ -227,11 +303,13 @@ export const installSqliteErasure = (
 
 /**
  * `installSqliteErasure`, for a store reached asynchronously. A batch holds
- * no read, so writers are not held off: what is written while the index is
- * read is swept once more after the coverage is recorded, from where the
- * first reading began. A writer that looked for the index before it existed
- * and commits after that second sweep is the one gap left: run it before
- * writers start, or once more after, which changes nothing that is done.
+ * no read, so writers are not held off. Each source's sweep goes through
+ * the position read before it began, which the coverage records; it then
+ * sweeps once more for what is unindexed past that position, and records
+ * where that pass began. A writer that looked for the index before it
+ * existed, and commits after, lands past the recorded position, where the
+ * next run sweeps from: run it again once every writer has the index and
+ * the declarations, and what they missed is indexed then.
  */
 export const installSqliteAsyncErasure = (
 	options: InstallOptions,
@@ -240,48 +318,85 @@ export const installSqliteAsyncErasure = (
 		Effect.tryPromise({
 			try: async () => {
 				const statements = installStatements(options);
+				const expected = coverageOf(options.sources);
 
 				for (const ddl of statements.ddl) await db.exec(ddl);
 
-				if ((await db.get(statements.covered)) != null) return;
-
 				if ((await db.get(statements.eventsPresent)) == null) {
-					await db.batch([statements.cover(new Date().toISOString())]);
+					const at = new Date().toISOString();
+
+					if (expected.length > 0) {
+						await db.batch(
+							expected.map(({ source, fingerprint }) =>
+								statements.cover(source.aggregateType, fingerprint, 0, at),
+							),
+						);
+					}
 
 					return;
 				}
 
-				const sweep = async (from: number) => {
-					for (const source of options.sources.filter(declares)) {
-						let after = from;
+				const top = async () =>
+					toSafeInteger(
+						(await db.get<{ readonly seq: number | bigint }>(statements.maxSeq))
+							?.seq ?? 0,
+						"global_seq",
+					);
 
-						for (;;) {
-							const rows = await db.all<UnindexedRow>(
-								statements.unindexed,
-								source.aggregateType,
-								after,
-							);
+				const sweep = async (
+					source: ErasureSource,
+					from: number,
+					unindexed: boolean,
+				) => {
+					let after = from;
 
-							if (rows.length === 0) break;
+					for (;;) {
+						const rows = await db.all<UnindexedRow>(
+							unindexed ? statements.unindexed : statements.all,
+							source.aggregateType,
+							after,
+						);
 
-							const batch = statements.indexRows(source, rows);
+						if (rows.length === 0) return;
 
-							if (batch.length > 0) await db.batch(batch);
+						const batch = statements.indexRows(source, rows);
 
-							after = toSafeInteger(rows.at(-1)!.global_seq, "global_seq");
-						}
+						if (batch.length > 0) await db.batch(batch);
+
+						after = toSafeInteger(rows.at(-1)!.global_seq, "global_seq");
 					}
 				};
 
-				const start = toSafeInteger(
-					(await db.get<{ readonly seq: number | bigint }>(statements.maxSeq))
-						?.seq ?? 0,
-					"global_seq",
-				);
+				const recorded = await db.all<CoverageRow>(statements.recorded);
 
-				await sweep(0);
-				await db.batch([statements.cover(new Date().toISOString())]);
-				await sweep(start);
+				for (const { source, fingerprint } of expected) {
+					const start = sweepStart(recorded, source, fingerprint);
+					const through = await top();
+
+					await sweep(source, start.from, start.unindexed);
+					await db.batch([
+						statements.cover(
+							source.aggregateType,
+							fingerprint,
+							through,
+							new Date().toISOString(),
+						),
+					]);
+
+					// What landed during the sweep, from a writer that had not
+					// seen the index yet.
+					const again = await top();
+
+					await sweep(source, through, true);
+					await db.batch([
+						statements.cover(
+							source.aggregateType,
+							fingerprint,
+							again,
+							new Date().toISOString(),
+						),
+					]);
+				}
 			},
 			catch: (error) => storageError("Failed to install the erasure", error),
 		}),
@@ -332,7 +447,7 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 		ledgerTable,
 		snapshots,
 		covered: `SELECT 1 AS found FROM sqlite_master AS m WHERE m.type = 'table' AND m.name = '${coverageTable.replaceAll("'", "''")}' AND EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '${subjectsTable.replaceAll("'", "''")}')`,
-		coverageRow: `SELECT 1 AS found FROM ${coverageTable} LIMIT 1`,
+		coverageRows: `SELECT aggregate_type, fingerprint FROM ${coverageTable}`,
 		markerRow: `SELECT version, event_type, schema_version, payload FROM ${eventsTable} WHERE aggregate_type = ? AND aggregate_id = ? ORDER BY version LIMIT 1`,
 		destroyKey: (
 			subject: string,
@@ -395,7 +510,7 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 						? " WHERE forgotten_at IS NOT NULL"
 						: ""
 			} ORDER BY requested_at, subject`,
-		indexedEvents: `SELECT e.event_id, e.aggregate_type, e.aggregate_id, e.payload, x.paths FROM ${eventsTable} AS e JOIN ${subjectsTable} AS x ON x.event_id = e.event_id WHERE x.subject = ? ORDER BY e.global_seq`,
+		indexedEvents: `SELECT e.event_id, e.aggregate_type, e.aggregate_id, e.event_type, e.schema_version, e.payload, x.paths FROM ${eventsTable} AS e JOIN ${subjectsTable} AS x ON x.event_id = e.event_id WHERE x.subject = ? ORDER BY e.global_seq`,
 		snapshotRows: (snapshot: SqliteSnapshotTable) =>
 			`SELECT aggregate_id, payload FROM ${snapshot.table} WHERE aggregate_id IN (${aggregatesOf}) ORDER BY aggregate_id, version`,
 	};
@@ -476,18 +591,34 @@ const requestOf = (row: LedgerRow, now: number): ErasureRequest =>
 		now,
 	);
 
+/** An event the index names as the subject's, as the verification reads it. */
+interface IndexedRow {
+	readonly event_id: string;
+	readonly aggregate_type: string;
+	readonly aggregate_id: string;
+	readonly event_type: string;
+	readonly schema_version: number | bigint;
+	readonly payload: string;
+	readonly paths: string;
+}
+
+/** The sources and snapshot codecs the verification reads stored rows by. */
+interface Reading {
+	readonly sources: ReadonlyMap<string, ErasureSource>;
+	readonly codecs: ReadonlyMap<string, Schema.Top>;
+}
+
+const readingOf = (sources: ReadonlyArray<ErasureSource>): Reading => ({
+	sources: new Map(sources.map((source) => [source.aggregateType, source])),
+	codecs: snapshotCodecs(sources),
+});
+
 /** What `verifyForgotten` reads, the same on either face. */
 const verification = (
 	subject: string,
-	codecs: ReadonlyMap<string, Schema.Top>,
+	reading: Reading,
 	read: {
-		readonly indexed: ReadonlyArray<{
-			readonly event_id: string;
-			readonly aggregate_type: string;
-			readonly aggregate_id: string;
-			readonly payload: string;
-			readonly paths: string;
-		}>;
+		readonly indexed: ReadonlyArray<IndexedRow>;
 		readonly keys: SubjectKeyEvidence;
 		readonly snapshots: ReadonlyArray<{
 			readonly table: string;
@@ -502,8 +633,13 @@ const verification = (
 	const remaining: Array<ErasureRemainder> = [];
 
 	for (const row of read.indexed) {
-		const reason = eventRemainder(
-			JSON.parse(row.payload) as Schema.Json,
+		const reason = storedEventRemainder(
+			reading.sources.get(row.aggregate_type),
+			{
+				eventType: row.event_type,
+				schemaVersion: Number(row.schema_version),
+				payload: JSON.parse(row.payload) as Schema.Json,
+			},
 			JSON.parse(row.paths) as ReadonlyArray<string>,
 			read.keys,
 		);
@@ -523,7 +659,7 @@ const verification = (
 			JSON.parse(row.payload) as Schema.Json,
 			row.aggregateId,
 			subject,
-			codecs.get(row.aggregateType),
+			reading.codecs.get(row.aggregateType),
 			read.keys,
 		);
 
@@ -597,7 +733,8 @@ export const makeSqliteErasure = <
 		const keyStore = yield* SubjectKeyStore;
 		const statements = makeStatements(options);
 		const inline = options.projections ?? [];
-		const codecs = snapshotCodecs(options.sources);
+		const reading = readingOf(options.sources);
+		const expected = coverageOf(options.sources);
 
 		const attempt = <A>(message: string, run: () => A) =>
 			Effect.try({
@@ -618,24 +755,29 @@ export const makeSqliteErasure = <
 			);
 		};
 
-		let covered = false;
+		let covered = expected.length === 0;
 
 		const requireCoverage = Effect.suspend(() =>
 			covered
 				? Effect.void
 				: Effect.flatMap(
-						attempt(
-							"Failed to read the subject index",
-							() =>
-								db.get(statements.covered) != null &&
-								db.get(statements.coverageRow) != null,
+						attempt("Failed to read the subject index", () =>
+							db.get(statements.covered) == null
+								? expected.map((entry) => entry.source.aggregateType)
+								: uncoveredTypes(
+										expected,
+										db.all(
+											statements.coverageRows,
+										) as ReadonlyArray<CoverageRow>,
+									),
 						),
-						(found) => {
-							if (!found) {
+						(missing) => {
+							if (missing.length > 0) {
 								return Effect.fail(
 									uncoveredIndex(
 										statements.subjectsTable,
 										"installSqliteErasure",
+										missing,
 									),
 								);
 							}
@@ -799,7 +941,7 @@ export const makeSqliteErasure = <
 					return yield* attempt(`Failed to verify ${subject}`, () =>
 						verification(
 							subject,
-							codecs,
+							reading,
 							{
 								indexed: db.all(statements.indexedEvents, subject) as never,
 								keys: evidence,
@@ -860,7 +1002,8 @@ export const makeSqliteAsyncErasure = <
 		const keyStore = yield* SubjectKeyStore;
 		const statements = makeStatements(options);
 		const inline = options.projections ?? [];
-		const codecs = snapshotCodecs(options.sources);
+		const reading = readingOf(options.sources);
+		const expected = coverageOf(options.sources);
 
 		const attempt = <A>(message: string, run: () => Promise<A>) =>
 			Effect.tryPromise({
@@ -868,24 +1011,27 @@ export const makeSqliteAsyncErasure = <
 				catch: (error): DataError => storageError(message, error),
 			});
 
-		let covered = false;
+		let covered = expected.length === 0;
 
 		const requireCoverage = Effect.suspend(() =>
 			covered
 				? Effect.void
 				: Effect.flatMap(
-						attempt(
-							"Failed to read the subject index",
-							async () =>
-								(await db.get(statements.covered)) != null &&
-								(await db.get(statements.coverageRow)) != null,
+						attempt("Failed to read the subject index", async () =>
+							(await db.get(statements.covered)) == null
+								? expected.map((entry) => entry.source.aggregateType)
+								: uncoveredTypes(
+										expected,
+										await db.all<CoverageRow>(statements.coverageRows),
+									),
 						),
-						(found) => {
-							if (!found) {
+						(missing) => {
+							if (missing.length > 0) {
 								return Effect.fail(
 									uncoveredIndex(
 										statements.subjectsTable,
 										"installSqliteAsyncErasure",
+										missing,
 									),
 								);
 							}
@@ -1041,13 +1187,7 @@ export const makeSqliteAsyncErasure = <
 					const evidence = yield* keyEvidence(keys, keyStore, subject);
 
 					const indexed = yield* attempt(`Failed to verify ${subject}`, () =>
-						db.all<{
-							readonly event_id: string;
-							readonly aggregate_type: string;
-							readonly aggregate_id: string;
-							readonly payload: string;
-							readonly paths: string;
-						}>(statements.indexedEvents, subject),
+						db.all<IndexedRow>(statements.indexedEvents, subject),
 					);
 
 					const snapshots = yield* Effect.forEach(
@@ -1076,7 +1216,7 @@ export const makeSqliteAsyncErasure = <
 
 					return verification(
 						subject,
-						codecs,
+						reading,
 						{
 							indexed,
 							keys: evidence,

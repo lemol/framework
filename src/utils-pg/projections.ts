@@ -222,6 +222,8 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 				aggregateTypes: interest.aggregateTypes,
 				eventTypes: interest.eventTypes,
 				partition,
+				// A projector's forget is due in every lane its rows may sit in.
+				markersInEveryPartition: true,
 				includeArchived: options.includeArchived,
 			},
 			gate: handsOver ? open : undefined,
