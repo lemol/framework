@@ -2,6 +2,8 @@ import {
 	type DataError,
 	type FailureText,
 	MetricAttributes,
+	type Protection,
+	type SubjectForgotten,
 	Metrics,
 	SpanAttributes,
 	Spans,
@@ -21,9 +23,17 @@ import {
 } from "effect";
 import * as PersistedQueue from "effect/persistence/PersistedQueue";
 import { SqlClient } from "effect/sql/SqlClient";
-import type { SqlError } from "effect/sql/SqlError";
+import { type SqlError, isSqlError } from "effect/sql/SqlError";
+import {
+	type MessagePart,
+	type MessageSealer,
+	bindMessageProtection,
+	messageForgotten,
+	wholeMessage,
+} from "./protection";
 import {
 	PgQueueFailureBoundary,
+	deadLetter,
 	deadLetterFromCause,
 	deliveryFailureFromCause,
 	isPgQueueStore,
@@ -39,6 +49,11 @@ import {
 	layerPgScheduledCleanup,
 	layerPgScheduledQueue,
 } from "./scheduled";
+import {
+	PgMessageSubjects,
+	installPgMessageSubjects,
+	layerPgMessageSubjects,
+} from "./subjects";
 
 export interface PgQueueStoreOptions {
 	/**
@@ -124,7 +139,8 @@ export const layerPgQueues = (
 	| PersistedQueue.PersistedQueueFactory
 	| PersistedQueue.PersistedQueueStore
 	| PgQueueDepth
-	| PgScheduledQueue,
+	| PgScheduledQueue
+	| PgMessageSubjects,
 	SqlError,
 	SqlClient
 > => {
@@ -138,6 +154,7 @@ export const layerPgQueues = (
 		),
 		Layer.merge(layerPgQueueDepth(options)),
 		Layer.merge(layerPgScheduledQueue(options)),
+		Layer.merge(layerPgMessageSubjects(options)),
 	);
 
 	const cleanup = options?.cleanup === true ? {} : options?.cleanup;
@@ -172,14 +189,27 @@ export const installPgQueues = (
 	withSchemaSessionLock(
 		Effect.andThen(
 			Effect.scoped(Effect.asVoid(PersistedQueue.makeStoreSql(options))),
-			installPgScheduledQueue(options),
+			Effect.andThen(
+				installPgScheduledQueue(options),
+				installPgMessageSubjects(options),
+			),
 		),
 	);
 
-export interface OutboxOptions<A> {
+export interface OutboxOptions<A, R = never> {
 	/** Names the queue; publishers and relays with one name share it. */
 	readonly name: string;
 	readonly schema: Schema.Codec<A, any>;
+	/**
+	 * How the message's declared fields are stored: `encrypted()` seals each
+	 * under its subject's key, as an event's are. Every declared field names
+	 * the field of the message that holds its subject's id. A message is
+	 * indexed by its subjects when it is published, `forget` deletes the
+	 * subject's messages not yet delivered, and one whose subject is
+	 * forgotten meanwhile is not delivered: see `RelayOptions.onForgotten`.
+	 * Needs the store `layerPgQueues` builds.
+	 */
+	readonly protect?: Protection<R> | undefined;
 	/** Deliveries to attempt before a message is set aside as failed. Defaults to 10. */
 	readonly maxAttempts?: number | undefined;
 	/** Delay before a failed message is offered again, by attempt. */
@@ -212,6 +242,19 @@ export interface RelayOptions<A = unknown> {
 				message: A | undefined,
 				info: MessageInfo,
 		  ) => Effect.Effect<unknown, unknown>)
+		| undefined;
+	/**
+	 * Told about a protected message that is not delivered because a subject
+	 * of it is forgotten: its key is gone, and `message` holds the erased
+	 * values in place of the declared ones. The message is then done, and not
+	 * tried again. Defaults to a line in the log.
+	 */
+	readonly onForgotten?:
+		| ((
+				message: A,
+				error: SubjectForgotten,
+				info: MessageInfo,
+		  ) => Effect.Effect<unknown>)
 		| undefined;
 }
 
@@ -269,23 +312,75 @@ export interface Outbox<A> {
 	readonly depth: Effect.Effect<number, DataError>;
 }
 
-export const makeOutbox = Effect.fnUntraced(function* <A>(
-	options: OutboxOptions<A>,
-): Effect.fn.Return<Outbox<A>, never, PersistedQueue.PersistedQueueFactory> {
+export const makeOutbox = <A, R = never>(
+	options: OutboxOptions<A, R>,
+): Effect.Effect<Outbox<A>, never, PersistedQueue.PersistedQueueFactory | R> =>
+	makeOutboxOf(
+		options,
+		options.protect === undefined
+			? undefined
+			: { protect: options.protect, part: wholeMessage(options.schema) },
+	);
+
+/**
+ * `makeOutbox`, with the part of the message its protection is about: the
+ * command queue protects the command, not the envelope it travels in.
+ */
+export const makeOutboxOf = Effect.fnUntraced(function* <A, R = never>(
+	options: Omit<OutboxOptions<A, R>, "protect">,
+	protection:
+		| { readonly protect: Protection<R>; readonly part: MessagePart }
+		| undefined,
+): Effect.fn.Return<
+	Outbox<A>,
+	never,
+	PersistedQueue.PersistedQueueFactory | R
+> {
 	const schema = options.schema as Schema.Codec<A, unknown>;
 
+	const sealer: MessageSealer | undefined =
+		protection === undefined
+			? undefined
+			: yield* bindMessageProtection(
+					options.name,
+					protection.protect,
+					protection.part,
+				);
+
+	// Protected, the queue holds sealed JSON: the outbox decodes it itself,
+	// once it is opened.
 	const queue = yield* PersistedQueue.make({
 		name: options.name,
-		schema,
+		schema: (sealer === undefined ? schema : Schema.Json) as Schema.Codec<
+			A,
+			unknown
+		>,
 		maxAttempts: options.maxAttempts,
 		retrySchedule: options.retrySchedule,
 	});
 
 	const encodeUnknown = Schema.encodeUnknownEffect(Schema.toCodecJson(schema));
+	const decodeUnknown = Schema.decodeUnknownEffect(Schema.toCodecJson(schema));
+	const client = yield* Effect.serviceOption(SqlClient);
+	const subjects = yield* Effect.serviceOption(PgMessageSubjects);
 	const counter = yield* Effect.serviceOption(PgQueueDepth);
 	const scheduled = yield* Effect.serviceOption(PgScheduledQueue);
 	const store = yield* Effect.serviceOption(PersistedQueue.PersistedQueueStore);
 	const managedStore = Option.isSome(store) && isPgQueueStore(store.value);
+
+	if (
+		sealer !== undefined &&
+		(!managedStore ||
+			Option.isNone(client) ||
+			Option.isNone(subjects) ||
+			Option.isNone(scheduled))
+	) {
+		return yield* Effect.die(
+			new Error(
+				`A protected ${options.name} needs the store layerPgQueues builds: it indexes each message by its subjects`,
+			),
+		);
+	}
 
 	const gauge = Metric.withAttributes(Metrics.queueDepth, {
 		[MetricAttributes.queue]: options.name,
@@ -308,10 +403,100 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 			),
 	});
 
+	/**
+	 * Seals, stores and indexes in one transaction: the subject's key row is
+	 * read `FOR SHARE` there, so a `forget` either waits for the message and
+	 * deletes it, or has destroyed the key and the publish is refused.
+	 */
+	const publishSealed = (
+		seal: MessageSealer,
+		message: A,
+		publishOptions?: PublishOptions,
+	): Effect.Effect<string, DataError> => {
+		const deliverAt = publishOptions?.deliverAt;
+
+		if (deliverAt !== undefined && Number.isNaN(deliverAt.getTime())) {
+			return Effect.fail(
+				storageError(`Invalid deliverAt for ${options.name}`, undefined),
+			);
+		}
+
+		const sql = Option.getOrThrow(client);
+		const offer = Option.getOrThrow(store).offer;
+		const schedule = Option.getOrThrow(scheduled);
+		const index = Option.getOrThrow(subjects);
+		const custom = publishOptions?.id;
+		const id = custom ?? crypto.randomUUID();
+
+		const failed =
+			(message: string) =>
+			(error: unknown): DataError =>
+				storageError(message, error);
+
+		return Effect.gen(function* () {
+			if (deliverAt === undefined && custom !== undefined) {
+				const seen = yield* schedule
+					.exists({ queue: options.name, id })
+					.pipe(
+						Effect.mapError(failed(`Failed to enqueue on ${options.name}`)),
+					);
+
+				if (seen) return id;
+			}
+
+			const json = yield* encodeUnknown(message).pipe(
+				Effect.mapError(
+					failed(`Failed to encode a message of ${options.name}`),
+				),
+			);
+
+			const sealed = yield* seal.seal(json as Schema.Json, id);
+
+			if (deliverAt === undefined) {
+				yield* offer({
+					name: options.name,
+					id,
+					element: sealed.element,
+					isCustomId: custom !== undefined,
+				}).pipe(
+					Effect.mapError(failed(`Failed to enqueue on ${options.name}`)),
+				);
+			} else {
+				yield* schedule
+					.schedule({
+						queue: options.name,
+						id,
+						element: sealed.element,
+						deliverAt,
+					})
+					.pipe(
+						Effect.mapError(failed(`Failed to schedule on ${options.name}`)),
+					);
+			}
+
+			yield* index
+				.index({ queue: options.name, id, subjects: sealed.subjects })
+				.pipe(
+					Effect.mapError(failed(`Failed to index ${id} on ${options.name}`)),
+				);
+
+			return id;
+		}).pipe(
+			sql.withTransaction,
+			Effect.catchIf(isSqlError, (error) =>
+				Effect.fail(failed(`Failed to enqueue on ${options.name}`)(error)),
+			),
+		);
+	};
+
 	const publish = (
 		message: A,
 		publishOptions?: PublishOptions,
 	): Effect.Effect<string, DataError> => {
+		if (sealer !== undefined) {
+			return publishSealed(sealer, message, publishOptions);
+		}
+
 		const deliverAt = publishOptions?.deliverAt;
 
 		if (deliverAt === undefined) {
@@ -394,40 +579,87 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 		const failureText = relayOptions?.failureText ?? "full";
 		const onFailure = relayOptions?.onFailure;
 
+		const failing = (
+			cause: Cause.Cause<unknown>,
+			message: A | undefined,
+			info: MessageInfo,
+		): Effect.Effect<never, unknown> => {
+			if (Cause.hasInterruptsOnly(cause)) {
+				return Effect.failCause(cause as Cause.Cause<never>);
+			}
+
+			const notify =
+				onFailure === undefined
+					? Effect.void
+					: isolateHook(() => onFailure(cause, message, info));
+
+			if (failureText !== "full") {
+				const text = safeFormatFailure(cause, failureText);
+
+				return Effect.andThen(
+					notify,
+					Effect.fail(makeDeliveryFailure(cause, text)),
+				);
+			}
+
+			const next: Effect.Effect<never, unknown> =
+				managedStore || deadLetterFromCause(cause) !== undefined
+					? Effect.fail(makeDeliveryFailure(cause, undefined))
+					: Effect.failCause(cause);
+
+			return Effect.andThen(notify, next);
+		};
+
 		const delivering = (message: A, info: MessageInfo) =>
 			deliver(message, info).pipe(
-				Effect.catchCause((cause): Effect.Effect<never, unknown> => {
-					if (Cause.hasInterruptsOnly(cause)) {
-						return Effect.failCause(cause as Cause.Cause<never>);
-					}
-
-					const notify =
-						onFailure === undefined
-							? Effect.void
-							: isolateHook(() => onFailure(cause, message, info));
-
-					if (failureText !== "full") {
-						const text = safeFormatFailure(cause, failureText);
-
-						return Effect.andThen(
-							notify,
-							Effect.fail(makeDeliveryFailure(cause, text)),
-						);
-					}
-
-					const next: Effect.Effect<never, unknown> =
-						managedStore || deadLetterFromCause(cause) !== undefined
-							? Effect.fail(makeDeliveryFailure(cause, undefined))
-							: Effect.failCause(cause);
-
-					return Effect.andThen(notify, next);
-				}),
+				Effect.catchCause((cause) => failing(cause, message, info)),
 				Effect.withSpan(Spans.deliver, {
 					attributes: {
 						[SpanAttributes.queue]: options.name,
 						[SpanAttributes.messageId]: info.id,
 						[SpanAttributes.messageAttempts]: info.attempts,
 					},
+				}),
+			);
+
+		const onForgotten =
+			relayOptions?.onForgotten ??
+			((_message: A, error: SubjectForgotten) => Effect.logInfo(error.message));
+
+		/**
+		 * Opens a sealed message, then delivers it, or not: one whose subject
+		 * is forgotten is done once `onForgotten` was told. One that opens but
+		 * does not decode is set aside at once, as the queue does with an
+		 * element it cannot decode.
+		 */
+		const opening = (seal: MessageSealer) => (element: A, info: MessageInfo) =>
+			seal.open(element as Schema.Json, info.id).pipe(
+				Effect.catchCause((cause) => failing(cause, undefined, info)),
+				Effect.flatMap((opened) => {
+					if (opened.payload === undefined) {
+						return Effect.logInfo(
+							messageForgotten(options.name, info.id).message,
+						);
+					}
+
+					return decodeUnknown(opened.payload).pipe(
+						Effect.catchCause((cause) =>
+							Cause.hasInterruptsOnly(cause)
+								? Effect.failCause(cause as Cause.Cause<never>)
+								: Effect.fail(deadLetter(cause)),
+						),
+						Effect.flatMap((message) =>
+							opened.forgotten
+								? isolateHook(() =>
+										onForgotten(
+											message,
+											messageForgotten(options.name, info.id),
+											info,
+										),
+									)
+								: delivering(message, info),
+						),
+					);
 				}),
 			);
 
@@ -440,33 +672,35 @@ export const makeOutbox = Effect.fnUntraced(function* <A>(
 							onFailure(cause, undefined, info),
 		};
 
-		const worker = queue.take(delivering).pipe(
-			Effect.provideService(PgQueueFailureBoundary, failureBoundary),
-			Effect.catchCause((cause) => {
-				if (Cause.hasInterruptsOnly(cause)) {
-					return Effect.failCause(cause as Cause.Cause<never>);
-				}
+		const worker = queue
+			.take(sealer === undefined ? delivering : opening(sealer))
+			.pipe(
+				Effect.provideService(PgQueueFailureBoundary, failureBoundary),
+				Effect.catchCause((cause) => {
+					if (Cause.hasInterruptsOnly(cause)) {
+						return Effect.failCause(cause as Cause.Cause<never>);
+					}
 
-				const delivery = deliveryFailureFromCause(cause);
+					const delivery = deliveryFailureFromCause(cause);
 
-				const log =
-					failureText === "full"
-						? Effect.logWarning(
-								`Delivery from ${options.name} failed`,
-								delivery === undefined ? cause : delivery.cause,
-							)
-						: Effect.logWarning(
-								`Delivery from ${options.name} failed: ${
-									delivery?.text ?? safeFormatFailure(cause, failureText)
-								}`,
-							);
+					const log =
+						failureText === "full"
+							? Effect.logWarning(
+									`Delivery from ${options.name} failed`,
+									delivery === undefined ? cause : delivery.cause,
+								)
+							: Effect.logWarning(
+									`Delivery from ${options.name} failed: ${
+										delivery?.text ?? safeFormatFailure(cause, failureText)
+									}`,
+								);
 
-				// The queue has already scheduled the retry; the pause only
-				// keeps a failing store from being hammered.
-				return Effect.andThen(log, Effect.sleep("50 millis"));
-			}),
-			Effect.forever,
-		);
+					// The queue has already scheduled the retry; the pause only
+					// keeps a failing store from being hammered.
+					return Effect.andThen(log, Effect.sleep("50 millis"));
+				}),
+				Effect.forever,
+			);
 
 		// Sampled by every relay: one that stopped would leave the gauge stale.
 		const sampler = Option.isNone(counter)

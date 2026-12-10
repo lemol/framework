@@ -19,6 +19,7 @@ import {
 import * as PersistedQueue from "effect/persistence/PersistedQueue";
 import { SqlClient } from "effect/sql/SqlClient";
 import { DEFAULT_QUEUE_TABLE } from "./scheduled";
+import { messageSubjectsTableName } from "./subjects";
 
 const CLEANUP_BATCH_SIZE = 1000;
 const DEAD_LETTER_TAG = "~effect/persistence/PersistedQueue/DeadLetter";
@@ -141,6 +142,14 @@ interface PersistedQueueDeadLetter {
 	readonly cause: Cause.Cause<unknown>;
 }
 
+/**
+ * A failure `PersistedQueue` takes for an element it could not decode: the
+ * store sets it aside as failed at once, and the queue takes the next one.
+ */
+export const deadLetter = (
+	cause: Cause.Cause<unknown>,
+): PersistedQueueDeadLetter => ({ _tag: DEAD_LETTER_TAG, cause });
+
 const isDeadLetter = (value: unknown): value is PersistedQueueDeadLetter =>
 	Predicate.isTagged(value, DEAD_LETTER_TAG) &&
 	Cause.isCause((value as { readonly cause?: unknown }).cause);
@@ -207,6 +216,7 @@ export const makePgQueueStore = Effect.fnUntraced(function* (
 	const sql = (yield* SqlClient).withoutTransforms();
 	const tableName = options?.tableName ?? DEFAULT_QUEUE_TABLE;
 	const tableNameSql = sql(tableName);
+	const subjectsSql = sql(messageSubjectsTableName(tableName));
 
 	const pollInterval = Duration.max(
 		options?.pollInterval !== undefined
@@ -452,7 +462,10 @@ export const makePgQueueStore = Effect.fnUntraced(function* (
 					WHERE state = ${state} AND updated_at <= ${secondsAgo(seconds)}
 					LIMIT ${sql.literal(String(CLEANUP_BATCH_SIZE))}
 				)
-				RETURNING 1
+				RETURNING queue_name, id
+			), unindexed AS (
+				DELETE FROM ${subjectsSql} AS x USING deleted_entries AS d
+				WHERE x.queue_name = d.queue_name AND x.id = d.id
 			)
 			SELECT COUNT(*)::INT AS count FROM deleted_entries
 		`.pipe(Effect.map((rows) => rows[0]?.count ?? 0));

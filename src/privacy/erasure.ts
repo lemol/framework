@@ -149,6 +149,17 @@ export type ErasureRemainder =
 			readonly table: string;
 			readonly aggregate: readonly [string, string];
 			readonly reason: RemainderReason;
+	  }
+	| {
+			/**
+			 * A queued command or outbox message of the subject not yet
+			 * delivered: waiting, failed, or scheduled for later.
+			 */
+			readonly kind: "message";
+			readonly queue: string;
+			readonly id: string;
+			readonly state: "pending" | "failed" | "scheduled";
+			readonly reason: RemainderReason;
 	  };
 
 /**

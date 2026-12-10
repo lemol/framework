@@ -17,6 +17,10 @@ import {
 	toSafeInteger,
 } from "@lemol/framework/core";
 import {
+	deletePgMessagesOf,
+	pgPendingMessagesOf,
+} from "@lemol/framework/distributed-pg";
+import {
 	DEFAULT_EVENTS_TABLE,
 	DEFAULT_SNAPSHOTS_TABLE,
 	asDataError,
@@ -99,6 +103,12 @@ export interface PgErasureOptions<P> extends ErasureOptions<P> {
 	readonly snapshotsTables?: ReadonlyArray<string> | undefined;
 	/** The bus's projection versions table, for an inline version's handover. */
 	readonly projectionVersionsTable?: string | undefined;
+	/**
+	 * The queue table, as `layerPgQueues` was given it; `effect_queue` by
+	 * default. `forget` deletes the subject's messages not yet delivered,
+	 * found by the queues' subject index, when that index is there.
+	 */
+	readonly queueTable?: string | undefined;
 }
 
 /** The ledger of erasure requests: a subject's id and its dates. */
@@ -843,6 +853,15 @@ export const makePgErasure = <
 						);
 
 						const tagsDeleted = yield* deletePersonalTags(subject);
+
+						// After the key row: a publish holding it commits its
+						// message first, and one after it is refused.
+						yield* deletePgMessagesOf(subject, {
+							tableName: options.queueTable,
+						}).pipe(
+							Effect.provideService(SqlClient, client),
+							asDataError(`Failed to delete the messages of ${subject}`),
+						);
 						const stream = yield* readSubjectStream(subject);
 						const appended = !stream.forgotten;
 
@@ -1118,6 +1137,23 @@ export const makePgErasure = <
 							});
 						}
 					}
+				}
+
+				const messages = yield* pgPendingMessagesOf(subject, {
+					tableName: options.queueTable,
+				}).pipe(
+					Effect.provideService(SqlClient, client),
+					asDataError(`Failed to read the messages of ${subject}`),
+				);
+
+				for (const message of messages) {
+					remaining.push({
+						kind: "message",
+						queue: message.queue,
+						id: message.id,
+						state: message.state,
+						reason: evidence.destroyed ? "sealed" : "key-alive",
+					});
 				}
 
 				const entry = yield* sql<LedgerRow>`

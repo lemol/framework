@@ -5,6 +5,7 @@ import {
 	type DispatchContext,
 	type DispatchOptions,
 	type FailureText,
+	type Protection,
 	storedContext,
 } from "@lemol/framework/core";
 import type { PgCommandBus } from "@lemol/framework/monolith-pg";
@@ -19,15 +20,26 @@ import {
 	Schema,
 } from "effect";
 import type * as PersistedQueue from "effect/persistence/PersistedQueue";
-import { type MessageInfo, type Outbox, makeOutbox } from "./outbox";
+import { type MessageInfo, type Outbox, makeOutboxOf } from "./outbox";
+import type { MessagePart } from "./protection";
 import { isolateHook, safeFormatFailure } from "./queue-store";
 
 export const DEFAULT_COMMAND_QUEUE = "commands";
 
-export interface CommandQueueOptions<Command> {
+export interface CommandQueueOptions<Command, R = never> {
 	/** Names the queue; every producer and worker of one name shares it. */
 	readonly name?: string | undefined;
 	readonly commands: Schema.Codec<Command, any>;
+	/**
+	 * How the command's declared fields are stored while it waits:
+	 * `encrypted()` seals each under its subject's key, as an event's are,
+	 * and names each declared field's subject field. The rest of the
+	 * envelope — the actor, the correlation and the context — stays in the
+	 * clear. A command whose subject is forgotten before a worker reads it is
+	 * not dispatched: `onRejected` is told with `SubjectForgotten`, and the
+	 * command is done. See `OutboxOptions.protect`.
+	 */
+	readonly protect?: Protection<R> | undefined;
 	/** Attempts before a command that keeps failing is set aside. Defaults to 10. */
 	readonly maxAttempts?: number | undefined;
 	readonly retrySchedule?: Schedule.Schedule<any, number> | undefined;
@@ -60,8 +72,10 @@ export interface CommandWorkerOptions<Command, Error> {
 	readonly retryWhen?: ((error: BusError<Error>) => boolean) | undefined;
 	/**
 	 * Told about a command that will not be tried again: one the domain
-	 * refused, which is then done, or one that failed on its last attempt,
-	 * which the queue sets aside as failed. This is where giving up becomes
+	 * refused, or one whose subject is forgotten (`SubjectForgotten`, with
+	 * the erased values in place of the declared ones), which is then done,
+	 * or one that failed on its last attempt, which the queue sets aside as
+	 * failed. This is where giving up becomes
 	 * something else — a compensating command, a notification. It may run more
 	 * than once. Defaults to a warning in the log.
 	 */
@@ -148,12 +162,26 @@ const envelopeOf = <Command>(commands: Schema.Codec<Command, any>) =>
 		),
 	});
 
-export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
-	options: CommandQueueOptions<Command>,
+/** The command inside the envelope it travels in. */
+const commandPart = (commands: Schema.Top): MessagePart => ({
+	schema: commands,
+	read: (envelope) =>
+		(envelope as { readonly command: Schema.Json } | null)?.command ?? null,
+	write: (envelope, command) => ({
+		...(envelope as Record<string, Schema.Json>),
+		command,
+	}),
+});
+
+export const makeCommandQueue = Effect.fnUntraced(function* <
+	Command,
+	R = never,
+>(
+	options: CommandQueueOptions<Command, R>,
 ): Effect.fn.Return<
 	CommandQueue<Command>,
 	never,
-	PersistedQueue.PersistedQueueFactory
+	PersistedQueue.PersistedQueueFactory | R
 > {
 	type Envelope = {
 		readonly command: Command;
@@ -163,15 +191,20 @@ export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
 		readonly context?: DispatchContext | undefined;
 	};
 
-	const outbox: Outbox<Envelope> = yield* makeOutbox<Envelope>({
-		name: options.name ?? DEFAULT_COMMAND_QUEUE,
-		schema: envelopeOf(options.commands) as unknown as Schema.Codec<
-			Envelope,
-			any
-		>,
-		maxAttempts: options.maxAttempts,
-		retrySchedule: options.retrySchedule,
-	});
+	const outbox: Outbox<Envelope> = yield* makeOutboxOf<Envelope, R>(
+		{
+			name: options.name ?? DEFAULT_COMMAND_QUEUE,
+			schema: envelopeOf(options.commands) as unknown as Schema.Codec<
+				Envelope,
+				any
+			>,
+			maxAttempts: options.maxAttempts,
+			retrySchedule: options.retrySchedule,
+		},
+		options.protect === undefined
+			? undefined
+			: { protect: options.protect, part: commandPart(options.commands) },
+	);
 
 	const maxAttempts = options.maxAttempts ?? 10;
 
@@ -258,6 +291,8 @@ export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
 						? undefined
 						: (cause, envelope, info) =>
 								onFailure(cause, envelope?.command, info),
+				onForgotten: (envelope, error, info) =>
+					onRejected(envelope.command, error, info),
 			},
 		);
 	};
@@ -278,11 +313,11 @@ export const makeCommandQueue = Effect.fnUntraced(function* <Command>(
  * instances as the load needs: they share the queue and never take the same
  * command at the same time.
  */
-export const layerCommandWorkers = <Command, Error, Id>(
-	queue: CommandQueueOptions<Command>,
+export const layerCommandWorkers = <Command, Error, Id, R = never>(
+	queue: CommandQueueOptions<Command, R>,
 	bus: Context.Key<Id, PgCommandBus<Command, Error>>,
 	options?: CommandWorkerOptions<Command, Error>,
-): Layer.Layer<never, never, Id | PersistedQueue.PersistedQueueFactory> =>
+): Layer.Layer<never, never, Id | PersistedQueue.PersistedQueueFactory | R> =>
 	Layer.effectDiscard(
 		Effect.gen(function* () {
 			const commands = yield* makeCommandQueue(queue);
