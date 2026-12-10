@@ -113,9 +113,13 @@ export const layerPgKeptValues = (
 						SELECT pg_advisory_xact_lock_shared(hashtext('kept-subject'), hashtext(${subject}))
 					`.pipe(asDataError("Failed to lock the kept subject"));
 
+					// Only the forgetting marker refuses: the same stream also
+					// holds the restriction markers, which hold off commands,
+					// not writes.
 					const marker = yield* sql<{ readonly present: number }>`
 						SELECT 1 AS present FROM ${events}
 						WHERE aggregate_type = ${forgottenStream} AND aggregate_id = ${subject}
+							AND event_type = 'SubjectForgotten'
 						LIMIT 1
 					`.pipe(asDataError("Failed to read the marker"));
 

@@ -1076,15 +1076,22 @@ export const makePgErasure = <
 						asDataError(`Failed to lock lifecycle of ${subject}`),
 					);
 
-					yield* sql`
-						SELECT version FROM ${keysTable}
-						WHERE subject = ${subject} AND version = 1
-						FOR UPDATE
-					`.pipe(asDataError(`Failed to lock the key of ${subject}`));
+					// A kept-apart-only erasure has no key row: the marker
+					// stream below answers for a forgotten subject.
+					if (needsKeys) {
+						yield* sql`
+							SELECT version FROM ${keysTable}
+							WHERE subject = ${subject} AND version = 1
+							FOR UPDATE
+						`.pipe(asDataError(`Failed to lock the key of ${subject}`));
+					}
 
 					const stream = yield* readSubjectStream(subject);
 
-					if (stream.forgotten || (yield* isSubjectForgottenInTx(subject))) {
+					if (
+						stream.forgotten ||
+						(needsKeys && (yield* isSubjectForgottenInTx(subject)))
+					) {
 						return yield* Effect.fail(
 							subjectForgotten(forgottenStream, subject),
 						);
@@ -1156,15 +1163,20 @@ export const makePgErasure = <
 						asDataError(`Failed to lock lifecycle of ${subject}`),
 					);
 
-					yield* sql`
-						SELECT version FROM ${keysTable}
-						WHERE subject = ${subject} AND version = 1
-						FOR UPDATE
-					`.pipe(asDataError(`Failed to lock the key of ${subject}`));
+					if (needsKeys) {
+						yield* sql`
+							SELECT version FROM ${keysTable}
+							WHERE subject = ${subject} AND version = 1
+							FOR UPDATE
+						`.pipe(asDataError(`Failed to lock the key of ${subject}`));
+					}
 
 					const stream = yield* readSubjectStream(subject);
 
-					if (stream.forgotten || (yield* isSubjectForgottenInTx(subject))) {
+					if (
+						stream.forgotten ||
+						(needsKeys && (yield* isSubjectForgottenInTx(subject)))
+					) {
 						return yield* Effect.fail(
 							subjectForgotten(forgottenStream, subject),
 						);
@@ -1213,7 +1225,12 @@ export const makePgErasure = <
 			InlineProjectionServices<P>
 		>["subjectStatus"] = (subject) =>
 			Effect.gen(function* (): Effect.fn.Return<SubjectStatus, DataError> {
-				if (yield* isSubjectForgottenInTx(subject)) return "forgotten";
+				// With no key row the marker stream answers instead.
+				if (needsKeys) {
+					if (yield* isSubjectForgottenInTx(subject)) return "forgotten";
+				} else if ((yield* readSubjectStream(subject)).forgotten) {
+					return "forgotten";
+				}
 
 				const restricted = yield* sql<{ readonly subject: string }>`
 					SELECT subject FROM ${restrictionsTable}

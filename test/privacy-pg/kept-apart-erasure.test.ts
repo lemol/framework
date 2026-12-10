@@ -275,6 +275,134 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 			expect(out.putBack[0]?.kind).toBe("event");
 		});
 
+		it("lets a restricted and lifted subject append and snapshot under keptApart", async () => {
+			const node = await valuesNode();
+
+			const out = await node.run(
+				Effect.gen(function* () {
+					yield* seed;
+
+					const customers = yield* makeCustomerRepository;
+					const erasure = yield* makePgErasure({
+						sources: [customerConfig],
+					});
+
+					const restricted = yield* erasure.restrict("cus-1", {
+						reason: "accuracy contested",
+						actor: "dpo",
+					});
+
+					// Restriction holds commands, not writes: the subject
+					// still appends, and its snapshot still reads back.
+					yield* customers.save(
+						"cus-1",
+						2,
+						[emailChanged("cus-1", "alice+3@example.com")],
+						metadata,
+					);
+					yield* customers.save(
+						"cus-1",
+						3,
+						[emailChanged("cus-1", "alice+4@example.com")],
+						metadata,
+					);
+
+					const loaded = yield* customers.load("cus-1");
+
+					const lifted = yield* erasure.liftRestriction("cus-1", {
+						reason: "verified",
+						actor: "dpo",
+					});
+
+					yield* customers.save(
+						"cus-1",
+						loaded.version,
+						[emailChanged("cus-1", "alice+5@example.com")],
+						metadata,
+					);
+
+					const after = yield* customers.load("cus-1");
+
+					return {
+						restricted,
+						lifted,
+						loaded: loaded.state,
+						after: after.state,
+					};
+				}),
+			);
+
+			expect(out.restricted.appended).toBe(true);
+			expect(out.lifted.appended).toBe(true);
+			expect(out.loaded).toMatchObject({
+				name: "Alice",
+				email: "alice+4@example.com",
+			});
+			expect(out.after).toMatchObject({
+				name: "Alice",
+				email: "alice+5@example.com",
+			});
+		});
+
+		it("restricts, lifts and reports status without subject keys", async () => {
+			const node = await valuesNode();
+
+			const out = await node.run(
+				Effect.gen(function* () {
+					yield* seed;
+
+					const erasure = yield* makePgErasure({
+						sources: [customerConfig],
+					});
+
+					const before = yield* erasure.subjectStatus("cus-1");
+
+					const restricted = yield* erasure.restrict("cus-1", {
+						reason: "accuracy contested",
+						actor: "dpo",
+					});
+
+					const during = yield* erasure.subjectStatus("cus-1");
+
+					const lifted = yield* erasure.liftRestriction("cus-1", {
+						reason: "verified",
+						actor: "dpo",
+					});
+
+					const active = yield* erasure.subjectStatus("cus-1");
+
+					yield* erasure.forget("cus-1", forgetOptions);
+					const after = yield* erasure.subjectStatus("cus-1");
+
+					const late = yield* Effect.result(
+						erasure.restrict("cus-1", {
+							reason: "too late",
+							actor: "dpo",
+						}),
+					);
+
+					return {
+						before,
+						restricted,
+						during,
+						lifted,
+						active,
+						after,
+						lateForgotten:
+							Result.isFailure(late) && isSubjectForgotten(late.failure),
+					};
+				}),
+			);
+
+			expect(out.before).toBe("active");
+			expect(out.restricted.appended).toBe(true);
+			expect(out.during).toBe("restricted");
+			expect(out.lifted.appended).toBe(true);
+			expect(out.active).toBe("active");
+			expect(out.after).toBe("forgotten");
+			expect(out.lateForgotten).toBe(true);
+		});
+
 		it("needs no subject keys, and refuses to be made without kept values", async () => {
 			const node = await valuesNode();
 
@@ -313,7 +441,7 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 			await bare.dispose();
 		});
 
-		it("keeps a queued command's declared fields apart and erases them", async () => {
+		it("keeps an event saved from a queued command's data apart and erases it", async () => {
 			const node = await pg.node(
 				layerPgKeptValues().pipe(
 					Layer.provideMerge(
@@ -348,8 +476,10 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 						email: "carol@example.com",
 					};
 
-					// The command waits in the queue, then a worker dispatches
-					// it through the kept-apart repository.
+					// No worker runs here: the command waits in the queue,
+					// which holds it in plaintext as under encryption, while
+					// its data is saved as an event through the kept-apart
+					// repository.
 					const queued = yield* outbox.publish(command);
 
 					const storedCommand = yield* sql<{ readonly element: string }>`

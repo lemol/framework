@@ -140,6 +140,12 @@ export const parseKeptReference = (
 	}
 };
 
+/** Whether a protection keeps values apart rather than sealing them. */
+export const isKeptApartProtection = (protect: unknown): boolean =>
+	typeof protect === "object" &&
+	protect !== null &&
+	(protect as { readonly keptApart?: unknown }).keptApart === true;
+
 /**
  * Each declared field kept out of the log, in a row of the values table
  * beside the events, and read as its erased value once that row is gone: a
@@ -163,12 +169,6 @@ export const parseKeptReference = (
  * metadata, its tags, every undeclared field, and each declared field's
  * label and erased value.
  */
-/** Whether a protection keeps values apart rather than sealing them. */
-export const isKeptApartProtection = (protect: unknown): boolean =>
-	typeof protect === "object" &&
-	protect !== null &&
-	(protect as { readonly keptApart?: unknown }).keptApart === true;
-
 export const keptApart = (): Protection<KeptValues> =>
 	({
 		_tag: "Protection",
