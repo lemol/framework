@@ -53,3 +53,4 @@ export * from "./pseudonym";
 export * from "./erasure";
 export * from "./retention";
 export * from "./rewrite";
+export * from "./find-values";
