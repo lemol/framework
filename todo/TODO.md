@@ -8,7 +8,6 @@
 
 ## Retention and privacy
 
-- [ ] [31 - Events are indexed by the subjects they hold, and what is held about one can be exported](./retention-and-privacy/31-events-are-indexed-by-the-subjects-they-hold-and-what-is.md)
 - [ ] [32 - Forgetting a subject is an event in the log, and every consumer follows it](./retention-and-privacy/32-forgetting-a-subject-is-an-event-in-the-log-and-every.md)
 - [ ] [33 - Declared fields can be kept out of the log, in a table that is erased and corrected](./retention-and-privacy/33-declared-fields-can-be-kept-out-of-the-log-in-a-table-that.md)
 - [ ] [34 - Queued commands and outbox messages protect declared fields and do not outlive their subject](./retention-and-privacy/34-queued-commands-and-outbox-messages-protect-declared-fields.md)
