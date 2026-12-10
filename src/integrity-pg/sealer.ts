@@ -9,14 +9,13 @@ import {
 	transactional,
 } from "@lemol/framework/eventstore-pg";
 import {
-	type AccessPosition,
 	DEFAULT_EVENT_REWRITES_TABLE,
 	DEFAULT_SUBJECT_ACCESS_TABLE,
+	type PositionedAccessRecord,
 	type PreparedSeal,
 	type Seal,
 	type SealSigner,
 	type SealSigningError,
-	compareAccessPositions,
 	pendingSealEntries,
 	prepareSeal,
 } from "@lemol/framework/integrity";
@@ -94,39 +93,34 @@ export interface PgLogSealer<E = never, R = never> {
 	) => Effect.Effect<never, never, R>;
 }
 
+interface PassBounds {
+	readonly eventUpTo: EventPosition | undefined;
+	readonly accessUpTo: number | undefined;
+}
+
 type Advance =
 	| { readonly status: "busy" }
 	| {
 			readonly status: "sealed";
 			readonly seal: Seal;
-			readonly next: EventPosition;
-			readonly nextAccess: AccessPosition | undefined;
+			readonly eventsDone: boolean;
+			readonly accessDone: boolean;
 	  }
 	| {
 			readonly status: "waiting";
-			readonly next: EventPosition;
-			readonly nextAccess: AccessPosition | undefined;
+			readonly eventsDone: boolean;
+			readonly accessDone: boolean;
 	  };
-
-const eventReached = (
-	current: EventPosition,
-	target: EventPosition | undefined,
-): boolean => target === undefined || comparePositions(current, target) >= 0;
-
-const accessReached = (
-	current: AccessPosition | undefined,
-	target: AccessPosition | undefined,
-): boolean =>
-	target === undefined ||
-	(current !== undefined && compareAccessPositions(current, target) >= 0);
 
 /**
  * The log's sealer: a consumer behind a checkpoint, like a projector, that
- * walks the whole log in its final order, archived events included, hashes
- * each event as it reads it and writes a seal every `every` events. A seal
- * holds the position it reached and a hash chained from the last seal over
- * every event hash since, and over each tombstone and recorded rewrite it is
- * the first to see.
+ * walks the whole event log in its final order (archived events included) and
+ * `subject_access` in `seq` order, hashes each event and access record as it
+ * reads it, and writes a seal whenever `every` events or `every` access
+ * records are ready (taking at most `every` of each per seal, including
+ * mixed and access-only seals). A seal holds the event position it reached
+ * and a hash chained from the last seal over every event hash and access hash
+ * since, plus each tombstone and recorded rewrite it is the first to see.
  *
  * Writers take no new lock and wait for nothing. Sealers on several nodes take
  * turns through the checkpoint's row lock (`PgCheckpoints.claim`): one seals
@@ -206,14 +200,13 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 		if (accessHashes.length > 0) {
 			const rows = accessHashes.map((each) => ({
 				s: each.seq,
-				t: each.transactionId ?? "0",
 				id: each.accessId,
 				h: each.accessHash,
 			}));
 
 			yield* sql`
-				INSERT INTO ${store.accessHashes} (seq, transaction_id, access_id, access_hash, seal_seq)
-				SELECT (r->>'s')::bigint, (r->>'t')::xid8, r->>'id', r->>'h', ${seal.sealSeq}
+				INSERT INTO ${store.accessHashes} (seq, access_id, access_hash, seal_seq)
+				SELECT (r->>'s')::bigint, r->>'id', r->>'h', ${seal.sealSeq}
 				FROM jsonb_array_elements(${JSON.stringify(rows)}::text::jsonb) AS r
 			`;
 		}
@@ -233,6 +226,7 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 
 	const advance = (
 		force: boolean,
+		bounds?: PassBounds,
 	): Effect.Effect<Advance, PgLogSealerError<E>, R> =>
 		transactional(
 			sql,
@@ -243,46 +237,107 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 
 				if (claimed === undefined) return { status: "busy" } as const;
 
-				const batch = yield* reader.readAll(claimed, {
-					limit: every,
-					filter: { includeArchived: true },
-				});
+				let events: ReadonlyArray<
+					Effect.Success<ReturnType<typeof reader.readAll>>["events"][number]
+				> = [];
+				let next: EventPosition = claimed;
+				let eventsDone = true;
 
-				const lastAccess = yield* store.latestAccessPosition;
+				if (bounds === undefined || bounds.eventUpTo !== undefined) {
+					const batch = yield* reader.readAll(claimed, {
+						limit: every,
+						filter: { includeArchived: true },
+					});
 
-				const accessBatch = yield* store.readFinalAccesses(lastAccess, every);
+					if (bounds?.eventUpTo !== undefined) {
+						const upTo = bounds.eventUpTo;
+						const within = batch.events.filter(
+							(event) => comparePositions(event, upTo) <= 0,
+						);
 
-				const full =
-					batch.events.length >= every || accessBatch.records.length >= every;
+						const lastWithin = within.at(-1);
+
+						events = within;
+
+						if (within.length < batch.events.length) {
+							next =
+								lastWithin === undefined
+									? claimed
+									: {
+											transactionId: lastWithin.transactionId,
+											globalSeq: lastWithin.globalSeq,
+										};
+							eventsDone = true;
+						} else if (comparePositions(batch.next, upTo) > 0) {
+							next =
+								lastWithin === undefined
+									? claimed
+									: {
+											transactionId: lastWithin.transactionId,
+											globalSeq: lastWithin.globalSeq,
+										};
+							eventsDone = true;
+						} else {
+							next = batch.next;
+							eventsDone = comparePositions(batch.next, upTo) >= 0;
+						}
+					} else {
+						events = batch.events;
+						next = batch.next;
+						eventsDone = false;
+					}
+				}
+
+				let accesses: ReadonlyArray<PositionedAccessRecord> = [];
+				let accessDone = true;
+
+				if (bounds === undefined || bounds.accessUpTo !== undefined) {
+					const lastAccess = yield* store.latestAccessSeq;
+
+					const accessBatch = yield* store.readFinalAccesses(
+						lastAccess,
+						every,
+						bounds?.accessUpTo,
+					);
+
+					accesses = accessBatch.records;
+					accessDone =
+						bounds?.accessUpTo === undefined
+							? false
+							: accessBatch.reached !== undefined &&
+								accessBatch.reached >= bounds.accessUpTo;
+				}
+
+				const full = events.length >= every || accesses.length >= every;
 
 				if (!full && !force) {
 					return {
 						status: "waiting",
-						next: batch.next,
-						nextAccess: accessBatch.next,
+						eventsDone,
+						accessDone,
 					} as const;
 				}
 
 				const records = yield* pendingSealEntries(store);
 
 				if (
-					batch.events.length === 0 &&
-					accessBatch.records.length === 0 &&
+					events.length === 0 &&
+					accesses.length === 0 &&
 					records.length === 0
 				) {
 					return {
 						status: "waiting",
-						next: batch.next,
-						nextAccess: accessBatch.next,
+						eventsDone,
+						accessDone,
 					} as const;
 				}
 
 				const prepared = yield* prepareSeal({
-					events: batch.events.map((event) => ({
+					events: events.map((event) => ({
 						...event,
 						position: toSealPosition(event),
 					})),
-					accesses: accessBatch.records,
+					accesses,
 					records,
 					last: yield* store.latestSeal,
 					start: startSealPosition,
@@ -293,35 +348,35 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 				const { seal } = prepared;
 
 				yield* write(prepared);
-				yield* checkpoints.write(name, batch.next);
+				yield* checkpoints.write(name, next);
 
 				if (options.onSeal !== undefined) yield* options.onSeal(seal);
 
 				return {
 					status: "sealed",
 					seal,
-					next: batch.next,
-					nextAccess: accessBatch.next,
+					eventsDone,
+					accessDone,
 				} as const;
 			}),
 		);
 
 	const sealUpTo = (force: boolean) =>
 		Effect.gen(function* () {
-			const target = yield* store.eventTip;
-			const accessTarget = yield* store.accessTip;
+			const bounds: PassBounds = {
+				eventUpTo: yield* store.eventTip,
+				accessUpTo: yield* store.accessTip,
+			};
+
 			const sealed: Array<Seal> = [];
 
 			while (true) {
-				const outcome = yield* advance(force);
+				const outcome = yield* advance(force, bounds);
 
 				if (outcome.status === "sealed") {
 					sealed.push(outcome.seal);
 
-					if (
-						eventReached(outcome.next, target) &&
-						accessReached(outcome.nextAccess, accessTarget)
-					) {
+					if (outcome.eventsDone && outcome.accessDone) {
 						return sealed as ReadonlyArray<Seal>;
 					}
 
@@ -330,8 +385,8 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 
 				if (
 					outcome.status === "waiting" &&
-					eventReached(outcome.next, target) &&
-					accessReached(outcome.nextAccess, accessTarget)
+					outcome.eventsDone &&
+					outcome.accessDone
 				) {
 					return sealed as ReadonlyArray<Seal>;
 				}

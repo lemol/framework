@@ -139,6 +139,11 @@ interface Backend {
 	) => Effect.Effect<void, DataError>;
 }
 
+interface PassBounds {
+	readonly eventUpTo: number;
+	readonly accessUpTo: number | undefined;
+}
+
 type Advance =
 	| { readonly status: "busy" }
 	| {
@@ -186,6 +191,7 @@ const makeSealer = <E, R>(
 
 	const advance = (
 		force: boolean,
+		bounds?: PassBounds,
 	): Effect.Effect<Advance, SqliteLogSealerError<E>, R> =>
 		Effect.gen(function* () {
 			yield* offerPending;
@@ -205,10 +211,19 @@ const makeSealer = <E, R>(
 				);
 			}
 
-			const events = yield* store.eventsAfter({ globalSeq: from }, every);
+			const events = yield* store.eventsAfter(
+				{ globalSeq: from },
+				every,
+				bounds?.eventUpTo,
+			);
+
 			const next = events.at(-1)?.position.globalSeq ?? from;
 			const fromAccess = yield* store.latestAccessSeq;
-			const accesses = yield* store.accessesAfter(fromAccess, every);
+			const accesses =
+				bounds !== undefined && bounds.accessUpTo === undefined
+					? []
+					: yield* store.accessesAfter(fromAccess, every, bounds?.accessUpTo);
+
 			const nextAccess = accesses.at(-1)?.seq ?? fromAccess;
 
 			if (events.length < every && accesses.length < every && !force) {
@@ -253,15 +268,18 @@ const makeSealer = <E, R>(
 		});
 
 	// Whatever was written before the call is final: SQLite commits one
-	// writer at a time, in the order of `global_seq`.
+	// writer at a time, in the order of `global_seq` and `seq`.
 	const sealUpTo = (force: boolean) =>
 		Effect.gen(function* () {
-			const target = yield* backend.tip;
-			const accessTarget = yield* store.accessTip;
+			const bounds: PassBounds = {
+				eventUpTo: yield* backend.tip,
+				accessUpTo: yield* store.accessTip,
+			};
+
 			const sealed: Array<Seal> = [];
 
 			while (true) {
-				const outcome = yield* advance(force);
+				const outcome = yield* advance(force, bounds);
 
 				if (outcome.status === "busy") {
 					// Another sealer committed first: read again what it left.
@@ -274,8 +292,8 @@ const makeSealer = <E, R>(
 
 				if (
 					outcome.status === "waiting" ||
-					(outcome.next >= target &&
-						accessReached(outcome.nextAccess, accessTarget))
+					(outcome.next >= bounds.eventUpTo &&
+						accessReached(outcome.nextAccess, bounds.accessUpTo))
 				) {
 					return sealed as ReadonlyArray<Seal>;
 				}
@@ -335,11 +353,13 @@ const optionalSeqOf = (row: unknown): number | undefined =>
 
 /**
  * The log's sealer on a synchronous SQLite: a consumer behind a checkpoint,
- * like a projector, that walks the whole log in order, archived events
- * included, hashes each event as it reads it and writes a seal every `every`
- * events. A seal holds the position it reached and a hash chained from the
- * last seal over every event hash since, and over each tombstone and recorded
- * rewrite it is the first to see.
+ * like a projector, that walks the whole event log in order (archived events
+ * included) and `subject_access` in `seq` order, hashes each event and access
+ * record as it reads it, and writes a seal whenever `every` events or `every`
+ * access records are ready (taking at most `every` of each per seal, including
+ * mixed and access-only seals). A seal holds the event position it reached
+ * and a hash chained from the last seal over every event hash and access hash
+ * since, plus each tombstone and recorded rewrite it is the first to see.
  *
  * It reads and signs outside any transaction, then commits the seal, its
  * hashes and the checkpoint in one transaction that holds the write lock and
@@ -452,13 +472,16 @@ export const makeSqliteLogSealer = Effect.fnUntraced(function* <
 
 /**
  * The log's sealer on an asynchronous SQLite — D1, or any reached through
- * `SqliteAsyncDatabase` — which has no transaction to hold open.
+ * `SqliteAsyncDatabase` — which has no transaction to hold open. Like
+ * `makeSqliteLogSealer`, it seals events and `subject_access` rows in `seq`
+ * order (at most `every` of each per seal, including mixed and access-only
+ * seals).
  *
- * It reads and signs, then commits the seal, the hashes of its events, its
- * records and the checkpoint in one batch, after the checkpoint's
- * `guardStatement`: a batch read from a checkpoint that has since moved is
- * refused whole, and so is one whose seal number another sealer took. The
- * refused sealer reads again, so concurrent sealers never fork the chain.
+ * It reads and signs, then commits the seal, the hashes of its events and
+ * access records, its records and the checkpoint in one batch, after the
+ * checkpoint's `guardStatement`: a batch read from a checkpoint that has since
+ * moved is refused whole, and so is one whose seal number another sealer took.
+ * The refused sealer reads again, so concurrent sealers never fork the chain.
  */
 export const makeSqliteBatchLogSealer = Effect.fnUntraced(function* <
 	E = never,

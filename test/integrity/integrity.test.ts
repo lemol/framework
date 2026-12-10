@@ -18,6 +18,7 @@ import {
 	hashPayload,
 	hashStoredEvent,
 	hmacSeal,
+	parseCanonicalJson,
 	serializeSeal,
 	verifyRewriteChain,
 } from "@lemol/framework/integrity";
@@ -345,6 +346,33 @@ describe("access record hashing", () => {
 
 		expect(hashA).toMatch(/^[0-9a-f]{64}$/);
 		expect(hashA).toBe(hashB);
+	});
+
+	test("parseCanonicalJson accepts lossless numbers and rejects lossy, overflowing and duplicate-key JSON", () => {
+		expect(
+			parseCanonicalJson('{"a":1,"b":1.0,"c":0.1,"d":1e21,"e":-0}'),
+		).toEqual({
+			a: 1,
+			b: 1,
+			c: 0.1,
+			d: 1e21,
+			e: -0,
+		});
+		expect(parseCanonicalJson('{"big":1000000000000000000000}')).toEqual({
+			big: 1e21,
+		});
+
+		for (const bad of [
+			'{"n":1.00000000000000000001}',
+			'{"n":9007199254740993}',
+			'{"n":1e-400}',
+			'{"n":1e400}',
+			'{"n":-1e400}',
+			'{"n":2,"n":1}',
+			"{",
+		]) {
+			expect(() => parseCanonicalJson(bad)).toThrow();
+		}
 	});
 
 	test("every access record field affects its hash", () => {

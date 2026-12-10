@@ -56,14 +56,18 @@ export const makePgSubjectAccessTableSql = (
 	const quoted = quoteIdentifier(table);
 	const bare = table.split(".").at(-1) ?? table;
 	const guard = quoteIdentifier(besideTable(table, "append_only"));
+	const safeXidFn = quoteIdentifier(besideTable(table, "set_safe_xid"));
+	const quotedSeq = quoteIdentifier(besideTable(table, "seq_seq"));
 	const rowTrigger = `${bare}_append_only`;
 	const truncateTrigger = `${bare}_no_truncate`;
+	const safeXidTrigger = `${bare}_safe_xid`;
 	const literal = `'${quoted.replaceAll("'", "''")}'`;
+	const seqLiteral = `'${quotedSeq.replaceAll("'", "''")}'`;
 
 	return [
 		`CREATE TABLE IF NOT EXISTS ${quoted} (
 			seq bigserial PRIMARY KEY,
-			transaction_id xid8 NOT NULL DEFAULT pg_current_xact_id(),
+			safe_xid xid8 NOT NULL DEFAULT '0'::xid8,
 			id text NOT NULL UNIQUE,
 			subject text NOT NULL,
 			actor text,
@@ -75,11 +79,11 @@ export const makePgSubjectAccessTableSql = (
 			kind text NOT NULL
 		)`,
 		`ALTER TABLE ${quoted}
-			ADD COLUMN IF NOT EXISTS transaction_id xid8 NOT NULL DEFAULT '0'::xid8`,
+			ADD COLUMN IF NOT EXISTS safe_xid xid8 NOT NULL DEFAULT '0'::xid8`,
+		// Assign the transaction's XID before allocating `seq` so any later
+		// writer whose `seq` is higher sees this writer's XID in `pg_locks`.
 		`ALTER TABLE ${quoted}
-			ALTER COLUMN transaction_id SET DEFAULT pg_current_xact_id()`,
-		`CREATE INDEX IF NOT EXISTS ${quoteIdentifier(`${bare}_by_tx_seq`)}
-			ON ${quoted} (transaction_id, seq)`,
+			ALTER COLUMN seq SET DEFAULT (CASE WHEN pg_current_xact_id() IS NOT NULL THEN nextval(${seqLiteral}::regclass) END)`,
 		`CREATE INDEX IF NOT EXISTS ${quoteIdentifier(`${bare}_by_subject`)}
 			ON ${quoted} (subject, at)`,
 		`CREATE INDEX IF NOT EXISTS ${quoteIdentifier(`${bare}_by_actor`)}
@@ -89,6 +93,39 @@ export const makePgSubjectAccessTableSql = (
 		`CREATE OR REPLACE FUNCTION ${guard}() RETURNS trigger LANGUAGE plpgsql AS $$
 			BEGIN
 				RAISE EXCEPTION 'The access record % is append-only', TG_TABLE_NAME;
+			END;
+		$$`,
+		// Records the highest XID among writers active on this table when the
+		// row is inserted. Once `pg_snapshot_xmin(pg_current_snapshot())` passes
+		// `safe_xid`, no earlier `seq` can still be in flight, so the sealer
+		// reads a monotone `seq` prefix without blocking on later writers.
+		`CREATE OR REPLACE FUNCTION ${safeXidFn}() RETURNS trigger LANGUAGE plpgsql AS $$
+			DECLARE
+				cur_xid bigint := pg_current_xact_id()::text::bigint;
+				cur_low bigint := cur_xid & 4294967295;
+				max_xid bigint;
+			BEGIN
+				SELECT MAX(
+					cur_xid + ((((l2.transactionid::text::bigint - cur_low) + 2147483648) & 4294967295) - 2147483648)
+				)
+				INTO max_xid
+				FROM pg_locks l1
+				JOIN pg_locks l2
+					ON l2.virtualtransaction = l1.virtualtransaction
+				 AND l2.locktype = 'transactionid'
+				 AND l2.mode = 'ExclusiveLock'
+				 AND l2.granted
+				WHERE l1.relation = TG_RELID
+					AND l1.mode IN (
+						'RowExclusiveLock',
+						'ShareUpdateExclusiveLock',
+						'ShareRowExclusiveLock',
+						'ExclusiveLock',
+						'AccessExclusiveLock'
+					);
+
+				NEW.safe_xid := GREATEST(cur_xid, COALESCE(max_xid, cur_xid))::text::xid8;
+				RETURN NEW;
 			END;
 		$$`,
 		`DO $$
@@ -108,6 +145,14 @@ export const makePgSubjectAccessTableSql = (
 					CREATE TRIGGER ${quoteIdentifier(truncateTrigger)}
 						BEFORE TRUNCATE ON ${quoted}
 						FOR EACH STATEMENT EXECUTE FUNCTION ${guard}();
+				END IF;
+				IF NOT EXISTS (
+					SELECT 1 FROM pg_trigger
+					WHERE tgrelid = ${literal}::regclass AND tgname = '${safeXidTrigger.replaceAll("'", "''")}'
+				) THEN
+					CREATE TRIGGER ${quoteIdentifier(safeXidTrigger)}
+						BEFORE INSERT ON ${quoted}
+						FOR EACH ROW EXECUTE FUNCTION ${safeXidFn}();
 				END IF;
 			END
 		$$`,

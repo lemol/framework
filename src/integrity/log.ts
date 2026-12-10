@@ -8,7 +8,6 @@ import {
 } from "./hash";
 import type { SealSigner, SealSigningError } from "./signing";
 import {
-	type AccessPosition,
 	type AccessRecordHashInput,
 	type EventHashInput,
 	type LogBreakKind,
@@ -24,7 +23,6 @@ import {
 	type TombstonedAggregate,
 	type VerifyLogOptions,
 	type VerifyLogReport,
-	compareAccessPositions,
 	compareSealPositions,
 	sealSignatureInputOf,
 	verifyRewriteChain,
@@ -52,14 +50,13 @@ export interface PositionedEvent extends EventHashInput {
 	readonly position: SealPosition;
 }
 
-/** An access record as stored, with its position in the access log. */
+/** An access record as stored, with its sequence number. */
 export interface PositionedAccessRecord extends AccessRecordHashInput {
 	readonly seq: number;
-	readonly transactionId?: string | undefined;
 	/**
 	 * Present when a stored row's columns could not be decoded cleanly (for
-	 * example invalid JSON in `what` or a non-boolean `emergency` value in
-	 * SQLite); verification reports such a row as `altered`.
+	 * example invalid or lossy JSON in `what` or a non-boolean `emergency`
+	 * value in SQLite); verification reports such a row as `altered`.
 	 */
 	readonly malformed?: string | undefined;
 }
@@ -79,7 +76,6 @@ export interface StoredEventHash {
 /** A row of the sealer's access hashes table: the hash of one access record it sealed. */
 export interface StoredAccessHash {
 	readonly seq: number;
-	readonly transactionId?: string | undefined;
 	readonly accessId: string;
 	readonly accessHash: string;
 	readonly sealSeq: number;
@@ -111,7 +107,6 @@ export interface UncoveredEvent {
 export interface UncoveredAccessRecord {
 	readonly accessId: string;
 	readonly seq: number;
-	readonly transactionId?: string | undefined;
 	/** Whether any seal has a hash of it. */
 	readonly hashed: boolean;
 }
@@ -151,33 +146,33 @@ export interface LogIntegrityReads<E> {
 		after: SealPosition,
 		upTo: SealPosition | undefined,
 	) => Effect.Effect<number, E>;
-	/** The access record hashes seal `sealSeq` committed to, in log order. */
+	/** The access record hashes seal `sealSeq` committed to, in `seq` order. */
 	readonly accessHashesOf: (
 		sealSeq: number,
 	) => Effect.Effect<ReadonlyArray<StoredAccessHash>, E>;
-	/** The highest access position covered by seals up to `sealSeq`, or `undefined` if none. */
-	readonly accessPositionUpTo: (
+	/** The highest access `seq` covered by seals up to `sealSeq`, or `undefined` if none. */
+	readonly accessSeqUpTo: (
 		sealSeq: number,
-	) => Effect.Effect<AccessPosition | undefined, E>;
+	) => Effect.Effect<number | undefined, E>;
 	/** The access records with these ids that are still stored, by id. */
 	readonly accessesById: (
 		ids: ReadonlyArray<string>,
 	) => Effect.Effect<ReadonlyMap<string, PositionedAccessRecord>, E>;
 	/**
-	 * The first access record in `(after, upTo]` — or `<= upTo` when `after` is
-	 * `undefined` — that seal `sealSeq` does not cover.
+	 * The first access record in `(afterSeq, upToSeq]` — or `<= upToSeq` when
+	 * `afterSeq` is `undefined` — that seal `sealSeq` does not cover.
 	 */
 	readonly firstUncoveredAccess: (
-		after: AccessPosition | undefined,
-		upTo: AccessPosition,
+		afterSeq: number | undefined,
+		upToSeq: number,
 		sealSeq: number,
 	) => Effect.Effect<UncoveredAccessRecord | undefined, E>;
 	/**
-	 * How many access records lie past `after` — or all of them when `after` is
-	 * `undefined`; `0` when there is no table.
+	 * How many access records lie past `afterSeq` — or all of them when
+	 * `afterSeq` is `undefined`; `0` when there is no table.
 	 */
 	readonly countAccessesAfter: (
-		after: AccessPosition | undefined,
+		afterSeq: number | undefined,
 	) => Effect.Effect<number, E>;
 }
 
@@ -306,9 +301,6 @@ export const prepareSeal = Effect.fnUntraced(function* (
 	const accessHashes = (input.accesses ?? []).map(
 		(record): StoredAccessHash => ({
 			seq: record.seq,
-			...(record.transactionId === undefined
-				? {}
-				: { transactionId: record.transactionId }),
 			accessId: record.id,
 			accessHash: hashAccessRecord(record),
 			sealSeq,
@@ -325,9 +317,6 @@ export const prepareSeal = Effect.fnUntraced(function* (
 		...accessHashes.map((each): SealedAccessEntry => ({
 			kind: "access",
 			seq: each.seq,
-			...(each.transactionId === undefined
-				? {}
-				: { transactionId: each.transactionId }),
 			accessId: each.accessId,
 			accessHash: each.accessHash,
 		})),
@@ -366,19 +355,6 @@ interface Break {
 
 const samePosition = (a: SealPosition, b: SealPosition): boolean =>
 	compareSealPositions(a, b) === 0;
-
-const accessPositionOf = (item: {
-	readonly seq: number;
-	readonly transactionId?: string | undefined;
-}): AccessPosition =>
-	item.transactionId === undefined
-		? { seq: item.seq }
-		: { seq: item.seq, transactionId: item.transactionId };
-
-const accessPositionText = (position: AccessPosition): string =>
-	position.transactionId === undefined
-		? `seq ${position.seq}`
-		: `${position.transactionId}/${position.seq}`;
 
 const sameSeal = (a: Seal, b: Seal): boolean =>
 	a.sealSeq === b.sealSeq &&
@@ -551,7 +527,7 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 
 	let anchor: Seal | undefined;
 	let anchorAccessResolved = false;
-	let lastAccessPosition: AccessPosition | undefined;
+	let lastAccessSeq: number | undefined;
 	let accessSealedTo: number | undefined;
 	let verifiedTo: SealPosition | undefined;
 	let lastSealSeq: number | undefined;
@@ -577,7 +553,7 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 			anchorAccessResolved = true;
 
 			if (anchor !== undefined) {
-				lastAccessPosition = yield* reads.accessPositionUpTo(anchor.sealSeq);
+				lastAccessSeq = yield* reads.accessSeqUpTo(anchor.sealSeq);
 			}
 		}
 
@@ -744,15 +720,11 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 
 		if (accessHashes.length > 0) {
 			const firstAccess = accessHashes[0] as StoredAccessHash;
-			const firstAccessPos = accessPositionOf(firstAccess);
 
-			if (
-				lastAccessPosition !== undefined &&
-				compareAccessPositions(firstAccessPos, lastAccessPosition) <= 0
-			) {
+			if (lastAccessSeq !== undefined && firstAccess.seq <= lastAccessSeq) {
 				return yield* fail(
 					"out_of_order",
-					`Access record ${firstAccess.accessId} (${accessPositionText(firstAccessPos)}) in seal ${seal.sealSeq} is not after ${accessPositionText(lastAccessPosition)}`,
+					`Access record ${firstAccess.accessId} (seq ${firstAccess.seq}) in seal ${seal.sealSeq} is not after seq ${lastAccessSeq}`,
 					seal.position,
 					undefined,
 					firstAccess.accessId,
@@ -778,13 +750,10 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 					);
 				}
 
-				const storedPos = accessPositionOf(stored);
-				const recordPos = accessPositionOf(record);
-
-				if (compareAccessPositions(recordPos, storedPos) !== 0) {
+				if (record.seq !== stored.seq) {
 					return yield* fail(
 						"out_of_order",
-						`Access record ${stored.accessId} was sealed at ${accessPositionText(storedPos)} and is now at ${accessPositionText(recordPos)}`,
+						`Access record ${stored.accessId} was sealed at seq ${stored.seq} and is now at seq ${record.seq}`,
 						seal.position,
 						undefined,
 						stored.accessId,
@@ -820,19 +789,16 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 				entries.push({
 					kind: "access",
 					seq: stored.seq,
-					...(stored.transactionId === undefined
-						? {}
-						: { transactionId: stored.transactionId }),
 					accessId: stored.accessId,
 					accessHash,
 				});
 			}
 
-			const upToAccessPos = accessPositionOf(accessHashes.at(-1)!);
+			const upToAccessSeq = accessHashes.at(-1)!.seq;
 
 			const uncoveredAccess = yield* reads.firstUncoveredAccess(
-				lastAccessPosition,
-				upToAccessPos,
+				lastAccessSeq,
+				upToAccessSeq,
 				seal.sealSeq,
 			);
 
@@ -856,8 +822,8 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 						);
 			}
 
-			lastAccessPosition = upToAccessPos;
-			accessSealedTo = upToAccessPos.seq;
+			lastAccessSeq = upToAccessSeq;
+			accessSealedTo = upToAccessSeq;
 		}
 
 		for (const record of records) {
@@ -873,7 +839,7 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 		if (recomputed !== seal.sealHash) {
 			return yield* fail(
 				"altered",
-				`Seal ${seal.sealSeq} does not match the events it covers: what it committed to was changed`,
+				`Seal ${seal.sealSeq} does not match what it covers: its committed entries were changed`,
 			);
 		}
 
@@ -929,13 +895,10 @@ export const verifySealedLog = Effect.fnUntraced(function* <E>(
 
 	const unsealed = yield* reads.countAfter(last?.position ?? reads.start, to);
 
-	const sealedAccessPosition =
-		last === undefined
-			? undefined
-			: yield* reads.accessPositionUpTo(last.sealSeq);
+	const sealedAccessSeq =
+		last === undefined ? undefined : yield* reads.accessSeqUpTo(last.sealSeq);
 
-	const unsealedAccesses =
-		yield* reads.countAccessesAfter(sealedAccessPosition);
+	const unsealedAccesses = yield* reads.countAccessesAfter(sealedAccessSeq);
 
 	return {
 		status: "sound",

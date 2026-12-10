@@ -1285,6 +1285,121 @@ describe.each(kinds)("integrity on %s", (_name, open) => {
 			});
 		});
 
+		it("reports high-precision, overflow and duplicate-key JSON changes in what as altered", async () => {
+			await fx.installAccess();
+			await fx.exec(
+				`INSERT INTO subject_access (id, subject, actor, purpose, emergency, what, at, instance, kind)
+				VALUES ('edge-1', 'pat-1', 'dr-1', 'treatment', 0, '{"n":1}', ?, 'host:1', 'query')`,
+				Date.UTC(2026, 0, 15, 10, 30, 0, 123),
+			);
+
+			const sealer = await fx.sealer({ every: 1, sign: key });
+
+			await Effect.runPromise(sealer.sealNow);
+			await dropAccessTriggers();
+
+			for (const badJson of [
+				'{"n":1.00000000000000000001}',
+				'{"n":1e400}',
+				'{"n":2,"n":1}',
+			]) {
+				await fx.exec(
+					"UPDATE subject_access SET what = ? WHERE id = 'edge-1'",
+					badJson,
+				);
+
+				expect(await fx.verify({ verifier: key })).toMatchObject({
+					status: "broken",
+					kind: "altered",
+					accessId: "edge-1",
+					accessSeq: 1,
+					sealSeq: 1,
+				});
+			}
+		});
+
+		it("does not let rows written after catchUp or sealNow entry fill another seal", async () => {
+			await fx.installAccess();
+			await fx.writeAccesses(3);
+
+			let inserted = 0;
+
+			const catchUpSealer = await fx.sealer({
+				every: 2,
+				sign: key,
+				onSeal: () =>
+					Effect.promise(async () => {
+						if (inserted > 0) return;
+
+						inserted++;
+						await fx.writeAccesses(1);
+					}),
+			});
+
+			const catchUpSeals = await Effect.runPromise(catchUpSealer.catchUp);
+
+			expect(catchUpSeals.map((seal) => seal.sealSeq)).toEqual([1]);
+			expect(await fx.verify({ verifier: key })).toMatchObject({
+				status: "sound",
+				verifiedAccesses: 2,
+				unsealedAccesses: 2,
+			});
+
+			// Now start sealNow with 3 more unsealed accesses (2 from before + 1 new = 3),
+			// every=2, and onSeal inserts a 4th while sealing the first page.
+			await fx.writeAccesses(1);
+
+			let nowInserted = 0;
+
+			const sealNowSealer = await fx.sealer({
+				every: 2,
+				sign: key,
+				onSeal: () =>
+					Effect.promise(async () => {
+						if (nowInserted > 0) return;
+
+						nowInserted++;
+						await fx.writeAccesses(1);
+					}),
+			});
+
+			const sealNowSeals = await Effect.runPromise(sealNowSealer.sealNow);
+
+			expect(sealNowSeals.map((seal) => seal.sealSeq)).toEqual([2, 3]);
+			expect(await fx.verify({ verifier: key })).toMatchObject({
+				status: "sound",
+				verifiedAccesses: 5,
+				unsealedAccesses: 1,
+			});
+		});
+
+		it("does not let events written after catchUp entry fill another seal", async () => {
+			await writeCounters(1, 3, "a");
+
+			let inserted = 0;
+
+			const sealer = await fx.sealer({
+				every: 2,
+				sign: key,
+				onSeal: () =>
+					Effect.promise(async () => {
+						if (inserted > 0) return;
+
+						inserted++;
+						await writeCounters(1, 1, "b");
+					}),
+			});
+
+			const seals = await Effect.runPromise(sealer.catchUp);
+
+			expect(seals.map((seal) => seal.sealSeq)).toEqual([1]);
+			expect(await fx.verify({ verifier: key })).toMatchObject({
+				status: "sound",
+				verifiedEvents: 2,
+				unsealed: 2,
+			});
+		});
+
 		it("reports an access record inserted at seq 0 before the first sealed record", async () => {
 			await fx.installAccess();
 			await fx.writeAccesses(1);

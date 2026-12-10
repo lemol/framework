@@ -990,7 +990,7 @@ and an application that adds no sealer pays nothing. Existing deployments upgrad
 `installPgSubjectAccess` (on Postgres, when `subject_access` is in use) and
 `installPgLogSealer` (or `installSqliteLogSealer` / `installSqliteAsyncLogSealer`),
 which are idempotent, before starting the sealer or verifier so
-`subject_access.transaction_id` and `events_access_hashes` are in place.
+`subject_access.safe_xid` and `events_access_hashes` are in place.
 
 **A seal whenever `every` events or `every` access records are ready.** The
 sealer is a consumer behind a checkpoint, like a projector. It walks the whole

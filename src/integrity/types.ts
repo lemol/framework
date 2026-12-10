@@ -26,34 +26,6 @@ export function compareSealPositions(a: SealPosition, b: SealPosition): number {
 	return a.globalSeq - b.globalSeq;
 }
 
-/**
- * A position in the access log. SQLite carries only `seq`; Postgres carries
- * `transactionId` as a decimal string alongside it so concurrent writers never
- * produce out-of-order late arrivals.
- */
-export interface AccessPosition {
-	readonly seq: number;
-	readonly transactionId?: string | undefined;
-}
-
-/**
- * Compares two access positions in log order: `transactionId` numerically (as
- * `BigInt`) when present on either side, then `seq`.
- */
-export function compareAccessPositions(
-	a: AccessPosition,
-	b: AccessPosition,
-): number {
-	if (a.transactionId !== undefined || b.transactionId !== undefined) {
-		const txA = BigInt(a.transactionId ?? "0");
-		const txB = BigInt(b.transactionId ?? "0");
-
-		if (txA !== txB) return txA < txB ? -1 : 1;
-	}
-
-	return a.seq - b.seq;
-}
-
 /** Cryptographic signature attached to a seal by a `SealSigner`. */
 export interface SealSignature {
 	readonly algorithm: string;
@@ -258,7 +230,6 @@ export interface SealedEventEntry {
 export interface SealedAccessEntry {
 	readonly kind: "access";
 	readonly seq: number;
-	readonly transactionId?: string | undefined;
 	readonly accessId: string;
 	readonly accessHash: string;
 }

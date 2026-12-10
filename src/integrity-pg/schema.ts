@@ -82,13 +82,11 @@ export function makePgLogSealerSchemaSql(
 		`CREATE INDEX IF NOT EXISTS ${localName(hashes, "_seal_idx")} ON ${quoteIdentifier(hashes)} (seal_seq, transaction_id, global_seq)`,
 		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(accessHashes)} (
     seq BIGINT PRIMARY KEY,
-    transaction_id XID8 NOT NULL DEFAULT '0'::xid8,
     access_id TEXT NOT NULL UNIQUE,
     access_hash TEXT NOT NULL,
     seal_seq INTEGER NOT NULL
   )`,
-		`CREATE INDEX IF NOT EXISTS ${localName(accessHashes, "_seal_idx")} ON ${quoteIdentifier(accessHashes)} (seal_seq, transaction_id, seq)`,
-		`CREATE INDEX IF NOT EXISTS ${localName(accessHashes, "_tx_seq_idx")} ON ${quoteIdentifier(accessHashes)} (transaction_id, seq)`,
+		`CREATE INDEX IF NOT EXISTS ${localName(accessHashes, "_seal_idx")} ON ${quoteIdentifier(accessHashes)} (seal_seq, seq)`,
 		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(entries)} (
     seal_seq INTEGER NOT NULL,
     ordinal INTEGER NOT NULL,
@@ -112,7 +110,7 @@ export interface PgLogSealerSchemaOptions {
  * Creates the sealer's tables if they are missing. Safe to run on every start,
  * and required when upgrading an existing deployment (alongside
  * `installPgSubjectAccess` when `subject_access` is in use) so
- * `<eventsTable>_access_hashes` and `subject_access.transaction_id` are in
+ * `<eventsTable>_access_hashes` and `subject_access.safe_xid` are in
  * place before starting the sealer or verifier. The event store's own tables,
  * its checkpoints among them, are `installPgEventStore`'s.
  */

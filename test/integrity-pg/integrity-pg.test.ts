@@ -1057,24 +1057,21 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 	describe("access record sealing", () => {
 		interface AccessRowSummary {
 			readonly seq: number;
-			readonly transactionText: string;
 			readonly id: string;
 		}
 
 		const accessRows = Effect.flatMap(Effect.service(SqlClient), (sql) =>
 			sql<{
 				readonly seq: string;
-				readonly transaction_text: string;
 				readonly id: string;
 			}>`
-				SELECT sa.seq::text AS seq, sa.transaction_id::text AS transaction_text, sa.id
+				SELECT sa.seq::text AS seq, sa.id
 				FROM subject_access AS sa
-				ORDER BY sa.transaction_id, sa.seq
+				ORDER BY sa.seq
 			`.pipe(
 				Effect.map((rows): ReadonlyArray<AccessRowSummary> =>
 					rows.map((row) => ({
 						seq: Number(row.seq),
-						transactionText: row.transaction_text,
 						id: row.id,
 					})),
 				),
@@ -1300,8 +1297,8 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 					const gapSeq = first.seq + 1;
 
 					yield* exec(
-						`INSERT INTO subject_access (seq, transaction_id, id, subject, actor, purpose, emergency, what, at, instance, kind)
-						VALUES (${gapSeq}, '${first.transactionText}'::xid8, 'forged-access', 'pat-x', 'mallory', 'treatment', false, '{"kind":"read-model","model":"chart","id":"pat-x"}'::jsonb, now(), 'host:1', 'query')`,
+						`INSERT INTO subject_access (seq, id, subject, actor, purpose, emergency, what, at, instance, kind)
+						VALUES (${gapSeq}, 'forged-access', 'pat-x', 'mallory', 'treatment', false, '{"kind":"read-model","model":"chart","id":"pat-x"}'::jsonb, now(), 'host:1', 'query')`,
 					);
 
 					return { gapSeq, report: yield* verifyPgLog({ verifier: key }) };
@@ -1387,8 +1384,8 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 
 					yield* sealer.sealNow;
 					yield* exec(
-						`INSERT INTO subject_access (seq, transaction_id, id, subject, actor, purpose, emergency, what, at, instance, kind)
-						VALUES (0, '0'::xid8, 'forged-zero', 'pat-x', 'mallory', 'treatment', false, '{"kind":"read-model","model":"chart","id":"pat-x"}'::jsonb, now(), 'host:1', 'query')`,
+						`INSERT INTO subject_access (seq, id, subject, actor, purpose, emergency, what, at, instance, kind)
+						VALUES (0, 'forged-zero', 'pat-x', 'mallory', 'treatment', false, '{"kind":"read-model","model":"chart","id":"pat-x"}'::jsonb, now(), 'host:1', 'query')`,
 					);
 
 					return yield* verifyPgLog({ verifier: key });
@@ -1481,7 +1478,7 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 			expect(out.inserted).toBe(1);
 		});
 
-		it("seals access records in (transaction_id, seq) order across concurrent overlapping transactions", async () => {
+		it("seals access records in strict seq order across concurrent overlapping transactions", async () => {
 			await pg.run(installPgSubjectAccess());
 
 			const runAccessTx = (
@@ -1518,9 +1515,8 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 				);
 
 			// Commit case: A acquires older XID, B allocates seq 1 with newer XID and
-			// stays open, A allocates seq 2 with older XID and commits. Under
-			// (transaction_id, seq) order, A is finalized immediately while B is still
-			// open, and B seals after it commits with no skipped records.
+			// stays open, A allocates seq 2 with older XID and commits. seq 2 must be
+			// held back until B finishes, then both seal in strict seq order (1, 2).
 			const aReady = Promise.withResolvers<void>();
 			const aProceed = Promise.withResolvers<void>();
 			const bReady = Promise.withResolvers<void>();
@@ -1546,7 +1542,7 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 					}),
 				);
 
-				expect(whileOpen?.sealSeq).toBe(1);
+				expect(whileOpen).toBeUndefined();
 			} finally {
 				aProceed.resolve();
 				bProceed.resolve();
@@ -1560,20 +1556,35 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 					const sealer = yield* makePgLogSealer({ every: 1, sign: key });
 					const seals = yield* sealer.catchUp;
 					const report = yield* verifyPgLog({ verifier: key });
+					const sql = (yield* Effect.service(SqlClient)).withoutTransforms();
+					const hashed = yield* sql<{
+						readonly seq: string;
+						readonly seal_seq: number;
+					}>`SELECT seq::text AS seq, seal_seq FROM events_access_hashes ORDER BY seal_seq`;
 
-					return { seals, report };
+					return { seals, report, hashed };
 				}),
 			);
 
-			expect(afterCommit.seals.map((seal) => seal.sealSeq)).toEqual([2]);
+			expect(afterCommit.seals.map((seal) => seal.sealSeq)).toEqual([1, 2]);
+			expect(
+				afterCommit.hashed.map((row) => [
+					Number(row.seq),
+					Number(row.seal_seq),
+				]),
+			).toEqual([
+				[1, 1],
+				[2, 2],
+			]);
 			expect(afterCommit.report).toMatchObject({
 				status: "sound",
 				verifiedAccesses: 2,
 				unsealedAccesses: 0,
+				accessSealedTo: 2,
 			});
 
 			// Older XID open while newer XID commits: the newer XID is held back
-			// behind pg_snapshot_xmin until the older XID finishes (commit or abort).
+			// until the older XID finishes (commit or abort).
 			const olderReady = Promise.withResolvers<void>();
 			const olderProceed = Promise.withResolvers<void>();
 			const olderTx = runAccessTx(false, olderReady, olderProceed, true);
@@ -1614,6 +1625,219 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 			});
 		});
 
+		it("reports era, infinity, high-precision JSON and overflow JSON changes to subject_access as altered", async () => {
+			const out = await pg.run(
+				Effect.gen(function* () {
+					yield* installPgSubjectAccess();
+					yield* exec(
+						`INSERT INTO subject_access (id, subject, actor, purpose, emergency, what, at, instance, kind)
+						VALUES ('edge-1', 'pat-1', 'dr-1', 'treatment', false, '{"n":1}'::jsonb, '2026-01-15T10:30:00.123Z'::timestamptz, 'host:1', 'query')`,
+					);
+
+					const sealer = yield* makePgLogSealer({ every: 1, sign: key });
+
+					yield* sealer.sealNow;
+					yield* dropAccessTriggers;
+
+					yield* exec(
+						`UPDATE subject_access SET at = '2026-01-15 10:30:00.123+00 BC'::timestamptz WHERE id = 'edge-1'`,
+					);
+
+					const era = yield* verifyPgLog({ verifier: key });
+
+					yield* exec(
+						`UPDATE subject_access SET at = 'infinity'::timestamptz WHERE id = 'edge-1'`,
+					);
+
+					const posInf = yield* verifyPgLog({ verifier: key });
+
+					yield* exec(
+						`UPDATE subject_access SET at = '-infinity'::timestamptz WHERE id = 'edge-1'`,
+					);
+
+					const negInf = yield* verifyPgLog({ verifier: key });
+
+					yield* exec(
+						`UPDATE subject_access SET at = '2026-01-15T10:30:00.123Z'::timestamptz, what = '{"n":1.00000000000000000001}'::jsonb WHERE id = 'edge-1'`,
+					);
+
+					const highPrecision = yield* verifyPgLog({ verifier: key });
+
+					yield* exec(
+						`UPDATE subject_access SET what = '{"n":1e400}'::jsonb WHERE id = 'edge-1'`,
+					);
+
+					const overflow = yield* verifyPgLog({ verifier: key });
+
+					return { era, posInf, negInf, highPrecision, overflow };
+				}),
+			);
+
+			for (const report of [
+				out.era,
+				out.posInf,
+				out.negInf,
+				out.highPrecision,
+				out.overflow,
+			]) {
+				expect(report).toMatchObject({
+					status: "broken",
+					kind: "altered",
+					accessId: "edge-1",
+					accessSeq: 1,
+					sealSeq: 1,
+				});
+			}
+		});
+
+		it("reports tampering when both subject_access.seq and events_access_hashes.seq are rewritten together", async () => {
+			const out = await pg.run(
+				Effect.gen(function* () {
+					yield* installPgSubjectAccess();
+					yield* writeAccesses(2);
+
+					const external: Array<Seal> = [];
+
+					const sealer = yield* makePgLogSealer({
+						every: 2,
+						sign: key,
+						onSeal: (seal) =>
+							Effect.sync(() => {
+								external.push(seal);
+							}),
+					});
+
+					yield* sealer.sealNow;
+
+					const rows = yield* accessRows;
+					const second = rows[1] as AccessRowSummary;
+
+					yield* dropAccessTriggers;
+					yield* exec(
+						`UPDATE subject_access SET seq = 9 WHERE id = '${second.id}'`,
+					);
+					yield* exec(
+						`UPDATE events_access_hashes SET seq = 9 WHERE access_id = '${second.id}'`,
+					);
+
+					return yield* verifyPgLog({
+						verifier: key,
+						externalSeals: external,
+					});
+				}),
+			);
+
+			expect(out).toMatchObject({
+				status: "broken",
+				kind: "altered",
+				sealSeq: 1,
+			});
+		});
+
+		it("does not let rows written after catchUp entry fill another seal", async () => {
+			const out = await pg.run(
+				Effect.gen(function* () {
+					yield* installPgSubjectAccess();
+					yield* writeAccesses(3);
+
+					let inserted = 0;
+
+					const sealer = yield* makePgLogSealer({
+						every: 2,
+						sign: key,
+						onSeal: () =>
+							Effect.gen(function* () {
+								if (inserted > 0) return;
+
+								inserted++;
+								yield* writeAccesses(1);
+							}),
+					});
+
+					const seals = yield* sealer.catchUp;
+					const report = yield* verifyPgLog({ verifier: key });
+
+					return { seals, report };
+				}),
+			);
+
+			expect(out.seals.map((seal) => seal.sealSeq)).toEqual([1]);
+			expect(out.report).toMatchObject({
+				status: "sound",
+				verifiedAccesses: 2,
+				unsealedAccesses: 2,
+			});
+		});
+
+		it("does not let rows written after sealNow entry be pulled into the pass", async () => {
+			const out = await pg.run(
+				Effect.gen(function* () {
+					yield* installPgSubjectAccess();
+					yield* writeAccesses(3);
+
+					let inserted = 0;
+
+					const sealer = yield* makePgLogSealer({
+						every: 2,
+						sign: key,
+						onSeal: () =>
+							Effect.gen(function* () {
+								if (inserted > 0) return;
+
+								inserted++;
+								yield* writeAccesses(1);
+							}),
+					});
+
+					const seals = yield* sealer.sealNow;
+					const report = yield* verifyPgLog({ verifier: key });
+
+					return { seals, report };
+				}),
+			);
+
+			expect(out.seals.map((seal) => seal.sealSeq)).toEqual([1, 2]);
+			expect(out.report).toMatchObject({
+				status: "sound",
+				verifiedAccesses: 3,
+				unsealedAccesses: 1,
+			});
+		});
+
+		it("does not let events written after catchUp entry fill another seal", async () => {
+			const out = await pg.run(
+				Effect.gen(function* () {
+					yield* writeCounters(1, 3, "a");
+
+					let inserted = 0;
+
+					const sealer = yield* makePgLogSealer({
+						every: 2,
+						sign: key,
+						onSeal: () =>
+							Effect.gen(function* () {
+								if (inserted > 0) return;
+
+								inserted++;
+								yield* writeCounters(1, 1, "b");
+							}),
+					});
+
+					const seals = yield* sealer.catchUp;
+					const report = yield* verifyPgLog({ verifier: key });
+
+					return { seals, report };
+				}),
+			);
+
+			expect(out.seals.map((seal) => seal.sealSeq)).toEqual([1]);
+			expect(out.report).toMatchObject({
+				status: "sound",
+				verifiedEvents: 2,
+				unsealed: 2,
+			});
+		});
+
 		it("upgrades an existing integrity schema with signed event seals and pre-existing access rows", async () => {
 			const out = await pg.run(
 				Effect.gen(function* () {
@@ -1624,13 +1848,14 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 					yield* sealer.catchUp;
 
 					// Simulate an existing deployment created before events_access_hashes
-					// and subject_access.transaction_id existed.
+					// and subject_access.safe_xid existed.
 					yield* exec(`DROP TABLE events_access_hashes`);
 					yield* installPgSubjectAccess();
-					yield* exec(`ALTER TABLE subject_access DROP COLUMN transaction_id`);
+					yield* exec(`DROP TRIGGER subject_access_safe_xid ON subject_access`);
+					yield* exec(`ALTER TABLE subject_access DROP COLUMN safe_xid`);
 					yield* writeAccesses(1);
 
-					// Re-running the installers adds transaction_id and events_access_hashes
+					// Re-running the installers adds safe_xid and events_access_hashes
 					// without touching existing seals or rows.
 					yield* installPgSubjectAccess();
 					yield* installPgLogSealer();

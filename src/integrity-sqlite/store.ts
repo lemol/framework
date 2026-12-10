@@ -9,24 +9,24 @@ import {
 	type SqliteDatabase,
 	tombstonesTableName,
 } from "@lemol/framework/eventstore-sqlite";
-import type {
-	AccessPosition,
-	LogIntegrityReads,
-	PositionedAccessRecord,
-	PositionedEvent,
-	PreparedSeal,
-	RecordedRewrite,
-	Seal,
-	SealPosition,
-	SealSignature,
-	SealedRecord,
-	SealedRewriteEntry,
-	SealedTombstoneEntry,
-	StoredAccessHash,
-	StoredEventHash,
-	StoredTombstone,
-	UncoveredAccessRecord,
-	UncoveredEvent,
+import {
+	type LogIntegrityReads,
+	type PositionedAccessRecord,
+	type PositionedEvent,
+	type PreparedSeal,
+	type RecordedRewrite,
+	type Seal,
+	type SealPosition,
+	type SealSignature,
+	type SealedRecord,
+	type SealedRewriteEntry,
+	type SealedTombstoneEntry,
+	type StoredAccessHash,
+	type StoredEventHash,
+	type StoredTombstone,
+	type UncoveredAccessRecord,
+	type UncoveredEvent,
+	parseCanonicalJson,
 } from "@lemol/framework/integrity";
 import { Effect, type Schema } from "effect";
 import {
@@ -219,7 +219,7 @@ const toAccess = (row: AccessRow): PositionedAccessRecord => ({
 	actor: row.actor,
 	purpose: row.purpose,
 	emergency: decodeEmergency(row),
-	what: JSON.parse(row.what) as Schema.Json,
+	what: parseCanonicalJson(row.what),
 	at: decodeAccessAt(row),
 	instance: row.instance,
 	kind: row.kind,
@@ -236,7 +236,7 @@ const toAccessForVerify = (row: AccessRow): PositionedAccessRecord => {
 			actor: row.actor,
 			purpose: row.purpose,
 			emergency: decodeEmergency(row),
-			what: JSON.parse(row.what) as Schema.Json,
+			what: parseCanonicalJson(row.what),
 			at: decodeAccessAt(row),
 			instance: row.instance,
 			kind: row.kind,
@@ -377,15 +377,24 @@ export const makeIntegrityStore = (
 			sealSeq,
 		);
 
-	/** Events past `after`, archived ones included, in log order. */
-	const eventsAfter = (after: SealPosition, limit: number) =>
-		read(
-			`Failed to read events after global_seq ${after.globalSeq}`,
-			toEvent,
-			`SELECT ${EVENT_COLUMNS} FROM ${eventsTable} AS ev WHERE ev.global_seq > ? ORDER BY ev.global_seq LIMIT ?`,
-			after.globalSeq,
-			limit,
-		);
+	/** Events past `after` (and at most `upTo` when given), archived ones included, in log order. */
+	const eventsAfter = (after: SealPosition, limit: number, upTo?: number) =>
+		upTo === undefined
+			? read(
+					`Failed to read events after global_seq ${after.globalSeq}`,
+					toEvent,
+					`SELECT ${EVENT_COLUMNS} FROM ${eventsTable} AS ev WHERE ev.global_seq > ? ORDER BY ev.global_seq LIMIT ?`,
+					after.globalSeq,
+					limit,
+				)
+			: read(
+					`Failed to read events after global_seq ${after.globalSeq}`,
+					toEvent,
+					`SELECT ${EVENT_COLUMNS} FROM ${eventsTable} AS ev WHERE ev.global_seq > ? AND ev.global_seq <= ? ORDER BY ev.global_seq LIMIT ?`,
+					after.globalSeq,
+					upTo,
+					limit,
+				);
 
 	// One parameter holds every id, so no statement meets a driver's limit on
 	// how many it binds.
@@ -477,25 +486,42 @@ export const makeIntegrityStore = (
 			: Effect.succeed(undefined),
 	);
 
-	const accessesAfter = (afterSeq: number | undefined, limit: number) =>
-		Effect.flatMap(hasAccess, (present) =>
-			present
-				? afterSeq === undefined
-					? read(
-							"Failed to read access records",
-							toAccess,
-							`SELECT ${ACCESS_COLUMNS} FROM ${quotedAccess} AS sa ORDER BY sa.seq LIMIT ?`,
-							limit,
-						)
-					: read(
-							`Failed to read access records after seq ${afterSeq}`,
-							toAccess,
-							`SELECT ${ACCESS_COLUMNS} FROM ${quotedAccess} AS sa WHERE sa.seq > ? ORDER BY sa.seq LIMIT ?`,
-							afterSeq,
-							limit,
-						)
-				: Effect.succeed([] as ReadonlyArray<PositionedAccessRecord>),
-		);
+	const accessesAfter = (
+		afterSeq: number | undefined,
+		limit: number,
+		upToSeq?: number,
+	) =>
+		Effect.flatMap(hasAccess, (present) => {
+			if (!present) {
+				return Effect.succeed([] as ReadonlyArray<PositionedAccessRecord>);
+			}
+
+			const conditions: Array<string> = [];
+			const params: Array<unknown> = [];
+
+			if (afterSeq !== undefined) {
+				conditions.push("sa.seq > ?");
+				params.push(afterSeq);
+			}
+
+			if (upToSeq !== undefined) {
+				conditions.push("sa.seq <= ?");
+				params.push(upToSeq);
+			}
+
+			const where =
+				conditions.length === 0 ? "" : ` WHERE ${conditions.join(" AND ")}`;
+
+			return read(
+				afterSeq === undefined
+					? "Failed to read access records"
+					: `Failed to read access records after seq ${afterSeq}`,
+				toAccess,
+				`SELECT ${ACCESS_COLUMNS} FROM ${quotedAccess} AS sa${where} ORDER BY sa.seq LIMIT ?`,
+				...params,
+				limit,
+			);
+		});
 
 	const accessHashesOf = (sealSeq: number) =>
 		read(
@@ -505,17 +531,15 @@ export const makeIntegrityStore = (
 			sealSeq,
 		);
 
-	const accessPositionUpTo = (sealSeq: number) =>
+	const accessSeqUpTo = (sealSeq: number) =>
 		Effect.map(
 			query<{ readonly seq: Integer }>(
 				`Failed to read the sealed access seq up to ${sealSeq}`,
 				`SELECT CAST(seq AS TEXT) AS seq FROM ${accessHashes} WHERE ${accessHashes}.seal_seq <= ? ORDER BY ${accessHashes}.seal_seq DESC, ${accessHashes}.seq DESC LIMIT 1`,
 				sealSeq,
 			),
-			(rows): AccessPosition | undefined =>
-				rows[0] === undefined
-					? undefined
-					: { seq: toSafeInteger(rows[0].seq, "seq") },
+			(rows): number | undefined =>
+				rows[0] === undefined ? undefined : toSafeInteger(rows[0].seq, "seq"),
 		);
 
 	const accessesById = (ids: ReadonlyArray<string>) =>
@@ -536,8 +560,8 @@ export const makeIntegrityStore = (
 				);
 
 	const firstUncoveredAccess = (
-		after: AccessPosition | undefined,
-		upTo: AccessPosition,
+		afterSeq: number | undefined,
+		upToSeq: number,
 		sealSeq: number,
 	): Effect.Effect<UncoveredAccessRecord | undefined, DataError> =>
 		Effect.flatMap(hasAccess, (present) =>
@@ -554,7 +578,7 @@ export const makeIntegrityStore = (
 								seq: toSafeInteger(row.seq, "seq"),
 								hashed: Number(row.hashed) === 1,
 							}),
-							after === undefined
+							afterSeq === undefined
 								? `SELECT sa.id, CAST(sa.seq AS TEXT) AS seq,
 									EXISTS (SELECT 1 FROM ${accessHashes} AS ah WHERE ah.access_id = sa.id) AS hashed
 								FROM ${quotedAccess} AS sa
@@ -569,20 +593,20 @@ export const makeIntegrityStore = (
 									AND NOT EXISTS (SELECT 1 FROM ${accessHashes} AS ah WHERE ah.access_id = sa.id AND ah.seal_seq = ?)
 								ORDER BY sa.seq
 								LIMIT 1`,
-							...(after === undefined
-								? [upTo.seq, sealSeq]
-								: [after.seq, upTo.seq, sealSeq]),
+							...(afterSeq === undefined
+								? [upToSeq, sealSeq]
+								: [afterSeq, upToSeq, sealSeq]),
 						),
 						(rows) => rows[0],
 					)
 				: Effect.succeed(undefined),
 		);
 
-	const countAccessesAfter = (after: AccessPosition | undefined) =>
+	const countAccessesAfter = (afterSeq: number | undefined) =>
 		Effect.flatMap(hasAccess, (present) =>
 			present
 				? Effect.map(
-						after === undefined
+						afterSeq === undefined
 							? query<{ readonly n: Integer }>(
 									"Failed to count the unsealed access records",
 									`SELECT CAST(count(*) AS TEXT) AS n FROM ${quotedAccess}`,
@@ -590,7 +614,7 @@ export const makeIntegrityStore = (
 							: query<{ readonly n: Integer }>(
 									"Failed to count the unsealed access records",
 									`SELECT CAST(count(*) AS TEXT) AS n FROM ${quotedAccess} WHERE seq > ?`,
-									after.seq,
+									afterSeq,
 								),
 						(rows) => Number(rows[0]?.n ?? 0),
 					)
@@ -697,7 +721,7 @@ export const makeIntegrityStore = (
 		firstUncovered,
 		countAfter,
 		accessHashesOf,
-		accessPositionUpTo,
+		accessSeqUpTo,
 		accessesById,
 		firstUncoveredAccess,
 		countAccessesAfter,
