@@ -17,6 +17,55 @@ depends_on: [32]
 
 Record the choices in this task before building.
 
+## Decisions (recorded 2026-12-10, before building)
+
+- **The scan lives with each store's privacy module; the matching in
+  `privacy`.** What a value looks like once stored (a JSON string's escapes,
+  `\u` sequences, a JSON string holding JSON) knows no store, so the search
+  of one cell, `FoundValue` and `findInText` go in `src/privacy/find-values.ts`.
+  Reading the tables is per store: `findPgValues` in `privacy-pg`,
+  `findSqliteValues` and `findSqliteAsyncValues` (D1, libSQL) in
+  `privacy-sqlite`, after the `makeSqliteErasure` / `makeSqliteAsyncErasure`
+  naming. The conformance suite imports `bun:test`, as
+  `eventstore-sqlite/contract` does, so it is a subpath of its own beside
+  each scan (`privacy-pg/forget-suite`, `privacy-sqlite/forget-suite`) and
+  never loaded by the modules' main entry points.
+- **The scan reads every table of the database, found in its catalog, not
+  a list.** A list of the framework's tables would miss a table renamed in
+  options, one added later, and the application's read models unless the
+  caller remembers them; the catalog has them all. Postgres reads the
+  tables of `current_schema()` (the schema the client is on), SQLite those
+  of `main` but its own `sqlite_*` and D1's `_cf_*`. `tables` narrows it to
+  some and `except` leaves some out; the example's `alsoIn` is not needed.
+  Every column is read, as text: Postgres casts each to `text`, and a
+  `bytea` or `BLOB` is read as UTF-8, so a value written in bytes in the
+  clear is found and ciphertext is not.
+- **A row is named by its primary key**, or by `ctid` on Postgres and
+  `rowid` on SQLite when it has none.
+- **A match is a substring, case and all, after decoding JSON escapes**
+  (repeatedly, so a JSON string inside a JSON string is decoded too). A
+  short value can turn up by chance in ciphertext; the README says so, and
+  the examples look for whole names and addresses.
+- **It is offered for production, exhaustive, never over a sample.** A
+  sample cannot show that one subject's rows are clean: the row that still
+  holds them is the one it skipped. So it is exported from the privacy
+  modules, not from `testing`, reads every row of every table it is pointed
+  at (Postgres in pages of 1000 by `ctid`, no lock and no snapshot across
+  pages), and the README says an operator narrows it with `tables` and runs
+  it off-peak.
+- **The suite is an Effect check and a `bun:test` wrapper.**
+  `checkForgotten` runs the steps the application gives (append, snapshot,
+  project, queue, fail a handler: the suite cannot invent them for a model
+  it does not know), scans the events table after each, forgets, scans
+  everything, and returns what it found; `runPgForgetSuite` /
+  `runSqliteForgetSuite` register the tests. The check is what a test of
+  the suite itself calls, to see it fail.
+- **`testing` gets `makeMemorySubjectKeys`**, built from core's types only:
+  an object of `SubjectKeys`'s shape, with fixed key bytes, that a test
+  provides with `Layer.succeed(SubjectKeys, makeMemorySubjectKeys())`.
+  `testing` cannot name the `SubjectKeys` service, which lives in `privacy`,
+  without breaking "testing imports nothing but core".
+
 **Tests first.**
 - A value planted in each table in turn is found there, by name.
 - A value stored only as ciphertext or as a reference is not found.
