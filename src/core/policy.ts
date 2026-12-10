@@ -194,14 +194,38 @@ const refuseNonBoolean = (where: string, value: unknown): void => {
 	}
 };
 
-const validateCategory = (name: string, entry: CategoryPolicy): void => {
+/**
+ * Read each known setting once, own or inherited, into a plain object that
+ * holds only the settings stated. What is validated is this copy, and it is
+ * what is stored, so an accessor cannot answer one way to the check and
+ * another to the policy.
+ */
+const settingsOf = (
+	value: object,
+	known: ReadonlySet<string>,
+): Record<string, unknown> => {
+	const settings: Record<string, unknown> = {};
+
+	for (const key of known) {
+		const setting = (value as Record<string, unknown>)[key];
+
+		if (setting !== undefined) settings[key] = setting;
+	}
+
+	return settings;
+};
+
+const normalizeCategory = (name: string, input: unknown): CategoryPolicy => {
 	if (name === "") refuse("a category name must not be empty");
 
 	const at = `category "${name}"`;
 
-	if (!isObject(entry)) refuse(`${at} must be an object of settings`);
+	if (!isObject(input)) refuse(`${at} must be an object of settings`);
 
-	refuseUnknownKeys(at, entry, categoryKeys);
+	refuseUnknownKeys(at, input as object, categoryKeys);
+
+	const entry = settingsOf(input as object, categoryKeys);
+
 	refuseNonBoolean(`${at} forbidden`, entry.forbidden);
 	refuseNonBoolean(`${at} special`, entry.special);
 
@@ -210,17 +234,34 @@ const validateCategory = (name: string, entry: CategoryPolicy): void => {
 			refuse(`${at} retention must be an object of settings`);
 		}
 
-		refuseUnknownKeys(`${at} retention`, entry.retention, retentionKeys);
-		refuseNonBoolean(`${at} retention required`, entry.retention.required);
+		refuseUnknownKeys(
+			`${at} retention`,
+			entry.retention as object,
+			retentionKeys,
+		);
+
+		const retention = settingsOf(entry.retention as object, retentionKeys);
+
+		refuseNonBoolean(`${at} retention required`, retention.required);
+
+		if (retention.minimum !== undefined) {
+			try {
+				parseRetentionDuration(retention.minimum as RetentionDuration);
+			} catch {
+				refuse(
+					`${at} retention minimum "${String(retention.minimum)}" is not a duration`,
+				);
+			}
+		}
+
+		entry.retention = Object.freeze(retention);
 	}
 
-	const stated = Object.entries(entry)
-		.filter(([key, value]) => key !== "forbidden" && value !== undefined)
-		.map(([key]) => key);
+	const stated = Object.keys(entry).filter((key) => key !== "forbidden");
 
 	if (entry.forbidden === true && stated.length > 0) {
 		refuse(
-			`category "${name}" is forbidden and states ${stated.join(", ")}; a forbidden category may not be stored, so it requires nothing else`,
+			`${at} is forbidden and states ${stated.join(", ")}; a forbidden category may not be stored, so it requires nothing else`,
 		);
 	}
 
@@ -228,32 +269,25 @@ const validateCategory = (name: string, entry: CategoryPolicy): void => {
 		entry.protection !== undefined &&
 		(typeof entry.protection !== "string" || entry.protection === "")
 	) {
-		refuse(`category "${name}" protection must be a non-empty name`);
+		refuse(`${at} protection must be a non-empty name`);
 	}
 
-	if (entry.failureText !== undefined && !failureTexts.has(entry.failureText)) {
-		refuse(`category "${name}" failureText must be "safe" or "full"`);
+	if (
+		entry.failureText !== undefined &&
+		!failureTexts.has(entry.failureText as string)
+	) {
+		refuse(`${at} failureText must be "safe" or "full"`);
 	}
 
-	if (entry.reads !== undefined && !readSettings.has(entry.reads)) {
-		refuse(`category "${name}" reads must be "recorded" or "unrecorded"`);
+	if (entry.reads !== undefined && !readSettings.has(entry.reads as string)) {
+		refuse(`${at} reads must be "recorded" or "unrecorded"`);
 	}
 
-	if (entry.erasure !== undefined && !erasures.has(entry.erasure)) {
-		refuse(
-			`category "${name}" erasure must be "allowed", "deferred" or "never"`,
-		);
+	if (entry.erasure !== undefined && !erasures.has(entry.erasure as string)) {
+		refuse(`${at} erasure must be "allowed", "deferred" or "never"`);
 	}
 
-	if (entry.retention?.minimum !== undefined) {
-		try {
-			parseRetentionDuration(entry.retention.minimum);
-		} catch {
-			refuse(
-				`category "${name}" retention minimum "${entry.retention.minimum}" is not a duration`,
-			);
-		}
-	}
+	return Object.freeze(entry) as CategoryPolicy;
 };
 
 /**
@@ -261,41 +295,42 @@ const validateCategory = (name: string, entry: CategoryPolicy): void => {
  * whether its consumers keep only safe failure text, whether reads are
  * recorded, a retention rule and its minimum, whether erasure is allowed,
  * deferred or never, whether it is special — or that it may not be stored at
- * all. Refuses a setting it does not know, naming the category.
+ * all. Refuses a setting it does not know, naming the category. Each setting
+ * is read once, an inherited one included, and the policy keeps what was
+ * checked; any category name is kept as one, `__proto__` included.
  */
 export const definePolicy = (definition: PolicyDefinition): Policy => {
 	if (!isObject(definition)) refuse("a policy must be an object of settings");
 
 	refuseUnknownKeys("policy", definition, policyKeys);
-	refuseNonBoolean("strict", definition.strict);
 
-	if (!isObject(definition.categories)) {
+	const {
+		strict,
+		erasure,
+		categories: given,
+	} = settingsOf(definition, policyKeys);
+
+	refuseNonBoolean("strict", strict);
+
+	if (!isObject(given)) {
 		refuse("a policy states its categories, as an object keyed by name");
 	}
 
-	if (definition.erasure !== undefined && !erasures.has(definition.erasure)) {
+	if (erasure !== undefined && !erasures.has(erasure as string)) {
 		refuse(`erasure must be "allowed", "deferred" or "never"`);
 	}
 
-	const categories: Record<string, CategoryPolicy> = {};
-
-	for (const [name, entry] of Object.entries(definition.categories)) {
-		validateCategory(name, entry);
-
-		categories[name] = Object.freeze({
-			...entry,
-			...(entry.retention !== undefined
-				? { retention: Object.freeze({ ...entry.retention }) }
-				: {}),
-		});
-	}
+	const categories = Object.fromEntries(
+		Object.entries(given as object).map(([name, entry]) => [
+			name,
+			normalizeCategory(name, entry),
+		]),
+	) as Record<string, CategoryPolicy>;
 
 	return Object.freeze({
 		_tag: "Policy",
-		strict: definition.strict === true,
-		...(definition.erasure !== undefined
-			? { erasure: definition.erasure }
-			: {}),
+		strict: strict === true,
+		...(erasure !== undefined ? { erasure: erasure as PolicyErasure } : {}),
 		categories: Object.freeze(categories),
 	});
 };

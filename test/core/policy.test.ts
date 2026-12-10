@@ -7,6 +7,7 @@ import {
 	PersonalDeclarationError,
 	type PolicyDefinition,
 	type PolicyFinding,
+	type PolicyRetention,
 	PolicyViolation,
 	personal,
 	policyFindings,
@@ -209,6 +210,138 @@ describe("definePolicy", () => {
 
 		expect(policy.categories.health).toEqual(base);
 	});
+
+	describe('a category named "__proto__" is a category like any other', () => {
+		const field = personal(Schema.String, {
+			category: { name: "__proto__", special: false },
+			erased: "",
+		});
+
+		const Noted = Schema.TaggedStruct("PatientNoted", {
+			id: declaredId,
+			field,
+		});
+
+		const parsed = JSON.parse(
+			'{"__proto__": {"protection": "none"}}',
+		) as Record<string, { protection: string }>;
+
+		test("an allowed entry, from a computed or parsed key, is kept and found", () => {
+			for (const categories of [
+				{ ["__proto__"]: { protection: "none" } },
+				parsed,
+			]) {
+				const own = definePolicy({ strict: true, categories });
+
+				expect(Object.hasOwn(own.categories, "__proto__")).toBe(true);
+				expect(own.categories["__proto__"]).toEqual({ protection: "none" });
+				expect(policyFindings(own, { sources: [sourceOf(Noted)] })).toEqual([]);
+			}
+		});
+
+		test("a forbidden entry is kept and fails the field", () => {
+			const own = definePolicy({
+				categories: { ["__proto__"]: { forbidden: true } },
+			});
+
+			expect(Object.hasOwn(own.categories, "__proto__")).toBe(true);
+			expect(
+				policyFindings(own, { sources: [sourceOf(Noted)] }).map(
+					(finding) => finding.rule,
+				),
+			).toEqual(["forbidden-category"]);
+		});
+	});
+
+	describe("reads each setting once and stores what it validated", () => {
+		const cvc = personal(Schema.String, {
+			category: "health",
+			erased: "",
+		});
+
+		const Paid = Schema.TaggedStruct("PaymentTaken", { id: declaredId, cvc });
+
+		const rulesOf = (own: ReturnType<typeof definePolicy>) =>
+			policyFindings(own, { sources: [sourceOf(Paid)] }).map(
+				(finding) => finding.rule,
+			);
+
+		test("an inherited forbidden accessor is kept, and fails the field", () => {
+			class Forbidden {
+				get forbidden(): true {
+					return true;
+				}
+			}
+
+			const own = definePolicy({ categories: { health: new Forbidden() } });
+
+			expect(own.categories.health?.forbidden).toBe(true);
+			expect(rulesOf(own)).toEqual(["forbidden-category"]);
+			expect(
+				Exit.isFailure(
+					Effect.runSyncExit(checkPolicy(own, { sources: [sourceOf(Paid)] })),
+				),
+			).toBe(true);
+		});
+
+		test("an inherited forbidden accessor that states more is refused", () => {
+			class Forbidden {
+				get forbidden(): true {
+					return true;
+				}
+
+				get protection(): string {
+					return "none";
+				}
+			}
+
+			expect(() =>
+				definePolicy({ categories: { health: new Forbidden() } }),
+			).toThrow(/category "health" is forbidden and states protection/);
+		});
+
+		test("a getter that changes between reads is read once", () => {
+			let reads = 0;
+
+			const entry = {
+				get forbidden() {
+					reads += 1;
+
+					return reads === 1;
+				},
+			};
+
+			const own = definePolicy({ categories: { health: entry } });
+
+			expect(reads).toBe(1);
+			expect(own.categories.health?.forbidden).toBe(true);
+			expect(rulesOf(own)).toEqual(["forbidden-category"]);
+		});
+
+		test("an inherited retention is kept", () => {
+			const retention = Object.create({
+				required: true,
+				minimum: "6 years",
+			}) as PolicyRetention;
+
+			const own = definePolicy({ categories: { health: { retention } } });
+
+			expect(own.categories.health?.retention).toEqual({
+				required: true,
+				minimum: "6 years",
+			});
+		});
+
+		test("an inherited setting is validated like an own one", () => {
+			expect(() =>
+				definePolicy({
+					categories: {
+						health: Object.create({ forbidden: "yes" }) as never,
+					},
+				}),
+			).toThrow(/category "health" forbidden must be true or false/);
+		});
+	});
 });
 
 describe("checkPolicy: completeness in strict mode", () => {
@@ -336,6 +469,45 @@ describe("checkPolicy: completeness in strict mode", () => {
 			"PatientAdmitted a\\.b",
 			"PatientAdmitted packed.inner",
 			"PatientDischarged reason",
+		]);
+	});
+
+	test("a literal key that reads like an array step is a field of its own", () => {
+		const Added = Schema.TaggedStruct("Added", {
+			id: declaredId,
+			tags: Schema.Array(Schema.String),
+			"tags[]": Schema.String,
+		});
+
+		expect(
+			policyFindings(policy, { sources: [sourceOf(Added)] }).map((finding) => [
+				finding.event,
+				finding.path,
+			]),
+		).toEqual([
+			["Added", "tags[]"],
+			["Added", "tags\\[]"],
+		]);
+	});
+
+	test("an event and path that would join into the same key stay apart", () => {
+		const First = Schema.TaggedStruct("A\u0000B", {
+			id: declaredId,
+			C: Schema.String,
+		});
+
+		const Second = Schema.TaggedStruct("A", {
+			id: declaredId,
+			"B\u0000C": Schema.String,
+		});
+
+		expect(
+			policyFindings(policy, {
+				sources: [sourceOf(Schema.Union([First, Second]))],
+			}).map((finding) => [finding.event, finding.path]),
+		).toEqual([
+			["A\u0000B", "C"],
+			["A", "B\u0000C"],
 		]);
 	});
 

@@ -753,6 +753,18 @@ const eventStateOf = (
 	return tag === undefined ? state : { ...state, event: tag, hasEvent: true };
 };
 
+/**
+ * A segment of an undeclared field's path: escaped as `joinPath` escapes it,
+ * and an opening bracket escaped as well, so a property named `tags[]` is
+ * `tags\[]` and never the elements of `tags`. Ordinary names read the same
+ * as in `personalFields`.
+ */
+const joinUndeclaredPath = (path: string, name: string): string => {
+	const segment = escapeSegment(name).replace(/\[/g, "\\[");
+
+	return path === "" ? segment : `${path}.${segment}`;
+};
+
 const walkUndeclared = (
 	ast: SchemaAST.AST,
 	path: string,
@@ -809,7 +821,7 @@ const walkUndeclared = (
 				for (const signature of ast.propertySignatures) {
 					walkUndeclared(
 						signature.type,
-						joinPath(path, String(signature.name)),
+						joinUndeclaredPath(path, String(signature.name)),
 						eventStateOf(signature.type, state),
 						found,
 					);
@@ -820,7 +832,12 @@ const walkUndeclared = (
 
 			case "Arrays": {
 				ast.elements.forEach((element, index) => {
-					walkUndeclared(element, joinPath(path, String(index)), state, found);
+					walkUndeclared(
+						element,
+						joinUndeclaredPath(path, String(index)),
+						state,
+						found,
+					);
 				});
 
 				for (const rest of ast.rest) {
@@ -883,7 +900,7 @@ export const undeclaredFields = (
 	const seen = new Set<string>();
 
 	return found.filter((field) => {
-		const key = `${field.event}\u0000${field.path}`;
+		const key = JSON.stringify([field.event, field.path]);
 
 		if (seen.has(key)) return false;
 
