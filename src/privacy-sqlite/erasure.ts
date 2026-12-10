@@ -471,15 +471,18 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 		personalTagsPresent: `SELECT name FROM sqlite_master WHERE type = 'table' AND name = '${personalTable.replaceAll("'", "''")}'`,
 		/**
 		 * The subject's personal tags, then every row naming those tags: the
-		 * first statement's changes are the tags deleted.
+		 * first statement's changes are the tags deleted. A row-value `IN`,
+		 * not a correlated `EXISTS`, so both find the rows through
+		 * `<events>_personal_tags_by_subject` and the primary keys instead of
+		 * scanning either table.
 		 */
 		deletePersonalTags: (subject: string): ReadonlyArray<BatchStatement> => [
 			{
-				sql: `DELETE FROM ${tagsTable} WHERE EXISTS (SELECT 1 FROM ${personalTable} AS p WHERE p.subject = ? AND p.global_seq = ${tagsTable}.global_seq AND p.tag = ${tagsTable}.tag)`,
+				sql: `DELETE FROM ${tagsTable} WHERE (global_seq, tag) IN (SELECT global_seq, tag FROM ${personalTable} WHERE subject = ?)`,
 				params: [subject],
 			},
 			{
-				sql: `DELETE FROM ${personalTable} WHERE EXISTS (SELECT 1 FROM ${personalTable} AS p WHERE p.subject = ? AND p.global_seq = ${personalTable}.global_seq AND p.tag = ${personalTable}.tag)`,
+				sql: `DELETE FROM ${personalTable} WHERE (global_seq, tag) IN (SELECT global_seq, tag FROM ${personalTable} WHERE subject = ?)`,
 				params: [subject],
 			},
 		],

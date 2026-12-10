@@ -393,6 +393,93 @@ describe("pseudonymous tags on synchronous SQLite", () => {
 	}
 });
 
+describe("forget's search for personal tags on SQLite", () => {
+	for (const [name, open] of sqliteDrivers) {
+		it(`finds a subject's tags by index, scanning neither tags table, on ${name}`, async () => {
+			const handle = open();
+
+			try {
+				handle.db.exec(makeEventsTableSql());
+				handle.db.exec(makeEventTagsTableSql());
+
+				// Every statement forget runs, with its parameters.
+				const seen: Array<{ sql: string; params: ReadonlyArray<unknown> }> = [];
+
+				const record =
+					<F extends (sql: string, ...params: ReadonlyArray<unknown>) => any>(
+						f: F,
+					) =>
+					(sql: string, ...params: ReadonlyArray<unknown>) => {
+						seen.push({ sql, params });
+
+						return f(sql, ...params);
+					};
+
+				const db: SqliteDatabase = {
+					...handle.db,
+					all: record(handle.db.all),
+					get: record(handle.db.get),
+					run: record(handle.db.run),
+				};
+
+				const layer = layerSqliteSubjectKeys().pipe(
+					Layer.provideMerge(wrapLayer),
+					Layer.provideMerge(Layer.succeed(SqliteDatabase, db)),
+				);
+
+				const run = <A, E>(effect: Effect.Effect<A, E, any>) =>
+					Effect.runPromise(
+						Effect.provide(effect, layer) as Effect.Effect<A, E>,
+					);
+
+				await run(
+					Effect.gen(function* () {
+						yield* installSqliteSubjectKeys();
+						yield* installSqliteErasure({ sources: [signupSource] });
+					}),
+				);
+
+				const store = await run(makeSqliteTaggedEventStore(signupSource));
+
+				await run(register(store, "cus-1", "ada@example.org"));
+				seen.length = 0;
+
+				await run(
+					Effect.flatMap(
+						makeSqliteErasure({ sources: [signupSource] }),
+						(erasure) =>
+							erasure.forget("cus-1", { reason: "request 1", actor: "dpo" }),
+					),
+				);
+
+				const deletes = seen.filter(({ sql }) =>
+					/^DELETE FROM "?events_(personal_)?tags"?\s/.test(sql),
+				);
+
+				expect(deletes).toHaveLength(2);
+
+				for (const { sql, params } of deletes) {
+					const plan = (
+						handle.db.all(
+							`EXPLAIN QUERY PLAN ${sql}`,
+							...params,
+						) as ReadonlyArray<{
+							detail: string;
+						}>
+					).map((row) => row.detail);
+
+					expect(plan.filter((detail) => detail.startsWith("SCAN"))).toEqual(
+						[],
+					);
+					expect(plan.join("\n")).toContain("events_personal_tags_by_subject");
+				}
+			} finally {
+				handle.close();
+			}
+		});
+	}
+});
+
 describe("pseudonymous tags on asynchronous SQLite and D1", () => {
 	for (const [name, open] of asyncSqliteDrivers) {
 		describe(`driver: ${name}`, () => {
