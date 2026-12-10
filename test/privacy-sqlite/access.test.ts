@@ -7,6 +7,7 @@ import {
 } from "@lemol/framework/core";
 import { CommandBus } from "@lemol/framework/core";
 import {
+	type AsyncSQLiteRepository,
 	type SQLiteRepository,
 	SqliteAsyncDatabase,
 	SqliteDatabase,
@@ -17,7 +18,10 @@ import {
 	makeSQLiteRepository,
 	makeSqliteTombstonesTableSql,
 } from "@lemol/framework/eventstore-sqlite";
-import { makeCommandBusLayer } from "@lemol/framework/monolith-sqlite";
+import {
+	makeBatchCommandBusLayer,
+	makeCommandBusLayer,
+} from "@lemol/framework/monolith-sqlite";
 import {
 	type AccessLogOptions,
 	accesses,
@@ -68,6 +72,12 @@ const source = { ...customerSource, protect: encrypted() } as const;
 type Customers = SQLiteRepository<string, Customer, CustomerEvent>;
 
 const Customers = Context.Service<Customers>("SqliteAccessCustomers");
+
+type AsyncCustomers = AsyncSQLiteRepository<string, Customer, CustomerEvent>;
+
+const AsyncCustomers = Context.Service<AsyncCustomers>(
+	"AsyncSqliteAccessCustomers",
+);
 
 const Bus = CommandBus<CustomerCommand, never>();
 
@@ -443,20 +453,39 @@ describe.each(asyncSqliteDrivers)(
 					Layer.provideMerge(Layer.merge(db, wrapLayer)),
 				);
 
+				const repository = Layer.effect(
+					AsyncCustomers,
+					makeAsyncSQLiteRepository({
+						...source,
+						tableName: "events",
+						evolve: evolveCustomer,
+						initial: initialCustomer,
+					}),
+				);
+
+				const bus = makeBatchCommandBusLayer({
+					db: handle.db,
+					workflows: customerWorkflows(AsyncCustomers),
+				}).pipe(Layer.provideMerge(repository));
+
 				const out = await Effect.runPromise(
 					Effect.gen(function* () {
-						const repo = yield* makeAsyncSQLiteRepository({
-							...source,
-							tableName: "events",
-							evolve: evolveCustomer,
-							initial: initialCustomer,
-						});
+						const repo = yield* AsyncCustomers;
 
 						yield* repo.save(
 							"cus-2",
 							0,
 							[registered("cus-2", "Bob", "bob@example.org"), referral],
 							metadata,
+						);
+
+						// A dispatch needs no reader, and is not recorded.
+						yield* Effect.flatMap(Effect.service(Bus), (dispatcher) =>
+							dispatcher.dispatch({
+								_tag: "ChangeEmail",
+								id: "cus-2",
+								email: "bob@new.example",
+							}),
 						);
 
 						return {
@@ -467,7 +496,7 @@ describe.each(asyncSqliteDrivers)(
 							),
 							records: yield* accesses({}),
 						};
-					}).pipe(Effect.provide(layer)),
+					}).pipe(Effect.provide(bus), Effect.provide(layer)),
 				);
 
 				expect(out.refused._tag).toBe("AccessNotDeclared");
