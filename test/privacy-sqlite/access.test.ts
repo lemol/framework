@@ -84,6 +84,8 @@ const Bus = CommandBus<CustomerCommand, never>();
 const emails = defineProjection({
 	name: "emails",
 	on: [onSync(source, { EmailChanged: () => Effect.void })],
+	// Keeps nothing of a subject.
+	forget: "nothing to do",
 });
 
 const clinician = { actor: "dr-7", purpose: "treatment" } as const;

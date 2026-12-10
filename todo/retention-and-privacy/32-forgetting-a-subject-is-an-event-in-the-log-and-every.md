@@ -40,7 +40,7 @@ Record the choices in this task before building.
 - A partitioned reader puts every marker in every partition only when its filter asks (`markersInEveryPartition`), which a projector does: a subject's data can sit in aggregates of any lane, and each lane reaches the marker after its own events, so a projection's hook runs once per lane and has to be idempotent. A process manager does not ask, so the marker falls in the one lane its subject's id hashes to and is answered once (review#2, partition-process-manager); the flag is kept with the checkpoint's filter.
 - A parked aggregate's retry and a dead letter's retry handle events after the checkpoint passed markers they precede; a projector then re-applies, in the retry's transaction, every marker at or before the checkpoint of a subject the retried events name (`ProjectionSource.subjectsOf`, the subscription's `late`).
 - On synchronous SQLite an inline hook that suspends is interrupted before the transaction rolls back (the discipline of `utils-sqlite/projections.ts`), and after the commit `SubjectKeys.evict` drops the cached key and notifies without writing: one transaction or one batch, nothing after (review#1, sqlite-suspension, sqlite-second-write).
-- `scrub: true` waits for the rewrite of stored payloads; until that lands `forget` has no `scrub` option, and task 48 carries it.
+- `scrub: true` waits for the rewrite of stored payloads; until that lands `forget` has no `scrub` option, and task 50 carries it.
 
 **Tests first.**
 - After `forget`: `load` gives the erased values, the snapshot row is gone, an append for the subject fails with `SubjectForgotten`, and another subject is untouched.

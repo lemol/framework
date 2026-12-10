@@ -21,7 +21,7 @@
 - [ ] [44 - A policy says what each category of data requires, and a model that breaks it is refused at start](./retention-and-privacy/44-a-policy-says-what-each-category-of-data-requires-and-a.md)
 - [ ] [45 - A preset turns on what a regime asks for in one line: gdpr(), hipaa(), pciDss()](./retention-and-privacy/45-a-preset-turns-on-what-a-regime-asks-for-in-one-line-gdpr.md)
 - [ ] [46 - A skill takes an application from undeclared schemas and a rule's text to a preset of its own](./retention-and-privacy/46-a-skill-takes-an-application-from-undeclared-schemas-and-a.md)
-- [ ] [48 - forget(subject, { scrub: true }) overwrites the subject's stored values through the rewrite of stored payloads](./retention-and-privacy/48-forget-subject-scrub-true-overwrites-the-subject-s-stored.md)
+- [ ] [50 - forget(subject, { scrub: true }) overwrites the subject's stored values through the rewrite of stored payloads](./retention-and-privacy/50-forget-subject-scrub-true-overwrites-the-subject-s-stored.md)
 
 ## Process managers
 
