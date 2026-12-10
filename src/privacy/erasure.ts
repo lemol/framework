@@ -1,9 +1,10 @@
-import type {
-	DataError,
-	EventSource,
-	SubjectForgottenEvent,
+import {
+	type DataError,
+	type EventSource,
+	type SubjectForgottenEvent,
+	storageError,
 } from "@lemol/framework/core";
-import { Duration, type Effect } from "effect";
+import { Duration, Effect } from "effect";
 import { protectedValuePrefix } from "./protected-value";
 
 /**
@@ -120,8 +121,6 @@ export interface ErasureOptions<P> {
 	 * erasure applies it to them itself.
 	 */
 	readonly projections?: ReadonlyArray<P> | undefined;
-	/** Snapshot tables to clear; `["snapshots"]` by default. */
-	readonly snapshotsTables?: ReadonlyArray<string> | undefined;
 	/** The ledger table; `erasure_requests` by default. */
 	readonly ledgerTable?: string | undefined;
 	/**
@@ -242,3 +241,33 @@ export const remainingSnapshots = (
 			table: row.table,
 			aggregate: [row.aggregateType, row.aggregateId] as const,
 		}));
+
+const dataErrorTags: ReadonlySet<unknown> = new Set([
+	"ConcurrencyConflict",
+	"SerializationError",
+	"StorageError",
+	"ConstraintViolation",
+	"StreamDeleted",
+	"LifecycleMigrationRequired",
+	"SubjectForgotten",
+]);
+
+/**
+ * An inline projection's `forget` that fails takes the whole `forget` back;
+ * what it failed with is told as a `DataError`, the one error `forget` has.
+ */
+export const inlineForgetFailed =
+	(projection: string, subject: string) =>
+	<A, R>(
+		effect: Effect.Effect<A, unknown, R>,
+	): Effect.Effect<A, DataError, R> =>
+		Effect.mapError(effect, (error) =>
+			typeof error === "object" &&
+			error !== null &&
+			dataErrorTags.has((error as { readonly _tag?: unknown })._tag)
+				? (error as DataError)
+				: storageError(
+						`Projection ${projection} failed to forget ${subject}`,
+						error,
+					),
+		);

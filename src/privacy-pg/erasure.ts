@@ -28,6 +28,7 @@ import {
 	SubjectKeys,
 	erasureRequestOf,
 	forgottenMarker,
+	inlineForgetFailed,
 	protectedTypes,
 	reapplyReason,
 	remainingEvents,
@@ -49,6 +50,8 @@ export interface PgErasureOptions<P> extends ErasureOptions<P> {
 	readonly eventsTable?: string | undefined;
 	/** The wrapped-key table; `subject_keys` by default. */
 	readonly keysTable?: string | undefined;
+	/** Snapshot tables to clear; `["snapshots"]` by default. */
+	readonly snapshotsTables?: ReadonlyArray<string> | undefined;
 }
 
 /** The ledger of erasure requests: a subject's id and its dates. */
@@ -239,8 +242,9 @@ export const makePgErasure = <
 						// reach it here, in the same transaction.
 						for (const projection of inline) {
 							for (const event of stored) {
-								yield* asDataError(
-									`Projection ${projection.name} failed to forget ${subject}`,
+								yield* inlineForgetFailed(
+									projection.name,
+									subject,
 								)(applyProjection(projection, event));
 							}
 						}
