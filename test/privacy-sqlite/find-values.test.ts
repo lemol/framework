@@ -100,6 +100,21 @@ const filler = (type: string, n: number): unknown =>
 			? new Uint8Array([n % 256])
 			: `filler-${n}`;
 
+/**
+ * Columns a table's checks fill together: a retention hold names a subject,
+ * or an aggregate by its type and id. Planting in any other column of it, the
+ * row names an aggregate.
+ */
+const together: Readonly<
+	Record<string, (column: string) => ReadonlyArray<string>>
+> = {
+	retention_holds: (column) =>
+		column === "subject" ? [] : ["aggregate_type", "aggregate_id"],
+};
+
+const companion = (target: Column, each: Column) =>
+	(together[target.table]?.(target.column) ?? []).includes(each.column);
+
 /** Plants a needle in one column of a new row, every other required column filled. */
 const plant = async (
 	db: SqliteAsyncDatabase,
@@ -113,7 +128,9 @@ const plant = async (
 		(each) =>
 			each.table === target.table &&
 			each.column !== target.column &&
-			((Boolean(each.required) && !each.defaulted) || each.column in always),
+			((Boolean(each.required) && !each.defaulted) ||
+				each.column in always ||
+				companion(target, each)),
 	);
 
 	const names = [target, ...others].map((each) => `"${each.column}"`);

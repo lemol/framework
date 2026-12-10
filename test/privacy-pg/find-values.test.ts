@@ -160,6 +160,21 @@ const filler = (type: string, n: number): string => {
 };
 
 /**
+ * Columns a table's checks fill together: a retention hold names a subject,
+ * or an aggregate by its type and id. Planting in any other column of it, the
+ * row names an aggregate.
+ */
+const together: Readonly<
+	Record<string, (column: string) => ReadonlyArray<string>>
+> = {
+	retention_holds: (column) =>
+		column === "subject" ? [] : ["aggregate_type", "aggregate_id"],
+};
+
+const companion = (target: Column, each: Column) =>
+	(together[target.table]?.(target.column) ?? []).includes(each.column);
+
+/**
  * Plants a needle in one column of a new row, every other required column
  * filled. Nothing is deleted: some tables are append-only.
  */
@@ -177,7 +192,8 @@ const plant = (
 				each.table === target.table &&
 				each.column !== target.column &&
 				((each.required && !each.defaulted) ||
-					always[each.column] !== undefined),
+					always[each.column] !== undefined ||
+					companion(target, each)),
 		);
 
 		const names = [target, ...others].map((each) =>
