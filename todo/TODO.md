@@ -10,7 +10,6 @@
 
 ## Retention and privacy
 
-- [ ] [32 - Forgetting a subject is an event in the log, and every consumer follows it](./retention-and-privacy/32-forgetting-a-subject-is-an-event-in-the-log-and-every.md)
 - [ ] [33 - Declared fields can be kept out of the log, in a table that is erased and corrected](./retention-and-privacy/33-declared-fields-can-be-kept-out-of-the-log-in-a-table-that.md)
 - [ ] [34 - Queued commands and outbox messages protect declared fields and do not outlive their subject](./retention-and-privacy/34-queued-commands-and-outbox-messages-protect-declared-fields.md)
 - [ ] [35 - A tag or an id can be a pseudonym: a keyed hash that still finds its events and goes with its subject](./retention-and-privacy/35-a-tag-or-an-id-can-be-a-pseudonym-a-keyed-hash-that-still.md)
