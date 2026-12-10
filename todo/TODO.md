@@ -12,7 +12,6 @@
 - [ ] [34 - Queued commands and outbox messages protect declared fields and do not outlive their subject](./retention-and-privacy/34-queued-commands-and-outbox-messages-protect-declared-fields.md)
 - [ ] [35 - A tag or an id can be a pseudonym: a keyed hash that still finds its events and goes with its subject](./retention-and-privacy/35-a-tag-or-an-id-can-be-a-pseudonym-a-keyed-hash-that-still.md)
 - [ ] [36 - A stored payload can be rewritten on purpose, to adopt protection or to redact, and leaves a record](./retention-and-privacy/36-a-stored-payload-can-be-rewritten-on-purpose-to-adopt.md)
-- [ ] [37 - A subject's processing can be restricted: the data stays and commands about them are refused](./retention-and-privacy/37-a-subject-s-processing-can-be-restricted-the-data-stays-and.md)
 - [ ] [38 - Retention rules end data on a schedule, an erasure waits for a duty to keep, and a hold stops both](./retention-and-privacy/38-retention-rules-end-data-on-a-schedule-an-erasure-waits-for.md)
 - [ ] [40 - A test can show a subject is gone: nothing the framework stores still holds their values](./retention-and-privacy/40-a-test-can-show-a-subject-is-gone-nothing-the-framework.md)
 - [ ] [44 - A policy says what each category of data requires, and a model that breaks it is refused at start](./retention-and-privacy/44-a-policy-says-what-each-category-of-data-requires-and-a.md)
