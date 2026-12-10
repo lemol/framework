@@ -80,7 +80,7 @@ preset.settings;
 // [{ setting: "protection", value: ["encrypted", "kept-apart"],
 //    preset: "gdpr", from: "preset", clause: "GDPR Art. 32(1)(a)" }, …]
 
-yield* checkPolicy(preset.policy, { sources, projections, queues, access });
+yield* checkPolicy(preset.policy, { sources, projections, queues, access, erasure: { sources } });
 ```
 
 `combine` takes the stricter of two settings. Where two presets ask for

@@ -43,6 +43,14 @@ test("the obligation table covers public privacy capabilities", () => {
 	expect(guide).not.toMatch(/\b(?:compliant|validated|anonymised)\b/i);
 });
 
+test("the preset policy example supplies erasure sources", () => {
+	const guide = readFileSync("docs/personal-data.md", "utf8");
+
+	expect(guide).toContain(
+		"checkPolicy(preset.policy, { sources, projections, queues, access, erasure: { sources } })",
+	);
+});
+
 test("core policy and declaration exports are included in coverage", () => {
 	for (const name of [
 		"definePolicy",
