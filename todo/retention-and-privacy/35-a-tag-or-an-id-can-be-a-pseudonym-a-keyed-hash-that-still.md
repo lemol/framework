@@ -54,3 +54,60 @@ Extend `examples/campus` or the example that forgets a customer: a unique addres
 **Done when.** A value can be kept unique and findable without being stored, and stops being findable when its subject is forgotten, and `bun run check` passes.
 
 **Out of scope.** Searching by prefix, range or similarity; encrypting an aggregate's id; format-preserving encryption.
+
+**Decisions.** Recorded before building.
+
+- **Length: 128 bits, 22 base64url characters, fixed.** A false "already
+  taken" for a new value comes with probability about n / 2^bits, n being the
+  values already tagged: at 72 bits (the 12 characters of the sketch) a
+  billion addresses give 2·10⁻¹³ per registration and a pair colliding
+  somewhere about 10⁻⁴; at 128 bits both are past any scale. Truncating buys
+  no privacy worth the collisions: the hash is kept secret by its key, and
+  whoever holds the key confirms a guessed address at any length long enough
+  to be usable. The string is `<namespace>:p<version>.<22 characters>`.
+- **`SequencedEvent.tags` holds the tags the index holds now.** `forget`
+  deletes a forgotten subject's personal tags from the tags table; a read
+  after it neither finds the event by such a tag nor lists the tag on it. So a
+  query naming the tag before `forget` and the same query after it disagree,
+  on purpose: the tag is an index beside the log, not history, and the
+  address being free again is the point. The event, its position and its
+  other tags do not change, so a position read before `forget` stays valid as
+  a condition's `after`; a projection folds events by aggregate type, not by
+  tag, so a rebuild gives what it gave.
+- **A key version is for good; rewriting old tags is not offered.** The store
+  never held the value, so it has nothing to hash again. A namespace lists one
+  or more key versions; `pseudonym` writes under the newest, and
+  `pseudonymsOf` answers one string per listed version, so a query or
+  condition names them all (its items are OR-ed) and a value tagged under an
+  old key still counts. A version is dropped from the list only when no tag
+  made under it needs finding any more.
+- **No random token beside the keyed hash.** A random token is found again
+  only through a table from value to token, which holds the value or its
+  keyed hash: the problem back again. Keeping a value apart (framework:33)
+  already gives a random reference where nothing has to be found by value.
+  The README says that a keyed hash, being derived from the person's data, is
+  not a Safe Harbor code (45 CFR 164.514(c)).
+- **Where it lives.** `personalTag(tag, subject)` is in `core`: a tag of a
+  `TaggedEvent` is a string or a `PersonalTag`. `Pseudonyms` is in `privacy`,
+  HMAC-SHA-256 over `namespace NUL normalized value` (so one key reused across
+  namespaces still gives another hash), with normalizers `trim`,
+  `lower-case`, `digits-only`, `nfkc` or a function, applied in order. Its key
+  is 32 bytes, from `Config.redacted` (base64) or unwrapped by `KeyWrap` under
+  the key id `$pseudonym/<namespace>` and its version.
+- **Which tags are personal is a table beside the tags table**,
+  `<events>_personal_tags (global_seq, tag, subject)`, made by the tags-table
+  makers (`makePgEventTagsTableSql`, `makeEventTagsTableSql`). A log whose
+  tags table predates it still appends plain tags; an append with a personal
+  tag is refused, naming the maker. `forget` deletes, in its transaction or
+  batch, the subject's tag rows, their personal rows, and on Postgres a tag's
+  lock row once no tag row is left (an append that finds its lock row gone
+  makes it again). `Forgotten.tagsDeleted` counts the tag rows.
+- **A personal tag of a forgotten subject is refused** with
+  `SubjectForgotten`: on Postgres under a shared hold of the lock `forget`
+  takes on the subject, so the two serialize; on SQLite in the write
+  transaction; on D1 by a guard statement in the batch.
+- **Ids.** `assertOpaqueIds(events)` in `testing` throws naming every
+  aggregate id or `actor` shaped like an email address (something `@`
+  something) or a phone number (7 to 15 digits, with `+`, spaces, dots,
+  dashes and brackets allowed). A purely numeric id that long reads as a phone
+  number too; prefix it.

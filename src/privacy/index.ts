@@ -49,4 +49,5 @@ export * from "./encrypted";
 export * from "./kept-apart";
 export * from "./subjects";
 export * from "./access";
+export * from "./pseudonym";
 export * from "./erasure";

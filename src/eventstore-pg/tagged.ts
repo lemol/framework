@@ -22,9 +22,13 @@ import {
 	emptyMetadata,
 	encodePayload,
 	eventTypeOf,
+	forgottenStream,
+	personalTagsOf,
 	serializationError,
 	storageError,
+	subjectForgotten,
 	subjectsOfEvent,
+	tagValue,
 	toSafeInteger,
 	untaggedConditionItem,
 } from "@lemol/framework/core";
@@ -37,6 +41,7 @@ import { type QueryPosition, matchingSequences } from "./query";
 import { makePgEventStoreReader } from "./reader";
 import {
 	DEFAULT_EVENTS_TABLE,
+	personalTagsTableName,
 	quoteIdentifier,
 	subjectsTableName,
 	tagLocksTableName,
@@ -89,6 +94,10 @@ interface PendingEvent {
 	readonly payload: Schema.Json;
 	readonly occurred_at: string;
 	readonly tags: ReadonlyArray<string>;
+	readonly personal: ReadonlyArray<{
+		readonly tag: string;
+		readonly subject: string;
+	}>;
 }
 
 interface AppendedRow {
@@ -152,9 +161,11 @@ const makePgTaggedStore = Effect.fnUntraced(function* <Event>(
 	// trip to `to_regclass`. An absence is probed again, so a table created
 	// later is indexed from then on without rebuilding the store.
 	let subjectIndexPresent = false;
+	let personalTagsPresent = false;
 	const table = sql(tableName);
 	const tags = sql(tables.tags);
 	const locks = sql(tagLocksTableName(tableName));
+	const personalTags = sql(personalTagsTableName(tableName));
 	const upcasters = config.upcasters ?? {};
 	const aggregateType = config.aggregateType;
 	const transform = config.payload;
@@ -193,14 +204,39 @@ const makePgTaggedStore = Effect.fnUntraced(function* <Event>(
 		return { events, position: result.position };
 	});
 
-	/** The rows of these tags, created if missing and locked in tag order. */
-	const lockTags = (keys: ReadonlyArray<string>, mode: "UPDATE" | "SHARE") =>
-		sql`
-			SELECT tag FROM ${locks}
-			WHERE tag IN (SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::text::jsonb))
-			ORDER BY tag
-			FOR ${sql.literal(mode)}
-		`;
+	/** Creates the rows of these tags that are missing, in tag order. */
+	const createTags = (keys: ReadonlyArray<string>) => sql`
+		INSERT INTO ${locks} (tag)
+		SELECT k.tag FROM jsonb_array_elements_text(${JSON.stringify(keys)}::text::jsonb) AS k(tag)
+		ORDER BY k.tag
+		ON CONFLICT (tag) DO NOTHING
+	`;
+
+	/**
+	 * The rows of these tags, locked in tag order. `forget` deletes the row of
+	 * a tag it left no event under; one deleted between the insert and the
+	 * lock is made again and locked, so no append goes on without its rows.
+	 */
+	const lockTags = (
+		keys: ReadonlyArray<string>,
+		mode: "UPDATE" | "SHARE",
+	): Effect.Effect<void, SqlError> =>
+		Effect.gen(function* () {
+			const locked = yield* sql<{ readonly tag: string }>`
+				SELECT tag FROM ${locks}
+				WHERE tag IN (SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::text::jsonb))
+				ORDER BY tag
+				FOR ${sql.literal(mode)}
+			`;
+
+			if (locked.length === keys.length) return;
+
+			const found = new Set(locked.map((row) => row.tag));
+			const missing = keys.filter((key) => !found.has(key));
+
+			yield* createTags(missing);
+			yield* lockTags(missing, mode);
+		});
 
 	const appendIf = Effect.fn("TaggedEventStore.appendIf")(function* (
 		events: ReadonlyArray<TaggedEvent<Event>>,
@@ -239,8 +275,32 @@ const makePgTaggedStore = Effect.fnUntraced(function* <Event>(
 				event_type: eventTypeOf(event),
 				payload: encoded.success,
 				occurred_at: (config.occurredAt?.(event) ?? now).toISOString(),
-				tags: uniqueSorted(tags),
+				tags: uniqueSorted(tags.map(tagValue)),
+				personal: personalTagsOf(tags),
 			});
+		}
+
+		const personalSubjects = uniqueSorted(
+			pending.flatMap((event) => event.personal.map((each) => each.subject)),
+		);
+
+		if (personalSubjects.length > 0 && !personalTagsPresent) {
+			const [found] = yield* sql<{ readonly present: boolean }>`
+				SELECT to_regclass(${quoteIdentifier(personalTagsTableName(tableName))}) IS NOT NULL AS present
+			`.pipe(
+				Effect.mapError(toDataError("Failed to find the personal tags table")),
+			);
+
+			if (found?.present !== true) {
+				return yield* Effect.fail(
+					storageError(
+						`A personal tag needs the table ${personalTagsTableName(tableName)}: run installPgEventStore, or add a migration from makePgEventTagsTableSql`,
+						undefined,
+					),
+				);
+			}
+
+			personalTagsPresent = true;
 		}
 
 		const exclusive = condition
@@ -266,13 +326,41 @@ const makePgTaggedStore = Effect.fnUntraced(function* <Event>(
 				isWriteConflict(error) ? failed(error) : toDataError(message)(error);
 
 		const body = Effect.gen(function* () {
+			// Before any tag is locked: `forget` holds a subject's lock while it
+			// deletes their tags, so a personal tag either commits before it
+			// or waits and reads the marker. `forget` never waits on a writer
+			// holding this lock with one of its tags, so the order cannot
+			// deadlock.
+			if (personalSubjects.length > 0) {
+				for (const subject of personalSubjects) {
+					yield* sql`SELECT pg_advisory_xact_lock_shared(hashtext(${`${forgottenStream}/${subject}`}))`.pipe(
+						Effect.mapError(mapError("Failed to lock the tag's subject")),
+					);
+				}
+
+				const [gone] = yield* sql<{ readonly subject: string }>`
+					SELECT aggregate_id AS subject FROM ${table}
+					WHERE aggregate_type = ${forgottenStream}
+						AND event_type = 'SubjectForgotten'
+						AND aggregate_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(personalSubjects)}::text::jsonb))
+					LIMIT 1
+				`.pipe(Effect.mapError(mapError("Failed to read the tag's subject")));
+
+				if (gone !== undefined) {
+					const event = pending.find((each) =>
+						each.personal.some((tag) => tag.subject === gone.subject),
+					)!;
+
+					return yield* Effect.fail(
+						subjectForgotten(aggregateType, event.event_id, event.event_id),
+					);
+				}
+			}
+
 			if (every.length > 0) {
-				yield* sql`
-					INSERT INTO ${locks} (tag)
-					SELECT k.tag FROM jsonb_array_elements_text(${JSON.stringify(every)}::text::jsonb) AS k(tag)
-					ORDER BY k.tag
-					ON CONFLICT (tag) DO NOTHING
-				`.pipe(Effect.mapError(mapError("Failed to lock the tags")));
+				yield* createTags(every).pipe(
+					Effect.mapError(mapError("Failed to lock the tags")),
+				);
 
 				// Writers of a tag share its row; a condition on it waits for them
 				// all, and they for it.
@@ -330,7 +418,7 @@ const makePgTaggedStore = Effect.fnUntraced(function* <Event>(
 			const rows = yield* sql<AppendedRow>`
 				WITH pending AS (
 					SELECT * FROM jsonb_to_recordset(${JSON.stringify(written)}::text::jsonb)
-						AS p(ordinal integer, event_id uuid, event_type text, payload jsonb, occurred_at timestamptz, tags jsonb)
+						AS p(ordinal integer, event_id uuid, event_type text, payload jsonb, occurred_at timestamptz, tags jsonb, personal jsonb)
 				), inserted AS (
 					INSERT INTO ${table}
 						(event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
@@ -345,7 +433,17 @@ const makePgTaggedStore = Effect.fnUntraced(function* <Event>(
 					FROM inserted AS i
 					JOIN pending AS p ON p.event_id = i.event_id
 					CROSS JOIN LATERAL jsonb_array_elements_text(p.tags) AS t(tag)
-				)
+				)${
+					personalSubjects.length === 0
+						? sql``
+						: sql`, personal AS (
+					INSERT INTO ${personalTags} (global_seq, tag, subject)
+					SELECT i.global_seq, t.tag, t.subject
+					FROM inserted AS i
+					JOIN pending AS p ON p.event_id = i.event_id
+					CROSS JOIN LATERAL jsonb_to_recordset(p.personal) AS t(tag text, subject text)
+				)`
+				}
 				SELECT i.global_seq, i.transaction_id::text AS transaction_text, i.event_id::text AS event_id
 				FROM inserted AS i
 			`.pipe(Effect.mapError(mapError("Failed to append tagged events")));

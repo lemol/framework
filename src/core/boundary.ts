@@ -101,10 +101,61 @@ export const isConditionTooLarge = (
 ): error is ConditionTooLarge =>
 	(error as { readonly _tag?: unknown } | null)?._tag === "ConditionTooLarge";
 
+/**
+ * A tag that is a subject's: a pseudonym of their address, say. It finds the
+ * event like any tag; when the subject is forgotten, the erasure deletes it
+ * from the tags table, in the forgetting transaction, so the value is free
+ * again and gone from the index. The event itself stays in the log, with its
+ * other tags.
+ */
+export interface PersonalTag {
+	readonly _tag: "PersonalTag";
+	readonly tag: string;
+	readonly subject: string;
+}
+
+/** A tag of an event to append: a plain one, or one that is a subject's. */
+export type EventTag = string | PersonalTag;
+
+/** Marks `tag` of an event as `subject`'s, to go when they are forgotten. */
+export const personalTag = (tag: string, subject: string): PersonalTag => ({
+	_tag: "PersonalTag",
+	tag,
+	subject,
+});
+
+/** The string a query finds an event tag by. */
+export const tagValue = (tag: EventTag): string =>
+	typeof tag === "string" ? tag : tag.tag;
+
+/**
+ * The personal tags among an event's, once each by tag and subject, sorted. A
+ * tag given both plain and personal is personal.
+ */
+export const personalTagsOf = (
+	tags: ReadonlyArray<EventTag>,
+): ReadonlyArray<Omit<PersonalTag, "_tag">> => {
+	const unique = new Map<string, Omit<PersonalTag, "_tag">>();
+
+	for (const tag of tags) {
+		if (typeof tag === "string") continue;
+
+		unique.set(JSON.stringify([tag.tag, tag.subject]), {
+			tag: tag.tag,
+			subject: tag.subject,
+		});
+	}
+
+	// Code-unit order, as `toSorted()` puts plain tags in.
+	return [...unique.entries()]
+		.toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+		.map(([, tag]) => tag);
+};
+
 /** An event to append, with the tags a query will find it by. */
 export interface TaggedEvent<Event> {
 	readonly event: Event;
-	readonly tags: ReadonlyArray<string>;
+	readonly tags: ReadonlyArray<EventTag>;
 }
 
 /** An event as it lies in the log: its tags sorted, each once. */

@@ -29,20 +29,30 @@
  * read models flag the row, `SendOffer` fails with `ProcessingRestricted`
  * while `ChangeEmail` (allowed under restriction) still runs, and
  * `liftRestriction` restores `SendOffer` and clears the flag.
+ *
+ * Last, an address kept unique without being stored: claims of an address go
+ * through a tagged store, tagged with a pseudonym of it — a keyed hash under
+ * a key of its own, after trimming and lower-casing — marked as the
+ * claimant's with `personalTag`. A second claim spelt another way is refused
+ * by the conditional append; no table holds the address; forgetting the
+ * first claimant deletes their tag, and the address is claimed again.
  */
 import { randomBytes } from "node:crypto";
 import {
 	type AggregateModel,
+	decide,
 	decideWorkflow,
 	defineProjection,
 	on,
 	personal,
+	personalTag,
 } from "@lemol/framework/core";
 import {
 	type PgRepository,
 	installPgEventStore,
 	installSchema,
 	makePgRepository,
+	makePgTaggedEventStore,
 } from "@lemol/framework/eventstore-pg";
 import {
 	PgCommandBus,
@@ -51,9 +61,11 @@ import {
 } from "@lemol/framework/monolith-pg";
 import {
 	KeyWrap,
+	Pseudonyms,
 	type SubjectKeys,
 	encrypted,
 	layerLocalKeyWrap,
+	layerPseudonyms,
 	rewrapSubjectKeys,
 } from "@lemol/framework/privacy";
 import {
@@ -234,6 +246,64 @@ const customerWithSnapshots = {
 	...customerSource,
 	snapshots: { codec: CustomerState, schemaVersion: 1, every: 2 },
 } as const;
+
+// Who claimed an address. The address is declared and sealed like any
+// field; the tag that keeps it unique is a pseudonym of it.
+const EmailClaimed = Schema.TaggedStruct("EmailClaimed", {
+	id: Schema.String,
+	email,
+});
+
+const emailClaims = {
+	aggregateType: "EmailClaim",
+	events: Schema.toCodecJson(EmailClaimed),
+	schemaVersion: 1,
+	subject: "id",
+	protect: encrypted(),
+} as const;
+
+// One key for the email namespace, no subject's: from configuration, like the
+// master key. Kept for as long as a tag made under it has to be found.
+const PseudonymsLive = layerPseudonyms({
+	email: {
+		normalize: ["trim", "lower-case"],
+		keys: [
+			{
+				version: 1,
+				key: Config.succeed(Redacted.make(randomBytes(32).toString("base64"))),
+			},
+		],
+	},
+}).pipe(Layer.orDie);
+
+/** Claims the address for the customer, unless someone holds it already. */
+const claimEmail = (id: string, address: string) =>
+	Effect.gen(function* () {
+		const pseudonyms = yield* Pseudonyms;
+		const store = yield* makePgTaggedEventStore(emailClaims);
+		const tag = pseudonyms.pseudonym("email", address);
+
+		yield* decide(
+			store,
+			{
+				query: { items: [{ tags: [tag] }] },
+				initial: false,
+				evolve: () => true,
+			},
+			(taken) =>
+				taken
+					? Effect.fail({ _tag: "EmailTaken" as const })
+					: Effect.succeed([
+							{
+								event: { _tag: "EmailClaimed" as const, id, email: address },
+								// The customer's: it goes when they are forgotten.
+								tags: [personalTag(tag, id)],
+							},
+						]),
+		);
+
+		return tag;
+	});
 
 type CustomerRepository = PgRepository<string, Customer, CustomerEvent>;
 
@@ -532,7 +602,7 @@ const phaseAfterRotation = Effect.gen(function* () {
 	const mailing = yield* makePgProjector(mailingList);
 
 	const erasure = yield* makePgErasure({
-		sources: [customerWithSnapshots],
+		sources: [customerWithSnapshots, emailClaims],
 		projections: [directory],
 	});
 
@@ -696,6 +766,49 @@ const phaseAfterRotation = Effect.gen(function* () {
 	);
 	yield* say(`    rebuilt mailing list: ${formatRows(rebuilt)}`);
 
+	yield* say(
+		"8. An address kept unique by a pseudonymous tag, freed when its holder is forgotten",
+	);
+
+	const daveTag = yield* claimEmail("cust-4", "dave@example.org");
+	const refusedClaim = yield* Effect.result(
+		claimEmail("cust-5", "  Dave@Example.ORG "),
+	);
+
+	const claimError = Result.isFailure(refusedClaim)
+		? (refusedClaim.failure as { readonly _tag?: string })._tag
+		: undefined;
+
+	const stored = yield* sql<{ readonly row: string }>`
+		SELECT payload::text AS row FROM events
+		UNION ALL SELECT tag FROM events_tags
+		UNION ALL SELECT tag FROM events_tag_locks
+	`;
+
+	const addressStored = stored.some((each) => /dave@example/i.test(each.row));
+
+	yield* say(`    tag: ${daveTag.replace(/\..*/, ".…")}`);
+	yield* say(
+		`    a second claim, spelt another way, is refused: ${claimError}; address stored: ${addressStored}`,
+	);
+
+	const daveForgotten = yield* erasure.forget("cust-4", {
+		reason: "erasure request 2026-131",
+		actor: "dpo-2",
+	});
+
+	const tagsLeft = yield* sql<{ readonly count: string }>`
+		SELECT count(*)::text AS count FROM events_tags WHERE tag = ${daveTag}
+	`;
+
+	const reclaimed = yield* Effect.result(
+		claimEmail("cust-5", "  Dave@Example.ORG "),
+	);
+
+	yield* say(
+		`    cust-4 forgotten, tags deleted: ${daveForgotten.tagsDeleted}; claimed again by cust-5: ${Result.isSuccess(reclaimed)}`,
+	);
+
 	const erased = (customer: Customer) =>
 		customer.name === "" && customer.email === "erased@invalid.example";
 
@@ -726,6 +839,12 @@ const phaseAfterRotation = Effect.gen(function* () {
 		carolFlagged,
 		carolRestoredStatus,
 		carolCleared,
+		daveTagShape: /^email:p1\.[A-Za-z0-9_-]{22}$/.test(daveTag),
+		claimError,
+		addressStored,
+		daveTagsDeleted: daveForgotten.tagsDeleted,
+		daveTagsLeft: Number(tagsLeft[0]?.count ?? -1),
+		reclaimed: Result.isSuccess(reclaimed),
 	};
 });
 
@@ -734,7 +853,7 @@ const program = Effect.gen(function* () {
 	yield* installPgCommandBus();
 	yield* installPgSubscriptions();
 	yield* installPgSubjectKeys();
-	yield* installPgErasure({ sources: [customerWithSnapshots] });
+	yield* installPgErasure({ sources: [customerWithSnapshots, emailClaims] });
 	yield* installSchema(READ_MODELS_SQL);
 
 	const before = yield* Effect.scoped(phaseBeforeRotation).pipe(
@@ -743,6 +862,7 @@ const program = Effect.gen(function* () {
 
 	const after = yield* Effect.scoped(phaseAfterRotation).pipe(
 		Effect.provide(makeAppLayer(Master2Wrap)),
+		Effect.provide(PseudonymsLive),
 	);
 
 	return { ...before, ...after };
@@ -781,7 +901,13 @@ if (
 	result.offerError !== "ProcessingRestricted" ||
 	!result.carolFlagged ||
 	result.carolRestoredStatus !== "active" ||
-	!result.carolCleared
+	!result.carolCleared ||
+	!result.daveTagShape ||
+	result.claimError !== "EmailTaken" ||
+	result.addressStored ||
+	result.daveTagsDeleted !== 1 ||
+	result.daveTagsLeft !== 0 ||
+	!result.reclaimed
 ) {
 	throw new Error(`Unexpected outcome: ${JSON.stringify(result)}`);
 }

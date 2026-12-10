@@ -167,6 +167,13 @@ export const tagsTableName = (eventsTable: string): string =>
 export const tagLocksTableName = (eventsTable: string): string =>
 	derivedName(eventsTable, "_tag_locks");
 
+/**
+ * Where an events table records which of its tags are a subject's, for
+ * `forget` to delete them.
+ */
+export const personalTagsTableName = (eventsTable: string): string =>
+	derivedName(eventsTable, "_personal_tags");
+
 /** Where an events table keeps its subject index. */
 export const subjectsTableName = (eventsTable: string): string =>
 	derivedName(eventsTable, "_subjects");
@@ -204,12 +211,18 @@ export function makePgEventSubjectsTableSql(
  * append share-locks the row of every tag it writes and locks the row of every
  * tag in its condition for update, so a conditional append waits for every
  * writer that could add an event it would have to see.
+ *
+ * And a row per personal tag of an event, naming its subject (see
+ * `personalTag`): what `forget` deletes the subject's tags by. A log whose
+ * tags tables predate it appends plain tags still; run these again, or
+ * `installPgEventStore`, before appending a personal one.
  */
 export function makePgEventTagsTableSql(
 	eventsTable = DEFAULT_EVENTS_TABLE,
 ): ReadonlyArray<string> {
 	const tags = tagsTableName(eventsTable);
 	const locks = tagLocksTableName(eventsTable);
+	const personal = personalTagsTableName(eventsTable);
 
 	return [
 		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(tags)} (
@@ -222,6 +235,13 @@ export function makePgEventTagsTableSql(
 		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(locks)} (
     tag TEXT PRIMARY KEY
   )`,
+		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(personal)} (
+    global_seq BIGINT NOT NULL,
+    tag TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    PRIMARY KEY (global_seq, tag, subject)
+  )`,
+		`CREATE INDEX IF NOT EXISTS ${localName(personal, "_by_subject")} ON ${quoteIdentifier(personal)} (subject)`,
 	];
 }
 

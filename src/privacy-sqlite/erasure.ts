@@ -16,7 +16,9 @@ import {
 import {
 	SqliteAsyncDatabase,
 	SqliteDatabase,
+	eventPersonalTagsTableName,
 	eventSubjectsTableName,
+	eventTagsTableName,
 	makeEventSubjectsTableSql,
 	runSqliteImmediateTransaction,
 	uniqueConstraintOf,
@@ -460,9 +462,27 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 	const snapshots = options.snapshots ?? [];
 
 	const aggregatesOf = `SELECT e.aggregate_id FROM ${eventsTable} AS e JOIN ${subjectsTable} AS x ON x.event_id = e.event_id WHERE x.subject = ? AND e.aggregate_type = ?`;
+	const tagsTable = eventTagsTableName(eventsTable);
+	const personalTable = eventPersonalTagsTableName(eventsTable);
 
 	return {
 		eventsTable,
+		/** Present on a log whose tags tables know personal tags. */
+		personalTagsPresent: `SELECT name FROM sqlite_master WHERE type = 'table' AND name = '${personalTable.replaceAll("'", "''")}'`,
+		/**
+		 * The subject's personal tags, then every row naming those tags: the
+		 * first statement's changes are the tags deleted.
+		 */
+		deletePersonalTags: (subject: string): ReadonlyArray<BatchStatement> => [
+			{
+				sql: `DELETE FROM ${tagsTable} WHERE EXISTS (SELECT 1 FROM ${personalTable} AS p WHERE p.subject = ? AND p.global_seq = ${tagsTable}.global_seq AND p.tag = ${tagsTable}.tag)`,
+				params: [subject],
+			},
+			{
+				sql: `DELETE FROM ${personalTable} WHERE EXISTS (SELECT 1 FROM ${personalTable} AS p WHERE p.subject = ? AND p.global_seq = ${personalTable}.global_seq AND p.tag = ${personalTable}.tag)`,
+				params: [subject],
+			},
+		],
 		subjectsTable,
 		ledgerTable,
 		snapshots,
@@ -905,6 +925,15 @@ export const makeSqliteErasure = <
 
 					run(statements.deleteRestriction(subject));
 
+					let tagsDeleted = 0;
+
+					if (db.get(statements.personalTagsPresent) != null) {
+						const [tags, rows] = statements.deletePersonalTags(subject);
+
+						tagsDeleted = run(tags!);
+						run(rows!);
+					}
+
 					const stream = yield* Effect.fromResult(
 						inspectSubjectStream(
 							subject,
@@ -972,7 +1001,7 @@ export const makeSqliteErasure = <
 
 					const row = db.get(statements.readRequest, subject) as LedgerRow;
 
-					return { appended, snapshotsDeleted, row };
+					return { appended, snapshotsDeleted, tagsDeleted, row };
 				});
 
 				const result = yield* Effect.fromResult(
@@ -1000,6 +1029,7 @@ export const makeSqliteErasure = <
 						forgottenAt: request.forgottenAt ?? at,
 						appended: result.appended,
 						snapshotsDeleted: result.snapshotsDeleted,
+						tagsDeleted: result.tagsDeleted,
 					} satisfies Forgotten,
 					request,
 				};
@@ -1341,6 +1371,25 @@ export const makeSqliteAsyncErasure = <
 
 		let covered = expected.length === 0;
 
+		// A log whose tags tables predate personal tags holds none to delete.
+		// A positive answer is cached; an absence is asked again.
+		let personalTagsPresent = false;
+
+		const hasPersonalTags = Effect.suspend(() =>
+			personalTagsPresent
+				? Effect.succeed(true)
+				: Effect.map(
+						attempt("Failed to look for the personal tags", () =>
+							db.get(statements.personalTagsPresent),
+						),
+						(row) => {
+							personalTagsPresent = row != null;
+
+							return personalTagsPresent;
+						},
+					),
+		);
+
 		const requireCoverage = Effect.suspend(() =>
 			covered
 				? Effect.void
@@ -1409,6 +1458,15 @@ export const makeSqliteAsyncErasure = <
 					statements.deleteRestriction(subject),
 				];
 
+				// The tags go in the batch that appends the marker, after a tagged
+				// append's guard could read it: one that commits first is deleted
+				// here, one that commits after is refused by its guard.
+				const tagsAt = (yield* hasPersonalTags) ? batch.length : undefined;
+
+				if (tagsAt !== undefined) {
+					batch.push(...statements.deletePersonalTags(subject));
+				}
+
 				if (append) {
 					const eventId = crypto.randomUUID();
 					const payload = forgottenMarker(subject, forget);
@@ -1468,7 +1526,10 @@ export const makeSqliteAsyncErasure = <
 					.slice(snapshotsFrom, snapshotsFrom + statements.snapshots.length)
 					.reduce((sum, result) => sum + Number(result.affectedRows), 0);
 
-				return { appended: append, snapshotsDeleted, at };
+				const tagsDeleted =
+					tagsAt === undefined ? 0 : Number(results[tagsAt]?.affectedRows ?? 0);
+
+				return { appended: append, snapshotsDeleted, tagsDeleted, at };
 			});
 
 		const forgetOnce = (
@@ -1511,6 +1572,7 @@ export const makeSqliteAsyncErasure = <
 						forgottenAt: request.forgottenAt ?? result.at,
 						appended: result.appended,
 						snapshotsDeleted: result.snapshotsDeleted,
+						tagsDeleted: result.tagsDeleted,
 					} satisfies Forgotten,
 					request,
 				};

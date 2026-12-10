@@ -249,6 +249,12 @@ describe("examples", () => {
 					"mailing list, at the marker: cust-2 (bob+2@example.com)",
 				);
 				expect(result.output).toContain(
+					"a second claim, spelt another way, is refused: EmailTaken; address stored: false",
+				);
+				expect(result.output).toContain(
+					"cust-4 forgotten, tags deleted: 1; claimed again by cust-5: true",
+				);
+				expect(result.output).toContain(
 					"cust-1 loads erased: (, erased@invalid.example) at v3",
 				);
 				expect(result.output).toContain(

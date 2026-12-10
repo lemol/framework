@@ -412,6 +412,7 @@ describe.skipIf(!pgAvailable)("PgEventStoreReader", () => {
 			expect(tables.map((row) => row.table_name)).toEqual([
 				"race_checkpoints",
 				"race_events",
+				"race_events_personal_tags",
 				"race_events_tag_locks",
 				"race_events_tags",
 				"race_events_tombstones",

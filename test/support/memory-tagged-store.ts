@@ -7,6 +7,7 @@ import {
 	emptyMetadata,
 	eventTypeOf,
 	matchesQuery,
+	tagValue,
 	untaggedConditionItem,
 } from "@lemol/framework/core";
 import { Effect, type Schema } from "effect";
@@ -84,7 +85,7 @@ export const makeMemoryTaggedStore = <Event>(
 					return {
 						event,
 						stored,
-						tags: [...new Set(tags)].toSorted(),
+						tags: [...new Set(tags.map(tagValue))].toSorted(),
 						position,
 					};
 				});

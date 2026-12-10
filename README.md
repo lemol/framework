@@ -279,8 +279,9 @@ to type-check against the field. `label` names the field for what binds a
 stored value to its place, and defaults to the field's name.
 
 A subject's id is opaque: it ends up in the clear in indexes, markers and
-ledgers, so it is a generated id, never an email address. Nothing checks this;
-it is a rule for the application, not the schema.
+ledgers, so it is a generated id, never an email address. The schema does not
+check this; a test can, with `assertOpaqueIds` (see [Pseudonyms and opaque
+ids](#pseudonyms-and-opaque-ids)).
 
 `describePersonalData` lists the whole of what a system's sources hold — the
 raw material of a record of processing (GDPR Art. 30) — as JSON:
@@ -770,7 +771,9 @@ yield* erasure.verifyForgotten("cus-1");
 Durable Objects and libSQL (`makePgErasure`, `makeSqliteErasure`,
 `makeSqliteAsyncErasure`). In it, it destroys the subject's keys, appends the
 marker, runs the inline projections' `forget`, deletes the snapshot of every
-aggregate the subject index names, and closes the request in the ledger. On
+aggregate the subject index names, deletes the subject's personal tags
+(`tagsDeleted`; see [Pseudonyms and opaque ids](#pseudonyms-and-opaque-ids)),
+and closes the request in the ledger. On
 Postgres it takes the subject's key row before it writes anything: an append
 of a protected source reads that row in its own transaction, so it either
 commits before the marker or fails with `SubjectForgotten`, on every instance,
@@ -927,6 +930,97 @@ yield* erasure.liftRestriction("cus-1", {
   not intercept queries against application read-model tables; use the
   projection's `restrict`/`liftRestriction` hooks to flag or hide rows, or
   check `subjectStatus(subject)` on query paths the framework does not see.
+
+### Pseudonyms and opaque ids
+
+Encryption covers a payload's fields. It does not cover what has to stay
+findable: a tag such as an email address that a [conditional
+append](#rules-across-entities-tags-and-a-conditional-append) keeps unique,
+or an idempotency key made from a phone number. Those sit in the clear in the
+tags table and its indexes. A pseudonym keeps the value findable without
+storing it: a keyed hash, the same on every instance that has the key.
+
+```ts
+import { decide, personalTag } from "@lemol/framework/core";
+import { Pseudonyms, layerPseudonyms } from "@lemol/framework/privacy";
+
+// One key per namespace, no subject's; its version goes in the string.
+const PseudonymsLive = layerPseudonyms({
+	email: {
+		normalize: ["trim", "lower-case"],
+		keys: [{ version: 1, key: Config.redacted("EMAIL_PSEUDONYM_KEY") }],
+	},
+});
+
+const pseudonyms = yield* Pseudonyms;
+const emailTag = pseudonyms.pseudonym("email", command.email);
+// "email:p1.Nq0x3c2cF4wV1yZQm8Tq6A"
+
+yield* decide(
+	store,
+	{ query: { items: [{ tags: [emailTag] }] }, initial: false, evolve: () => true },
+	(taken) =>
+		taken
+			? Effect.fail({ _tag: "EmailTaken" })
+			: Effect.succeed([
+					{
+						event: { _tag: "CustomerRegistered", id, email: command.email },
+						// The customer's: it goes when they are forgotten.
+						tags: [personalTag(emailTag, id)],
+					},
+				]),
+);
+```
+
+- **What it is.** HMAC-SHA-256 under the namespace's key, over the namespace
+  and the normalized value, cut to 128 bits: `<namespace>:p<version>.<22
+  characters>`. At that length a false "already taken" is out of reach at any
+  scale; shorter would leak no less to whoever holds the key, and collide
+  more. `normalize` brings two spellings of one value together — `trim`,
+  `lower-case`, `digits-only`, `nfkc`, or a function — in the order given.
+- **Its key.** 32 bytes per namespace, from `Config.redacted` (base64), or
+  wrapped by the [`KeyWrap`](#cryptographic-modules-and-keywrap) in context
+  (`{ version, wrapped }`, made by `wrapPseudonymKey`), read once when the
+  layer is built. `makePseudonyms` takes the bytes themselves, for tests.
+- **It is not anonymous.** Whoever holds the key — the application, and
+  anyone who reads its configuration — reverses a pseudonym by hashing a guess
+  and comparing, and an address is easy to guess. A keyed hash is personal
+  data for them (EDPB Guidelines 02/2025 on pseudonymisation, para 52).
+  Without the key it reveals nothing but equality. Derived from the person's
+  data, it is not a code HIPAA's Safe Harbor accepts (45 CFR 164.514(c)); a
+  random reference is, such as the one a value kept out of the log
+  (`KeptValues`) is stored under — but nothing finds a value by it.
+- **What `forget` does to it.** `personalTag(tag, subject)` marks a tag of an
+  event as a subject's. `forget` deletes the subject's personal tags from the
+  tags table in its transaction or batch, and on Postgres the tag's lock row
+  once no event carries the tag. The address is then free, and its hash is in
+  no table. The event stays in the log with its other tags: a tag is an index
+  beside the log, not history, so a query naming the tag finds the event
+  before `forget` and not after, and `SequencedEvent.tags` lists what the index
+  holds now. A position read before `forget` stays a valid `after`. An append
+  with a personal tag of a forgotten subject fails with `SubjectForgotten`, on
+  every instance: on Postgres it waits for a `forget` running at the time.
+- **Changing the key.** A version is for good: the store never held the
+  value, so nothing can hash it again. List the new key beside the old one; the
+  newest writes, and `pseudonymsOf(namespace, value)` answers the value under
+  every version, newest first, for a query to name them all as items (which
+  are OR-ed). Drop a version once no tag made under it needs finding.
+- **Tables.** The personal tags are recorded in `<events>_personal_tags`, made
+  by `makePgEventTagsTableSql` (and `installPgEventStore`) and by
+  `makeEventTagsTableSql` on SQLite and D1. A log whose tags tables predate it
+  appends plain tags still and refuses a personal one, naming the maker; on
+  SQLite and D1, `makeEventPersonalTagsTableSql` is that table alone.
+
+An aggregate's id, an `actor` and an `onBehalfOf` are stored in the clear for
+good: no key covers them and `forget` leaves them. Keep them generated ids,
+and a natural key that has to be found in a tag, as a pseudonym.
+`assertOpaqueIds(events)` from `testing` throws naming every one shaped like
+an email address or a phone number; a purely numeric id of 7 digits or more
+reads as a phone number, so give such an id a prefix.
+
+[`examples/pg-forget`](examples/pg-forget/main.ts) keeps an address unique
+this way, refuses a second claim spelt another way, forgets the first
+claimant, and lets the address be claimed again.
 
 ## Archiving and tombstoning an aggregate
 
@@ -1758,6 +1852,12 @@ dispatch's transaction, as an aggregate append is.
   appends nothing — and a repeated key answers with it without writing
   again.
 
+- **A value that is personal data goes in as a pseudonym.** A tag is
+  stored in the clear, in the tags table and its indexes. Tag an address
+  with `pseudonyms.pseudonym("email", address)` rather than the address, and
+  mark it `personalTag(tag, subject)`, so that `forget` deletes it: see
+  [Pseudonyms and opaque ids](#pseudonyms-and-opaque-ids).
+
 Reach for this when the rule's boundary is a question — "has anyone taken
 this name", "how many seats does this course have left, and how many
 courses does this student have" — rather than an entity. When the rule
@@ -1874,6 +1974,10 @@ one; `matchingGlobalSeqsSql` and `taggedConditionSql` build the query.
   `SqliteDatabase` service instance to the bus and the tagged store; a missing
   or different binding is refused before the decision is read. A SQLite decision
   must be the root dispatch; it cannot be cascaded from another workflow.
+- **A personal tag goes with its subject** on SQLite and D1 as on Postgres:
+  `forget` deletes it in its transaction or batch, and an append of one whose
+  subject is forgotten fails with `SubjectForgotten` — on D1 by a guard in the
+  append's batch. See [Pseudonyms and opaque ids](#pseudonyms-and-opaque-ids).
 
 ## Cloudflare D1
 

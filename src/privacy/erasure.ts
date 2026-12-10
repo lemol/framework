@@ -67,6 +67,11 @@ export interface Forgotten {
 	readonly appended: boolean;
 	/** The snapshot rows this call deleted. */
 	readonly snapshotsDeleted: number;
+	/**
+	 * The subject's personal tags this call deleted from the tags table (see
+	 * `personalTag`): the events stay, no longer found by them.
+	 */
+	readonly tagsDeleted: number;
 }
 
 export type ErasureStatus = "open" | "met" | "all";

@@ -51,10 +51,13 @@ import {
 	decodeStoredEvent,
 	emptyMetadata,
 	eventTypeOf,
+	forgottenStream,
 	lifecycleMigrationRequired,
+	personalTagsOf,
 	serializationError,
 	storageError,
 	streamDeleted,
+	tagValue,
 	toSafeInteger,
 	untaggedConditionItem,
 } from "@lemol/framework/core";
@@ -2800,8 +2803,34 @@ export const insertEventSubjects = (
 };
 
 /**
+ * Where the events of `eventsTable` record which of their tags are a
+ * subject's, for `forget` to delete them: see `personalTag`.
+ */
+export const eventPersonalTagsTableName = (eventsTable: string): string =>
+	`${eventsTable}_personal_tags`;
+
+/**
+ * One row per personal tag of an event, naming its subject. Part of
+ * `makeEventTagsTableSql`; on its own, it is the migration a log whose tags
+ * table predates it runs before appending a personal tag. Such a log still
+ * appends plain ones.
+ */
+export function makeEventPersonalTagsTableSql(eventsTable = "events"): string {
+	const personal = eventPersonalTagsTableName(eventsTable);
+
+	return `CREATE TABLE IF NOT EXISTS ${personal} (
+    global_seq INTEGER NOT NULL,
+    tag TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    PRIMARY KEY (global_seq, tag, subject)
+  );
+  CREATE INDEX IF NOT EXISTS ${personal}_by_subject ON ${personal} (subject);`;
+}
+
+/**
  * Tags of events in the log, each tag once per event, indexed by tag: a query
- * with a tag starts from the tags table instead of scanning the log.
+ * with a tag starts from the tags table instead of scanning the log. And,
+ * beside it, which of them are a subject's (`makeEventPersonalTagsTableSql`).
  */
 export function makeEventTagsTableSql(eventsTable = "events"): string {
 	const tags = eventTagsTableName(eventsTable);
@@ -2811,8 +2840,26 @@ export function makeEventTagsTableSql(eventsTable = "events"): string {
     tag TEXT NOT NULL,
     PRIMARY KEY (global_seq, tag)
   );
-  CREATE INDEX IF NOT EXISTS ${tags}_tag_seq_idx ON ${tags} (tag, global_seq);`;
+  CREATE INDEX IF NOT EXISTS ${tags}_tag_seq_idx ON ${tags} (tag, global_seq);
+  ${makeEventPersonalTagsTableSql(eventsTable)}`;
 }
+
+/** The refusal of a personal tag on a log without the table for it. */
+const personalTagsMissing = (eventsTable: string): DataError => {
+	const maker =
+		eventsTable === "events"
+			? "makeEventPersonalTagsTableSql()"
+			: `makeEventPersonalTagsTableSql(${JSON.stringify(eventsTable)})`;
+
+	return storageError(
+		`A personal tag needs the table ${eventPersonalTagsTableName(eventsTable)}: create it with ${maker}, part of makeEventTagsTableSql`,
+		undefined,
+	);
+};
+
+/** Whether a subject is forgotten: its marker is in the log. */
+const forgottenSubjectSql = (eventsTable: string): string =>
+	`SELECT aggregate_id AS subject FROM ${eventsTable} WHERE aggregate_type = '${forgottenStream}' AND event_type = 'SubjectForgotten' AND aggregate_id = ?`;
 
 export type { SqliteTaggedStatement, SqliteTaggedTables } from "./tagged-query";
 export { matchingGlobalSeqsSql, taggedConditionSql } from "./tagged-query";
@@ -2855,10 +2902,29 @@ interface PendingTaggedEvent {
 	readonly payload: Schema.Json;
 	readonly occurred_at: string;
 	readonly tags: ReadonlyArray<string>;
+	readonly personal: ReadonlyArray<{
+		readonly tag: string;
+		readonly subject: string;
+	}>;
 }
 
 const uniqueSortedTags = (values: Iterable<string>): ReadonlyArray<string> =>
 	[...new Set(values)].toSorted();
+
+/** Every subject a personal tag of these events names, once each. */
+const personalSubjectsOf = (
+	pending: ReadonlyArray<PendingTaggedEvent>,
+): ReadonlyArray<string> =>
+	uniqueSortedTags(
+		pending.flatMap((event) => event.personal.map((each) => each.subject)),
+	);
+
+/** The event of `pending` that carries a tag of `subject`. */
+const eventTaggedFor = (
+	pending: ReadonlyArray<PendingTaggedEvent>,
+	subject: string,
+): PendingTaggedEvent =>
+	pending.find((each) => each.personal.some((tag) => tag.subject === subject))!;
 
 /**
  * One `UNION ALL` branch per query item overflows SQLite's compound-SELECT
@@ -3220,7 +3286,8 @@ function makeSqliteTaggedStore<Event>(
 						event_type: eventTypeOf(event),
 						payload: encoded.success,
 						occurred_at: (config.occurredAt?.(event) ?? now).toISOString(),
-						tags: uniqueSortedTags(tags),
+						tags: uniqueSortedTags(tags.map(tagValue)),
+						personal: personalTagsOf(tags),
 					});
 				}
 
@@ -3245,10 +3312,52 @@ function makeSqliteTaggedStore<Event>(
 								query: condition.failIfEventsMatch,
 							};
 
+				const personalSubjects = personalSubjectsOf(pending);
+				const personalTable = eventPersonalTagsTableName(tableName);
+
 				const write = (): Result.Result<
 					ReadonlyArray<TaggedSequencedEvent<Event, number>>,
 					DataError | AppendConditionFailed | ConditionTooLarge
 				> => {
+					// Under the write lock: a `forget` either committed, and its
+					// marker is read here, or waits for this transaction.
+					if (personalSubjects.length > 0) {
+						const refused = Result.try({
+							try: (): DataError | undefined => {
+								const present = db.get(
+									"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+									personalTable,
+								);
+
+								if (present == null) return personalTagsMissing(tableName);
+
+								for (const subject of personalSubjects) {
+									if (db.get(forgottenSubjectSql(tableName), subject) == null) {
+										continue;
+									}
+
+									const event = eventTaggedFor(pending, subject);
+
+									return subjectForgotten(
+										aggregateType,
+										event.event_id,
+										event.event_id,
+									);
+								}
+
+								return undefined;
+							},
+							catch: (err): DataError =>
+								storageError("Failed to read the tags' subjects", err),
+						});
+
+						if (Result.isFailure(refused)) return Result.fail(refused.failure);
+
+						if (refused.success !== undefined) {
+							return Result.fail(refused.success);
+						}
+					}
+
 					if (checks) {
 						for (const check of checks.statements) {
 							const found = Result.try({
@@ -3360,6 +3469,24 @@ function makeSqliteTaggedStore<Event>(
 
 							if (Result.isFailure(tagged)) {
 								return Result.fail(tagged.failure);
+							}
+						}
+
+						for (const { tag, subject } of each.personal) {
+							const marked = Result.try({
+								try: () =>
+									db.run(
+										`INSERT INTO ${personalTable} (global_seq, tag, subject) VALUES (?, ?, ?)`,
+										seq.success,
+										tag,
+										subject,
+									),
+								catch: (err): DataError =>
+									storageError("Failed to append tagged events", err),
+							});
+
+							if (Result.isFailure(marked)) {
+								return Result.fail(marked.failure);
 							}
 						}
 
@@ -3525,6 +3652,8 @@ function makeSqliteAsyncTaggedStore<Event>(
 		// round trip to `sqlite_master`. An absence is probed again, so a
 		// table created later is indexed from then on.
 		let subjectIndexPresent = false;
+		let personalTagsPresent = false;
+		const personalTable = eventPersonalTagsTableName(tableName);
 
 		const maxParams = config.maxStatementParams ?? CONDITION_BINDING_BUDGET;
 
@@ -3801,7 +3930,8 @@ function makeSqliteAsyncTaggedStore<Event>(
 						event_type: eventTypeOf(event),
 						payload,
 						occurred_at: (config.occurredAt?.(event) ?? now).toISOString(),
-						tags: uniqueSortedTags(tags),
+						tags: uniqueSortedTags(tags.map(tagValue)),
+						personal: personalTagsOf(tags),
 					});
 				}
 
@@ -3886,7 +4016,63 @@ function makeSqliteAsyncTaggedStore<Event>(
 
 				if (indexPresent) subjectIndexPresent = true;
 
-				const statements: Array<BatchStatement> = [...guards];
+				const personalSubjects = personalSubjectsOf(pending);
+
+				if (personalSubjects.length > 0 && !personalTagsPresent) {
+					personalTagsPresent = yield* Effect.tryPromise({
+						try: () => hasEventSubjectsTableAsync(db, personalTable),
+						catch: (err): DataError =>
+							storageError("Failed to find the personal tags table", err),
+					});
+
+					if (!personalTagsPresent) {
+						return yield* Effect.fail(personalTagsMissing(tableName));
+					}
+				}
+
+				/** The first subject of a personal tag found forgotten, if any. */
+				const forgottenSubject = Effect.gen(function* () {
+					for (const subject of personalSubjects) {
+						const row = yield* Effect.tryPromise({
+							try: () =>
+								db.get<{ readonly subject: string } | undefined>(
+									forgottenSubjectSql(tableName),
+									subject,
+								),
+							catch: (err): DataError =>
+								storageError("Failed to read the tags' subjects", err),
+						});
+
+						if (row != null) return subject;
+					}
+
+					return undefined;
+				});
+
+				const refuseForgotten = (subject: string) => {
+					const event = eventTaggedFor(pending, subject);
+
+					return Effect.fail(
+						subjectForgotten(aggregateType, event.event_id, event.event_id),
+					);
+				};
+
+				const forgottenBefore = yield* forgottenSubject;
+
+				if (forgottenBefore !== undefined) {
+					return yield* refuseForgotten(forgottenBefore);
+				}
+
+				// A forget that commits after the read above refuses the batch
+				// here: each guard breaks a `NOT NULL` constraint when its
+				// subject's marker is in the log.
+				const statements: Array<BatchStatement> = [
+					...guards,
+					...personalSubjects.map((subject) => ({
+						sql: `INSERT INTO ${tagsTable} (global_seq, tag) SELECT NULL, NULL WHERE EXISTS (${forgottenSubjectSql(tableName)})`,
+						params: [subject],
+					})),
+				];
 
 				for (const each of pending) {
 					statements.push({
@@ -3911,6 +4097,13 @@ function makeSqliteAsyncTaggedStore<Event>(
 						statements.push({
 							sql: `INSERT INTO ${tagsTable} (global_seq, tag) SELECT global_seq, ? FROM ${tableName} WHERE event_id = ?`,
 							params: [tag, each.event_id],
+						});
+					}
+
+					for (const { tag, subject } of each.personal) {
+						statements.push({
+							sql: `INSERT INTO ${personalTable} (global_seq, tag, subject) SELECT global_seq, ?, ? FROM ${tableName} WHERE event_id = ?`,
+							params: [tag, subject, each.event_id],
 						});
 					}
 
@@ -3953,6 +4146,14 @@ function makeSqliteAsyncTaggedStore<Event>(
 								appendConditionFailed(condition.failIfEventsMatch, cause),
 							);
 						}
+					}
+
+					const forgottenSince = yield* forgottenSubject.pipe(
+						Effect.catch(() => Effect.succeed(undefined)),
+					);
+
+					if (forgottenSince !== undefined) {
+						return yield* refuseForgotten(forgottenSince);
 					}
 
 					const constraint = uniqueConstraintOf(cause);

@@ -20,8 +20,11 @@ import {
 	derivedName,
 	makePgEventSubjectsTableSql,
 	makePgProjectionVersions,
+	personalTagsTableName,
 	quoteIdentifier,
 	subjectsTableName,
+	tagLocksTableName,
+	tagsTableName,
 	transactional,
 	withSchemaLock,
 } from "@lemol/framework/eventstore-pg";
@@ -426,6 +429,61 @@ export const makePgErasure = <
 
 		const restrictionsTable = sql(restrictionsTableName);
 		const ledger = sql(options.ledgerTable ?? DEFAULT_LEDGER_TABLE);
+		const personalTagsName = personalTagsTableName(eventsTableName);
+		const personalTags = sql(personalTagsName);
+		const tags = sql(tagsTableName(eventsTableName));
+		const tagLocks = sql(tagLocksTableName(eventsTableName));
+
+		// A log whose tags tables predate personal tags holds none to delete.
+		// A positive answer is cached; an absence is asked again.
+		let personalTagsPresent = false;
+
+		/**
+		 * Deletes the subject's personal tags, their rows naming them, and the
+		 * lock row of a tag no event carries any more — but not one a writer
+		 * holds: that tag is in use again. Answers how many tags went.
+		 */
+		const deletePersonalTags = (subject: string) =>
+			Effect.gen(function* () {
+				if (!personalTagsPresent) {
+					const [found] = yield* sql<{ readonly present: boolean }>`
+						SELECT to_regclass(${literal(personalTagsName)}) IS NOT NULL AS present
+					`.pipe(asDataError("Failed to look for the personal tags"));
+
+					if (found?.present !== true) return 0;
+
+					personalTagsPresent = true;
+				}
+
+				const deleted = yield* sql<{ readonly tag: string }>`
+					WITH mine AS (
+						SELECT global_seq, tag FROM ${personalTags} WHERE subject = ${subject}
+					), gone AS (
+						DELETE FROM ${tags} AS t USING mine AS m
+						WHERE t.global_seq = m.global_seq AND t.tag = m.tag
+						RETURNING t.tag
+					), unmarked AS (
+						DELETE FROM ${personalTags} AS p USING mine AS m
+						WHERE p.global_seq = m.global_seq AND p.tag = m.tag
+					)
+					SELECT tag FROM gone
+				`.pipe(asDataError(`Failed to delete the personal tags of ${subject}`));
+
+				if (deleted.length === 0) return 0;
+
+				const values = [...new Set(deleted.map((row) => row.tag))];
+
+				yield* sql`
+					DELETE FROM ${tagLocks} WHERE tag IN (
+						SELECT l.tag FROM ${tagLocks} AS l
+						WHERE l.tag IN (SELECT jsonb_array_elements_text(${JSON.stringify(values)}::text::jsonb))
+							AND NOT EXISTS (SELECT 1 FROM ${tags} AS t WHERE t.tag = l.tag)
+						FOR UPDATE SKIP LOCKED
+					)
+				`.pipe(asDataError(`Failed to delete the tag locks of ${subject}`));
+
+				return deleted.length;
+			});
 
 		const snapshotsTables =
 			options.snapshotsTables ?? ([DEFAULT_SNAPSHOTS_TABLE] as const);
@@ -732,6 +790,7 @@ export const makePgErasure = <
 							asDataError(`Failed to clear the restriction of ${subject}`),
 						);
 
+						const tagsDeleted = yield* deletePersonalTags(subject);
 						const stream = yield* readSubjectStream(subject);
 						const appended = !stream.forgotten;
 
@@ -791,6 +850,7 @@ export const makePgErasure = <
 								forgottenAt: request.forgottenAt ?? now,
 								appended,
 								snapshotsDeleted,
+								tagsDeleted,
 							},
 							request,
 						};
