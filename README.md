@@ -742,10 +742,14 @@ const customers = defineProjection({
 	reset,
 });
 
-yield* installPgErasure();
+// Every source that writes to the log, with its snapshots' codec.
+const sources = [{ ...customerSource, snapshots: { codec: CustomerState } }];
+
+// Indexes what was written before the index, once, then records it covered.
+yield* installPgErasure({ sources });
 
 const erasure = yield* makePgErasure({
-	sources: [customerSource],
+	sources,
 	// The projections the bus runs inline: they forget in the same transaction.
 	projections: [customers],
 	// Kept where a restore of this database does not reach.
@@ -775,12 +779,40 @@ seen is recorded all the same: the marker is appended and a fence keeps a key
 from ever being made for them, so an erasure asked before any data arrives
 keeps it from arriving.
 
+What it asks of the application, and refuses otherwise:
+
+- **Every source with declared fields is protected.** An erasure made over
+  one without `protect: encrypted()` is refused: its events would stay
+  readable and nothing would hold off a write of them after the marker.
+- **The index covers the log.** `installPgErasure({ sources })` (and the
+  SQLite ones) indexes every event written before the subject index existed,
+  then records that the index covers the log; until then `forget` and
+  `verifyForgotten` fail rather than miss what the index does not know. On
+  Postgres the first run holds writers off the events table while it reads;
+  on D1 it sweeps again after recording, and is safe to run again.
+- **The marker's stream is the framework's.** No repository or tagged store
+  writes an aggregate type that starts with `$`, and `forget` takes only a
+  version-1 `SubjectForgotten` naming the subject for an earlier marker: any
+  other event in that stream is refused, not taken for one.
+- **On Postgres, a transaction of its own.** `forget` inside a caller's
+  transaction fails before it writes, since that transaction could roll the
+  erasure back after `onForgotten` was told; and the keys must be stored
+  through the erasure's own `SqlClient`, or the erasure is refused, since the
+  key could not go in the marker's transaction.
+
 - **Read models follow the marker.** `defineProjection({ forget })` runs when
   the projection reaches the marker: in the forgetting transaction when it is
   inline, at the marker when it is behind a checkpoint, and at the same place
   in a rebuild. A projection over a source with declared fields that has
   neither `forget` nor `forget: "nothing to do"` is refused where it is
-  defined.
+  defined. An inline version still building is fed by its projector, as the
+  bus feeds it, and `forget` reaches it inline once it has gone live. Every
+  partition of a partitioned projector reaches the marker, after its own
+  events before it — so a hook runs once per partition, and must be safe to
+  run again. A parked aggregate's retry, or a dead letter's, runs the hook
+  again for every subject it names whose marker the projector has passed. On
+  synchronous SQLite an inline hook must run synchronously: one that suspends
+  is stopped, and the erasure rolled back.
 - **Everyone else follows it too.** `forgottenSource` is the marker's stream as
   a source, so a process manager answers it with commands — which is how a
   system the subject's data was sent to is told (GDPR Art. 19):
@@ -790,19 +822,23 @@ keeps it from arriving.
   open with its `age`, so a deadline of a month can be watched. The ledger holds
   a subject's id and dates, nothing else.
 - **The evidence.** `verifyForgotten` answers with what of the subject the
-  framework's own tables still hold, by the subject index: an event still
-  readable — one of a source with no protection, or one whose key is not
-  destroyed — and a snapshot still holding a value sealed under the subject's
-  keys. Its answer, with the ledger's entry, shows the erasure was done.
+  framework's own tables still hold, by the subject index, read off the stored
+  values themselves: an event whose value at one of the subject's paths is in
+  the clear — one written before its source was protected — or sealed under a
+  key still alive; and a snapshot of one of the subject's aggregates holding
+  ciphertext under the subject's keys, or at a declared field anything but its
+  erased value. Each entry says why (`reason`). A snapshot is read through its
+  codec, so give the source its `snapshots: { codec }`; without it, a snapshot
+  found is reported as `unverifiable`. Its answer, with the ledger's entry,
+  shows the erasure was done.
 - **The id stays.** The marker, the index and the ledger hold the subject's id
   in the clear for good, and the marker its `reason`: an id is opaque, and a
   reason names the request, never the person.
 
 What `forget` cannot reach:
 
-- **Events of a source with no protection.** Their fields stay readable; only
-  `protect: encrypted()` makes a destroyed key erase them, and
-  `verifyForgotten` names every such event.
+- **Events written in the clear** before their source was protected stay
+  readable; `verifyForgotten` names every one.
 - **Backups, replicas, WAL and D1 Time Travel** hold the key until they age
   out (see [Backups, replicas, WAL and D1 Time
   Travel](#backups-replicas-wal-and-d1-time-travel)).
@@ -814,12 +850,19 @@ What `forget` cannot reach:
 
 **After a restore** from a backup older than a `forget`, the subject's key is
 back, and so is the database's ledger as it was: nothing in the restored
-database knows what came since. `onForgotten` is told each met request once
-`forget` returns; keep those entries where the restore does not reach — a
-separate store, an append-only file — and after the restore run
-`erasure.reapplyErasures(entries)`, which forgets each subject again. Then
-`verifyForgotten` for each is the evidence that the restore did not bring
-them back.
+database knows what came since. `onForgotten` is told the ledger's entry once
+the forgetting transaction has committed; keep those entries where the
+restore does not reach — a separate store, an append-only file — and after the
+restore run `erasure.reapplyErasures(entries)`, which forgets each subject
+again and puts the entry's own dates back in the ledger: when the request came
+in and when it was first met, not when it was replayed. Then `verifyForgotten`
+for each is the evidence that the restore did not bring them back.
+
+`onForgotten` is told on every `forget`, a rerun's included, and the entry is
+the same each time, since the ledger keeps its first dates: keep it keyed by
+subject, so a second telling changes nothing. A process that stops between
+the commit and the telling misses one; reconcile the copy against
+`erasureRequests({ status: "met" })` from time to time.
 
 ## Archiving and tombstoning an aggregate
 
