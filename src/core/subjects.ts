@@ -228,3 +228,16 @@ export const selectSubjectPaths = (
 
 	return out as Schema.Json;
 };
+
+/**
+ * Every value a declared path reaches in a payload, in order: one for a
+ * plain path, one per element under `[]`, none when the payload does not
+ * hold it.
+ */
+export const valuesAtSubjectPath = (
+	payload: Schema.Json,
+	path: string,
+): ReadonlyArray<Schema.Json> =>
+	locateSubjectPath(payload, parseSubjectPath(path)).map(
+		(found) => found.value,
+	);

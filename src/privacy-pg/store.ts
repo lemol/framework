@@ -81,7 +81,8 @@ const isoOf = (millis: number | undefined): string | null =>
 export const makePgSubjectKeyStore = Effect.fnUntraced(function* (
 	options: PgSubjectKeyStoreOptions = {},
 ) {
-	const sql = (yield* SqlClient).withoutTransforms();
+	const client = yield* SqlClient;
+	const sql = client.withoutTransforms();
 	const tableName = options.table ?? DEFAULT_SUBJECT_KEYS_TABLE;
 	const table = sql(tableName);
 	const quoted = quoteIdentifier(tableName);
@@ -116,6 +117,7 @@ export const makePgSubjectKeyStore = Effect.fnUntraced(function* (
 	`;
 
 	const store: SubjectKeyStore = {
+		transactionBinding: client,
 		insert: (row) => {
 			const insert = sql<{ readonly version: number }>`
 				INSERT INTO ${table}

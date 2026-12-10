@@ -183,6 +183,16 @@ const customerSource = {
 	protect: encrypted(),
 } as const;
 
+/**
+ * The source with its snapshots, as the repository and the erasure are given
+ * it: the snapshots' codec is how `verifyForgotten` tells a snapshot of
+ * erased values from one that still holds the customer.
+ */
+const customerWithSnapshots = {
+	...customerSource,
+	snapshots: { codec: CustomerState, schemaVersion: 1, every: 2 },
+} as const;
+
 type CustomerRepository = PgRepository<string, Customer, CustomerEvent>;
 
 const CustomerRepository = Context.Service<CustomerRepository>(
@@ -192,10 +202,9 @@ const CustomerRepository = Context.Service<CustomerRepository>(
 const CustomerRepositoryLive = Layer.effect(
 	CustomerRepository,
 	makePgRepository({
-		...customerSource,
+		...customerWithSnapshots,
 		evolve: evolveCustomer,
 		initial: initialCustomer,
-		snapshots: { codec: CustomerState, schemaVersion: 1, every: 2 },
 	}),
 );
 
@@ -451,7 +460,7 @@ const phaseAfterRotation = Effect.gen(function* () {
 	const mailing = yield* makePgProjector(mailingList);
 
 	const erasure = yield* makePgErasure({
-		sources: [customerSource],
+		sources: [customerWithSnapshots],
 		projections: [directory],
 	});
 
@@ -585,7 +594,7 @@ const program = Effect.gen(function* () {
 	yield* installPgCommandBus();
 	yield* installPgSubscriptions();
 	yield* installPgSubjectKeys();
-	yield* installPgErasure();
+	yield* installPgErasure({ sources: [customerWithSnapshots] });
 	yield* installSchema(READ_MODELS_SQL);
 
 	const before = yield* Effect.scoped(phaseBeforeRotation).pipe(

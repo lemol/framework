@@ -24,6 +24,7 @@ import {
 	type SyncProtection,
 	type PersonalSubject,
 	refuseProtectWithPayload,
+	refuseReservedAggregateType,
 	type EventSubject,
 	type PayloadContext,
 	isForgotten,
@@ -220,6 +221,7 @@ export function makeSQLiteRepository<
 	SqliteDatabase | R
 > {
 	refuseProtectWithPayload(config);
+	refuseReservedAggregateType(config);
 	const bound = config.protect?.bind({
 		aggregateType: config.aggregateType,
 		events: config.events,
@@ -482,6 +484,7 @@ export class SQLiteRepository<
 		private readonly config: SQLiteRepositoryConfig<Id, State, Event>,
 	) {
 		refuseProtectWithPayload(config);
+		refuseReservedAggregateType(config);
 
 		if (config.protect !== undefined) {
 			throw new Error(
@@ -2180,6 +2183,7 @@ export function makeAsyncSQLiteRepository<
 	SqliteAsyncDatabase | R
 > {
 	refuseProtectWithPayload(config);
+	refuseReservedAggregateType(config);
 	const bound = config.protect?.bind({
 		aggregateType: config.aggregateType,
 		events: config.events,
@@ -2924,6 +2928,7 @@ export function makeSqliteTaggedEventStore<Event, R = never>(
 	config: SqliteTaggedEventStoreConfig<Event, R>,
 ): Effect.Effect<SqliteTaggedEventStore<Event>, DataError, SqliteDatabase | R> {
 	refuseProtectWithPayload(config);
+	refuseReservedAggregateType(config);
 	const bound = config.protect?.bind({
 		aggregateType: config.aggregateType,
 		events: config.events,
@@ -3475,6 +3480,7 @@ export function makeSqliteAsyncTaggedEventStore<Event, R = never>(
 	SqliteAsyncDatabase | R
 > {
 	refuseProtectWithPayload(config);
+	refuseReservedAggregateType(config);
 	const bound = config.protect?.bind({
 		aggregateType: config.aggregateType,
 		events: config.events,

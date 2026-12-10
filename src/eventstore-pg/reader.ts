@@ -4,6 +4,7 @@ import {
 	Metrics,
 	SpanAttributes,
 	Spans,
+	forgottenStream,
 	setSeconds,
 } from "@lemol/framework/core";
 import { Clock, Duration, Effect } from "effect";
@@ -52,6 +53,10 @@ export interface EventFilter {
 	 * order survives. The hash is MD5 rather than Postgres's own `hashtext`,
 	 * whose output may change between major versions and would silently move
 	 * aggregates between partitions with different checkpoints.
+	 *
+	 * A `SubjectForgotten` marker falls in every partition: the subject's
+	 * data may sit in aggregates of any of them, and each reaches the marker
+	 * after its own events that came before it.
 	 */
 	readonly partition?: EventPartition | undefined;
 }
@@ -320,7 +325,7 @@ export const makePgEventStoreReader = Effect.fnUntraced(function* (
 
 		if (filter?.partition) {
 			clauses.push(
-				sql`mod(('x' || substr(md5(aggregate_id), 1, 8))::bit(32)::bigint, ${filter.partition.count}::bigint) = ${filter.partition.index}::bigint`,
+				sql`(aggregate_type = ${forgottenStream} OR mod(('x' || substr(md5(aggregate_id), 1, 8))::bit(32)::bigint, ${filter.partition.count}::bigint) = ${filter.partition.index}::bigint)`,
 			);
 		}
 

@@ -20,6 +20,7 @@ import type {
 } from "./protection";
 import { refuseProtectWithPayload } from "./protection";
 import { type StoredEvent, decodeStoredEvent } from "./stored";
+import { subjectsOfEvent } from "./subjects";
 import type { DataError, UpcasterRegistry } from "./types";
 
 /**
@@ -125,6 +126,14 @@ export interface ProjectionSource<
 	 * states what forgetting a subject does to it.
 	 */
 	readonly personal?: boolean | undefined;
+	/**
+	 * The subjects whose declared data a stored event of this source holds,
+	 * read off its stored payload: what a consumer that handles an event out
+	 * of its place in the log asks of each, to forget them again.
+	 */
+	readonly subjectsOf?:
+		| ((stored: StoredEvent) => ReadonlyArray<string>)
+		| undefined;
 }
 
 type HandlerError<Handler> = Handler extends (
@@ -519,8 +528,48 @@ function projectionSourceFromTransform<
 		apply,
 		prepare,
 		personal: declaresPersonal(source),
+		subjectsOf: (stored) => {
+			try {
+				return subjectsOfEvent({
+					events: source.events,
+					subject: source.subject,
+					eventType: stored.eventType,
+					payload: stored.payload,
+					aggregateId: stored.aggregateId,
+				}).map((entry) => entry.subject);
+			} catch {
+				return [];
+			}
+		},
 	};
 }
+
+/**
+ * The subjects a projection's sources find in events it handles out of
+ * their place in the log — a parked aggregate's, a dead letter — once the
+ * consumer has passed markers they may precede. A projection with no
+ * `forget` of its own has none to run again.
+ */
+export const subjectsNamedBy = (
+	projection: Projection<any, any, any>,
+	events: ReadonlyArray<StoredEvent>,
+): ReadonlyArray<string> => {
+	if (typeof projection.forget !== "function") return [];
+
+	const subjects = new Set<string>();
+
+	for (const event of events) {
+		for (const source of projection.sources) {
+			if (source.aggregateType !== event.aggregateType) continue;
+
+			for (const subject of source.subjectsOf?.(event) ?? []) {
+				subjects.add(subject);
+			}
+		}
+	}
+
+	return [...subjects];
+};
 
 /**
  * A read model's definition, free of any store: the same value runs inline in

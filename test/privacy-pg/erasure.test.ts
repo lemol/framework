@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
 import {
 	defineProjection,
 	forgottenSource,
@@ -15,9 +16,14 @@ import {
 	installPgEventStore,
 	installSchema,
 	makePgRepository,
+	makePgTaggedEventStore,
 } from "@lemol/framework/eventstore-pg";
 import { installPgCommandBus } from "@lemol/framework/monolith-pg";
-import { type ErasureRequest, encrypted } from "@lemol/framework/privacy";
+import {
+	type ErasureRequest,
+	SubjectKeyStore,
+	encrypted,
+} from "@lemol/framework/privacy";
 import {
 	installPgErasure,
 	installPgSubjectKeys,
@@ -29,12 +35,15 @@ import {
 	makePgProjector,
 } from "@lemol/framework/utils-pg";
 import {
+	Cause,
 	Deferred,
 	Duration,
 	Effect,
+	Exit,
 	Fiber,
 	Layer,
 	Result,
+	Schedule,
 	Schema,
 } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
@@ -48,6 +57,7 @@ import {
 	metadata,
 	registered,
 } from "../support/customer";
+import { eventually } from "../support/eventually";
 import {
 	type PgDriverName,
 	type PgFixture,
@@ -119,11 +129,16 @@ const holdsAda = (
 	rows: ReadonlyArray<{ readonly name: string; readonly email: string }>,
 ) => rows.some((row) => row.name === "Ada" || row.email.includes("ada"));
 
-const makeCustomerRepository = makePgRepository({
+/** The source as the erasure is given it: with its snapshots' codec. */
+const customerConfig = {
 	...protectedCustomer,
+	snapshots: { codec: CustomerState, schemaVersion: 1, every: 2 },
+} as const;
+
+const makeCustomerRepository = makePgRepository({
+	...customerConfig,
 	evolve: evolveCustomer,
 	initial: initialCustomer,
-	snapshots: { codec: CustomerState, schemaVersion: 1, every: 2 },
 });
 
 const keysLayer = (cacheFor: Duration.Input = "1 hour") =>
@@ -195,7 +210,7 @@ const install = (pg: PgFixture) =>
 		Effect.gen(function* () {
 			yield* installPgEventStore();
 			yield* installPgSubjectKeys();
-			yield* installPgErasure();
+			yield* installPgErasure({ sources: [customerConfig] });
 			yield* installPgSubscriptions();
 			yield* installPgCommandBus();
 			yield* installSchema([CUSTOMERS_SQL]);
@@ -221,7 +236,7 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 					Effect.gen(function* () {
 						const customers = yield* seed;
 						const erasure = yield* makePgErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 						});
 
 						const before = yield* snapshotIds;
@@ -272,7 +287,7 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 					Effect.gen(function* () {
 						yield* seed;
 						const erasure = yield* makePgErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 						});
 
 						const first = yield* erasure.forget("cus-1", forgetOptions);
@@ -307,7 +322,7 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 						yield* projector.catchUp;
 
 						const erasure = yield* makePgErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 							projections: [inline],
 						});
 
@@ -334,7 +349,7 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 					Effect.gen(function* () {
 						const customers = yield* seed;
 						const erasure = yield* makePgErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 							projections: [failing],
 						});
 
@@ -375,7 +390,7 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 						const projector = yield* makePgProjector(projection);
 
 						const erasure = yield* makePgErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 						});
 
 						// Registered, then held on the email change it already
@@ -431,7 +446,7 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 
 				await nodes[1]!.run(
 					Effect.flatMap(
-						makePgErasure({ sources: [protectedCustomer] }),
+						makePgErasure({ sources: [customerConfig] }),
 						(erasure) => erasure.forget("cus-1", forgetOptions),
 					),
 				);
@@ -505,7 +520,7 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 						});
 
 						const erasure = yield* makePgErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 						});
 
 						yield* erasure.forget("cus-1", forgetOptions);
@@ -532,7 +547,7 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 						yield* seed;
 
 						const erasure = yield* makePgErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 						});
 
 						const receivedAt = new Date(Date.now() - 20 * 24 * 3600 * 1000);
@@ -591,7 +606,7 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 						const customers = yield* seed;
 
 						const erasure = yield* makePgErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 						});
 
 						const kept = yield* sql<{
@@ -610,7 +625,7 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 						yield* sql`DELETE FROM snapshots WHERE aggregate_id = 'cus-1'`;
 						yield* sql`
 							INSERT INTO snapshots (aggregate_type, aggregate_id, version, schema_version, payload, created_at)
-							VALUES ('Customer', 'cus-1', 2, 1, ${kept[0]!.payload}::jsonb, now())
+							VALUES ('Customer', 'cus-1', 2, 1, ${kept[0]!.payload}::text::jsonb, now())
 						`;
 
 						const putBack = yield* erasure.verifyForgotten("cus-1");
@@ -631,15 +646,34 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 						kind: "snapshot",
 						table: "snapshots",
 						aggregate: ["Customer", "cus-1"],
+						reason: "sealed",
 					},
 				]);
 			});
 
-			it("names every event of a source with no protection: forgetting cannot reach them", async () => {
+			it("refuses to be made over a source with declared fields and no protection", async () => {
+				const node = await pg.node(keysLayer());
+
+				const made = await node.run(
+					Effect.result(makePgErasure({ sources: [customerSource] })),
+				);
+
+				expect(Result.isFailure(made)).toBe(true);
+				expect(Result.isFailure(made) && made.failure.message).toMatch(
+					/Customer declares personal fields and is not protected/,
+				);
+			});
+
+			it("names an event written in the clear before its source was protected, and a readable snapshot put back", async () => {
 				const node = await pg.node(keysLayer());
 
 				const result = await node.run(
 					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+
+						yield* seed;
+
+						// Written before the source was protected: in the clear.
 						const plain = yield* makePgRepository({
 							...customerSource,
 							evolve: evolveCustomer,
@@ -647,28 +681,459 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 						});
 
 						yield* plain.save(
+							"cus-3",
+							0,
+							[registered("cus-3", "Cy", "cy@example.org")],
+							metadata,
+						);
+
+						const customers = yield* makeCustomerRepository;
+
+						yield* customers.save(
+							"cus-3",
+							1,
+							[emailChanged("cus-3", "cy+2@example.org")],
+							metadata,
+						);
+
+						const erasure = yield* makePgErasure({
+							sources: [customerConfig],
+						});
+
+						yield* erasure.forget("cus-3", forgetOptions);
+						yield* erasure.forget("cus-1", forgetOptions);
+
+						const legacy = yield* erasure.verifyForgotten("cus-3");
+
+						const [key] = yield* sql<{
+							readonly key_id: string;
+						}>`SELECT key_id FROM subject_keys WHERE subject = 'cus-1'`;
+
+						// In the clear, and a name that only looks sealed.
+						yield* sql`
+							INSERT INTO snapshots (aggregate_type, aggregate_id, version, schema_version, payload, created_at)
+							VALUES ('Customer', 'cus-1', 2, 1, ${JSON.stringify({
+								id: "cus-1",
+								name: "Ada",
+								email: "ada@example.org",
+								active: true,
+							})}::text::jsonb, now())
+						`;
+
+						const readable = yield* erasure.verifyForgotten("cus-1");
+
+						yield* sql`
+							UPDATE snapshots SET payload = ${JSON.stringify({
+								id: "cus-1",
+								name: `Ada pd1.A256GCM.${key!.key_id}.1.`,
+								email: "erased@invalid.example",
+								active: true,
+							})}::text::jsonb WHERE aggregate_id = 'cus-1'
+						`;
+
+						const lookalike = yield* erasure.verifyForgotten("cus-1");
+
+						return { legacy, readable, lookalike };
+					}),
+				);
+
+				expect(result.legacy.remaining).toEqual([
+					expect.objectContaining({
+						kind: "event",
+						aggregate: ["Customer", "cus-3"],
+						reason: "readable",
+					}),
+				]);
+				expect(result.readable.remaining).toEqual([
+					{
+						kind: "snapshot",
+						table: "snapshots",
+						aggregate: ["Customer", "cus-1"],
+						reason: "readable",
+					},
+				]);
+				expect(result.lookalike.remaining).toEqual([
+					expect.objectContaining({ kind: "snapshot", reason: "readable" }),
+				]);
+			});
+
+			it("indexes a log written before its index, and forgets what it finds there", async () => {
+				const node = await pg.node(keysLayer());
+
+				const result = await node.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+
+						// An old store: no index, no coverage.
+						yield* sql`DROP TABLE events_subjects, events_subjects_coverage`;
+
+						const customers = yield* seed;
+
+						yield* customers.save(
+							"cus-2",
+							2,
+							[
+								{
+									_tag: "CustomerReferred",
+									id: "cus-2",
+									referrerId: "cus-1",
+									note: "met at a fair",
+									referrerName: "Ada",
+									comment: "",
+								},
+							],
+							metadata,
+						);
+
+						const erasure = yield* makePgErasure({
+							sources: [customerConfig],
+						});
+
+						const before = yield* Effect.result(
+							erasure.forget("cus-1", forgetOptions),
+						);
+
+						const markersBefore = yield* markerCount("cus-1");
+
+						yield* installPgErasure({ sources: [customerConfig] });
+
+						const indexed = yield* sql<{
+							readonly aggregate_id: string;
+							readonly subject: string;
+							readonly paths: string;
+						}>`
+							SELECT e.aggregate_id, x.subject, x.paths::text AS paths
+							FROM events_subjects x JOIN events e ON e.event_id = x.event_id
+							WHERE x.subject = 'cus-1' ORDER BY e.global_seq
+						`;
+
+						const forgotten = yield* erasure.forget("cus-1", forgetOptions);
+						const snapshots = yield* snapshotIds;
+						const verified = yield* erasure.verifyForgotten("cus-1");
+
+						// Run again, it changes nothing.
+						yield* installPgErasure({ sources: [customerConfig] });
+
+						return {
+							before,
+							markersBefore,
+							indexed,
+							forgotten,
+							snapshots,
+							verified,
+						};
+					}),
+				);
+
+				expect(Result.isFailure(result.before)).toBe(true);
+				expect(
+					Result.isFailure(result.before) && result.before.failure.message,
+				).toMatch(/not known to cover the log/);
+				expect(result.markersBefore).toBe(0);
+				expect(
+					result.indexed.map((row) => [
+						row.aggregate_id,
+						JSON.parse(row.paths) as unknown,
+					]),
+				).toEqual([
+					["cus-1", ["name", "email", "since"]],
+					["cus-1", ["email"]],
+					["cus-2", ["referrerName"]],
+				]);
+				// Both aggregates the index names lose their snapshot.
+				expect(result.forgotten.snapshotsDeleted).toBe(2);
+				expect(result.snapshots).toEqual([]);
+				expect(result.verified.remaining).toEqual([]);
+			});
+
+			it("refuses forget inside a caller's transaction, before it writes or tells anyone", async () => {
+				const told: Array<string> = [];
+				const node = await pg.node(keysLayer());
+
+				const result = await node.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+						const customers = yield* seed;
+
+						const erasure = yield* makePgErasure({
+							sources: [customerConfig],
+							onForgotten: (request) =>
+								Effect.sync(() => told.push(request.subject)),
+						});
+
+						const nested = yield* Effect.result(
+							sql.withTransaction(erasure.forget("cus-1", forgetOptions)),
+						);
+
+						return {
+							nested,
+							markers: yield* markerCount("cus-1"),
+							met: yield* erasure.erasureRequests({ status: "met" }),
+							alice: (yield* customers.load("cus-1")).state.name,
+						};
+					}),
+				);
+
+				expect(
+					Result.isFailure(result.nested) && result.nested.failure.message,
+				).toMatch(/transaction of its own/);
+				expect(result.markers).toBe(0);
+				expect(result.met).toEqual([]);
+				expect(result.alice).toBe("Ada");
+				expect(told).toEqual([]);
+			});
+
+			it("refuses keys stored through another client", async () => {
+				const node = await pg.node(keysLayer());
+
+				const made = await node.run(
+					Effect.gen(function* () {
+						const store = yield* SubjectKeyStore;
+
+						return yield* Effect.result(
+							makePgErasure({ sources: [customerConfig] }).pipe(
+								Effect.provideService(SubjectKeyStore, {
+									...store,
+									transactionBinding: {},
+								}),
+							),
+						);
+					}),
+				);
+
+				expect(Result.isFailure(made) && made.failure.message).toMatch(
+					/through the erasure's own SqlClient/,
+				);
+			});
+
+			it("keeps the marker's stream to itself", async () => {
+				const node = await pg.node(keysLayer());
+
+				const result = await node.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+						const customers = yield* seed;
+
+						const repository = yield* Effect.exit(
+							makePgRepository({
+								...customerSource,
+								aggregateType: "$subject",
+								evolve: evolveCustomer,
+								initial: initialCustomer,
+							}),
+						);
+
+						const tagged = yield* Effect.exit(
+							makePgTaggedEventStore({
+								...customerSource,
+								aggregateType: "$subject",
+							}),
+						);
+
+						// What a writer that went around the refusal would leave.
+						yield* sql`
+							INSERT INTO events (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at)
+							VALUES (gen_random_uuid(), '$subject', 'cus-1', 1, 'CustomerRegistered', 1,
+								${JSON.stringify({ _tag: "CustomerRegistered", subject: "cus-1" })}::text::jsonb, '{}'::jsonb, now())
+						`;
+
+						const erasure = yield* makePgErasure({
+							sources: [customerConfig],
+						});
+
+						const forgotten = yield* Effect.result(
+							erasure.forget("cus-1", forgetOptions),
+						);
+
+						return {
+							repository,
+							tagged,
+							forgotten,
+							met: yield* erasure.erasureRequests({ status: "met" }),
+							alice: (yield* customers.load("cus-1")).state.name,
+						};
+					}),
+				);
+
+				for (const exit of [result.repository, result.tagged] as ReadonlyArray<
+					Exit.Exit<unknown, unknown>
+				>) {
+					expect(Exit.isFailure(exit)).toBe(true);
+					expect(
+						Exit.isFailure(exit) && String(Cause.squash(exit.cause)),
+					).toMatch(/\$subject is an aggregate type the framework keeps/);
+				}
+
+				expect(
+					Result.isFailure(result.forgotten) &&
+						result.forgotten.failure.message,
+				).toMatch(/not the framework's marker/);
+				expect(result.met).toEqual([]);
+				expect(result.alice).toBe("Ada");
+			});
+
+			it("feeds a version still building from its projector, and inline once it has gone live", async () => {
+				const node = await pg.node(keysLayer());
+
+				const result = await node.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+
+						yield* sql`CREATE TABLE forgets (subject TEXT NOT NULL)`;
+						yield* seed;
+
+						const observed = defineProjection({
+							name: "observed",
+							version: 2,
+							on: [on(protectedCustomer, {})],
+							forget: (subject) =>
+								Effect.flatMap(
+									sqlClient,
+									(client) =>
+										client`INSERT INTO forgets (subject) VALUES (${subject})`,
+								),
+							reset: Effect.flatMap(
+								sqlClient,
+								(client) => client`DELETE FROM forgets`,
+							),
+						});
+
+						const count = Effect.map(
+							sql<{
+								readonly subject: string;
+							}>`SELECT subject FROM forgets ORDER BY subject`,
+							(rows) => rows.map((row) => row.subject),
+						);
+
+						const projector = yield* makePgProjector(observed);
+
+						yield* projector.catchUp;
+
+						const erasure = yield* makePgErasure({
+							sources: [customerConfig],
+							projections: [observed],
+						});
+
+						yield* erasure.forget("cus-1", forgetOptions);
+
+						const building = yield* count;
+
+						yield* projector.catchUp;
+
+						const caughtUp = yield* count;
+
+						yield* projector.goLive;
+						yield* erasure.forget("cus-2", forgetOptions);
+
+						const inline = yield* count;
+
+						yield* projector.catchUp;
+
+						return {
+							building,
+							caughtUp,
+							inline,
+							after: yield* count,
+						};
+					}),
+				);
+
+				expect(result.building).toEqual([]);
+				expect(result.caughtUp).toEqual(["cus-1"]);
+				expect(result.inline).toEqual(["cus-1", "cus-2"]);
+				expect(result.after).toEqual(["cus-1", "cus-2"]);
+			});
+
+			it("reaches the marker in every partition, after each one's own events", async () => {
+				const node = await pg.node(keysLayer());
+
+				const laneOf = (id: string) =>
+					Number.parseInt(
+						createHash("md5").update(id).digest("hex").slice(0, 8),
+						16,
+					) % 2;
+
+				// The referral lives in an aggregate of another lane than its subject's.
+				const holder = ["cus-2", "cus-3", "cus-4", "cus-5", "cus-6"].find(
+					(id) => laneOf(id) !== laneOf("cus-1"),
+				)!;
+
+				const result = await node.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+
+						yield* sql`CREATE TABLE referrals (customer_id TEXT PRIMARY KEY, referrer_id TEXT NOT NULL, referrer_name TEXT NOT NULL)`;
+
+						const customers = yield* makeCustomerRepository;
+
+						yield* customers.save(
 							"cus-1",
 							0,
 							[registered("cus-1", "Ada", "ada@example.org")],
 							metadata,
 						);
+						yield* customers.save(
+							holder,
+							0,
+							[
+								registered(holder, "Bob", "bob@example.org"),
+								{
+									_tag: "CustomerReferred",
+									id: holder,
+									referrerId: "cus-1",
+									note: "",
+									referrerName: "Ada",
+									comment: "",
+								},
+							],
+							metadata,
+						);
+
+						const referrals = defineProjection({
+							name: "referrals",
+							on: [
+								on(protectedCustomer, {
+									CustomerReferred: (event) =>
+										Effect.flatMap(
+											sqlClient,
+											(client) =>
+												client`INSERT INTO referrals VALUES (${event.id}, ${event.referrerId}, ${event.referrerName})`,
+										),
+								}),
+							],
+							forget: (subject) =>
+								Effect.flatMap(
+									sqlClient,
+									(client) =>
+										client`DELETE FROM referrals WHERE referrer_id = ${subject} OR customer_id = ${subject}`,
+								),
+						});
+
+						const lanes = yield* Effect.forEach([0, 1], (index) =>
+							makePgProjector(referrals, {
+								partition: { index, count: 2 },
+							}),
+						);
 
 						const erasure = yield* makePgErasure({
-							sources: [customerSource],
+							sources: [customerConfig],
 						});
 
 						yield* erasure.forget("cus-1", forgetOptions);
 
-						return yield* erasure.verifyForgotten("cus-1");
+						// The subject's own lane reaches the marker first; the
+						// referral's lane is behind, and reads it after.
+						yield* lanes[laneOf("cus-1")]!.catchUp;
+						yield* lanes[laneOf(holder)]!.catchUp;
+
+						return yield* sql<{
+							readonly customer_id: string;
+							readonly referrer_name: string;
+						}>`SELECT customer_id, referrer_name FROM referrals`;
 					}),
 				);
 
-				expect(result.remaining).toEqual([
-					expect.objectContaining({
-						kind: "event",
-						aggregate: ["Customer", "cus-1"],
-					}),
-				]);
+				expect(result).toEqual([]);
 			});
 
 			it("records a subject never seen, and no key can be made for it after", async () => {
@@ -678,7 +1143,7 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 					Effect.gen(function* () {
 						const customers = yield* makeCustomerRepository;
 						const erasure = yield* makePgErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 						});
 
 						const forgotten = yield* erasure.forget("cus-9", forgetOptions);
@@ -705,7 +1170,109 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 				).toBe(true);
 			});
 
-			it("hands each entry to onForgotten, and reapplies it after a restore brings the key back", async () => {
+			it("forgets again what a parked aggregate's retry writes after the marker went by", async () => {
+				const node = await pg.node(keysLayer());
+
+				const result = await node.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+
+						yield* sql`CREATE TABLE referrals (customer_id TEXT PRIMARY KEY, referrer_id TEXT NOT NULL, referrer_name TEXT NOT NULL)`;
+
+						const customers = yield* makeCustomerRepository;
+
+						yield* customers.save(
+							"cus-1",
+							0,
+							[registered("cus-1", "Ada", "ada@example.org")],
+							metadata,
+						);
+						yield* customers.save(
+							"cus-2",
+							0,
+							[
+								registered("cus-2", "Bob", "bob@example.org"),
+								{
+									_tag: "CustomerReferred",
+									id: "cus-2",
+									referrerId: "cus-1",
+									note: "",
+									referrerName: "Ada",
+									comment: "",
+								},
+							],
+							metadata,
+						);
+
+						let poisoned = true;
+
+						const referrals = defineProjection({
+							name: "referrals",
+							on: [
+								on(protectedCustomer, {
+									CustomerReferred: (event) =>
+										poisoned
+											? Effect.fail(new Error("not yet"))
+											: Effect.flatMap(
+													sqlClient,
+													(client) =>
+														client`INSERT INTO referrals VALUES (${event.id}, ${event.referrerId}, ${event.referrerName})`,
+												),
+								}),
+							],
+							forget: (subject) =>
+								Effect.flatMap(
+									sqlClient,
+									(client) =>
+										client`DELETE FROM referrals WHERE referrer_id = ${subject} OR customer_id = ${subject}`,
+								),
+						});
+
+						const projector = yield* makePgProjector(referrals);
+
+						const running = yield* Effect.forkChild(
+							projector.run({
+								pollInterval: "10 millis",
+								retrySchedule: Schedule.spaced("2 millis"),
+								deadLetterAfter: 2,
+								park: "aggregate",
+							}),
+						);
+
+						const parked = yield* eventually(
+							projector.parked,
+							(list) => list.length === 1,
+						);
+
+						const erasure = yield* makePgErasure({
+							sources: [customerConfig],
+						});
+
+						yield* erasure.forget("cus-1", forgetOptions);
+
+						// The marker goes by while cus-2 waits.
+						yield* projector.catchUp;
+						yield* Fiber.interrupt(running);
+
+						poisoned = false;
+
+						const retried = yield* projector.retryParked("Customer", "cus-2");
+
+						const rows = yield* sql<{
+							readonly customer_id: string;
+							readonly referrer_id: string;
+						}>`SELECT customer_id, referrer_id FROM referrals`;
+
+						return { parked: parked.length, retried, rows };
+					}),
+				);
+
+				expect(result.parked).toBe(1);
+				expect(result.retried).toBe(true);
+				expect(result.rows).toEqual([]);
+			});
+
+			it("hands each entry to onForgotten, and reapplies it with its own dates after a restore from before the request", async () => {
 				const kept: Array<ErasureRequest> = [];
 
 				const node = await pg.node(keysLayer());
@@ -716,16 +1283,20 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 						const customers = yield* seed;
 
 						const erasure = yield* makePgErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 							onForgotten: (request) => Effect.sync(() => kept.push(request)),
 						});
 
-						// What a backup taken now holds.
+						// What a backup taken now holds: the key, and no request.
 						const keyRows = yield* sql<{
 							readonly version: number;
 							readonly wrapped: string;
 						}>`SELECT version, encode(wrapped_key, 'hex') AS wrapped FROM subject_keys WHERE subject = 'cus-1'`;
 
+						const receivedAt = new Date(Date.now() - 20 * 24 * 3600 * 1000);
+
+						yield* erasure.requestErasure("cus-1", { receivedAt });
+						yield* erasure.forget("cus-1", forgetOptions);
 						yield* erasure.forget("cus-1", forgetOptions);
 
 						// The restore: the key is back, the marker and the entry gone.
@@ -739,22 +1310,34 @@ describe.skipIf(!pgAvailable)("forget on Postgres", () => {
 						yield* sql`DELETE FROM events WHERE aggregate_type = '$subject'`;
 						yield* sql`DELETE FROM erasure_requests`;
 
-						// A fresh node: nothing cached from before.
 						const restored = (yield* customers.load("cus-1")).state.name;
 
-						const reapplied = yield* erasure.reapplyErasures([...kept]);
+						const reapplied = yield* erasure.reapplyErasures([kept[0]!]);
 						const markers = yield* markerCount("cus-1");
 						const verified = yield* erasure.verifyForgotten("cus-1");
 
-						return { restored, reapplied, markers, verified };
+						return { receivedAt, restored, reapplied, markers, verified };
 					}),
 				);
 
-				expect(kept.map((entry) => entry.subject)).toEqual(["cus-1", "cus-1"]);
+				// Told after each forget, the same entry each time.
+				expect(kept).toHaveLength(3);
+				expect(kept[1]).toEqual(kept[0]!);
+				expect(kept[0]?.requestedAt).toBe(result.receivedAt.toISOString());
 				expect(result.restored).toBe("Ada");
 				expect(result.reapplied).toBe(1);
 				expect(result.markers).toBe(1);
 				expect(result.verified.remaining).toEqual([]);
+				// The ledger holds the request's dates, not the replay's.
+				expect(result.verified.request).toMatchObject({
+					subject: "cus-1",
+					requestedAt: kept[0]!.requestedAt,
+					forgottenAt: kept[0]!.forgottenAt,
+				});
+				expect(kept[2]).toMatchObject({
+					requestedAt: kept[0]!.requestedAt,
+					forgottenAt: kept[0]!.forgottenAt,
+				});
 			});
 		});
 	}

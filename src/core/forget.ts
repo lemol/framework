@@ -40,3 +40,48 @@ export const forgottenSource = {
 	events: Schema.toCodecJson(SubjectForgottenEvent),
 	schemaVersion: 1,
 } as const;
+
+/**
+ * Whether an aggregate type is one the framework keeps for itself: every
+ * type that starts with `$`. No repository or tagged store writes one, so no
+ * application event can stand in a marker's place.
+ */
+export const isReservedAggregateType = (aggregateType: string): boolean =>
+	aggregateType.startsWith("$");
+
+/** Throws for a writer of a reserved aggregate type: see `isReservedAggregateType`. */
+export const refuseReservedAggregateType = (config: {
+	readonly aggregateType: string;
+}): void => {
+	if (isReservedAggregateType(config.aggregateType)) {
+		throw new Error(
+			`${config.aggregateType} is an aggregate type the framework keeps for itself: an application's types do not start with $`,
+		);
+	}
+};
+
+const isMarkerPayload = Schema.is(SubjectForgottenEvent);
+
+/**
+ * Whether a stored event is the marker of `subject`: version 1 of the
+ * subject's stream, a `SubjectForgotten` of schema version 1 whose payload
+ * names the same subject. Nothing else proves an earlier `forget`.
+ */
+export const isForgottenMarker = (
+	event: {
+		readonly aggregateType: string;
+		readonly aggregateId: string;
+		readonly version: number;
+		readonly eventType: string;
+		readonly schemaVersion: number;
+		readonly payload: unknown;
+	},
+	subject: string,
+): boolean =>
+	event.aggregateType === forgottenStream &&
+	event.aggregateId === subject &&
+	event.version === 1 &&
+	event.eventType === "SubjectForgotten" &&
+	event.schemaVersion === 1 &&
+	isMarkerPayload(event.payload) &&
+	event.payload.subject === subject;

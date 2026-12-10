@@ -163,6 +163,19 @@ export interface PgSubscriptionConfig<E, R> {
 		  >)
 		| undefined;
 	/**
+	 * Runs after events handled out of their place in the log — a parked
+	 * aggregate's retry, a dead letter's — in the same transaction, with the
+	 * position the checkpoint stands at: everything up to it was handled
+	 * before them. A projector forgets again here every subject they name
+	 * whose marker it has already passed.
+	 */
+	readonly late?:
+		| ((
+				events: ReadonlyArray<PgStoredEvent>,
+				upTo: EventPosition,
+		  ) => Effect.Effect<unknown, E, R>)
+		| undefined;
+	/**
 	 * Which events it handles. Kept with the checkpoint when the subscription
 	 * is made, so `listPgSubscriptions` can count what it is behind: the last
 	 * instance to make it is the one that counts.
@@ -723,6 +736,26 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			) as Effect.Effect<void, SubscriptionError<E>, R>;
 
 	const handle = handleWith(config.handle);
+
+	const handleLate = (
+		late: ReadonlyArray<PgStoredEvent>,
+		upTo: EventPosition,
+	): Effect.Effect<void, SubscriptionError<E>, R> =>
+		config.late === undefined || late.length === 0
+			? Effect.void
+			: (Effect.suspend(
+					() =>
+						config.late!(late, upTo) as Effect.Effect<unknown, E | SqlError, R>,
+				).pipe(
+					Effect.catchIf(isSqlError, (error) =>
+						Effect.fail(
+							toDataError(
+								`Subscription ${name} failed after handling events out of their place`,
+							)(error),
+						),
+					),
+					Effect.asVoid,
+				) as Effect.Effect<void, SubscriptionError<E>, R>);
 
 	/**
 	 * The handler for a batch. When readying it fails, the batch's first event
@@ -1580,6 +1613,7 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 				}
 
 				yield* handle(event);
+				yield* handleLate([event], position);
 				yield* sql`DELETE FROM ${deadLetters} WHERE subscription = ${name} AND event_id = ${eventId}::text::uuid`;
 
 				return true;
@@ -1718,6 +1752,8 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 				for (const event of owed) {
 					yield* handleOwed(event);
 				}
+
+				yield* handleLate(owed, position);
 
 				// Nothing owed under this filter, but everything waiting is
 				// archived: stay parked, for an opted-in retry to handle.

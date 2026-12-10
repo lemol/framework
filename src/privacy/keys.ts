@@ -90,6 +90,12 @@ export interface SubjectKeys {
 	 * Unknown subjects gain a fence row, so a later mint still fails.
 	 */
 	readonly destroy: (subject: string) => Effect.Effect<void, DataError>;
+	/**
+	 * Drops the subject's key from this instance's cache and tells every
+	 * instance to drop theirs, writing nothing: for a destroy that statements
+	 * of its own already committed, as a SQLite `forget` does.
+	 */
+	readonly evict: (subject: string) => Effect.Effect<void>;
 	readonly status: (
 		subject: string,
 	) => Effect.Effect<SubjectKeyStatus, DataError>;
@@ -526,11 +532,15 @@ export const layerSubjectKeys = (
 					return { destroyed };
 				});
 
+			const evict: SubjectKeys["evict"] = (subject) =>
+				Effect.andThen(dropSubject(subject), notifications.notify(subject));
+
 			return SubjectKeys.of({
 				keyFor,
 				open,
 				subjectOf,
 				destroy,
+				evict,
 				status,
 				rotateSubject,
 				sweepExpired,

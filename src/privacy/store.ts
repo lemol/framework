@@ -69,6 +69,12 @@ export interface SubjectKeyStore {
 		after: string | undefined,
 		limit: number,
 	) => Effect.Effect<ReadonlyArray<string>, DataError>;
+	/**
+	 * The connection the store writes through, where it has one: an erasure
+	 * compares it with its own, and refuses keys it cannot destroy in the
+	 * transaction that appends the marker.
+	 */
+	readonly transactionBinding?: unknown;
 }
 
 export const SubjectKeyStore = Context.Service<SubjectKeyStore>(

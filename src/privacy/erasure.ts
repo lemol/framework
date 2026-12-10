@@ -1,11 +1,16 @@
 import {
 	type DataError,
 	type EventSource,
+	type PersonalSubject,
 	type SubjectForgottenEvent,
+	aggregateSubject,
+	declaredPersonalFields,
+	isAggregateSubject,
 	storageError,
+	valuesAtSubjectPath,
 } from "@lemol/framework/core";
-import { Duration, Effect } from "effect";
-import { protectedValuePrefix } from "./protected-value";
+import { Duration, Effect, Predicate, Schema } from "effect";
+import { parseProtectedValue, protectedValuePrefix } from "./protected-value";
 
 /**
  * Forgetting a subject everywhere the framework stores or feeds: the key,
@@ -47,17 +52,30 @@ export interface ErasureRequest {
 	readonly age: Duration.Duration;
 }
 
+/**
+ * Why something is reported: a value of the subject in the clear, one sealed
+ * under a key still alive, ciphertext left in a snapshot `forget` deleted, or
+ * a snapshot that cannot be read for want of its codec.
+ */
+export type RemainderReason =
+	| "readable"
+	| "key-alive"
+	| "sealed"
+	| "unverifiable";
+
 /** What the framework's own tables still hold of a forgotten subject. */
 export type ErasureRemainder =
 	| {
 			readonly kind: "event";
 			readonly eventId: string;
 			readonly aggregate: readonly [string, string];
+			readonly reason: RemainderReason;
 	  }
 	| {
 			readonly kind: "snapshot";
 			readonly table: string;
 			readonly aggregate: readonly [string, string];
+			readonly reason: RemainderReason;
 	  };
 
 /**
@@ -103,18 +121,43 @@ export interface Erasure<R = never> {
 	/**
 	 * Forgets each subject again, after a restore from a backup older than
 	 * their `forget`: the entries are what `onForgotten` kept where the
-	 * restore did not reach. Answers how many were appended anew.
+	 * restore did not reach. The ledger takes back each entry's own dates —
+	 * the earlier of the two where the restored ledger holds one — so the
+	 * evidence says when the request came in and was first met, not when it
+	 * was replayed. Answers how many were appended anew.
 	 */
 	readonly reapplyErasures: (
-		entries: Iterable<{ readonly subject: string }>,
+		entries: Iterable<ErasureLedgerEntry>,
 		options?: ForgetOptions | undefined,
 	) => Effect.Effect<number, DataError, R>;
 }
 
+/**
+ * An entry as `onForgotten` was told it, to be given back to
+ * `reapplyErasures`. Without its dates the replay's own are taken.
+ */
+export interface ErasureLedgerEntry {
+	readonly subject: string;
+	readonly requestedAt?: string | undefined;
+	readonly forgottenAt?: string | undefined;
+}
+
+/**
+ * A source as the erasure reads it: a repository's config will do. Its
+ * snapshot codec, when it has snapshots, is what lets `verifyForgotten` tell
+ * a snapshot that holds the erased values from one that holds the subject's.
+ */
+export interface ErasureSource extends EventSource<any, any> {
+	readonly snapshots?: { readonly codec: Schema.Top } | undefined;
+}
+
 /** What every store's erasure is made with. */
 export interface ErasureOptions<P> {
-	/** Every source that writes to the log: which of them are protected. */
-	readonly sources: ReadonlyArray<EventSource<any, any>>;
+	/**
+	 * Every source that writes to the log. One with declared fields must be
+	 * protected, or the erasure is refused where it is made.
+	 */
+	readonly sources: ReadonlyArray<ErasureSource>;
 	/**
 	 * The projections a bus runs inline: they reach the marker in the
 	 * forgetting transaction. The bus never sees the marker, so the
@@ -124,8 +167,15 @@ export interface ErasureOptions<P> {
 	/** The ledger table; `erasure_requests` by default. */
 	readonly ledgerTable?: string | undefined;
 	/**
-	 * Told once `forget` returns, with the ledger's entry: keep it where a
-	 * restore of the database does not reach, to `reapplyErasures` after one.
+	 * Told once the forgetting transaction has committed — never from inside
+	 * another, which `forget` refuses — with the ledger's entry: keep it where
+	 * a restore of the database does not reach, to `reapplyErasures` after
+	 * one. It is told on every `forget`, a rerun's included, and the entry is
+	 * the same each time, since the ledger keeps its first dates: write it
+	 * keyed by subject, so a second telling changes nothing. A process that
+	 * stops between the commit and the telling misses one; the ledger's met
+	 * entries (`erasureRequests({ status: "met" })`) are what to reconcile
+	 * the copy against.
 	 */
 	readonly onForgotten?:
 		| ((request: ErasureRequest) => Effect.Effect<void>)
@@ -170,77 +220,240 @@ export const erasureRequestOf = (
 	),
 });
 
-/** Which aggregate types are written through a protection. */
-export const protectedTypes = (
+/**
+ * Throws for a source with declared fields and no protection: its events
+ * would read in the clear whatever `forget` destroyed, and nothing would
+ * hold off a write of them after the marker. A declaration the walk refuses
+ * counts as declared.
+ */
+export const refuseUnprotectedSources = (
 	sources: ReadonlyArray<EventSource<any, any>>,
-): ReadonlySet<string> =>
-	new Set(
-		sources
-			.filter((source) => source.protect !== undefined)
-			.map((source) => source.aggregateType),
+): void => {
+	for (const source of sources) {
+		if (source.protect !== undefined) continue;
+
+		const declared = (() => {
+			try {
+				return (
+					declaredPersonalFields(source.events, { subject: source.subject })
+						.length > 0
+				);
+			} catch {
+				return true;
+			}
+		})();
+
+		if (declared) {
+			throw new Error(
+				`${source.aggregateType} declares personal fields and is not protected: forget can neither erase nor hold off its data; give it protect: encrypted()`,
+			);
+		}
+	}
+};
+
+/** What one subject's keys are, for the verification. */
+export interface SubjectKeyEvidence {
+	/** Every key id the subject ever had, destroyed ones among them. */
+	readonly keyIds: ReadonlySet<string>;
+	readonly destroyed: boolean;
+}
+
+const sealedKeyId = (value: Schema.Json): string | undefined => {
+	if (typeof value !== "string" || !value.startsWith(protectedValuePrefix)) {
+		return undefined;
+	}
+
+	const parsed = parseProtectedValue(value);
+
+	return typeof parsed === "string" ? undefined : parsed.keyId;
+};
+
+/**
+ * What an event still holds of the subject, read off its stored payload at
+ * the paths the index names as the subject's: a value sealed under one of
+ * the subject's destroyed keys is gone, as is an absent or null one; a value
+ * sealed under a key still alive, or under a key that is not the subject's,
+ * or in the clear, is not. The source's protection today says nothing of an
+ * event written before it.
+ */
+export const eventRemainder = (
+	payload: Schema.Json,
+	paths: ReadonlyArray<string>,
+	keys: SubjectKeyEvidence,
+): RemainderReason | undefined => {
+	for (const path of paths) {
+		for (const value of valuesAtSubjectPath(payload, path)) {
+			if (value === null) continue;
+
+			const keyId = sealedKeyId(value);
+
+			if (keyId === undefined || !keys.keyIds.has(keyId)) return "readable";
+
+			if (!keys.destroyed) return "key-alive";
+		}
+	}
+
+	return undefined;
+};
+
+const jsonEqual = (a: Schema.Json, b: Schema.Json): boolean => {
+	if (a === b) return true;
+
+	if (Array.isArray(a)) {
+		return (
+			Array.isArray(b) &&
+			a.length === b.length &&
+			a.every((item, index) => jsonEqual(item, b[index]!))
+		);
+	}
+
+	if (
+		typeof a !== "object" ||
+		typeof b !== "object" ||
+		a === null ||
+		b === null ||
+		Array.isArray(b)
+	) {
+		return false;
+	}
+
+	const aKeys = Object.keys(a);
+	const bRecord = b as Record<string, Schema.Json>;
+
+	return (
+		aKeys.length === Object.keys(b).length &&
+		aKeys.every(
+			(key) =>
+				Object.hasOwn(b, key) &&
+				jsonEqual((a as Record<string, Schema.Json>)[key]!, bRecord[key]!),
+		)
 	);
+};
+
+interface SnapshotField {
+	readonly path: string;
+	readonly subject: PersonalSubject;
+	/** The erased value as the codec writes it; undefined when it cannot be read. */
+	readonly erased: Schema.Json | undefined;
+}
+
+const snapshotPlans = new WeakMap<object, ReadonlyArray<SnapshotField>>();
+
+const snapshotFieldsOf = (codec: Schema.Top): ReadonlyArray<SnapshotField> => {
+	const cached = snapshotPlans.get(codec);
+
+	if (cached !== undefined) return cached;
+
+	const fields = declaredPersonalFields(codec, {
+		subject: aggregateSubject,
+	}).map((field): SnapshotField => {
+		const erased = (() => {
+			if (field.transformedAt !== undefined) return undefined;
+
+			try {
+				return Schema.encodeUnknownSync(
+					Schema.toCodecJson(field.schema as Schema.Codec<unknown, unknown>),
+				)(field.erased) as Schema.Json;
+			} catch {
+				return undefined;
+			}
+		})();
+
+		return { path: field.path, subject: field.subject, erased };
+	});
+
+	snapshotPlans.set(codec, fields);
+
+	return fields;
+};
+
+const sealedAnywhere = (
+	value: Schema.Json,
+	keyIds: ReadonlySet<string>,
+): boolean => {
+	if (typeof value === "string") {
+		const keyId = sealedKeyId(value);
+
+		return keyId !== undefined && keyIds.has(keyId);
+	}
+
+	if (Array.isArray(value)) {
+		return value.some((item) => sealedAnywhere(item, keyIds));
+	}
+
+	if (typeof value === "object" && value !== null) {
+		return Object.values(value).some((item) =>
+			sealedAnywhere(item as Schema.Json, keyIds),
+		);
+	}
+
+	return false;
+};
 
 /**
- * Whether a stored snapshot still holds a value sealed under one of the
- * subject's keys: ciphertext that outlives its cipher. One written after
- * the `forget` holds the erased values in the clear, and none of these.
+ * What a snapshot of one of the subject's aggregates still holds of the
+ * subject. `forget` deleted them all, so one found later was written since —
+ * by a load, which writes the erased values — or put back. A value sealed
+ * under one of the subject's keys anywhere in it is ciphertext that outlives
+ * its cipher; at the subject's declared fields, a value that is neither its
+ * erased value nor null is readable. Without the snapshot's codec nothing
+ * can be told, and it is reported.
  */
-export const holdsSealedValue = (
-	payload: string,
-	keyIds: ReadonlyArray<string>,
-): boolean =>
-	keyIds.some((keyId) => payload.includes(`${protectedValuePrefix}${keyId}.`));
+export const snapshotRemainder = (
+	payload: Schema.Json,
+	aggregateId: string,
+	subject: string,
+	codec: Schema.Top | undefined,
+	keys: SubjectKeyEvidence,
+): RemainderReason | undefined => {
+	if (sealedAnywhere(payload, keys.keyIds)) return "sealed";
 
-/**
- * What remains of the subject in its indexed events: an event of an
- * unprotected source reads in the clear whatever the key, and one of a
- * protected source reads while the subject's key lives.
- */
-export const remainingEvents = (
-	rows: ReadonlyArray<{
-		readonly eventId: string;
-		readonly aggregateType: string;
-		readonly aggregateId: string;
-	}>,
-	protectedAggregates: ReadonlySet<string>,
-	keyDestroyed: boolean,
-): ReadonlyArray<ErasureRemainder> =>
-	rows
-		.filter(
-			(row) => !keyDestroyed || !protectedAggregates.has(row.aggregateType),
-		)
-		.map((row) => ({
-			kind: "event",
-			eventId: row.eventId,
-			aggregate: [row.aggregateType, row.aggregateId] as const,
-		}));
+	if (codec === undefined || !Predicate.isObject(payload)) {
+		return "unverifiable";
+	}
 
-/**
- * What remains of the subject in snapshots: one of an unprotected source is
- * in the clear, one of a protected source remains while it holds a value
- * sealed under the subject's keys.
- */
-export const remainingSnapshots = (
-	rows: ReadonlyArray<{
-		readonly table: string;
-		readonly aggregateType: string;
-		readonly aggregateId: string;
-		readonly payload: string;
-	}>,
-	protectedAggregates: ReadonlySet<string>,
-	keyIds: ReadonlyArray<string>,
-): ReadonlyArray<ErasureRemainder> =>
-	rows
-		.filter(
-			(row) =>
-				!protectedAggregates.has(row.aggregateType) ||
-				holdsSealedValue(row.payload, keyIds),
-		)
-		.map((row) => ({
-			kind: "snapshot",
-			table: row.table,
-			aggregate: [row.aggregateType, row.aggregateId] as const,
-		}));
+	const fields = (() => {
+		try {
+			return snapshotFieldsOf(codec);
+		} catch {
+			return undefined;
+		}
+	})();
+
+	if (fields === undefined) return "unverifiable";
+
+	for (const field of fields) {
+		const owner = isAggregateSubject(field.subject)
+			? aggregateId
+			: (payload as Record<string, unknown>)[field.subject];
+
+		if (owner !== subject) continue;
+
+		for (const value of valuesAtSubjectPath(payload, field.path)) {
+			if (value === null) continue;
+
+			if (field.erased === undefined) return "unverifiable";
+
+			if (jsonEqual(value, field.erased)) continue;
+
+			return sealedKeyId(value) === undefined ? "readable" : "sealed";
+		}
+	}
+
+	return undefined;
+};
+
+/** A snapshot's codec, by aggregate type, from the sources that state one. */
+export const snapshotCodecs = (
+	sources: ReadonlyArray<ErasureSource>,
+): ReadonlyMap<string, Schema.Top> =>
+	new Map(
+		sources.flatMap((source) =>
+			source.snapshots === undefined
+				? []
+				: [[source.aggregateType, source.snapshots.codec] as const],
+		),
+	);
 
 const dataErrorTags: ReadonlySet<unknown> = new Set([
 	"ConcurrencyConflict",
@@ -271,3 +484,17 @@ export const inlineForgetFailed =
 						error,
 					),
 		);
+
+/**
+ * Refused until the subject index covers the whole log: events written
+ * before it would be found by nothing, and `verifyForgotten` would answer
+ * for them with an empty remainder.
+ */
+export const uncoveredIndex = (
+	subjectsTable: string,
+	install: string,
+): DataError =>
+	storageError(
+		`The subject index ${subjectsTable} is not known to cover the log: run ${install}({ sources }), which indexes what was written before it`,
+		undefined,
+	);

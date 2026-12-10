@@ -6,9 +6,11 @@ import {
 	defineProjection,
 	forgottenSource,
 	forgottenStream,
+	isForgottenMarker,
 	on,
 	personal,
 	projectionInterest,
+	refuseReservedAggregateType,
 } from "../../src/core";
 
 const Registered = Schema.TaggedStruct("Registered", {
@@ -105,5 +107,43 @@ describe("defineProjection forget", () => {
 			reason: "r",
 			actor: "dpo",
 		});
+	});
+});
+
+describe("the marker stream is the framework's own", () => {
+	test("refuses a writer of an aggregate type that starts with $", () => {
+		expect(() =>
+			refuseReservedAggregateType({ aggregateType: "$subject" }),
+		).toThrow(/\$subject.*framework/);
+		expect(() =>
+			refuseReservedAggregateType({ aggregateType: "$x" }),
+		).toThrow();
+		expect(() =>
+			refuseReservedAggregateType({ aggregateType: "Customer" }),
+		).not.toThrow();
+	});
+
+	test("takes only a version-1 SubjectForgotten of the same subject as a marker", () => {
+		const row = (overrides: Partial<StoredEvent>) => ({
+			...marker("cus-1"),
+			...overrides,
+		});
+
+		expect(isForgottenMarker(row({}), "cus-1")).toBe(true);
+		expect(isForgottenMarker(row({}), "cus-2")).toBe(false);
+		expect(
+			isForgottenMarker(row({ eventType: "CustomerRegistered" }), "cus-1"),
+		).toBe(false);
+		expect(isForgottenMarker(row({ version: 2 }), "cus-1")).toBe(false);
+		expect(isForgottenMarker(row({ schemaVersion: 2 }), "cus-1")).toBe(false);
+		expect(
+			isForgottenMarker(
+				row({ payload: { _tag: "SubjectForgotten" } }),
+				"cus-1",
+			),
+		).toBe(false);
+		expect(isForgottenMarker(row({ aggregateType: "Customer" }), "cus-1")).toBe(
+			false,
+		);
 	});
 });

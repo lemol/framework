@@ -5,19 +5,28 @@ import {
 	type Projection,
 	applyProjection,
 	count,
+	forgottenStream,
+	isForgottenMarker,
 	prepareProjection,
 	projectionInterest,
 	projectionVersionName,
 	storageError,
+	subjectsNamedBy,
 } from "@lemol/framework/core";
 import {
 	DEFAULT_CHECKPOINTS_TABLE,
+	DEFAULT_EVENTS_TABLE,
+	EVENT_COLUMNS,
 	type EventPartition,
 	type EventPosition,
+	type EventRow,
+	type PgStoredEvent,
+	decodeRows,
 	makePgCheckpoints,
 	makePgEventStoreReader,
 	makePgProjectionVersions,
 	toDataError,
+	toPgStoredEvent,
 	transactional,
 } from "@lemol/framework/eventstore-pg";
 import { Effect, Layer, Option } from "effect";
@@ -161,11 +170,54 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 				}),
 	);
 
+	const eventsTable = sql(options.eventsTable ?? DEFAULT_EVENTS_TABLE);
+	const eventColumns = sql.literal(EVENT_COLUMNS);
+
+	/**
+	 * After events handled out of their place: a marker this projector has
+	 * already passed, of a subject they name, is applied again, so what they
+	 * wrote of that subject goes as it went the first time.
+	 */
+	const forgetAgain = (
+		late: ReadonlyArray<PgStoredEvent>,
+		upTo: EventPosition,
+	): Effect.Effect<void, E | DataError, R> =>
+		Effect.gen(function* () {
+			const subjects = subjectsNamedBy(projection, late);
+
+			if (subjects.length === 0) return;
+
+			const rows = yield* sql<EventRow>`
+				SELECT ${eventColumns} FROM ${eventsTable}
+				WHERE aggregate_type = ${forgottenStream}
+					AND ${sql.in("aggregate_id", subjects)}
+					AND (transaction_id, global_seq) <= (${upTo.transactionId.toString()}::text::xid8, ${upTo.globalSeq}::bigint)
+				ORDER BY transaction_id, global_seq
+			`.pipe(
+				Effect.mapError(
+					toDataError(`Projector ${name} failed to read the markers it passed`),
+				),
+			);
+
+			const markers = yield* decodeRows(
+				rows,
+				toPgStoredEvent,
+				`Projector ${name} failed to read the markers it passed`,
+			);
+
+			for (const marker of markers) {
+				if (isForgottenMarker(marker, marker.aggregateId)) {
+					yield* applyProjection(projection, marker);
+				}
+			}
+		});
+
 	const lane = (partition: EventPartition | undefined) =>
 		makePgSubscription<E | DataError, R>({
 			name,
 			handle: (event) => applyProjection(projection, event),
 			prepare: (page) => prepareProjection(projection, page),
+			late: forgetAgain,
 			filter: {
 				aggregateTypes: interest.aggregateTypes,
 				eventTypes: interest.eventTypes,

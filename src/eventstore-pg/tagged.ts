@@ -13,6 +13,7 @@ import {
 	type Protection,
 	type PersonalSubject,
 	refuseProtectWithPayload,
+	refuseReservedAggregateType,
 	type UpcasterRegistry,
 	appendConditionFailed,
 	conditionTags,
@@ -104,6 +105,7 @@ export const makePgTaggedEventStore = <Event, R = never>(
 ): Effect.Effect<PgTaggedEventStore<Event>, DataError, SqlClient | R> =>
 	Effect.suspend(() => {
 		refuseProtectWithPayload(config);
+		refuseReservedAggregateType(config);
 
 		if (config.protect === undefined) {
 			return makePgTaggedStore({ ...config, protect: undefined });

@@ -20,6 +20,7 @@ import {
 	eventTypeOf,
 	readablePayload,
 	refuseProtectWithPayload,
+	refuseReservedAggregateType,
 	serializationError,
 	storageError,
 	streamDeleted,
@@ -168,6 +169,7 @@ export const makePgRepository = <Id extends string, State, Event, R = never>(
 ): Effect.Effect<PgRepository<Id, State, Event>, never, SqlClient | R> =>
 	Effect.suspend(() => {
 		refuseProtectWithPayload(config);
+		refuseReservedAggregateType(config);
 
 		if (config.protect === undefined) return makeRepository(config);
 

@@ -17,7 +17,7 @@ import {
 	makeSnapshotsTableSql,
 	makeSqliteTombstonesTableSql,
 } from "@lemol/framework/eventstore-sqlite";
-import { encrypted } from "@lemol/framework/privacy";
+import { type ErasureRequest, encrypted } from "@lemol/framework/privacy";
 import {
 	installSqliteAsyncErasure,
 	installSqliteAsyncSubjectKeys,
@@ -49,6 +49,20 @@ import { wrapLayer } from "../support/subject-keys-suite";
 afterAll(closeD1);
 
 const protectedCustomer = { ...customerSource, protect: encrypted() } as const;
+
+/** The source as the erasure and the repositories are given it. */
+const customerConfig = {
+	...protectedCustomer,
+	tableName: "events",
+	evolve: evolveCustomer,
+	initial: initialCustomer,
+	snapshots: {
+		tableName: "snapshots",
+		codec: CustomerState,
+		schemaVersion: 1,
+		every: 2,
+	},
+} as const;
 
 const emailChanged = (id: string, email: string): CustomerEvent => ({
 	_tag: "EmailChanged",
@@ -147,7 +161,7 @@ describe("forget on synchronous SQLite", () => {
 			await Effect.runPromise(
 				Effect.gen(function* () {
 					yield* installSqliteSubjectKeys();
-					yield* installSqliteErasure();
+					yield* installSqliteErasure({ sources: [customerConfig] });
 				}).pipe(Effect.provide(db)),
 			);
 
@@ -163,18 +177,7 @@ describe("forget on synchronous SQLite", () => {
 		};
 
 		const seed = Effect.gen(function* () {
-			const customers = yield* makeSQLiteRepository({
-				...protectedCustomer,
-				tableName: "events",
-				evolve: evolveCustomer,
-				initial: initialCustomer,
-				snapshots: {
-					tableName: "snapshots",
-					codec: CustomerState,
-					schemaVersion: 1,
-					every: 2,
-				},
-			});
+			const customers = yield* makeSQLiteRepository(customerConfig);
 
 			for (const [id, person, email] of [
 				["cus-1", "Ada", "ada@example.org"],
@@ -223,7 +226,7 @@ describe("forget on synchronous SQLite", () => {
 					Effect.gen(function* () {
 						const customers = yield* seed;
 						const erasure = yield* makeSqliteErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 							snapshots,
 						});
 
@@ -290,7 +293,7 @@ describe("forget on synchronous SQLite", () => {
 
 						const refused = yield* Effect.result(
 							(yield* makeSqliteErasure({
-								sources: [protectedCustomer],
+								sources: [customerConfig],
 								projections: [inline, failing],
 								snapshots,
 							})).forget("cus-1", forgetOptions),
@@ -305,7 +308,7 @@ describe("forget on synchronous SQLite", () => {
 						};
 
 						yield* (yield* makeSqliteErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 							projections: [inline],
 							snapshots,
 						})).forget("cus-1", forgetOptions);
@@ -353,7 +356,7 @@ describe("forget on synchronous SQLite", () => {
 						);
 
 						yield* (yield* makeSqliteErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 							snapshots,
 						})).forget("cus-1", forgetOptions);
 
@@ -391,7 +394,7 @@ describe("forget on synchronous SQLite", () => {
 						const db = yield* sqliteDb;
 						const customers = yield* seed;
 						const erasure = yield* makeSqliteErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 							snapshots,
 						});
 
@@ -454,8 +457,173 @@ describe("forget on synchronous SQLite", () => {
 						kind: "snapshot",
 						table: "snapshots",
 						aggregate: ["Customer", "cus-1"],
+						reason: "sealed",
 					},
 				]);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`stops an inline forget that suspends, so it writes nothing after the failed erasure, on ${name}`, async () => {
+			const { handle, run } = await setup();
+
+			try {
+				const result = await run(
+					Effect.gen(function* () {
+						const db = yield* sqliteDb;
+
+						db.exec("CREATE TABLE hooked (subject TEXT NOT NULL)");
+
+						yield* seed;
+
+						const release = yield* Deferred.make<void>();
+
+						const suspending = defineProjection({
+							name: "suspending",
+							on: [onSync(protectedCustomer, {})],
+							forget: (subject) =>
+								Effect.andThen(
+									Deferred.await(release),
+									Effect.map(sqliteDb, (inner) =>
+										inner.run(
+											"INSERT INTO hooked (subject) VALUES (?)",
+											subject,
+										),
+									),
+								),
+						});
+
+						const erasure = yield* makeSqliteErasure({
+							sources: [customerConfig],
+							projections: [suspending],
+							snapshots,
+						});
+
+						const forgotten = yield* Effect.result(
+							erasure.forget("cus-1", forgetOptions),
+						);
+
+						yield* Deferred.succeed(release, undefined);
+						yield* Effect.sleep("20 millis");
+
+						return {
+							forgotten,
+							hooked: db.all("SELECT subject FROM hooked"),
+							markers: yield* markers,
+							snapshots: yield* snapshotIds,
+						};
+					}),
+				);
+
+				expect(Result.isFailure(result.forgotten)).toBe(true);
+				expect(result.hooked).toEqual([]);
+				expect(result.markers).toBe(0);
+				expect(result.snapshots).toEqual(["cus-1", "cus-2"]);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`indexes a log written before its index, and forgets what it finds there, on ${name}`, async () => {
+			const { handle, run } = await setup();
+
+			try {
+				const result = await run(
+					Effect.gen(function* () {
+						const db = yield* sqliteDb;
+
+						db.exec(
+							"DROP TABLE events_subjects; DROP TABLE events_subjects_coverage",
+						);
+
+						yield* seed;
+
+						const erasure = yield* makeSqliteErasure({
+							sources: [customerConfig],
+							snapshots,
+						});
+
+						const before = yield* Effect.result(
+							erasure.forget("cus-1", forgetOptions),
+						);
+
+						yield* installSqliteErasure({ sources: [customerConfig] });
+
+						const indexed = db.all(
+							"SELECT subject, paths FROM events_subjects WHERE subject = 'cus-1' ORDER BY rowid",
+						);
+
+						const forgotten = yield* erasure.forget("cus-1", forgetOptions);
+						const verified = yield* erasure.verifyForgotten("cus-1");
+
+						return {
+							before,
+							indexed,
+							forgotten,
+							snapshots: yield* snapshotIds,
+							verified,
+						};
+					}),
+				);
+
+				expect(
+					Result.isFailure(result.before) && result.before.failure.message,
+				).toMatch(/not known to cover the log/);
+				expect(result.indexed).toEqual([
+					{ subject: "cus-1", paths: '["name","email","since"]' },
+					{ subject: "cus-1", paths: '["email"]' },
+				]);
+				expect(result.forgotten.snapshotsDeleted).toBe(1);
+				expect(result.snapshots).toEqual(["cus-2"]);
+				expect(result.verified.remaining).toEqual([]);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`keeps the marker's stream to itself on ${name}`, async () => {
+			const { handle, run } = await setup();
+
+			try {
+				const result = await run(
+					Effect.gen(function* () {
+						const db = yield* sqliteDb;
+						const customers = yield* seed;
+
+						db.run(
+							"INSERT INTO events (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at) VALUES (?, '$subject', 'cus-1', 1, 'CustomerRegistered', 1, '{}', '{}', ?)",
+							crypto.randomUUID(),
+							new Date().toISOString(),
+						);
+
+						const erasure = yield* makeSqliteErasure({
+							sources: [customerConfig],
+							snapshots,
+						});
+
+						const forgotten = yield* Effect.result(
+							erasure.forget("cus-1", forgetOptions),
+						);
+
+						return {
+							forgotten,
+							alice: Result.getOrThrow(customers.load("cus-1")).state.name,
+						};
+					}),
+				);
+
+				expect(() =>
+					makeSQLiteRepository({
+						...customerConfig,
+						aggregateType: "$subject",
+					}),
+				).toThrow(/framework keeps for itself/);
+				expect(
+					Result.isFailure(result.forgotten) &&
+						result.forgotten.failure.message,
+				).toMatch(/not the framework's marker/);
+				expect(result.alice).toBe("Ada");
 			} finally {
 				handle.close();
 			}
@@ -475,7 +643,7 @@ describe("forget on asynchronous SQLite", () => {
 			await Effect.runPromise(
 				Effect.gen(function* () {
 					yield* installSqliteAsyncSubjectKeys();
-					yield* installSqliteAsyncErasure();
+					yield* installSqliteAsyncErasure({ sources: [customerConfig] });
 				}).pipe(Effect.provide(db)),
 			);
 
@@ -494,18 +662,7 @@ describe("forget on asynchronous SQLite", () => {
 			return { handle, run, node };
 		};
 
-		const repository = makeAsyncSQLiteRepository({
-			...protectedCustomer,
-			tableName: "events",
-			evolve: evolveCustomer,
-			initial: initialCustomer,
-			snapshots: {
-				tableName: "snapshots",
-				codec: CustomerState,
-				schemaVersion: 1,
-				every: 2,
-			},
-		});
+		const repository = makeAsyncSQLiteRepository(customerConfig);
 
 		const seed = Effect.gen(function* () {
 			const customers = yield* repository;
@@ -558,7 +715,7 @@ describe("forget on asynchronous SQLite", () => {
 					Effect.gen(function* () {
 						const customers = yield* seed;
 						const erasure = yield* makeSqliteAsyncErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 							snapshots,
 						});
 
@@ -630,7 +787,7 @@ describe("forget on asynchronous SQLite", () => {
 					run(
 						Effect.flatMap(
 							makeSqliteAsyncErasure({
-								sources: [protectedCustomer],
+								sources: [customerConfig],
 								snapshots,
 							}),
 							(erasure) => erasure.forget("cus-1", forgetOptions),
@@ -675,7 +832,7 @@ describe("forget on asynchronous SQLite", () => {
 
 				await run(
 					Effect.flatMap(
-						makeSqliteAsyncErasure({ sources: [protectedCustomer], snapshots }),
+						makeSqliteAsyncErasure({ sources: [customerConfig], snapshots }),
 						(erasure) => erasure.forget("cus-1", forgetOptions),
 					),
 					nodes[1],
@@ -719,7 +876,7 @@ describe("forget on asynchronous SQLite", () => {
 						yield* projector.catchUp;
 
 						const erasure = yield* makeSqliteAsyncErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 							projections: [inline],
 							snapshots,
 						});
@@ -757,7 +914,7 @@ describe("forget on asynchronous SQLite", () => {
 						);
 
 						const erasure = yield* makeSqliteAsyncErasure({
-							sources: [protectedCustomer],
+							sources: [customerConfig],
 							snapshots,
 						});
 
@@ -783,6 +940,230 @@ describe("forget on asynchronous SQLite", () => {
 				expect(result.caughtUp.map((row) => row.id)).toEqual(["cus-2"]);
 				expect(holdsAda(result.rebuilt)).toBe(false);
 				expect(result.rebuilt.map((row) => row.id)).toEqual(["cus-2"]);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`names a snapshot put back by hand, sealed or readable, on ${name}`, async () => {
+			const { handle, run } = await setup();
+
+			try {
+				const result = await run(
+					Effect.gen(function* () {
+						const db = yield* Effect.service(SqliteAsyncDatabase);
+						const customers = yield* seed;
+						const erasure = yield* makeSqliteAsyncErasure({
+							sources: [customerConfig],
+							snapshots,
+						});
+
+						const kept = yield* Effect.promise(() =>
+							db.all<Record<string, unknown>>(
+								"SELECT * FROM snapshots WHERE aggregate_id = 'cus-1'",
+							),
+						);
+
+						yield* erasure.forget("cus-1", forgetOptions);
+						yield* customers.load("cus-1");
+
+						const after = yield* erasure.verifyForgotten("cus-1");
+
+						const putBack = (payload: unknown) =>
+							Effect.promise(() =>
+								db.batch([
+									{ sql: "DELETE FROM snapshots WHERE aggregate_id = 'cus-1'" },
+									...kept.map((row) => ({
+										sql: "INSERT INTO snapshots (aggregate_id, version, schema_version, payload, created_at) VALUES (?, ?, ?, ?, ?)",
+										params: [
+											row.aggregate_id,
+											row.version,
+											row.schema_version,
+											payload ?? row.payload,
+											row.created_at,
+										],
+									})),
+								]),
+							);
+
+						yield* putBack(undefined);
+
+						const sealed = yield* erasure.verifyForgotten("cus-1");
+
+						yield* putBack(
+							JSON.stringify({
+								id: "cus-1",
+								name: "Ada",
+								email: "ada@example.org",
+								active: true,
+							}),
+						);
+
+						const readable = yield* erasure.verifyForgotten("cus-1");
+
+						return { after, sealed, readable };
+					}),
+				);
+
+				expect(result.after.remaining).toEqual([]);
+				expect(result.sealed.remaining).toEqual([
+					{
+						kind: "snapshot",
+						table: "snapshots",
+						aggregate: ["Customer", "cus-1"],
+						reason: "sealed",
+					},
+				]);
+				expect(result.readable.remaining).toEqual([
+					expect.objectContaining({ kind: "snapshot", reason: "readable" }),
+				]);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`forgets in one batch, and writes nothing after it, on ${name}`, async () => {
+			const { handle, run } = await setup();
+
+			try {
+				await run(seed);
+
+				const batches: Array<number> = [];
+
+				const counting = Layer.succeed(SqliteAsyncDatabase, {
+					...handle.db,
+					batch: (statements) => {
+						batches.push(statements.length);
+
+						return handle.db.batch(statements);
+					},
+				});
+
+				const forgotten = await Effect.runPromise(
+					Effect.flatMap(
+						makeSqliteAsyncErasure({ sources: [customerConfig], snapshots }),
+						(erasure) => erasure.forget("cus-9", forgetOptions),
+					).pipe(
+						Effect.provide(
+							layerSqliteAsyncSubjectKeys({ cacheFor: "1 hour" }).pipe(
+								Layer.provideMerge(Layer.merge(counting, wrapLayer)),
+							),
+						),
+					),
+				);
+
+				expect(forgotten.appended).toBe(true);
+				expect(batches).toHaveLength(1);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`indexes a log written before its index, and forgets what it finds there, on ${name}`, async () => {
+			const { handle, run } = await setup();
+
+			try {
+				await handle.db.exec("DROP TABLE events_subjects");
+				await handle.db.exec("DROP TABLE events_subjects_coverage");
+
+				const result = await run(
+					Effect.gen(function* () {
+						yield* seed;
+
+						const erasure = yield* makeSqliteAsyncErasure({
+							sources: [customerConfig],
+							snapshots,
+						});
+
+						const before = yield* Effect.result(
+							erasure.forget("cus-1", forgetOptions),
+						);
+
+						yield* installSqliteAsyncErasure({ sources: [customerConfig] });
+
+						const indexed = yield* all<{
+							readonly subject: string;
+							readonly paths: string;
+						}>(
+							"SELECT subject, paths FROM events_subjects WHERE subject = 'cus-1' ORDER BY rowid",
+						);
+
+						const forgotten = yield* erasure.forget("cus-1", forgetOptions);
+						const verified = yield* erasure.verifyForgotten("cus-1");
+
+						return {
+							before,
+							indexed,
+							forgotten,
+							snapshots: yield* snapshotIds,
+							verified,
+						};
+					}),
+				);
+
+				expect(
+					Result.isFailure(result.before) && result.before.failure.message,
+				).toMatch(/not known to cover the log/);
+				expect(result.indexed).toEqual([
+					{ subject: "cus-1", paths: '["name","email","since"]' },
+					{ subject: "cus-1", paths: '["email"]' },
+				]);
+				expect(result.forgotten.snapshotsDeleted).toBe(1);
+				expect(result.snapshots).toEqual(["cus-2"]);
+				expect(result.verified.remaining).toEqual([]);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it(`reapplies an entry with its own dates after a restore from before the request, on ${name}`, async () => {
+			const { handle, run } = await setup();
+
+			try {
+				const kept: Array<ErasureRequest> = [];
+
+				const result = await run(
+					Effect.gen(function* () {
+						const db = yield* Effect.service(SqliteAsyncDatabase);
+
+						yield* seed;
+
+						const erasure = yield* makeSqliteAsyncErasure({
+							sources: [customerConfig],
+							snapshots,
+							onForgotten: (request) => Effect.sync(() => kept.push(request)),
+						});
+
+						const receivedAt = new Date(Date.now() - 20 * 24 * 3600 * 1000);
+
+						yield* erasure.requestErasure("cus-1", { receivedAt });
+						yield* erasure.forget("cus-1", forgetOptions);
+						yield* erasure.forget("cus-1", forgetOptions);
+
+						// The restore: no marker and no entry. (The key's bytes are
+						// the PG suite's to put back; here the ledger is the point.)
+						yield* Effect.promise(() =>
+							db.batch([
+								{ sql: "DELETE FROM events WHERE aggregate_type = '$subject'" },
+								{ sql: "DELETE FROM erasure_requests" },
+							]),
+						);
+
+						const reapplied = yield* erasure.reapplyErasures([kept[0]!]);
+						const verified = yield* erasure.verifyForgotten("cus-1");
+
+						return { receivedAt, reapplied, verified };
+					}),
+				);
+
+				expect(kept).toHaveLength(3);
+				expect(kept[1]).toEqual(kept[0]!);
+				expect(kept[0]?.requestedAt).toBe(result.receivedAt.toISOString());
+				expect(result.reapplied).toBe(1);
+				expect(result.verified.request).toMatchObject({
+					requestedAt: kept[0]!.requestedAt,
+					forgottenAt: kept[0]!.forgottenAt,
+				});
 			} finally {
 				handle.close();
 			}
