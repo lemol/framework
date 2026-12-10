@@ -118,6 +118,12 @@ export interface SqliteAsyncDatabase {
 		statements: ReadonlyArray<BatchStatement>,
 	) => Promise<ReadonlyArray<BatchStatementResult>>;
 	readonly exec: (sql: string) => Promise<void>;
+	/**
+	 * Tables the platform keeps for itself in the database and refuses to
+	 * show, which a scan of every table leaves out: D1 sets `_cf_KV` and
+	 * `_cf_METADATA`. None by default.
+	 */
+	readonly reservedTables?: ReadonlyArray<string> | undefined;
 }
 
 export const SqliteAsyncDatabase = Context.Service<SqliteAsyncDatabase>(

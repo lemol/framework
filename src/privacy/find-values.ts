@@ -54,9 +54,26 @@ const unescapeJson = (text: string): string =>
 	);
 
 /**
+ * The most rounds of decoding a text gets. JSON in a JSON string at least
+ * doubles its backslashes each level down, so a text this deep would be
+ * longer than any cell; only a chain of escapes written to make a backslash
+ * each round goes past it.
+ */
+export const MAX_ESCAPE_DEPTH = 64;
+
+/**
+ * A text whose escapes go deeper than `MAX_ESCAPE_DEPTH`: the scan fails on
+ * it rather than spend a round per escape, or read as clean.
+ */
+export class EscapesTooDeep extends Error {
+	override readonly name = "EscapesTooDeep";
+}
+
+/**
  * The needles `text` holds, each once and in the order given: as written,
  * or behind a JSON string's escapes, at any depth of JSON held in a JSON
- * string. A match is a substring, case and all.
+ * string. A match is a substring, case and all. A text still changing after
+ * `MAX_ESCAPE_DEPTH` rounds of decoding throws `EscapesTooDeep`.
  */
 export const findInText = (
 	text: string,
@@ -70,8 +87,9 @@ export const findInText = (
 	let current = text;
 
 	// Every round that changes the text shortens it, so this ends, at the
-	// depth the text has: there is no depth past which a value hides.
-	for (;;) {
+	// depth the text has, or fails: there is no depth past which a value
+	// hides unseen.
+	for (let round = 0; ; round++) {
 		for (const needle of wanted) {
 			if (current.includes(needle)) seen.add(needle);
 		}
@@ -82,13 +100,20 @@ export const findInText = (
 
 		if (next === current) break;
 
+		if (round === MAX_ESCAPE_DEPTH) {
+			throw new EscapesTooDeep(
+				`Escapes nested past ${MAX_ESCAPE_DEPTH} levels: no JSON is that deep`,
+			);
+		}
+
 		current = next;
 	}
 
 	return wanted.filter((needle) => seen.has(needle));
 };
 
-const decoder = new TextDecoder("utf-8", { fatal: false });
+// `ignoreBOM`: a byte-order mark the bytes begin with is part of the value.
+const decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
 /**
  * A cell as text, however its driver hands it over: bytes read as UTF-8, so
@@ -185,23 +210,41 @@ export const rowKey = (
 
 /**
  * Everything one row holds of the needles: a `FoundValue` per value and
- * column. `key` is the row's key; `columns` the cells, by column.
+ * column, added to `found`, which can grow past what one call's arguments
+ * hold. `key` is the row's key; `columns` the cells, by column. A cell too
+ * deep to read throws `EscapesTooDeep` naming where it is.
  */
 export const findInRow = (
 	table: string,
 	key: Readonly<Record<string, string>>,
 	columns: ReadonlyArray<readonly [column: string, cell: unknown]>,
 	needles: ReadonlyArray<string>,
-): ReadonlyArray<FoundValue> =>
-	columns.flatMap(([column, cell]) => {
+	found: Array<FoundValue> = [],
+): Array<FoundValue> => {
+	for (const [column, cell] of columns) {
 		const text = cellText(cell);
 
-		if (text === undefined) return [];
+		if (text === undefined) continue;
 
-		return findInText(text, needles).map((value) => ({
-			value,
-			table,
-			column,
-			key,
-		}));
-	});
+		let values: ReadonlyArray<string>;
+
+		try {
+			values = findInText(text, needles);
+		} catch (error) {
+			if (!(error instanceof EscapesTooDeep)) throw error;
+
+			throw new EscapesTooDeep(
+				`${table}.${column} at ${JSON.stringify(key)}: ${error.message}`,
+			);
+		}
+
+		for (const value of values) found.push({ value, table, column, key });
+	}
+
+	return found;
+};
+
+/** Adds every item of `more` to `into`, however many: no spread. */
+export const appendAll = <A>(into: Array<A>, more: Iterable<A>): void => {
+	for (const each of more) into.push(each);
+};

@@ -93,7 +93,8 @@ export const openD1 = async (): Promise<D1DatabaseLike> => {
 		.all<{ readonly name: string }>();
 
 	for (const table of tables.results ?? []) {
-		await d1.prepare(`DROP TABLE "${table.name}"`).run();
+		// IF EXISTS: dropping a virtual table drops its shadow tables with it.
+		await d1.prepare(`DROP TABLE IF EXISTS "${table.name}"`).run();
 	}
 
 	return d1;

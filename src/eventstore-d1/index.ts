@@ -138,6 +138,9 @@ export function makeD1Database(d1: D1DatabaseLike): SqliteAsyncDatabase {
 					affectedRows: result.meta?.changes ?? 0,
 				}));
 			}),
+		// D1 keeps these in every database, and refuses to create another `_cf_`
+		// table.
+		reservedTables: ["_cf_KV", "_cf_METADATA"],
 	};
 }
 

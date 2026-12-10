@@ -564,6 +564,180 @@ for (const driver of pgDrivers) {
 			]);
 		});
 
+		test("a partition in another schema is read, and its parent's name selects it", async () => {
+			const other = `${fixture.schema}_other`;
+
+			try {
+				await fixture.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+
+						yield* sql.unsafe(`CREATE SCHEMA "${other}"`);
+						yield* sql`CREATE TABLE spread (id INTEGER, name TEXT) PARTITION BY RANGE (id)`;
+						yield* sql.unsafe(
+							`CREATE TABLE "${other}".spread_leaf PARTITION OF spread FOR VALUES FROM (0) TO (100)`,
+						);
+						yield* sql`INSERT INTO spread VALUES (1, ${`${NEEDLE} spread`})`;
+					}).pipe(Effect.orDie),
+				);
+
+				const leaf = [
+					{
+						value: `${NEEDLE} spread`,
+						table: `${other}.spread_leaf`,
+						column: "name",
+						key: { ctid: "(0,1)" },
+					},
+				];
+
+				expect(await fixture.run(findPgValues([`${NEEDLE} spread`]))).toEqual(
+					leaf,
+				);
+				expect(
+					await fixture.run(
+						findPgValues([`${NEEDLE} spread`], { tables: ["spread"] }),
+					),
+				).toEqual(leaf);
+				expect(
+					await fixture.run(
+						findPgValues([`${NEEDLE} spread`], { except: ["spread"] }),
+					),
+				).toEqual([]);
+			} finally {
+				await fixture.run(
+					Effect.flatMap(SqlClient, (sql) =>
+						sql.unsafe(`DROP SCHEMA IF EXISTS "${other}" CASCADE`),
+					).pipe(Effect.orDie),
+				);
+			}
+		});
+
+		test("a parent of the same name in another schema selects nothing here", async () => {
+			const other = `${fixture.schema}_alike`;
+
+			try {
+				await fixture.run(
+					Effect.gen(function* () {
+						const sql = yield* SqlClient;
+
+						yield* sql.unsafe(`CREATE SCHEMA "${other}"`);
+						yield* sql.unsafe(`CREATE TABLE "${other}".alike (name TEXT)`);
+						yield* sql`CREATE TABLE alike (name TEXT)`;
+						yield* sql.unsafe(
+							`CREATE TABLE alike_kid (extra TEXT) INHERITS ("${other}".alike)`,
+						);
+						yield* sql`INSERT INTO alike VALUES (${`${NEEDLE} alike`})`;
+						yield* sql`INSERT INTO alike_kid VALUES (${`${NEEDLE} alike`}, 'x')`;
+					}).pipe(Effect.orDie),
+				);
+
+				const named = await fixture.run(
+					findPgValues([`${NEEDLE} alike`], { tables: ["alike"] }),
+				);
+
+				expect(named.map((each) => each.table)).toEqual(["alike"]);
+			} finally {
+				await fixture.run(
+					Effect.flatMap(SqlClient, (sql) =>
+						sql.unsafe(`DROP SCHEMA IF EXISTS "${other}" CASCADE`),
+					).pipe(Effect.orDie),
+				);
+			}
+		});
+
+		test("a table whose rows row-level security hides from the role fails the scan", async () => {
+			await fixture.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					yield* sql`CREATE TABLE guarded (id INTEGER PRIMARY KEY, name TEXT)`;
+					yield* sql`CREATE TABLE open_to_all (id INTEGER PRIMARY KEY, name TEXT)`;
+					yield* sql`INSERT INTO guarded VALUES (1, ${`${NEEDLE} guarded`})`;
+					yield* sql`INSERT INTO open_to_all VALUES (1, ${`${NEEDLE} guarded`})`;
+					yield* sql`ALTER TABLE guarded ENABLE ROW LEVEL SECURITY`;
+					yield* sql.unsafe(
+						`GRANT USAGE ON SCHEMA "${fixture.schema}" TO pg_read_all_data`,
+					);
+				}).pipe(Effect.orDie),
+			);
+
+			const asReader = (tables: ReadonlyArray<string>) =>
+				fixture.run(
+					Effect.flatMap(SqlClient, (sql) =>
+						sql.withTransaction(
+							Effect.andThen(
+								sql`SET LOCAL ROLE pg_read_all_data`,
+								Effect.result(findPgValues([`${NEEDLE} guarded`], { tables })),
+							),
+						),
+					).pipe(Effect.orDie),
+				);
+
+			const hidden = await asReader(["guarded"]);
+
+			expect(hidden._tag).toBe("Failure");
+			expect(JSON.stringify(hidden)).toContain("guarded");
+			expect(JSON.stringify(hidden)).toContain("Row-level security");
+
+			// The same role sees a table with no policy whole.
+			const open = await asReader(["open_to_all"]);
+
+			expect(open._tag).toBe("Success");
+			expect(
+				open._tag === "Success" && open.success.map((each) => each.table),
+			).toEqual(["open_to_all"]);
+
+			// The owner, whom no policy filters here, reads it whole.
+			const owner = await fixture.run(
+				findPgValues([`${NEEDLE} guarded`], { tables: ["guarded"] }),
+			);
+
+			expect(owner.map((each) => each.table)).toEqual(["guarded"]);
+		});
+
+		test("a binary key is named in hex", async () => {
+			await fixture.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					yield* sql`CREATE TABLE binary_key (id bytea PRIMARY KEY, name TEXT)`;
+					yield* sql`INSERT INTO binary_key VALUES (decode('80', 'hex'), ${`${NEEDLE} binary`}), (decode('81', 'hex'), ${`${NEEDLE} binary`})`;
+				}).pipe(Effect.orDie),
+			);
+
+			const found = await fixture.run(
+				findPgValues([`${NEEDLE} binary`], { tables: ["binary_key"] }),
+			);
+
+			expect(found.map((each) => each.key)).toEqual([
+				{ id: "\\x80" },
+				{ id: "\\x81" },
+			]);
+		});
+
+		test("finds a value in more rows than one call's arguments can hold", async () => {
+			await fixture.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					yield* sql`CREATE TABLE crowded (id INTEGER PRIMARY KEY, name TEXT)`;
+					yield* sql`INSERT INTO crowded SELECT n, ${`${NEEDLE} crowded`} FROM generate_series(1, 750000) n`;
+				}).pipe(Effect.orDie),
+			);
+
+			const found = await fixture.run(
+				findPgValues([`${NEEDLE} crowded`], { tables: ["crowded"] }),
+			);
+
+			expect(found).toHaveLength(750_000);
+
+			await fixture.run(
+				Effect.flatMap(SqlClient, (sql) => sql`DROP TABLE crowded`).pipe(
+					Effect.orDie,
+				),
+			);
+		}, 60_000);
+
 		test("a value stored only as ciphertext or a reference is not found", async () => {
 			const sealedName = "Ada Lovelace sealed under her key";
 			const keptName = "Ada Lovelace kept apart from the log";

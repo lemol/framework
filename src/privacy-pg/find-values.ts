@@ -31,13 +31,20 @@ const cursorName = () =>
 interface CatalogRow {
 	readonly schema: string;
 	readonly table: string;
+	/** Whether it is in the schema the client is on, not a descendant elsewhere. */
+	readonly here: boolean;
 	/** `r` a table, `m` a materialized view, `p` a partitioned table. */
 	readonly kind: string;
 	readonly column: string | null;
 	readonly bytes: boolean | null;
 	readonly keyOrder: number | string | null;
-	/** The tables it is a partition or child of, as a JSON array. */
+	/**
+	 * The tables of the client's schema it is a partition or child of, as a
+	 * JSON array of their names.
+	 */
 	readonly ancestors: string;
+	/** Whether row-level security filters what this role reads of it. */
+	readonly filtered: boolean | null;
 }
 
 interface Column {
@@ -47,15 +54,21 @@ interface Column {
 
 interface Table extends ScannableTable {
 	readonly schema: string;
+	/** Its name in the schema, which `name` qualifies when it is elsewhere. */
+	readonly relation: string;
+	readonly filtered: boolean;
 	readonly columns: ReadonlyArray<Column>;
 	readonly key: ReadonlyArray<string>;
 }
 
 /**
- * Every relation of the schema that holds rows, or that a selector may name.
- * A column's type is followed through its domains, so a domain over `bytea`
- * is read as bytes. A key is the primary key's own columns, not those it
- * `INCLUDE`s.
+ * Every relation of the schema that holds rows, or that a selector may name,
+ * and every partition or child of one of them, whatever schema it is in:
+ * rows written through a table of the schema are read wherever they went.
+ * Ancestors are matched by identity, so a parent in another schema with a
+ * name of this one's selects nothing here. A column's type is followed
+ * through its domains, so a domain over `bytea` is read as bytes. A key is
+ * the primary key's own columns, not those it `INCLUDE`s.
  */
 const CATALOG = `
 	WITH RECURSIVE bases (type, base) AS (
@@ -68,8 +81,18 @@ const CATALOG = `
 		UNION
 		SELECT a.relation, i.inhparent
 		FROM ancestry a JOIN pg_inherits i ON i.inhrelid = a.ancestor
+	), scope (relation) AS (
+		SELECT c.oid FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = current_schema()
+		UNION
+		SELECT x.relation FROM ancestry x
+		JOIN pg_class p ON p.oid = x.ancestor
+		JOIN pg_namespace n ON n.oid = p.relnamespace
+		WHERE n.nspname = current_schema()
 	)
 	SELECT n.nspname::text AS "schema", c.relname::text AS "table",
+		(n.nspname = current_schema()) AS "here",
 		c.relkind::text AS "kind", a.attname::text AS "column",
 		(b.base = 'bytea'::regtype) AS "bytes",
 		-- indkey counts from 0; the first indnkeyatts are the key, the rest
@@ -79,16 +102,20 @@ const CATALOG = `
 		array_to_json(ARRAY(
 			SELECT p.relname::text FROM ancestry x
 			JOIN pg_class p ON p.oid = x.ancestor
-			WHERE x.relation = c.oid
-		))::text AS "ancestors"
+			JOIN pg_namespace pn ON pn.oid = p.relnamespace
+			WHERE x.relation = c.oid AND pn.nspname = current_schema()
+		))::text AS "ancestors",
+		CASE WHEN c.relkind = 'r' THEN row_security_active(c.oid)
+			ELSE false END AS "filtered"
 	FROM pg_class c
+	JOIN scope s ON s.relation = c.oid
 	JOIN pg_namespace n ON n.oid = c.relnamespace
 	LEFT JOIN pg_attribute a ON c.relkind IN ('r', 'm')
 		AND a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
 	LEFT JOIN bases b ON b.type = a.atttypid
 	LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary
-	WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'm', 'p')
-	ORDER BY c.relname, a.attnum
+	WHERE c.relkind IN ('r', 'm', 'p')
+	ORDER BY n.nspname <> current_schema(), n.nspname, c.relname, a.attnum
 `;
 
 const tablesOf = (rows: ReadonlyArray<CatalogRow>) => {
@@ -96,23 +123,28 @@ const tablesOf = (rows: ReadonlyArray<CatalogRow>) => {
 	const tables = new Map<string, Array<CatalogRow>>();
 
 	for (const row of rows) {
-		known.add(row.table);
+		if (row.here) known.add(row.table);
 
 		if (row.kind === "p" || row.column === null) continue;
 
-		const columns = tables.get(row.table) ?? [];
+		// Named as itself here, and with its schema elsewhere.
+		const name = row.here ? row.table : `${row.schema}.${row.table}`;
+		const columns = tables.get(name) ?? [];
 
 		columns.push(row);
-		tables.set(row.table, columns);
+		tables.set(name, columns);
 	}
 
 	const scannable = [...tables].map(([name, columns]): Table => {
 		const first = columns[0] as CatalogRow;
+		const ancestors = JSON.parse(first.ancestors) as Array<string>;
 
 		return {
 			name,
 			schema: first.schema,
-			selectedBy: [name, ...(JSON.parse(first.ancestors) as Array<string>)],
+			relation: first.table,
+			filtered: first.filtered === true,
+			selectedBy: first.here ? [name, ...ancestors] : ancestors,
 			columns: columns.map((each) => ({
 				name: each.column as string,
 				bytes: each.bytes === true,
@@ -142,15 +174,16 @@ const selectOf = (column: Column) =>
 const fromHex = (text: unknown): unknown =>
 	typeof text === "string" ? Buffer.from(text, "hex") : text;
 
-const keyText = (cell: unknown): string =>
-	cell instanceof Uint8Array
-		? Buffer.from(cell).toString("utf8")
-		: String(cell);
+/** A key cell as text: bytes as Postgres writes them, `\x80`. */
+const keyText = (cell: unknown, bytes: boolean): string =>
+	bytes ? `\\x${String(cell)}` : String(cell);
 
+/** Adds what one table holds of the needles to `found`. */
 const scanTable = (
 	sql: SqlClient,
 	table: Table,
 	needles: ReadonlyArray<string>,
+	found: Array<FoundValue>,
 ) =>
 	Effect.gen(function* () {
 		const keyed = table.key.length > 0;
@@ -160,41 +193,55 @@ const scanTable = (
 		yield* sql.unsafe(
 			`DECLARE ${cursor} NO SCROLL CURSOR FOR SELECT ctid::text AS "c_ctid", ${table.columns
 				.map((column, i) => `${selectOf(column)} AS "c${i}"`)
-				.join(", ")} FROM ONLY ${quote(table.schema)}.${quote(table.name)}`,
+				.join(", ")} FROM ONLY ${quote(table.schema)}.${quote(table.relation)}`,
 		);
-
-		const found: Array<FoundValue> = [];
 
 		for (;;) {
 			const rows = yield* sql.unsafe<Record<string, unknown>>(
 				`FETCH FORWARD ${PAGE} FROM ${cursor}`,
 			);
 
-			for (const row of rows) {
-				const cells = table.columns.map((column, i) => {
-					const cell = row[`c${i}`];
+			yield* Effect.try({
+				try: () => {
+					for (const row of rows) {
+						const cells = table.columns.map((column, i) => {
+							const cell = row[`c${i}`];
 
-					return [column.name, column.bytes ? fromHex(cell) : cell] as const;
-				});
+							return [
+								column.name,
+								column.bytes ? fromHex(cell) : cell,
+							] as const;
+						});
 
-				const key = keyed
-					? rowKey(
-							table.key.map((name) => [
-								name,
-								keyText(cells.find(([column]) => column === name)?.[1]),
-							]),
-						)
-					: rowKey([["ctid", String(row.c_ctid)]]);
+						const key = keyed
+							? rowKey(
+									table.key.map((name) => {
+										const i = table.columns.findIndex(
+											(column) => column.name === name,
+										);
 
-				found.push(...findInRow(table.name, key, cells, needles));
-			}
+										return [
+											name,
+											keyText(row[`c${i}`], table.columns[i]?.bytes === true),
+										];
+									}),
+								)
+							: rowKey([["ctid", String(row.c_ctid)]]);
+
+						findInRow(table.name, key, cells, needles, found);
+					}
+				},
+				catch: (cause) =>
+					storageError(
+						cause instanceof Error ? cause.message : String(cause),
+						cause,
+					),
+			});
 
 			if (rows.length < PAGE) break;
 		}
 
 		yield* sql.unsafe(`CLOSE ${cursor}`);
-
-		return found;
 	});
 
 /**
@@ -202,16 +249,20 @@ const scanTable = (
  * client is on — the framework's, whatever their names, and the
  * application's read models, materialized views among them — found through
  * the catalog. A partition or an inheriting table is read as itself, once,
- * and `tables` naming its parent selects it. A row is named by its primary
- * key, or by its `ctid` when it has none. Every column is read: as text, and
- * `bytea` (or a domain over it) as UTF-8, behind JSON escapes at any depth.
+ * and `tables` naming its parent selects it; one of a table of the schema
+ * that is in another schema is read too, named `schema.table`. A row is
+ * named by its primary key, a `bytea` one in hex (`\x80`), or by its `ctid`
+ * when it has none. Every column is read: as text, and `bytea` (or a domain
+ * over it) as UTF-8, behind JSON escapes at any depth.
  *
  * It reads every row of every table it is pointed at, through a cursor, in
  * one read-only `REPEATABLE READ` transaction: every table is read as of one
  * moment, so a value a writer moves from one table to another mid-scan is
  * seen once, not missed. Inside a transaction of the caller's, it reads in
- * that one instead, as that one sees. `tables` narrows it, `except` leaves
- * some out; a name in either that is no table of the schema fails the scan.
+ * that one instead, as that one sees: under `READ COMMITTED`, each table as
+ * of its own moment. A table whose rows row-level security filters for the
+ * client's role fails the scan. `tables` narrows it, `except` leaves some
+ * out; a name in either that is no table of the schema fails the scan.
  * An empty answer proves these strings were absent at that moment, not that
  * no personal data is.
  */
@@ -243,10 +294,23 @@ export const findPgValues = (
 				);
 			}
 
+			// Row-level security would hand back only the rows its policies let
+			// this role see, and the rest would read as clean.
+			const filtered = selected.filter((table) => table.filtered);
+
+			if (filtered.length > 0) {
+				return yield* Effect.fail(
+					storageError(
+						`Row-level security hides rows of ${filtered.map((table) => table.name).join(", ")} from this role: a scan of it would read as clean. Scan as a role no policy filters (the owner, or one with BYPASSRLS).`,
+						undefined,
+					),
+				);
+			}
+
 			const found: Array<FoundValue> = [];
 
 			for (const table of selected) {
-				found.push(...(yield* scanTable(sql, table, needles)));
+				yield* scanTable(sql, table, needles, found);
 			}
 
 			return found;

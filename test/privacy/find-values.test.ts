@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { cellText, findInText } from "@lemol/framework/privacy";
+import {
+	EscapesTooDeep,
+	cellText,
+	findInRow,
+	findInText,
+} from "@lemol/framework/privacy";
 
 describe("findInText", () => {
 	test("finds a value as it is", () => {
@@ -55,6 +60,33 @@ describe("findInText", () => {
 		expect(findInText(stored, ["Ada Lovelace"])).toEqual(["Ada Lovelace"]);
 	});
 
+	test("finds a value at the end of a chain of escaped backslashes", () => {
+		// A backslash written as an escape, then "u005c" ten times: each round
+		// of decoding makes the next backslash, until "u0041" reads as A.
+		const backslash = "\\";
+		const stored = `${backslash}u005c${"u005c".repeat(10)}u0041da Lovelace`;
+
+		expect(findInText(stored, ["Ada Lovelace"])).toEqual(["Ada Lovelace"]);
+	});
+
+	test("refuses a chain of escapes deeper than any JSON could nest, at once", () => {
+		const backslash = "\\";
+		const stored = `${backslash}u005c${"u005c".repeat(150_000)}u0041da Lovelace`;
+		const started = performance.now();
+
+		expect(() => findInText(stored, ["Ada Lovelace"])).toThrow(EscapesTooDeep);
+		expect(performance.now() - started).toBeLessThan(2000);
+	});
+
+	test("a cell too deep to read is named by where it is", () => {
+		const backslash = "\\";
+		const stored = `${backslash}u005c${"u005c".repeat(100)}u0041da Lovelace`;
+
+		expect(() =>
+			findInRow("notes", { id: "n-1" }, [["note", stored]], ["Ada Lovelace"]),
+		).toThrow('notes.note at {"id":"n-1"}');
+	});
+
 	test("a value given twice is named once", () => {
 		expect(
 			findInText("Ada Lovelace", ["Ada Lovelace", "Ada Lovelace"]),
@@ -86,6 +118,16 @@ describe("cellText", () => {
 		expect(cellText(bytes.buffer)).toBe("Ada Lovelace");
 		expect(cellText([...bytes])).toBe("Ada Lovelace");
 		expect(cellText(Buffer.from(bytes))).toBe("Ada Lovelace");
+	});
+
+	test("keeps a byte-order mark at the start of bytes", () => {
+		const bom = String.fromCharCode(0xfeff);
+		const bytes = new TextEncoder().encode(`${bom}Ada Lovelace`);
+
+		expect(cellText(bytes)).toBe(`${bom}Ada Lovelace`);
+		expect(findInText(cellText(bytes) ?? "", [`${bom}Ada Lovelace`])).toEqual([
+			`${bom}Ada Lovelace`,
+		]);
 	});
 
 	test("reads nothing in null", () => {

@@ -509,7 +509,7 @@ for (const [name, open] of asyncSqliteDrivers) {
 					findSqliteAsyncValues([NEEDLE], { tables: ["heap"] }),
 				);
 
-				expect(found.map((each) => each.key)).toEqual([{ rowid: "1" }]);
+				expect(found.map((each) => each.key)).toEqual([{ _rowid_: "1" }]);
 
 				const hidden = await runAsync(
 					db,
@@ -520,6 +520,192 @@ for (const [name, open] of asyncSqliteDrivers) {
 
 				expect(hidden._tag).toBe("Failure");
 				expect(JSON.stringify(hidden)).toContain("hidden");
+			} finally {
+				close();
+			}
+		});
+
+		test("text after an embedded NUL is read", async () => {
+			const { db, close } = await open();
+
+			try {
+				await db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, note TEXT)");
+				await db.exec(
+					"INSERT INTO notes VALUES (1, CAST(x'00416461204C6F76656C616365' AS TEXT))",
+				);
+
+				const found = await runAsync(
+					db,
+					findSqliteAsyncValues(["Ada Lovelace"], { tables: ["notes"] }),
+				);
+
+				expect(found).toEqual([
+					{
+						value: "Ada Lovelace",
+						table: "notes",
+						column: "note",
+						key: { id: "1" },
+					},
+				]);
+			} finally {
+				close();
+			}
+		});
+
+		// D1 refuses to create them: there, they are its own, and left out.
+		test.skipIf(name === "Cloudflare D1")(
+			"tables of the application's named as D1's own are read off D1",
+			async () => {
+				const { db, close } = await open();
+
+				try {
+					await db.exec(
+						"CREATE TABLE _cf_KV (key TEXT PRIMARY KEY, value TEXT)",
+					);
+					await db.exec(
+						"CREATE TABLE _cf_METADATA (key TEXT PRIMARY KEY, value TEXT)",
+					);
+					await db.exec(`INSERT INTO _cf_KV VALUES ('k', '${NEEDLE}')`);
+					await db.exec(`INSERT INTO _cf_METADATA VALUES ('m', '${NEEDLE}')`);
+
+					const found = await runAsync(db, findSqliteAsyncValues([NEEDLE]));
+
+					expect(found.map((each) => each.table)).toEqual([
+						"_cf_KV",
+						"_cf_METADATA",
+					]);
+				} finally {
+					close();
+				}
+			},
+		);
+
+		test("a virtual table's name selects the shadow tables that hold its rows", async () => {
+			const { db, close } = await open();
+
+			try {
+				await db.exec("CREATE VIRTUAL TABLE directory USING fts5(name)");
+				await db.exec(`INSERT INTO directory VALUES ('${NEEDLE}')`);
+				await db.exec(
+					"CREATE TABLE directory_notes (id TEXT PRIMARY KEY, note TEXT)",
+				);
+				await db.exec(`INSERT INTO directory_notes VALUES ('n', '${NEEDLE}')`);
+
+				const named = await runAsync(
+					db,
+					findSqliteAsyncValues([NEEDLE], { tables: ["directory"] }),
+				);
+
+				const left = await runAsync(
+					db,
+					findSqliteAsyncValues([NEEDLE], { except: ["directory"] }),
+				);
+
+				expect(named.map((each) => [each.table, each.column])).toEqual([
+					["directory_content", "c0"],
+				]);
+				expect(left.map((each) => each.table)).toEqual(["directory_notes"]);
+			} finally {
+				close();
+			}
+		});
+
+		test("a rowid is read exactly, through whichever of its names no column hides, case and all", async () => {
+			const { db, close } = await open();
+
+			try {
+				await db.exec("CREATE TABLE heap (ROWID TEXT, note TEXT)");
+				await db.exec(
+					`INSERT INTO heap (_rowid_, ROWID, note) VALUES (9007199254740993, 'wrong', '${NEEDLE}')`,
+				);
+				await db.exec("CREATE TABLE plain (note TEXT)");
+				await db.exec(
+					`INSERT INTO plain (rowid, note) VALUES (9007199254740993, '${NEEDLE}')`,
+				);
+
+				const heap = await runAsync(
+					db,
+					findSqliteAsyncValues([NEEDLE], { tables: ["heap"] }),
+				);
+
+				const plain = await runAsync(
+					db,
+					findSqliteAsyncValues([NEEDLE], { tables: ["plain"] }),
+				);
+
+				expect(heap.map((each) => each.key)).toEqual([
+					{ _rowid_: "9007199254740993" },
+				]);
+				expect(plain.map((each) => each.key)).toEqual([
+					{ rowid: "9007199254740993" },
+				]);
+			} finally {
+				close();
+			}
+		});
+
+		test("a row whose primary key is NULL is named by its rowid", async () => {
+			const { db, close } = await open();
+
+			try {
+				await db.exec("CREATE TABLE nullable (id TEXT PRIMARY KEY, name TEXT)");
+				await db.exec(
+					`INSERT INTO nullable VALUES (NULL, '${NEEDLE}'), (NULL, '${NEEDLE}'), ('null', '${NEEDLE}')`,
+				);
+
+				const found = await runAsync(
+					db,
+					findSqliteAsyncValues([NEEDLE], { tables: ["nullable"] }),
+				);
+
+				expect(found.map((each) => each.key)).toEqual([
+					{ rowid: "1" },
+					{ rowid: "2" },
+					{ id: "null" },
+				]);
+			} finally {
+				close();
+			}
+		});
+
+		test("a binary key is named in hex", async () => {
+			const { db, close } = await open();
+
+			try {
+				await db.exec("CREATE TABLE binkey (id BLOB PRIMARY KEY, name TEXT)");
+				await db.exec(
+					`INSERT INTO binkey VALUES (x'80', '${NEEDLE}'), (x'81', '${NEEDLE}')`,
+				);
+
+				const found = await runAsync(
+					db,
+					findSqliteAsyncValues([NEEDLE], { tables: ["binkey"] }),
+				);
+
+				expect(found.map((each) => each.key)).toEqual([
+					{ id: "x'80'" },
+					{ id: "x'81'" },
+				]);
+			} finally {
+				close();
+			}
+		});
+
+		test("a byte-order mark is part of the value it begins", async () => {
+			const { db, close } = await open();
+
+			try {
+				await db.exec("CREATE TABLE marked (id TEXT PRIMARY KEY, name BLOB)");
+				await db.exec(
+					"INSERT INTO marked VALUES ('m', x'EFBBBF416461204C6F76656C616365')",
+				);
+
+				const found = await runAsync(
+					db,
+					findSqliteAsyncValues(["\uFEFFAda Lovelace"], { tables: ["marked"] }),
+				);
+
+				expect(found.map((each) => each.column)).toEqual(["name"]);
 			} finally {
 				close();
 			}
