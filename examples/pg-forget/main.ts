@@ -863,7 +863,7 @@ const phaseAfterRotation = Effect.gen(function* () {
 	};
 });
 
-const program = Effect.gen(function* () {
+const checkExamplePolicy = (() => {
 	const policy = definePolicy({
 		categories: {
 			name: { protection: "encrypted" },
@@ -871,8 +871,10 @@ const program = Effect.gen(function* () {
 		},
 	});
 
-	yield* checkPolicy(policy, { sources: [customerWithSnapshots] });
+	return checkPolicy(policy, { sources: [customerWithSnapshots] });
+})();
 
+const program = Effect.gen(function* () {
 	yield* installPgEventStore();
 	yield* installPgCommandBus();
 	yield* installPgSubscriptions();
@@ -891,6 +893,8 @@ const program = Effect.gen(function* () {
 
 	return { ...before, ...after };
 });
+
+Effect.runSync(checkExamplePolicy);
 
 const result = await Effect.runPromise(
 	Effect.scoped(program).pipe(

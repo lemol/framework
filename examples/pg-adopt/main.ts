@@ -415,7 +415,7 @@ const metadata = {
 	actor: "legacy-import",
 };
 
-const program = Effect.gen(function* () {
+const checkExamplePolicy = (() => {
 	const policy = definePolicy({
 		categories: {
 			name: { protection: "encrypted" },
@@ -423,8 +423,10 @@ const program = Effect.gen(function* () {
 		},
 	});
 
-	yield* checkPolicy(policy, { sources: [customerWithSnapshots] });
+	return checkPolicy(policy, { sources: [customerWithSnapshots] });
+})();
 
+const program = Effect.gen(function* () {
 	const sql = yield* SqlClient;
 	const clear = yield* makeClearRepository;
 	const bus = yield* Effect.service(Bus);
@@ -736,6 +738,8 @@ const setup = Effect.gen(function* () {
 
 	return yield* Effect.scoped(program).pipe(Effect.provide(AppLayer));
 });
+
+Effect.runSync(checkExamplePolicy);
 
 const result = await Effect.runPromise(
 	Effect.scoped(setup).pipe(

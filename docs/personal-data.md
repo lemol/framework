@@ -1,6 +1,6 @@
 # Personal data obligations
 
-The following capabilities help implement parts of these obligations. The
+The following capability helps implement parts of these obligations. The
 application must assess which obligations apply and implement the remaining work.
 
 <!-- capabilities -->
@@ -11,7 +11,7 @@ application must assess which obligations apply and implement the remaining work
 | GDPR Art. 16; CCPA correct | `correct` | Decide and propagate corrections to every copy and recipient. |
 | GDPR Art. 17; CCPA delete | `forget`, `encrypted`, `keptApart` | Verify requests, decide exceptions and remove other copies and backups on their schedule. |
 | GDPR Art. 18, 21 | `restrict`, `liftRestriction` | Decide objections and ensure all processing respects restrictions. |
-| GDPR Art. 19 | `correct`, `forget` | Notify recipients where required. |
+| GDPR Art. 19 | `correct`, `forget`, `restrict` | Notify recipients of correction, erasure or restriction where required and tell the subject about recipients on request. |
 | GDPR Art. 25 | `checkPolicy`, `encrypted`, `keptApart` | Design defaults, access controls and data minimisation across the application. |
 | GDPR Art. 30 | `describePersonalData` | Maintain the complete record of processing, purposes, recipients and transfers. |
 | GDPR Art. 32 | `encrypted`, `keptApart`, `rewrapSubjectKeys` | Operate access controls, secure key custody, recovery and testing. |
@@ -19,9 +19,9 @@ application must assess which obligations apply and implement the remaining work
 | HIPAA 164.312 | `encrypted`, `withAccess`, `recordAccess` | Implement access control, authentication, transmission security and audit review. |
 | HIPAA 164.316 | `describePersonalData` | Maintain policies, procedures and documentation. |
 | HIPAA 164.524 | `exportEventsOf` | Verify identity and provide access across designated record sets. |
-| HIPAA 164.526 | `correct` | Handle amendment requests and notify recipients. |
-| HIPAA 164.528 | `accesses`, `recordAccess` | Record and account for disclosures outside the framework. |
-| PCI DSS 3 | `definePolicy`, `checkPolicy`, `encrypted` | Classify card data, forbid prohibited sensitive authentication data and control keys and retention. |
+| HIPAA 164.526 | `correct` | Handle amendment requests, append or link amendments to affected records, and notify recipients. Encrypted sources cannot be corrected in place; `correct` replaces kept-apart values. |
+| HIPAA 164.528 | `accesses`, `recordAccess` | Identify and record actual reportable disclosures, including recipients and details, even when a protected read was logged. |
+| PCI DSS 3 | `definePolicy`, `checkPolicy`, `encrypted` | Forbid card-verification data after authorization under 3.3.1; encryption does not permit its retention. Control keys and retention. |
 | PCI DSS 10 | `withAccess`, `recordAccess` | Collect, protect, review and retain audit logs across systems. |
 | Protection reference operations | `keptValuePrefix`, `KeptValues`, `SyncKeptValues`, `BatchKeptValues`, `snapshotOwner`, `slotOf`, `formatKeptReference`, `parseKeptReference`, `isKeptApartProtection`, `hasKeptReference` | Operate the value store and protect its references and copies. |
 | GDPR Art. 5 and 30: declaration and inventory | `personalAnnotationKey`, `notPersonalAnnotationKey`, `knownPersonalCategories`, `specialPersonalCategories`, `aggregateSubject`, `isAggregateSubject`, `classifyPersonalCategory`, `isSpecialPersonalCategory`, `resolvePersonalLabel`, `personalFields`, `declaredPersonalFields`, `undeclaredFields`, `checkSourceSubject`, `warnUnretainedSources` | Declare fields accurately and maintain a complete inventory. |
@@ -32,6 +32,8 @@ application must assess which obligations apply and implement the remaining work
 | GDPR Art. 25: pseudonyms | `Pseudonyms`, `makePseudonyms`, `pseudonymKeyId`, `wrapPseudonymKey`, `layerPseudonyms` | Protect pseudonym keys and assess linkability. |
 | GDPR Art. 5 and 17: retention and erasure | `retentionActor`, `retentionForgetOptions`, `deferredForgetOptions`, `toRetentionBatchSize`, `makeRetentionPlans`, `retentionCutoff`, `makeRetentionKeptUntil`, `dueRetentionActions`, `makeRetentionSweeper`, `forgetOrDefer`, `layerRetentionSweeper` | Configure and run sweeps, holds and downstream deletion. |
 | GDPR Art. 15 and 20: subject export | `encodeExportEvent`, `notCoveredProjections` | Verify requests and include data held outside these sources. |
+| Privacy operations and configuration | `AccessLog`, `AccessSink`, `BatchKeptValues`, `BatchSubjectKeys`, `CurrentReader`, `DEFAULT_LEDGER_TABLE`, `EscapesTooDeep`, `FieldCipherError`, `InvalidForgetScenario`, `KeptValues`, `KeyDestroyNotifications`, `KeyWrap`, `KeyWrapError`, `MAX_ESCAPE_DEPTH`, `PseudonymKeyError`, `Pseudonyms`, `SubjectKeyStore`, `SubjectKeys`, `SubjectNotForgotten`, `SyncKeptValues`, `SyncSubjectKeys`, `accesses`, `adoptStoredEvent`, `appendAll`, `assertForgotten`, `associatedDataOf`, `bytesJson`, `cellText`, `checkForgotten`, `correctedMarker`, `correctionTarget`, `coverageFingerprint`, `coverageOf`, `currentAccessLog`, `currentPayload`, `declaredLocations`, `declaresEventFields`, `declaresFields`, `defaultFieldCipher`, `deferredForgetOptions`, `dueRetentionActions`, `encodeExportEvent`, `encrypted`, `eraseLocations`, `erasureRequestOf`, `eventRemainder`, `eventsProblems`, `exportEventsOf`, `findInRow`, `findInText`, `forgetOrDefer`, `forgottenMarker`, `formatKeptReference`, `formatProtectedValue`, `fromBase64Url`, `hasKeptReference`, `holdPlacedMarker`, `holdReleasedMarker`, `holdStreamOf`, `inlineCorrectFailed`, `inlineForgetFailed`, `isKeptApartProtection`, `isSyncFieldCipher`, `isWritableKeyId`, `jsonBytes`, `keepsRecordsWhole`, `keptApart`, `keptValuePrefix`, `keyGoneSubjects`, `layerAccessLog`, `layerLocalDestroyNotifications`, `layerLocalKeyWrap`, `layerMemoryAccessSink`, `layerMemorySubjectKeyStore`, `layerPseudonyms`, `layerRetentionSweeper`, `layerSubjectKeys`, `makeAccessLog`, `makePseudonyms`, `makeRetentionKeptUntil`, `makeRetentionPlans`, `makeRetentionSweeper`, `matchesAccessQuery`, `nodeFieldCipher`, `notCoveredProjections`, `parseKeptReference`, `parseProtectedValue`, `protectedValuePrefix`, `provideCallerAccess`, `pseudonymKeyId`, `reapplyReason`, `recordAccess`, `redactPayload`, `redactRunName`, `redactStoredEvent`, `refuseUnprotectedSources`, `remainingProblems`, `restrictedMarker`, `restrictionLiftedMarker`, `retentionActor`, `retentionCutoff`, `retentionForgetOptions`, `rewrapSubjectKeys`, `rowKey`, `scrubCoverage`, `scrubPayload`, `scrubRunName`, `selectTables`, `setLocationsAside`, `slotOf`, `snapshotCodecs`, `snapshotOwner`, `snapshotRemainder`, `splitProtected`, `storedEventRemainder`, `storedEventSubjects`, `subjectKeyForgotten`, `textSegment`, `toBase64Url`, `toRetentionBatchSize`, `uncoveredIndex`, `uncoveredTypes`, `webCryptoFieldCipher`, `withAccess`, `wrapPseudonymKey`, `adoptPgProtection`, `redactPgEvent`, `PolicyViolation` | Configure, operate and assess these capabilities for the application. |
+| Store-specific privacy operations | `DEFAULT_KEPT_VALUES_TABLE`, `DEFAULT_RETENTION_HOLDS_TABLE`, `DEFAULT_SUBJECT_ACCESS_TABLE`, `DEFAULT_SUBJECT_KEYS_TABLE`, `DEFAULT_SUBJECT_RESTRICTIONS_TABLE`, `findPgValues`, `installPgErasure`, `installPgKeptValues`, `installPgSubjectAccess`, `installPgSubjectKeys`, `layerPgAccessLog`, `layerPgAccessSink`, `layerPgKeptValues`, `layerPgKeyDestroyNotifications`, `layerPgSubjectKeyStore`, `layerPgSubjectKeys`, `makePgAccessSink`, `makePgErasure`, `makePgErasureLedgerSql`, `makePgKeptValuesTableSql`, `makePgRetentionHoldsTableSql`, `makePgSubjectAccessTableSql`, `makePgSubjectIndex`, `makePgSubjectKeyStore`, `makePgSubjectKeysTableSql`, `makePgSubjectRestrictionsTableSql`, `makePgSubjectsCoverageSql`, `subjectsCoverageTableName`, `SqliteSubjectKeyChanged`, `findSqliteAsyncValues`, `findSqliteValues`, `installSqliteAsyncErasure`, `installSqliteAsyncKeptValues`, `installSqliteAsyncSubjectAccess`, `installSqliteAsyncSubjectKeys`, `installSqliteErasure`, `installSqliteKeptValues`, `installSqliteSubjectAccess`, `installSqliteSubjectKeys`, `isGone`, `latestSql`, `layerSqliteAccessLog`, `layerSqliteAsyncAccessLog`, `layerSqliteAsyncKeptValues`, `layerSqliteAsyncSubjectKeyStore`, `layerSqliteAsyncSubjectKeys`, `layerSqliteKeptValues`, `layerSqliteSubjectKeyStore`, `layerSqliteSubjectKeys`, `makeSqliteAccessSink`, `makeSqliteAsyncAccessSink`, `makeSqliteAsyncErasure`, `makeSqliteAsyncSubjectIndex`, `makeSqliteErasure`, `makeSqliteErasureLedgerSql`, `makeSqliteErasureLedgerUpgrade`, `makeSqliteKeptValuesTableSql`, `makeSqliteKeyAccess`, `makeSqliteRetentionHoldsTableSql`, `makeSqliteSubjectAccessTableSql`, `makeSqliteSubjectIndex`, `makeSqliteSubjectKeysIndexSql`, `makeSqliteSubjectKeysTableSql`, `makeSqliteSubjectRestrictionsTableSql`, `makeSqliteSubjectsCoverageSql`, `prepareSqliteBatchKey`, `rowOf`, `sqliteSubjectsCoverageTableName`, `tableOf`, `adoptSqliteAsyncProtection`, `adoptSqliteProtection`, `redactSqliteAsyncEvent`, `redactSqliteEvent` | Configure and operate the corresponding database stores and their retention. |
 <!-- capabilities -->
 
 ## Checking a policy at startup
@@ -78,9 +80,7 @@ to it; it does not inspect all infrastructure or make legal decisions.
 
 ## Explaining a destroyed key
 
-For an auditor, destruction means the subject key is no longer available from
-the configured key store, so the protected values cannot be opened with that
-key through this system. It does not erase ciphertext, copies of keys, backups,
+For an auditor, destruction marks the subject key destroyed and removes live wrapped key bytes from the configured store. Unwrapped keys may remain in live caches until invalidated or expired; recoverable copies and backups must also expire or be destroyed before they cease to permit recovery. It does not erase ciphertext, copies of keys, backups,
 plaintext in logs or read models, or data sent elsewhere. Evidence requires
 operational records of destruction, key custody, backup expiry and downstream
 handling; the framework alone cannot establish those facts.
@@ -503,10 +503,9 @@ is complete only when the last copy of the key has aged out**:
 The shipped `layerLocalKeyWrap` wraps keys with AES-256-GCM via `node:crypto`
 under a 32-byte key from `Config.redacted`, binding each wrapped key to its
 `(keyId, version)` as associated data so a row cannot be transplanted onto
-another subject. Neither `node:crypto` nor WebCrypto is a checked
-cryptographic module (such as FIPS 140-2/140-3).
+another subject. Cryptographic module status depends on the deployed module and its configuration.
 
-`KeyWrap` is the seam where a checked module, HSM or managed KMS (AWS KMS,
+`KeyWrap` is the seam where a cryptographic module, HSM or managed KMS (AWS KMS,
 Google Cloud KMS, Vault Transit) goes — `@lemol/framework` ships no cloud SDK
 dependencies. A network-backed `KeyWrap` implements only the asynchronous `wrap`
 and `unwrap` methods, which work with Postgres and asynchronous SQLite/D1;
@@ -636,8 +635,7 @@ recorded and nothing is required.
 `accesses({ subject, actor, purpose, from, to, emergency })` reads the
 record back in the order it was written: `from` is inclusive, `to`
 exclusive, and `purpose` takes one code or a list. It is the raw material
-of an accounting of disclosures; HIPAA leaves treatment, payment and
-operations out of one, and filtering by purpose is how an application does.
+for reviewing protected reads. The application must identify and record actual reportable disclosures and their recipients and details; a read record alone does not establish a disclosure accounting.
 
 A record cannot be lost: it is written before the read hands anything back,
 in the reader's own transaction where there is one (a synchronous SQLite
@@ -809,7 +807,7 @@ What it asks of the application, and refuses otherwise:
   erased value. Each entry says why (`reason`). A snapshot is read through its
   codec, so give the source its `snapshots: { codec }`; without it, a snapshot
   found is reported as `unverifiable`. Its answer, with the ledger's entry,
-  shows the erasure was done.
+  supports evidence only for the configured stores and indexed fields it checks; it does not establish erasure elsewhere.
 - **The id stays.** The marker, the index and the ledger hold the subject's id
   in the clear for good, and the marker its `reason`: an id is opaque, and a
   reason names the request, never the person.
@@ -1286,4 +1284,3 @@ keeps dispatching, checks that the events table held names before and holds
 none after and that the read model rebuilt from the rewritten log matches what
 it held before, redacts a card number pasted into a free-text note, and forgets
 a customer whose events predated protection.
-

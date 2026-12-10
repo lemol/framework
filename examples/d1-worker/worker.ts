@@ -148,7 +148,7 @@ const BusLive = makeBatchCommandBusLayer<
 	],
 });
 
-const app = (env: Env) => {
+const checkExamplePolicy = () => {
 	const policy = definePolicy({
 		categories: { name: { protection: "encrypted" } },
 	});
@@ -158,6 +158,10 @@ const app = (env: Env) => {
 			sources: [{ ...customerSource, snapshots: { codec: CustomerState } }],
 		}),
 	);
+};
+
+const app = (env: Env) => {
+	checkExamplePolicy();
 
 	const wrap = layerLocalKeyWrap(
 		Config.succeed(Redacted.make(env.MASTER_KEY)),
@@ -454,11 +458,14 @@ export default {
 		),
 
 	/** A cron trigger keeps the read model fresh between requests. */
-	scheduled: (_controller: unknown, env: Env): Promise<void> =>
-		Effect.runPromise(
+	scheduled: (_controller: unknown, env: Env): Promise<void> => {
+		checkExamplePolicy();
+
+		return Effect.runPromise(
 			Effect.andThen(install, catchUp).pipe(
 				Effect.asVoid,
 				Effect.provide(layerD1(env.DB)),
 			),
-		),
+		);
+	},
 };

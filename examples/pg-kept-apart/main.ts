@@ -354,7 +354,7 @@ const bobGave = [
 	"bob+3@example.com",
 ];
 
-const program = Effect.gen(function* () {
+const checkExamplePolicy = (() => {
 	const policy = definePolicy({
 		categories: {
 			name: { protection: "kept-apart" },
@@ -362,8 +362,10 @@ const program = Effect.gen(function* () {
 		},
 	});
 
-	yield* checkPolicy(policy, { sources: [customerWithSnapshots] });
+	return checkPolicy(policy, { sources: [customerWithSnapshots] });
+})();
 
+const program = Effect.gen(function* () {
 	const sql = yield* SqlClient;
 	const bus = yield* Effect.service(Bus);
 	const customers = yield* CustomerRepository;
@@ -571,6 +573,8 @@ const setup = Effect.gen(function* () {
 
 	return yield* Effect.scoped(program).pipe(Effect.provide(AppLayer));
 });
+
+Effect.runSync(checkExamplePolicy);
 
 const result = await Effect.runPromise(
 	Effect.scoped(setup).pipe(

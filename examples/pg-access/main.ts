@@ -91,11 +91,14 @@ const clerk = { actor: "clerk-2", purpose: "payment" };
 const onCall = { actor: "dr-9", purpose: "emergency" };
 const routine = new Set(["treatment", "payment", "operations"]);
 
-const appLayer = layerPgAccessLog({
+const accessOptions = {
+	record: { queries: true },
 	instance: "ward-3",
 	requireAccess: true,
 	emergencyPurposes: ["emergency"],
-}).pipe(
+};
+
+const appLayer = layerPgAccessLog(accessOptions).pipe(
 	Layer.provideMerge(layerPgSubjectKeys()),
 	Layer.provideMerge(
 		layerLocalKeyWrap(
@@ -120,7 +123,7 @@ const describeRead = (record: AccessRecord): string => {
 	return `${record.actor} read ${what} for ${why}, on ${record.instance}`;
 };
 
-const program = Effect.gen(function* () {
+const checkExamplePolicy = (() => {
 	const policy = definePolicy({
 		categories: {
 			name: { protection: "encrypted" },
@@ -128,8 +131,13 @@ const program = Effect.gen(function* () {
 		},
 	});
 
-	yield* checkPolicy(policy, { sources: [patientSource], access: {} });
+	return checkPolicy(policy, {
+		sources: [patientSource],
+		access: accessOptions,
+	});
+})();
 
+const program = Effect.gen(function* () {
 	yield* installPgEventStore();
 	yield* installPgSubjectKeys();
 	yield* installPgSubjectAccess();
@@ -226,6 +234,8 @@ const program = Effect.gen(function* () {
 		emergencies: emergencies.map((record) => record.actor),
 	};
 });
+
+Effect.runSync(checkExamplePolicy);
 
 const result = await Effect.runPromise(
 	program.pipe(

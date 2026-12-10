@@ -448,8 +448,8 @@ await Effect.runPromise(
 	checkPolicy(signupPolicy, {
 		sources: [
 			{
-				aggregateType: "signups",
-				events: Schema.toCodecJson(RegisterCustomer),
+				aggregateType: signupOptions.name,
+				events: Schema.toCodecJson(signupOptions.commands),
 				schemaVersion: 1,
 				protect: signupOptions.protect,
 			},

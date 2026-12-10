@@ -119,7 +119,7 @@ const SubjectKeysLive = layerPgSubjectKeys({ cacheFor: "30 seconds" }).pipe(
 	),
 );
 
-const program = Effect.gen(function* () {
+const checkExamplePolicy = (() => {
 	const policy = definePolicy({
 		categories: {
 			name: { protection: "encrypted" },
@@ -127,8 +127,10 @@ const program = Effect.gen(function* () {
 		},
 	});
 
-	yield* checkPolicy(policy, { sources: [customerSource] });
+	return checkPolicy(policy, { sources: [customerSource] });
+})();
 
+const program = Effect.gen(function* () {
 	yield* installPgEventStore();
 	yield* installPgSubjectKeys();
 	yield* installPgErasure({ sources });
@@ -279,6 +281,8 @@ const program = Effect.gen(function* () {
 		],
 	};
 });
+
+Effect.runSync(checkExamplePolicy);
 
 const result = await Effect.runPromise(
 	program.pipe(
