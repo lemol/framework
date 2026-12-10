@@ -27,5 +27,3 @@
 ## Drivers
 
 ## Audit and integrity
-
-- [ ] [48 - The access record is sealed by the tamper-evident log](./audit-and-integrity/48-the-access-record-is-sealed-by-the-tamper-evident-log.md)
