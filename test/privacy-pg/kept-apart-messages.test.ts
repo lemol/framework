@@ -7,7 +7,9 @@ import { keptApart, messageOwner } from "@lemol/framework/privacy";
 import {
 	installPgErasure,
 	installPgKeptValues,
+	installPgSubjectKeys,
 	layerPgKeptValues,
+	layerPgSubjectKeys,
 	makePgErasure,
 } from "@lemol/framework/privacy-pg";
 import { installPgSubscriptions } from "@lemol/framework/utils-pg";
@@ -27,6 +29,7 @@ import {
 	pgAvailable,
 	pgDrivers,
 } from "../support/pg";
+import { wrapLayer } from "../support/subject-keys-suite";
 
 const customerConfig = {
 	...customerSource,
@@ -210,6 +213,122 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 			await node.dispose();
 
 			expect(out.appended).toBe(true);
+		});
+
+		it("forgets rows installed while waiting for the lifecycle lock", async () => {
+			await pg.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					yield* sql`DROP TABLE personal_values`;
+				}),
+			);
+			const node = await pg.node(Layer.empty);
+			let release!: () => void;
+			let ready!: (pid: number) => void;
+			const released = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+
+			const locked = new Promise<number>((resolve) => {
+				ready = resolve;
+			});
+
+			const blocker = pg.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					yield* sql.withTransaction(
+						Effect.gen(function* () {
+							yield* sql`SELECT pg_advisory_xact_lock(hashtext(${"$subject/cus-1"}))`;
+							const [row] = yield* sql<{
+								pid: number;
+							}>`SELECT pg_backend_pid() AS pid`;
+
+							yield* Effect.sync(() => ready(row!.pid));
+							yield* Effect.promise(() => released);
+							yield* installPgKeptValues();
+							yield* insertMessageRow("orders", "o:1", "cus-1");
+						}),
+					);
+				}),
+			);
+
+			const pid = await locked;
+			const forgetting = node.run(
+				Effect.gen(function* () {
+					const erasure = yield* makePgErasure({ sources: [], queues: {} });
+
+					return yield* erasure.forget("cus-1", forgetOptions);
+				}),
+			);
+
+			try {
+				let blocked = false;
+
+				for (let i = 0; i < 200 && !blocked; i++) {
+					blocked = await pg.run(
+						Effect.gen(function* () {
+							const sql = yield* SqlClient;
+							const [row] = yield* sql<{
+								blocked: boolean;
+							}>`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid))) AS blocked`;
+
+							return row!.blocked;
+						}),
+					);
+
+					if (!blocked) await Bun.sleep(10);
+				}
+
+				expect(blocked).toBe(true);
+			} finally {
+				release();
+			}
+
+			await blocker;
+			const forgotten = await forgetting;
+			const rows = await pg.run(valueRows);
+
+			expect(forgotten.appended).toBe(true);
+			expect(rows).toEqual([]);
+		});
+
+		it("correct skips a message owner with key handling enabled", async () => {
+			await pg.run(installPgSubjectKeys());
+			const node = await pg.node(
+				Layer.mergeAll(
+					layerPgKeptValues(),
+					layerPgSubjectKeys({ notifications: false }).pipe(
+						Layer.provideMerge(wrapLayer),
+					),
+				),
+			);
+
+			const out = await node.run(
+				Effect.gen(function* () {
+					yield* insertMessageRow("orders:eu", "o:1", "cus-1");
+					const erasure = yield* makePgErasure({
+						sources: [customerConfig],
+						queues: { encrypted: true },
+					});
+
+					const corrected = yield* erasure.correct("cus-1", {
+						eventId: messageOwner("orders:eu", "o:1"),
+						path: "name",
+						value: "changed",
+						reason: "request",
+						actor: "dpo",
+					});
+
+					return { corrected, rows: yield* valueRows };
+				}),
+			);
+
+			expect(out.corrected.rowsUpdated).toBe(0);
+			expect(JSON.parse(out.rows[0]!.fields)).toEqual(
+				JSON.parse(fields("Ada")),
+			);
 		});
 
 		it("still requires the values table for a kept-apart source", async () => {

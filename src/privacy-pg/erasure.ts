@@ -761,21 +761,34 @@ export const makePgErasure = <
 			},
 		);
 
-		// The values table: a kept-apart source needs it, and a queue's values
-		// are only there if it is. Check on each operation because the table
-		// may have been dropped or its installation rolled back.
-
+		// Hold a relation lock through the operation so a concurrent DROP cannot
+		// invalidate the decision. A savepoint confines an absent table error.
 		const keptValuesPresent: Effect.Effect<boolean, DataError> = Effect.gen(
 			function* () {
 				if (!readsValues) return false;
 
-				const [found] = yield* sql<{ readonly present: boolean }>`
-					SELECT to_regclass(${literal(keptValuesTableName)}) IS NOT NULL AS present
-				`.pipe(asDataError("Failed to look for the kept values"));
+				const present = yield* sql
+					.withTransaction(
+						sql`LOCK TABLE ${keptValues} IN ACCESS SHARE MODE`.pipe(
+							Effect.as(true),
+						),
+					)
+					.pipe(
+						Effect.catch((error) => {
+							const cause = error.reason.cause as
+								| { code?: string; errno?: string }
+								| undefined;
 
-				if (found?.present === true) return true;
+							if (cause?.code === "42P01" || cause?.errno === "42P01") {
+								return Effect.succeed(false);
+							}
 
-				if (needsValues) {
+							return Effect.fail(error);
+						}),
+						asDataError("Failed to lock the kept values table"),
+					);
+
+				if (!present && needsValues) {
 					return yield* Effect.fail(
 						storageError(
 							`The kept values table ${keptValuesTableName} is missing: create it with installPgKeptValues()`,
@@ -784,7 +797,7 @@ export const makePgErasure = <
 					);
 				}
 
-				return false;
+				return present;
 			},
 		);
 
@@ -1012,9 +1025,7 @@ export const makePgErasure = <
 						// waits for this transaction, or this one for it.
 						const applying = yield* admitted;
 
-						const valuesPresent = yield* keptValuesPresent;
-
-						if (valuesPresent) {
+						if (readsValues) {
 							// The subject's turn, exclusively: an append holds
 							// it shared and commits before the marker, and one
 							// after reads the marker and is refused. The rows
@@ -1043,7 +1054,7 @@ export const makePgErasure = <
 
 						// Every row of the subject: an event's, a snapshot's, or
 						// a message's.
-						if (valuesPresent) {
+						if (yield* keptValuesPresent) {
 							yield* sql`
 								DELETE FROM ${keptValues} WHERE subject = ${subject}
 							`.pipe(
@@ -1290,20 +1301,24 @@ export const makePgErasure = <
 			});
 
 		const verifyForgotten: Erasure["verifyForgotten"] = (subject) =>
-			Effect.gen(function* () {
-				yield* requireCoverage;
+			transactional(
+				sql,
+				`Failed to verify ${subject}`,
+			)(
+				Effect.gen(function* () {
+					yield* requireCoverage;
 
-				const now = yield* Clock.currentTimeMillis;
+					const now = yield* Clock.currentTimeMillis;
 
-				const indexed = yield* sql<{
-					readonly event_id: string;
-					readonly aggregate_type: string;
-					readonly aggregate_id: string;
-					readonly event_type: string;
-					readonly schema_version: number;
-					readonly payload: string;
-					readonly paths: string;
-				}>`
+					const indexed = yield* sql<{
+						readonly event_id: string;
+						readonly aggregate_type: string;
+						readonly aggregate_id: string;
+						readonly event_type: string;
+						readonly schema_version: number;
+						readonly payload: string;
+						readonly paths: string;
+					}>`
 					SELECT e.event_id::text AS event_id, e.aggregate_type, e.aggregate_id,
 						e.event_type, e.schema_version, e.payload::text AS payload,
 						x.paths::text AS paths
@@ -1313,62 +1328,62 @@ export const makePgErasure = <
 					ORDER BY e.transaction_id, e.global_seq
 				`.pipe(asDataError(`Failed to read the events of ${subject}`));
 
-				const evidence = needsKeys
-					? {
-							keyIds: new Set(
-								(yield* keyStore.versions(subject)).map((row) => row.keyId),
-							),
-							destroyed: (yield* keys.status(subject)).state !== "active",
-						}
-					: { keyIds: new Set<string>(), destroyed: true };
+					const evidence = needsKeys
+						? {
+								keyIds: new Set(
+									(yield* keyStore.versions(subject)).map((row) => row.keyId),
+								),
+								destroyed: (yield* keys.status(subject)).state !== "active",
+							}
+						: { keyIds: new Set<string>(), destroyed: true };
 
-				const entry = yield* sql<LedgerRow>`
+					const entry = yield* sql<LedgerRow>`
 					SELECT subject, requested_at, forgotten_at, deferred_until, scrub FROM ${ledger}
 					WHERE subject = ${subject}
 				`.pipe(asDataError(`Failed to read the request of ${subject}`));
 
-				const scrubbed = entry[0]?.scrub === true;
-				const remaining: Array<ErasureRemainder> = [];
+					const scrubbed = entry[0]?.scrub === true;
+					const remaining: Array<ErasureRemainder> = [];
 
-				for (const row of indexed) {
-					const source = sourceOf.get(row.aggregate_type);
+					for (const row of indexed) {
+						const source = sourceOf.get(row.aggregate_type);
 
-					// Kept-apart events hold references, not sealed values: what
-					// remains of them is the values table, read below.
-					if (source !== undefined && isKeptApartProtection(source.protect)) {
-						continue;
+						// Kept-apart events hold references, not sealed values: what
+						// remains of them is the values table, read below.
+						if (source !== undefined && isKeptApartProtection(source.protect)) {
+							continue;
+						}
+
+						const reason = storedEventRemainder(
+							source,
+							{
+								eventType: row.event_type,
+								schemaVersion: Number(row.schema_version),
+								payload: JSON.parse(row.payload) as Schema.Json,
+							},
+							JSON.parse(row.paths) as ReadonlyArray<string>,
+							{
+								...evidence,
+								scrubbed: scrubbed && scrubs(row.aggregate_type),
+							},
+						);
+
+						if (reason !== undefined) {
+							remaining.push({
+								kind: "event",
+								eventId: row.event_id,
+								aggregate: [row.aggregate_type, row.aggregate_id] as const,
+								reason,
+							});
+						}
 					}
 
-					const reason = storedEventRemainder(
-						source,
-						{
-							eventType: row.event_type,
-							schemaVersion: Number(row.schema_version),
-							payload: JSON.parse(row.payload) as Schema.Json,
-						},
-						JSON.parse(row.paths) as ReadonlyArray<string>,
-						{
-							...evidence,
-							scrubbed: scrubbed && scrubs(row.aggregate_type),
-						},
-					);
-
-					if (reason !== undefined) {
-						remaining.push({
-							kind: "event",
-							eventId: row.event_id,
-							aggregate: [row.aggregate_type, row.aggregate_id] as const,
-							reason,
-						});
-					}
-				}
-
-				for (const table of snapshotsTables) {
-					const rows = yield* sql<{
-						readonly aggregate_type: string;
-						readonly aggregate_id: string;
-						readonly payload: string;
-					}>`
+					for (const table of snapshotsTables) {
+						const rows = yield* sql<{
+							readonly aggregate_type: string;
+							readonly aggregate_id: string;
+							readonly payload: string;
+						}>`
 						SELECT s.aggregate_type, s.aggregate_id, s.payload::text AS payload
 						FROM ${sql(table)} AS s
 						JOIN (${aggregatesOf(subject)}) AS a
@@ -1377,104 +1392,110 @@ export const makePgErasure = <
 						ORDER BY s.aggregate_type, s.aggregate_id
 					`.pipe(asDataError(`Failed to read the snapshots of ${subject}`));
 
-					for (const row of rows) {
-						const source = sourceOf.get(row.aggregate_type);
+						for (const row of rows) {
+							const source = sourceOf.get(row.aggregate_type);
 
-						if (source !== undefined && isKeptApartProtection(source.protect)) {
-							continue;
-						}
+							if (
+								source !== undefined &&
+								isKeptApartProtection(source.protect)
+							) {
+								continue;
+							}
 
-						const reason = snapshotRemainder(
-							JSON.parse(row.payload) as Schema.Json,
-							row.aggregate_id,
-							subject,
-							codecs.get(row.aggregate_type),
-							evidence,
-						);
+							const reason = snapshotRemainder(
+								JSON.parse(row.payload) as Schema.Json,
+								row.aggregate_id,
+								subject,
+								codecs.get(row.aggregate_type),
+								evidence,
+							);
 
-						if (reason !== undefined) {
-							remaining.push({
-								kind: "snapshot",
-								table,
-								aggregate: [row.aggregate_type, row.aggregate_id] as const,
-								reason,
-							});
+							if (reason !== undefined) {
+								remaining.push({
+									kind: "snapshot",
+									table,
+									aggregate: [row.aggregate_type, row.aggregate_id] as const,
+									reason,
+								});
+							}
 						}
 					}
-				}
 
-				// A kept-apart event whose subject still has rows, and a values
-				// row left for a forgotten subject: each row is a remainder,
-				// by owner — an event's, a snapshot's, or a message's.
-				if (yield* keptValuesPresent) {
-					const valueRows = yield* sql<{
-						readonly owner: string;
-						readonly aggregate_type: string;
-						readonly aggregate_id: string;
-					}>`
+					// A kept-apart event whose subject still has rows, and a values
+					// row left for a forgotten subject: each row is a remainder,
+					// by owner — an event's, a snapshot's, or a message's.
+					if (yield* keptValuesPresent) {
+						const valueRows = yield* sql<{
+							readonly owner: string;
+							readonly aggregate_type: string;
+							readonly aggregate_id: string;
+						}>`
 						SELECT owner, aggregate_type, aggregate_id FROM ${keptValues}
 						WHERE subject = ${subject}
 						ORDER BY owner
 					`.pipe(asDataError(`Failed to read the kept values of ${subject}`));
 
-					for (const row of valueRows) {
-						const message = parseMessageOwner(row.owner);
+						for (const row of valueRows) {
+							const message = parseMessageOwner(row.owner);
 
-						if (message !== undefined) {
-							remaining.push({
-								kind: "message",
-								queue: message.queue,
-								id: message.id,
-								state: "kept",
-								reason: "readable",
-							});
-						} else if (row.owner.startsWith("snapshot:")) {
-							remaining.push({
-								kind: "snapshot",
-								table: keptValuesTableName,
-								aggregate: [row.aggregate_type, row.aggregate_id] as const,
-								reason: "readable",
-							});
-						} else {
-							remaining.push({
-								kind: "event",
-								eventId: row.owner,
-								aggregate: [row.aggregate_type, row.aggregate_id] as const,
-								reason: "readable",
-							});
+							if (message !== undefined) {
+								remaining.push({
+									kind: "message",
+									queue: message.queue,
+									id: message.id,
+									state: "kept",
+									reason: "readable",
+								});
+							} else if (row.owner.startsWith("snapshot:")) {
+								remaining.push({
+									kind: "snapshot",
+									table: keptValuesTableName,
+									aggregate: [row.aggregate_type, row.aggregate_id] as const,
+									reason: "readable",
+								});
+							} else {
+								remaining.push({
+									kind: "event",
+									eventId: row.owner,
+									aggregate: [row.aggregate_type, row.aggregate_id] as const,
+									reason: "readable",
+								});
+							}
 						}
 					}
-				}
 
-				const messages = yield* pgPendingMessagesOf(subject, {
-					tableName: options.queues?.tableName,
-				}).pipe(
-					Effect.provideService(SqlClient, client),
-					asDataError(`Failed to read the messages of ${subject}`),
-				);
+					const messages = yield* pgPendingMessagesOf(subject, {
+						tableName: options.queues?.tableName,
+					}).pipe(
+						Effect.provideService(SqlClient, client),
+						asDataError(`Failed to read the messages of ${subject}`),
+					);
 
-				for (const message of messages) {
-					remaining.push({
-						kind: "message",
-						queue: message.queue,
-						id: message.id,
-						state: message.state,
-						reason: evidence.destroyed ? "sealed" : "key-alive",
-					});
-				}
+					for (const message of messages) {
+						remaining.push({
+							kind: "message",
+							queue: message.queue,
+							id: message.id,
+							state: message.state,
+							reason: evidence.destroyed ? "sealed" : "key-alive",
+						});
+					}
 
-				const held =
-					entry[0] === undefined || entry[0].forgotten_at !== null
-						? undefined
-						: yield* heldReasonOf(subject);
+					const held =
+						entry[0] === undefined || entry[0].forgotten_at !== null
+							? undefined
+							: yield* heldReasonOf(subject);
 
-				return {
-					subject,
-					remaining,
-					request:
-						entry[0] === undefined ? undefined : toRequest(entry[0], now, held),
-				};
-			});
+					return {
+						subject,
+						remaining,
+						request:
+							entry[0] === undefined
+								? undefined
+								: toRequest(entry[0], now, held),
+					};
+				}),
+			);
 
 		const reapplyErasures: Erasure<
 			InlineProjectionServices<P>
@@ -1814,7 +1835,10 @@ export const makePgErasure = <
 						}
 
 						if (needsKeys) {
-							if ("eventId" in correctOptions) {
+							if (
+								"eventId" in correctOptions &&
+								!correctOptions.eventId.startsWith(messageOwnerPrefix)
+							) {
 								const [eventRow] = yield* sql<{
 									readonly aggregate_type: string;
 								}>`
@@ -1839,7 +1863,7 @@ export const makePgErasure = <
 										);
 									}
 								}
-							} else {
+							} else if ("category" in correctOptions) {
 								const encryptedTypes = [...encryptedCategoriesByType]
 									.filter(([, categories]) =>
 										categories.has(correctOptions.category),
