@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
 	definePreset,
+	makeAggregateIdFormatter,
 	makePrivacySettings,
 	personal,
 	type PolicyFinding,
@@ -13,6 +14,7 @@ import {
 	type RetentionRule,
 	claimPrivacyStores,
 	combine,
+	consumerUnderPrivacy,
 	refuseOutsidePrivacy,
 	releasePrivacyStores,
 	underPrivacy,
@@ -115,7 +117,12 @@ describe("underPrivacy with no settings", () => {
 		const exit = Effect.runSyncExit(underPrivacy(config, at()));
 
 		expect(exit).toEqual(
-			Exit.succeed({ config, protect: undefined, payload: undefined }),
+			Exit.succeed({
+				config,
+				protect: undefined,
+				payload: undefined,
+				aggregateIds: makeAggregateIdFormatter(),
+			}),
 		);
 	});
 
@@ -923,5 +930,195 @@ describe("a source built outside the preset", () => {
 				>[1],
 			),
 		).not.toThrow();
+	});
+});
+
+describe("consumerUnderPrivacy", () => {
+	const Examined = Schema.TaggedStruct("Examined", {
+		id: Schema.String,
+		email: personal(Schema.String, { category: "contact", erased: "" }),
+		diagnosis: personal(Schema.String, { category: "health", erased: "" }),
+	});
+
+	/** Contact may print in full; health may not. */
+	const mixed = definePreset({
+		name: "mixed",
+		categories: {
+			contact: { failureText: "full", clause: "c. 1" },
+			health: { failureText: "safe", clause: "h. 1" },
+		},
+		spans: "hashed",
+	});
+
+	const examined = {
+		aggregateType: "Visit",
+		events: codec(Examined),
+		subject: "id",
+	};
+
+	const consumerUnder = (
+		settings: ReturnType<typeof settingsOf>,
+		sources: ReadonlyArray<{ readonly aggregateType: string }> | undefined,
+		aggregateIds = makeAggregateIdFormatter(),
+		place = "visits",
+	) =>
+		Effect.runSync(
+			consumerUnderPrivacy({
+				place,
+				kind: "subscription",
+				sources,
+				aggregateIds,
+			}).pipe(Effect.provideService(PrivacySettings, settings)),
+		);
+
+	const overridesOf = (settings: ReturnType<typeof settingsOf>) =>
+		settings.describe().filter((entry) => entry.from === "override");
+
+	test("judges every category before it records any: a refusal leaves nothing listed", () => {
+		const settings = settingsOf(mixed);
+		const consumer = consumerUnder(settings, [examined]);
+		const exit = Effect.runSyncExit(consumer.resolve({ failureText: "full" }));
+
+		expect(rulesOf(violation(exit).findings)).toEqual([
+			["failure-text", "visits", "failureText", "h. 1"],
+		]);
+		expect(overridesOf(settings)).toEqual([]);
+	});
+
+	test("lists what a run is in force with, and nothing once it starts again with the preset's own", () => {
+		const settings = settingsOf(mixed);
+		const reason = "the tracker is inside the agreement";
+
+		const loud = consumerUnder(settings, [examined]);
+
+		Effect.runSync(
+			loud.resolve({ failureText: "full", failureTextReason: reason }),
+		);
+
+		expect(
+			overridesOf(settings).map((entry) => [
+				entry.setting,
+				entry.category,
+				entry.value,
+			]),
+		).toEqual([
+			["failure-text", "contact", "full"],
+			["failure-text", "health", "full"],
+		]);
+
+		// Started again, at the same place, with nothing given.
+		const quiet = consumerUnder(settings, [examined]);
+		const answer = Effect.runSync(quiet.resolve());
+
+		expect(answer.failureText).toBe("safe");
+		expect(overridesOf(settings)).toEqual([]);
+	});
+
+	test("holds a source it knows by name alone, and no sources at all, as declared", () => {
+		const settings = settingsOf(gdpr());
+
+		for (const sources of [[{ aggregateType: "Elsewhere" }], [], undefined]) {
+			const answer = Effect.runSync(consumerUnder(settings, sources).resolve());
+
+			expect(answer.failureText).toBe("safe");
+			expect(answer.aggregateIds.mode).toBe("hashed");
+		}
+
+		// A source it is told declares nothing is held as it says.
+		const told = Effect.runSync(
+			consumerUnder(settings, [
+				{ aggregateType: "Counter", personal: false } as never,
+			]).resolve(),
+		);
+
+		expect(told.failureText).toBe("full");
+		expect(told.aggregateIds.mode).toBe("plain");
+	});
+
+	test("keeps span ids its store states, held as an override: a weaker mode needs the store's reason", () => {
+		const settings = settingsOf(gdpr());
+
+		// Left to the default, the preset's.
+		expect(
+			Effect.runSync(consumerUnder(settings, [examined]).resolve()).aggregateIds
+				.mode,
+		).toBe("hashed");
+
+		// Stated stricter, kept and listed.
+		const omitted = Effect.runSync(
+			consumerUnder(
+				settings,
+				[examined],
+				makeAggregateIdFormatter({ aggregateId: "omit" }),
+			).resolve(),
+		);
+
+		expect(omitted.aggregateIds.mode).toBe("omit");
+		expect(overridesOf(settings)).toMatchObject([
+			{ setting: "spans.aggregate-id", value: "omit", place: "visits" },
+		]);
+
+		// Stated weaker, refused without a reason.
+		const refused = Effect.runSyncExit(
+			consumerUnder(
+				settings,
+				[examined],
+				makeAggregateIdFormatter({ aggregateId: "plain" }),
+			).resolve(),
+		);
+
+		expect(rulesOf(violation(refused).findings)).toEqual([
+			["spans.aggregate-id", "visits", "aggregateId", expect.any(String)],
+		]);
+
+		// And kept, with one.
+		const reason = "ids here are opaque";
+		const plain = Effect.runSync(
+			consumerUnder(
+				settings,
+				[examined],
+				makeAggregateIdFormatter({
+					aggregateId: "plain",
+					aggregateIdReason: reason,
+				}),
+			).resolve(),
+		);
+
+		expect(plain.aggregateIds.mode).toBe("plain");
+		expect(overridesOf(settings)).toMatchObject([
+			{
+				setting: "spans.aggregate-id",
+				value: "plain",
+				place: "visits",
+				reason,
+			},
+		]);
+	});
+
+	test("is taken out of force, with what it set, when the scope it was built in closes", () => {
+		const settings = settingsOf(gdpr());
+
+		Effect.runSync(
+			Effect.scoped(
+				Effect.gen(function* () {
+					const consumer = yield* consumerUnderPrivacy({
+						place: "visits",
+						kind: "subscription",
+						sources: [examined],
+						aggregateIds: makeAggregateIdFormatter(),
+					});
+
+					yield* consumer.resolve({ failureText: "safe" });
+
+					expect(settings.consumers().map((each) => each.place)).toEqual([
+						"visits",
+					]);
+					expect(overridesOf(settings)).toHaveLength(1);
+				}),
+			).pipe(Effect.provideService(PrivacySettings, settings)),
+		);
+
+		expect(settings.consumers()).toEqual([]);
+		expect(overridesOf(settings)).toEqual([]);
 	});
 });

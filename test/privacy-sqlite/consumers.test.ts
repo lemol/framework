@@ -1,12 +1,22 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import {
+	type AggregateModel,
+	type AnyRepository,
+	CommandBus,
+	decideWorkflow,
 	defineProjection,
 	on,
+	onSync,
 	personal,
 	PolicyViolation,
+	PrivacySettings,
 	type Projection,
+	SpanAttributes,
+	Spans,
 } from "@lemol/framework/core";
 import {
+	type AsyncSQLiteRepository,
+	type SQLiteRepository,
 	SqliteAsyncDatabase,
 	SqliteDatabase,
 	makeAsyncSQLiteRepository,
@@ -16,7 +26,11 @@ import {
 	makeSqliteTombstonesTableSql,
 	makeSQLiteRepository,
 } from "@lemol/framework/eventstore-sqlite";
-import { describePrivacy, gdpr, layerPrivacy } from "@lemol/framework/privacy";
+import {
+	makeBatchCommandBusLayer,
+	makeCommandBusLayer,
+} from "@lemol/framework/monolith-sqlite";
+import { gdpr, layerPrivacy } from "@lemol/framework/privacy";
 import {
 	installSqliteAsyncSubjectKeys,
 	installSqliteSubjectKeys,
@@ -28,7 +42,16 @@ import {
 	makeSqliteBatchProjector,
 	makeSqliteProjector,
 } from "@lemol/framework/utils-sqlite";
-import { Cause, Effect, Exit, Layer, Result, Schema } from "effect";
+import {
+	Cause,
+	Context,
+	Effect,
+	Exit,
+	Layer,
+	Option,
+	Result,
+	Schema,
+} from "effect";
 import { metadata } from "../support/customer";
 import { eventually } from "../support/eventually";
 import { asyncSqliteDrivers, closeD1, sqliteDrivers } from "../support/sqlite";
@@ -67,6 +90,74 @@ const schema = [
 const id = "mem-1";
 const email = "ada@example.org";
 
+const JoinMember = Schema.TaggedStruct("JoinMember", {
+	id: Schema.String,
+	email: Schema.String,
+});
+
+type Member = typeof MemberJoined.Type;
+
+const memberModel = <Repo extends AnyRepository<string, number, Member>>(
+	repositoryService: Context.Service<Repo, Repo>,
+): AggregateModel<
+	string,
+	number,
+	Member,
+	never,
+	typeof JoinMember.Type,
+	Repo
+> => ({
+	commands: JoinMember,
+	events: memberSource.events,
+	evolve: (count) => count + 1,
+	decide: (_state, command) =>
+		Result.succeed([
+			{ _tag: "MemberJoined", id: command.id, email: command.email },
+		]),
+	repositoryService,
+});
+
+const SyncMembers = Context.Service<SQLiteRepository<string, number, Member>>(
+	"test/privacy-sqlite/consumers/SyncMembers",
+);
+
+const AsyncMembers = Context.Service<
+	AsyncSQLiteRepository<string, number, Member>
+>("test/privacy-sqlite/consumers/AsyncMembers");
+
+const Bus = CommandBus<typeof JoinMember.Type>();
+
+/** A projection that keeps the emails it is given, as it is given them. */
+const recording = (read: typeof on | typeof onSync) => {
+	const seen: Array<string> = [];
+
+	return {
+		seen,
+		projection: defineProjection({
+			name: "seen_members",
+			on: [
+				read(memberSource, {
+					MemberJoined: (event) =>
+						Effect.sync(() => {
+							seen.push(event.email);
+						}),
+				}),
+			],
+			forget: "nothing to do",
+		}),
+	};
+};
+
+/** The `aggregate.id` of every load and append span. */
+const repositoryIds = (telemetry: ReturnType<typeof makeTelemetry>) => [
+	...telemetry
+		.named(Spans.load)
+		.map((span) => span.attributes.get(SpanAttributes.aggregateId)),
+	...telemetry
+		.named(Spans.append)
+		.map((span) => span.attributes.get(SpanAttributes.aggregateId)),
+];
+
 /** Fails on every member, with the member's id and email in its message. */
 const failing = defineProjection({
 	name: "failing_members",
@@ -86,6 +177,11 @@ const bare = {
 	name: "no_forget",
 	forget: undefined,
 } as unknown as Projection<never, never, "sync">;
+
+/** The settings in force now, under a preset; none without one. */
+const inForce = Effect.map(Effect.serviceOption(PrivacySettings), (settings) =>
+	Option.isSome(settings) ? settings.value.describe() : [],
+);
 
 const defectOf = (exit: Exit.Exit<unknown, unknown>): unknown =>
 	Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
@@ -151,7 +247,10 @@ describe.each([...sqliteDrivers])(
 								(lines) => lines.length > 0,
 							);
 
-							return failureLines(telemetry);
+							return {
+								lines: failureLines(telemetry),
+								described: yield* inForce,
+							};
 						}),
 					).pipe(Effect.provide(telemetry.layer)),
 				};
@@ -160,12 +259,91 @@ describe.each([...sqliteDrivers])(
 			return { handle, keys, under, save, fail };
 		};
 
+		it("under gdpr(), a projector reads a declared value as written, through the preset's synchronous face, and the events table holds none of it", async () => {
+			const { handle, under, save } = await setup();
+
+			try {
+				const { seen, projection } = recording(onSync);
+
+				await Effect.runPromise(
+					Effect.andThen(
+						save,
+						Effect.scoped(
+							Effect.flatMap(
+								makeSqliteProjector(projection),
+								(projector) => projector.catchUp,
+							),
+						),
+					).pipe(Effect.provide(under)),
+				);
+
+				expect(seen).toEqual([email]);
+
+				const payloads = (
+					handle.db.all(
+						"SELECT payload FROM events WHERE aggregate_type = 'Member'",
+					) as ReadonlyArray<{ readonly payload: string }>
+				).map((row) => row.payload);
+
+				expect(payloads.length).toBe(1);
+				expect(payloads[0]).not.toContain(email);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("under gdpr(), a command bus's dispatch spans carry no raw id", async () => {
+			const { handle, under } = await setup();
+			const telemetry = makeTelemetry();
+
+			try {
+				const app = makeCommandBusLayer<
+					typeof JoinMember.Type,
+					never,
+					SQLiteRepository<string, number, Member>
+				>({
+					workflows: {
+						JoinMember: decideWorkflow(
+							memberModel(SyncMembers),
+							JoinMember,
+							(command) => command.id,
+						),
+					},
+				}).pipe(
+					Layer.provideMerge(
+						Layer.effect(SyncMembers, makeSQLiteRepository(members)),
+					),
+				);
+
+				await Effect.runPromise(
+					Effect.flatMap(Effect.service(Bus), (bus) =>
+						bus.dispatch({ _tag: "JoinMember", id, email }),
+					).pipe(
+						Effect.provide(app),
+						Effect.provide(under),
+						Effect.provide(telemetry.layer),
+					),
+				);
+
+				const ids = repositoryIds(telemetry);
+
+				expect(ids.length).toBeGreaterThan(0);
+
+				for (const each of ids) {
+					expect(typeof each).toBe("string");
+					expect(each).not.toBe(id);
+				}
+			} finally {
+				handle.close();
+			}
+		});
+
 		it("under gdpr() and nothing else, a failed projection's error holds no value", async () => {
 			const { handle, under, save, fail } = await setup();
 
 			try {
 				const { program, telemetry } = fail({});
-				const lines = await Effect.runPromise(
+				const { lines } = await Effect.runPromise(
 					Effect.andThen(save, program).pipe(Effect.provide(under)),
 				);
 
@@ -263,10 +441,8 @@ describe.each([...sqliteDrivers])(
 					failureTextReason: reason,
 				});
 
-				const described = await Effect.runPromise(
-					Effect.andThen(Effect.andThen(save, program), describePrivacy()).pipe(
-						Effect.provide(under),
-					),
+				const { described } = await Effect.runPromise(
+					Effect.andThen(save, program).pipe(Effect.provide(under)),
 				);
 
 				expect(
@@ -294,6 +470,90 @@ describe.each([...sqliteDrivers])(
 describe.each([...asyncSqliteDrivers])(
 	"batch projectors under layerPrivacy on asynchronous SQLite through %s",
 	(_name, open) => {
+		it("under gdpr(), a batch projector reads a declared value as written; one with no forget hook is refused when it is built; the batch bus spans no raw id", async () => {
+			const handle = await open();
+			const db = Layer.succeed(SqliteAsyncDatabase, handle.db);
+
+			for (const statement of schema) {
+				await handle.db.exec(statement);
+			}
+
+			await Effect.runPromise(
+				installSqliteAsyncSubjectKeys().pipe(Effect.provide(db)),
+			);
+
+			const under = layerPrivacy(gdpr()).pipe(
+				Layer.provideMerge(
+					layerSqliteAsyncSubjectKeys().pipe(
+						Layer.provideMerge(Layer.merge(db, wrapLayer)),
+					),
+				),
+			);
+
+			const { seen, projection } = recording(on);
+			const telemetry = makeTelemetry();
+
+			const app = makeBatchCommandBusLayer<
+				typeof JoinMember.Type,
+				never,
+				AsyncSQLiteRepository<string, number, Member>
+			>({
+				workflows: {
+					JoinMember: decideWorkflow(
+						memberModel(AsyncMembers),
+						JoinMember,
+						(command) => command.id,
+					),
+				},
+			}).pipe(
+				Layer.provideMerge(
+					Layer.effect(AsyncMembers, makeAsyncSQLiteRepository(members)),
+				),
+			);
+
+			const out = await Effect.runPromise(
+				Effect.gen(function* () {
+					yield* Effect.flatMap(Effect.service(Bus), (bus) =>
+						bus.dispatch({ _tag: "JoinMember", id, email }),
+					).pipe(Effect.provide(app), Effect.provide(telemetry.layer));
+
+					yield* Effect.scoped(
+						Effect.flatMap(
+							makeSqliteBatchProjector(projection),
+							(projector) => projector.catchUp,
+						),
+					);
+
+					return yield* Effect.scoped(makeSqliteBatchProjector(bare)).pipe(
+						Effect.exit,
+					);
+				}).pipe(Effect.provide(under)),
+			);
+
+			expect(seen).toEqual([email]);
+
+			const ids = repositoryIds(telemetry);
+
+			expect(ids.length).toBeGreaterThan(0);
+
+			for (const each of ids) {
+				expect(typeof each).toBe("string");
+				expect(each).not.toBe(id);
+			}
+
+			expect(defectOf(out)).toBeInstanceOf(PolicyViolation);
+			expect((defectOf(out) as PolicyViolation).findings).toMatchObject([
+				{
+					rule: "forget.hook",
+					source: "Member",
+					schema: "projection",
+					path: "no_forget",
+				},
+			]);
+
+			await handle.close();
+		});
+
 		it("under gdpr() and nothing else, a failed projection's error holds no value; full text without a reason fails when it starts", async () => {
 			const handle = await open();
 			const db = Layer.succeed(SqliteAsyncDatabase, handle.db);

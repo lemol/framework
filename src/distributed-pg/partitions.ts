@@ -243,17 +243,9 @@ export const layerPartitionedProjector = <E, R>(
 		Effect.gen(function* () {
 			const projector = yield* makePartitionedProjector(projection, options);
 
-			// A setting the preset refuses fails the layer, not the fiber.
-			yield* checkConsumerPrivacy({
-				place: projectionVersionName(
-					options.name ?? projection.name,
-					projection.version ?? 1,
-				),
-				kind: "projection",
-				sources: projection.sources,
-				failureText: options.failureText,
-				failureTextReason: options.failureTextReason,
-			});
+			// A setting the preset refuses fails the layer, not the fiber: every
+			// lane is the one consumer, at one place.
+			yield* checkConsumerPrivacy(projector.partitions[0]!, options);
 			yield* Effect.forkScoped(projector.run(options));
 		}),
 	);

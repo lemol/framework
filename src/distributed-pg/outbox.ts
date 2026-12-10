@@ -7,9 +7,9 @@ import {
 	Metrics,
 	SpanAttributes,
 	Spans,
-	consumerPrivacy,
+	bindConsumerPrivacy,
+	consumerUnderPrivacy,
 	makeAggregateIdFormatter,
-	registerPrivacyConsumer,
 	storageError,
 } from "@lemol/framework/core";
 import { withSchemaSessionLock } from "@lemol/framework/eventstore-pg";
@@ -241,8 +241,9 @@ export interface RelayOptions<A = unknown> {
 	readonly sampleInterval?: Duration.Input | undefined;
 	/**
 	 * What is kept about a delivery failure in `effect_queue.last_failure` and
-	 * the relay's log lines. Defaults to `"full"` (`Cause.pretty`); pass
-	 * `"safe"` or a custom formatter to keep personal values out.
+	 * the relay's log lines. Defaults to `"full"` (`Cause.pretty`), or, under
+	 * a preset, to the preset's for messages that declare personal fields;
+	 * pass `"safe"` or a custom formatter to keep personal values out.
 	 */
 	readonly failureText?: FailureText | undefined;
 	/**
@@ -369,13 +370,12 @@ export const makeOutboxOf = Effect.fnUntraced(function* <A, R = never>(
 
 	// A queue whose messages declare personal fields is a consumer of a
 	// declared source: held to the preset in force, if any.
-	const consumer = {
+	const privacy = yield* consumerUnderPrivacy({
 		place: options.name,
-		kind: "outbox" as const,
+		kind: "outbox",
 		sources: [{ aggregateType: options.name, events: options.schema }],
-	};
-
-	yield* registerPrivacyConsumer(consumer);
+		aggregateIds: makeAggregateIdFormatter(),
+	});
 
 	// Protected, the queue holds sealed JSON: the outbox decodes it itself,
 	// once it is opened.
@@ -629,15 +629,9 @@ export const makeOutboxOf = Effect.fnUntraced(function* <A, R = never>(
 		deliver: (message: A, info: MessageInfo) => Effect.Effect<unknown, E, R>,
 		relayOptions?: RelayOptions<A>,
 	): Effect.Effect<never, never, R> =>
-		// Held to the preset in force before anything is delivered.
-		Effect.flatMap(
-			consumerPrivacy({
-				...consumer,
-				failureText: relayOptions?.failureText,
-				failureTextReason: relayOptions?.failureTextReason,
-				aggregateIds: makeAggregateIdFormatter(),
-			}),
-			({ failureText }) => relayWith(failureText, deliver, relayOptions),
+		// Held to the preset it was built under before anything is delivered.
+		Effect.flatMap(privacy.resolve(relayOptions), ({ failureText }) =>
+			relayWith(failureText, deliver, relayOptions),
 		);
 
 	const relayWith = <E, R>(
@@ -838,11 +832,14 @@ export const makeOutboxOf = Effect.fnUntraced(function* <A, R = never>(
 		) as Effect.Effect<never, never, R>;
 	};
 
-	return {
-		name: options.name,
-		publish,
-		cancel,
-		relay,
-		depth,
-	};
+	return bindConsumerPrivacy(
+		{
+			name: options.name,
+			publish,
+			cancel,
+			relay,
+			depth,
+		},
+		privacy,
+	);
 });

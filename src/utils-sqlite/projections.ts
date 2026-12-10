@@ -16,9 +16,9 @@ import {
 	storageError,
 	subscriptionRemoved,
 	aggregateIdFormatterOf,
+	bindConsumerPrivacy,
 	checkConsumerPrivacy,
-	consumerPrivacy,
-	registerPrivacyConsumer,
+	projectionUnderPrivacy,
 } from "@lemol/framework/core";
 import {
 	SQLiteEventStoreReader,
@@ -62,8 +62,9 @@ export interface SqliteRunOptions {
 	readonly pollInterval?: Duration.Input | undefined;
 	/**
 	 * What is kept about a failure in the projector's log lines. Defaults to
-	 * `"full"` (`Cause.pretty`); pass `"safe"` or a custom formatter to keep
-	 * personal values out.
+	 * `"full"` (`Cause.pretty`), or, under a preset, to the preset's for a
+	 * consumer of a declared source; pass `"safe"` or a custom formatter to
+	 * keep personal values out.
 	 */
 	readonly failureText?: FailureText | undefined;
 	/**
@@ -179,7 +180,7 @@ export interface SqliteProjector<E = never, R = never> {
  * `query` helpers, or `Effect.sync` over the database directly.
  */
 export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
-	projection: Projection<E, R, "sync">,
+	defined: Projection<E, R, "sync">,
 	options: SqliteProjectorOptions = {},
 ): Effect.fn.Return<SqliteProjector<E, R>, DataError, SqliteDatabase> {
 	const db = yield* Effect.service(SqliteDatabase);
@@ -195,9 +196,9 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		options.projectionVersionsTable,
 	);
 
-	const version = projection.version ?? 1;
-	const base = options.name ?? projection.name;
-	const effectSource = projection.sources.find(
+	const version = defined.version ?? 1;
+	const base = options.name ?? defined.name;
+	const effectSource = defined.sources.find(
 		(source) =>
 			(source[projectionSourceMode] as string | undefined) === "effect",
 	);
@@ -205,7 +206,7 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 	if (effectSource !== undefined) {
 		return yield* Effect.fail(
 			storageError(
-				`Projection ${projection.name} reads ${effectSource.aggregateType} through an effectful source: build it with onSync or projectionSourceSync for SQLite`,
+				`Projection ${defined.name} reads ${effectSource.aggregateType} through an effectful source: build it with onSync or projectionSourceSync for SQLite`,
 				undefined,
 			),
 		);
@@ -217,19 +218,20 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		try: () => projectionVersionName(base, version),
 		catch: (error) =>
 			storageError(
-				`Invalid version ${version} for projection ${projection.name}`,
+				`Invalid version ${version} for projection ${defined.name}`,
 				error,
 			),
 	});
 
-	// The first version is not handed over: a bus that lists it applies it.
-	// Held to the preset in force, if any, before anything else is made.
-	yield* registerPrivacyConsumer({
+	// Held to the preset in force, if any, before anything else is made: a
+	// source the preset protects is read through its synchronous face.
+	const { projection, privacy } = yield* projectionUnderPrivacy(defined, {
 		place: name,
-		kind: "projection",
-		sources: projection.sources,
-		forget: projection.forget,
+		face: "sync",
+		aggregateIds: aggregateIdFormatterOf(db),
 	});
+
+	// The first version is not handed over: a bus that lists it applies it.
 
 	const handsOver = version > 1;
 	const batchSize = options.batchSize ?? 500;
@@ -598,115 +600,111 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		}),
 	);
 
-	return {
-		name,
-		version,
-		catchUp,
-		step: (size) =>
-			size !== undefined && (!Number.isInteger(size) || size < 1)
-				? Effect.fail(
-						storageError(
-							`Projection ${name} steps a whole number of events, at least 1; got ${size}`,
-							undefined,
-						),
-					)
-				: Effect.map(step(false, true, size), (done) => done.stepped),
-		rebuild,
-		goLive,
-		retire,
-		position: Effect.suspend(() =>
-			Effect.flatMap(Effect.fromResult(checkpoints.read(name)), (seq) =>
-				seq === undefined
-					? Effect.fail(subscriptionRemoved(name))
-					: Effect.succeed(seq),
-			),
-		),
-		// Read in the dispatch's transaction, after its events are written: it
-		// holds the one write lock SQLite has, so `goLive` is wholly before it
-		// or wholly after.
-		inline: () =>
-			Effect.suspend(() => {
-				const applies = applied();
-
-				if (Result.isFailure(applies)) return Effect.fail(applies.failure);
-
-				return applies.success ? inline : Effect.void;
-			}),
-		run: (runOptions) =>
-			Effect.gen(function* () {
-				const pollInterval = runOptions?.pollInterval ?? "1 second";
-				// Held to the preset in force before anything is delivered.
-				const { failureText } = yield* consumerPrivacy({
-					place: name,
-					kind: "projection",
-					sources: projection.sources,
-					failureText: runOptions?.failureText,
-					failureTextReason: runOptions?.failureTextReason,
-					aggregateIds: aggregateIdFormatterOf(db),
-				});
-
-				const onFailure = runOptions?.onFailure;
-				let removed = false;
-
-				while (true) {
-					const outcome = yield* catchUp.pipe(
-						Effect.as({ status: "ok" } as const),
-						Effect.catchCause((cause) =>
-							Cause.hasInterruptsOnly(cause)
-								? Effect.failCause(cause as Cause.Cause<never>)
-								: Effect.succeed({ status: "failed", cause } as const),
-						),
-					);
-
-					if (
-						outcome.status === "failed" &&
-						Option.exists(
-							Cause.findErrorOption(outcome.cause),
-							isSubscriptionRemoved,
+	return bindConsumerPrivacy(
+		{
+			name,
+			version,
+			catchUp,
+			step: (size) =>
+				size !== undefined && (!Number.isInteger(size) || size < 1)
+					? Effect.fail(
+							storageError(
+								`Projection ${name} steps a whole number of events, at least 1; got ${size}`,
+								undefined,
+							),
 						)
-					) {
-						if (!removed) {
-							removed = true;
-							yield* Effect.logWarning(
-								`Projection ${name} has no checkpoint: it was retired or removed, and handles nothing until the checkpoint is made again`,
+					: Effect.map(step(false, true, size), (done) => done.stepped),
+			rebuild,
+			goLive,
+			retire,
+			position: Effect.suspend(() =>
+				Effect.flatMap(Effect.fromResult(checkpoints.read(name)), (seq) =>
+					seq === undefined
+						? Effect.fail(subscriptionRemoved(name))
+						: Effect.succeed(seq),
+				),
+			),
+			// Read in the dispatch's transaction, after its events are written: it
+			// holds the one write lock SQLite has, so `goLive` is wholly before it
+			// or wholly after.
+			inline: () =>
+				Effect.suspend(() => {
+					const applies = applied();
+
+					if (Result.isFailure(applies)) return Effect.fail(applies.failure);
+
+					return applies.success ? inline : Effect.void;
+				}),
+			run: (runOptions) =>
+				Effect.gen(function* () {
+					const pollInterval = runOptions?.pollInterval ?? "1 second";
+					// Held to the preset it was built under before anything is delivered.
+					const { failureText } = yield* privacy.resolve(runOptions);
+
+					const onFailure = runOptions?.onFailure;
+					let removed = false;
+
+					while (true) {
+						const outcome = yield* catchUp.pipe(
+							Effect.as({ status: "ok" } as const),
+							Effect.catchCause((cause) =>
+								Cause.hasInterruptsOnly(cause)
+									? Effect.failCause(cause as Cause.Cause<never>)
+									: Effect.succeed({ status: "failed", cause } as const),
+							),
+						);
+
+						if (
+							outcome.status === "failed" &&
+							Option.exists(
+								Cause.findErrorOption(outcome.cause),
+								isSubscriptionRemoved,
+							)
+						) {
+							if (!removed) {
+								removed = true;
+								yield* Effect.logWarning(
+									`Projection ${name} has no checkpoint: it was retired or removed, and handles nothing until the checkpoint is made again`,
+								);
+							}
+
+							yield* Effect.sleep(pollInterval);
+							continue;
+						}
+
+						if (removed) {
+							removed = false;
+							yield* Effect.logInfo(
+								`Projection ${name} has its checkpoint again`,
 							);
+						}
+
+						if (outcome.status === "failed") {
+							if (onFailure !== undefined) {
+								yield* onFailure(outcome.cause).pipe(
+									Effect.catchCause((cause) =>
+										Cause.hasInterruptsOnly(cause)
+											? Effect.failCause(cause as Cause.Cause<never>)
+											: Effect.void,
+									),
+								);
+							}
+
+							yield* failureText === "full"
+								? Effect.logWarning(`Projection ${name} failed`, outcome.cause)
+								: Effect.logWarning(
+										`Projection ${name} failed: ${formatFailure(outcome.cause, failureText)}`,
+									);
 						}
 
 						yield* Effect.sleep(pollInterval);
-						continue;
 					}
-
-					if (removed) {
-						removed = false;
-						yield* Effect.logInfo(
-							`Projection ${name} has its checkpoint again`,
-						);
-					}
-
-					if (outcome.status === "failed") {
-						if (onFailure !== undefined) {
-							yield* onFailure(outcome.cause).pipe(
-								Effect.catchCause((cause) =>
-									Cause.hasInterruptsOnly(cause)
-										? Effect.failCause(cause as Cause.Cause<never>)
-										: Effect.void,
-								),
-							);
-						}
-
-						yield* failureText === "full"
-							? Effect.logWarning(`Projection ${name} failed`, outcome.cause)
-							: Effect.logWarning(
-									`Projection ${name} failed: ${formatFailure(outcome.cause, failureText)}`,
-								);
-					}
-
-					yield* Effect.sleep(pollInterval);
-				}
-			}).pipe(
-				Effect.annotateLogs({ module: "@lemol/framework/utils-sqlite" }),
-			) as Effect.Effect<never, never, R>,
-	};
+				}).pipe(
+					Effect.annotateLogs({ module: "@lemol/framework/utils-sqlite" }),
+				) as Effect.Effect<never, never, R>,
+		},
+		privacy,
+	);
 });
 
 /** Runs a projection for as long as the layer lives. */
@@ -719,16 +717,7 @@ export const layerSqliteProjector = <E, R>(
 			const projector = yield* makeSqliteProjector(projection, options);
 
 			// A setting the preset refuses fails the layer, not the fiber.
-			yield* checkConsumerPrivacy({
-				place: projectionVersionName(
-					options?.name ?? projection.name,
-					projection.version ?? 1,
-				),
-				kind: "projection",
-				sources: projection.sources,
-				failureText: options?.failureText,
-				failureTextReason: options?.failureTextReason,
-			});
+			yield* checkConsumerPrivacy(projector, options);
 			yield* Effect.forkScoped(projector.run(options));
 		}),
 	);

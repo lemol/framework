@@ -14,8 +14,10 @@ import {
 	projectionVersionName,
 	storageError,
 	subjectsNamedBy,
+	aggregateIdFormatterOf,
+	bindConsumerPrivacy,
 	checkConsumerPrivacy,
-	registerPrivacyConsumer,
+	projectionUnderPrivacy,
 } from "@lemol/framework/core";
 import {
 	DEFAULT_CHECKPOINTS_TABLE,
@@ -132,28 +134,29 @@ export interface PgProjector<E = never, R = never> extends PgSubscription<
  * serving reads; `catchUp` says when it has reached the tip.
  */
 export const makePgProjector = Effect.fnUntraced(function* <E, R>(
-	projection: Projection<E, R>,
+	defined: Projection<E, R>,
 	options: PgProjectorOptions = {},
 ): Effect.fn.Return<PgProjector<E, R>, DataError, SqlClient> {
-	const sql = (yield* SqlClient).withoutTransforms();
-	const interest = projectionInterest(projection);
-	const version = projection.version ?? 1;
-	const base = options.name ?? projection.name;
+	const client = yield* SqlClient;
+	const sql = client.withoutTransforms();
+	const interest = projectionInterest(defined);
+	const version = defined.version ?? 1;
+	const base = options.name ?? defined.name;
 	const name = yield* Effect.try({
 		try: () => projectionVersionName(base, version),
 		catch: (error) =>
 			storageError(
-				`Invalid version ${version} for projection ${projection.name}`,
+				`Invalid version ${version} for projection ${defined.name}`,
 				error,
 			),
 	});
 
-	// Held to the preset in force, if any, before anything else is made.
-	yield* registerPrivacyConsumer({
+	// Held to the preset in force, if any, before anything else is made: a
+	// source the preset protects is read through its protection.
+	const { projection, privacy } = yield* projectionUnderPrivacy(defined, {
 		place: name,
-		kind: "projection",
-		sources: projection.sources,
-		forget: projection.forget,
+		face: "effect",
+		aggregateIds: aggregateIdFormatterOf(client),
 	});
 
 	// The version's state is the projection's, whatever the checkpoint is
@@ -247,7 +250,7 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 			checkpointsTable: options.checkpointsTable,
 			deadLettersTable: options.deadLettersTable,
 			parkedAggregatesTable: options.parkedAggregatesTable,
-			consumer: { kind: "projection", sources: projection.sources },
+			privacy,
 		});
 
 	const subscription = yield* lane(options.partition);
@@ -472,28 +475,31 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 		prepare?: Effect.Effect<unknown, E2, R2>,
 	) => subscription.reset(Effect.andThen(notInline, prepare ?? Effect.void));
 
-	return {
-		...subscription,
-		version,
-		reset,
-		// Its checkpoint held before the reset, which would make a missing one.
-		rebuild: Effect.andThen(
-			inTransaction(
-				Effect.andThen(
-					refuseRemoved(checkpointStore, [subscription]),
-					reset(
-						Effect.andThen(
-							refusePaused([subscription]),
-							projection.reset ?? Effect.void,
+	return bindConsumerPrivacy(
+		{
+			...subscription,
+			version,
+			reset,
+			// Its checkpoint held before the reset, which would make a missing one.
+			rebuild: Effect.andThen(
+				inTransaction(
+					Effect.andThen(
+						refuseRemoved(checkpointStore, [subscription]),
+						reset(
+							Effect.andThen(
+								refusePaused([subscription]),
+								projection.reset ?? Effect.void,
+							),
 						),
 					),
 				),
+				subscription.catchUp,
 			),
-			subscription.catchUp,
-		),
-		goLive,
-		retire,
-	} as PgProjector<E, R>;
+			goLive,
+			retire,
+		} as PgProjector<E, R>,
+		privacy,
+	);
 });
 
 /** Runs a projection for as long as the layer lives, on every instance that has it. */
@@ -506,16 +512,7 @@ export const layerPgProjector = <E, R>(
 			const projector = yield* makePgProjector(projection, options);
 
 			// A setting the preset refuses fails the layer, not the fiber.
-			yield* checkConsumerPrivacy({
-				place: projectionVersionName(
-					options?.name ?? projection.name,
-					projection.version ?? 1,
-				),
-				kind: "projection",
-				sources: projection.sources,
-				failureText: options?.failureText,
-				failureTextReason: options?.failureTextReason,
-			});
+			yield* checkConsumerPrivacy(projector, options);
 			yield* Effect.forkScoped(projector.run(options));
 		}),
 	);

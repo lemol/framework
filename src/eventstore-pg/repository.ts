@@ -9,6 +9,7 @@ import {
 	type PersonalSubject,
 	type Protection,
 	type UpcasterRegistry,
+	type AggregateIdFormatter,
 	aggregateIdFormatterOf,
 	aggregateSpanAttributes,
 	bindAggregateIdFormatter,
@@ -191,12 +192,15 @@ export const makePgRepository = <Id extends string, State, Event, R = never>(
 					const protect: Protection<any> | undefined = placed.config.protect;
 
 					if (protect === undefined) {
-						return makeRepository({
-							...placed.config,
-							...(placed.payload === undefined
-								? {}
-								: { payload: placed.payload as PayloadTransform }),
-						});
+						return makeRepository(
+							{
+								...placed.config,
+								...(placed.payload === undefined
+									? {}
+									: { payload: placed.payload as PayloadTransform }),
+							},
+							placed.aggregateIds,
+						);
 					}
 
 					const bound = protect.bind({
@@ -207,7 +211,10 @@ export const makePgRepository = <Id extends string, State, Event, R = never>(
 					});
 
 					return Effect.flatMap(bound.transform, (payload) =>
-						makeRepository({ ...placed.config, protect: undefined, payload }),
+						makeRepository(
+							{ ...placed.config, protect: undefined, payload },
+							placed.aggregateIds,
+						),
 					);
 				},
 			),
@@ -220,11 +227,12 @@ const makeRepository = Effect.fnUntraced(function* <
 	Event,
 >(
 	config: PgRepositoryConfig<Id, State, Event, any>,
+	aggregateIds?: AggregateIdFormatter | undefined,
 ): Effect.fn.Return<PgRepository<Id, State, Event>, never, SqlClient> {
 	const client = yield* SqlClient;
 	// The store's policy, read once: what is in context when a load runs
-	// does not change it.
-	const formatId = aggregateIdFormatterOf(client);
+	// does not change it. Under a preset, the one it holds the source to.
+	const formatId = aggregateIds ?? aggregateIdFormatterOf(client);
 	const sql = client.withoutTransforms();
 	const eventsTableName = config.tableName ?? DEFAULT_EVENTS_TABLE;
 	const table = sql(eventsTableName);

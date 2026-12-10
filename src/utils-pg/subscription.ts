@@ -7,12 +7,11 @@ import {
 	Spans,
 	type SubscriptionRemoved,
 	aggregateIdFormatterOf,
+	bindConsumerPrivacy,
 	checkConsumerPrivacy,
-	consumerPrivacy,
+	type ConsumerUnderPrivacy,
+	consumerUnderPrivacy,
 	count,
-	type PrivacyConsumerKind,
-	type PrivacyConsumerSource,
-	registerPrivacyConsumer,
 	formatFailure,
 	isSubscriptionRemoved,
 	setSeconds,
@@ -202,16 +201,14 @@ export interface PgSubscriptionConfig<E, R> {
 	readonly deadLettersTable?: string | undefined;
 	readonly parkedAggregatesTable?: string | undefined;
 	/**
-	 * What the subscription is to a preset in force: a projector names
-	 * itself, its sources and its `forget` hook. A subscription of its own
-	 * reads the aggregate types of its filter, or every source.
+	 * The consumer as the preset in force when it was built holds it, made
+	 * by `projectionUnderPrivacy` or `consumerUnderPrivacy`, which register
+	 * it: a projector or a process manager passes its own. Left out, the
+	 * subscription registers itself as a consumer of its filter's aggregate
+	 * types — of every source, with no filter — each held as declared unless
+	 * a repository under the preset says otherwise.
 	 */
-	readonly consumer?:
-		| {
-				readonly kind: PrivacyConsumerKind;
-				readonly sources?: ReadonlyArray<PrivacyConsumerSource> | undefined;
-		  }
-		| undefined;
+	readonly privacy?: ConsumerUnderPrivacy | undefined;
 }
 
 export type StepOutcome =
@@ -278,9 +275,11 @@ export interface RunOptions {
 	 * `subscription_dead_letters.error`, `subscription_parked_aggregates.error`
 	 * and the subscription's log lines.
 	 *
-	 * Defaults to `"full"` (`Cause.pretty`). A consumer of protected data left
-	 * on `"full"` can still store values from a driver's error or a handler's
-	 * message; pass `"safe"` or a custom formatter to keep values out.
+	 * Defaults to `"full"` (`Cause.pretty`), or, under a preset, to the
+	 * preset's for a consumer of a declared source. A consumer of protected
+	 * data left on `"full"` can still store values from a driver's error or
+	 * a handler's message; pass `"safe"` or a custom formatter to keep
+	 * values out.
 	 */
 	readonly failureText?: FailureText | undefined;
 	/**
@@ -664,23 +663,17 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 	const storeIds = aggregateIdFormatterOf(client);
 	const sql = client.withoutTransforms();
 
-	const consumer = {
-		place: config.name,
-		kind: config.consumer?.kind ?? ("subscription" as const),
-		sources:
-			config.consumer?.sources ??
-			config.filter?.aggregateTypes?.map((aggregateType) => ({
+	// Held to the preset in force when it is built, for every run.
+	const privacy =
+		config.privacy ??
+		(yield* consumerUnderPrivacy({
+			place: config.name,
+			kind: "subscription",
+			sources: config.filter?.aggregateTypes?.map((aggregateType) => ({
 				aggregateType,
 			})),
-	};
-
-	// A projector registers itself when it is built, before its lanes are.
-	if (consumer.kind !== "projection") {
-		yield* registerPrivacyConsumer({
-			...consumer,
-			sources: consumer.sources ?? [],
-		});
-	}
+			aggregateIds: storeIds,
+		}));
 
 	const reader = yield* makePgEventStoreReader(
 		config.eventsTable ?? DEFAULT_EVENTS_TABLE,
@@ -1262,13 +1255,9 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			/** Whether its checkpoint was gone at the last look: then it waits. */
 			let removed = false;
 
-			// Held to the preset in force before anything is delivered.
-			const { failureText, aggregateIds: formatId } = yield* consumerPrivacy({
-				...consumer,
-				failureText: options.failureText,
-				failureTextReason: options.failureTextReason,
-				aggregateIds: storeIds,
-			});
+			// Held to the preset it was built under before anything is delivered.
+			const { failureText, aggregateIds: formatId } =
+				yield* privacy.resolve(options);
 
 			const describeAggregate = (
 				aggregateType: string,
@@ -1843,25 +1832,28 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 		}),
 	);
 
-	return {
-		name,
-		step,
-		drain,
-		catchUp,
-		catchUpTo,
-		pause: setPaused(true),
-		resume: setPaused(false),
-		isPaused: Effect.map(checkpoint, (state) => state.paused),
-		status,
-		run,
-		reset,
-		position: Effect.map(checkpoint, (state) => state.position),
-		lag,
-		deadLetters: listDeadLetters,
-		retryDeadLetter,
-		parked: listParked,
-		retryParked,
-	};
+	return bindConsumerPrivacy(
+		{
+			name,
+			step,
+			drain,
+			catchUp,
+			catchUpTo,
+			pause: setPaused(true),
+			resume: setPaused(false),
+			isPaused: Effect.map(checkpoint, (state) => state.paused),
+			status,
+			run,
+			reset,
+			position: Effect.map(checkpoint, (state) => state.position),
+			lag,
+			deadLetters: listDeadLetters,
+			retryDeadLetter,
+			parked: listParked,
+			retryParked,
+		},
+		privacy,
+	);
 });
 
 const toStatus = (
@@ -1968,17 +1960,7 @@ export const layerPgSubscription = <E, R>(
 			const subscription = yield* makePgSubscription(config);
 
 			// A setting the preset refuses fails the layer, not the fiber.
-			yield* checkConsumerPrivacy({
-				place: config.name,
-				kind: config.consumer?.kind ?? "subscription",
-				sources:
-					config.consumer?.sources ??
-					config.filter?.aggregateTypes?.map((aggregateType) => ({
-						aggregateType,
-					})),
-				failureText: options?.failureText,
-				failureTextReason: options?.failureTextReason,
-			});
+			yield* checkConsumerPrivacy(subscription, options);
 			yield* Effect.forkScoped(subscription.run(options));
 		}),
 	);

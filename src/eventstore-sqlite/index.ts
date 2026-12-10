@@ -239,10 +239,14 @@ export interface SQLiteRepositoryConfig<
  * constructed with one has been held to the preset in force, if any. One
  * constructed directly is held to the database it is built on.
  */
-const placedConfigs = new WeakSet<object>();
+const placedConfigs = new WeakMap<object, AggregateIdFormatter>();
 
-const placedConfig = <C extends object>(config: C): C => {
-	placedConfigs.add(config);
+/** A config built under `underPrivacy`, with the span ids it settled on. */
+const placedConfig = <C extends object>(
+	config: C,
+	aggregateIds: AggregateIdFormatter,
+): C => {
+	placedConfigs.set(config, aggregateIds);
 
 	return config;
 };
@@ -301,7 +305,10 @@ export function makeSQLiteRepository<
 
 		return new SQLiteRepository(
 			db,
-			placedConfig({ ...placed.config, protect: undefined, payload }),
+			placedConfig(
+				{ ...placed.config, protect: undefined, payload },
+				placed.aggregateIds,
+			),
 		);
 	});
 }
@@ -554,8 +561,11 @@ export class SQLiteRepository<
 
 		this.upcasters = config.upcasters ?? {};
 		// The store's policy, read once: what is in context when a load runs
-		// does not change it.
-		bindAggregateIdFormatter(this, aggregateIdFormatterOf(db));
+		// does not change it. Under a preset, the one it holds the source to.
+		bindAggregateIdFormatter(
+			this,
+			placedConfigs.get(config) ?? aggregateIdFormatterOf(db),
+		);
 	}
 
 	get aggregateType(): string {
@@ -1419,7 +1429,7 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 		}
 
 		this.upcasters = config.upcasters ?? {};
-		this.formatId = aggregateIdFormatterOf(db);
+		this.formatId = placedConfigs.get(config) ?? aggregateIdFormatterOf(db);
 		bindAggregateIdFormatter(this, this.formatId);
 	}
 
@@ -2385,7 +2395,10 @@ export function makeAsyncSQLiteRepository<
 
 		return new AsyncSQLiteRepository(
 			db,
-			placedConfig({ ...placed.config, protect: undefined, payload }),
+			placedConfig(
+				{ ...placed.config, protect: undefined, payload },
+				placed.aggregateIds,
+			),
 		);
 	});
 }

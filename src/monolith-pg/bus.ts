@@ -32,7 +32,8 @@ import {
 	tally,
 	type DecisionWorkflowDef,
 	type TaggedEventStore,
-	registerPrivacyConsumer,
+	aggregateIdFormatterOf,
+	projectionUnderPrivacy,
 } from "@lemol/framework/core";
 import {
 	installSchema,
@@ -236,34 +237,37 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 
 			const projections = yield* Effect.forEach(
 				config.projections ?? [],
-				(projection) => {
-					const name = projection.name;
-					const version = projection.version;
+				(defined) => {
+					const name = defined.name;
+					const version = defined.version;
 
-					return Effect.try({
-						try: () => ({
-							projection,
-							version: projectionVersionName(name, version),
-							handedOver: (version ?? 1) > 1,
+					return Effect.flatMap(
+						Effect.try({
+							try: () => projectionVersionName(name, version),
+							catch: (error) =>
+								storageError(
+									`Invalid version ${version} for projection ${name}`,
+									error,
+								),
 						}),
-						catch: (error) =>
-							storageError(
-								`Invalid version ${version} for projection ${name}`,
-								error,
+						(place) =>
+							// Each inline projection is held to the preset in force, if
+							// any: a source it protects is read through its protection.
+							Effect.map(
+								projectionUnderPrivacy(defined, {
+									place,
+									face: "effect",
+									aggregateIds: aggregateIdFormatterOf(client),
+								}),
+								({ projection }) => ({
+									projection,
+									version: place,
+									handedOver: (version ?? 1) > 1,
+								}),
 							),
-					});
+					);
 				},
 			);
-
-			// Each inline projection is held to the preset in force, if any.
-			for (const { projection, version } of projections) {
-				yield* registerPrivacyConsumer({
-					place: version,
-					kind: "projection",
-					sources: projection.sources,
-					forget: projection.forget,
-				});
-			}
 
 			const versions = yield* makePgProjectionVersions(
 				config.projectionVersionsTable,

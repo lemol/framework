@@ -108,12 +108,34 @@ export type ApplyStored<E = never, R = never> = (
 /** One source with its handlers, with the event type erased. */
 export const projectionSourceMode = Symbol("projectionSourceMode");
 
+/**
+ * What a source that states no protection and no payload of its own was
+ * made from, so a consumer built under a preset can read it through the
+ * protection the preset gives its repository. Internal: the consumers in
+ * the framework read it, an application never needs to.
+ */
+export const projectionSourceDeclared = Symbol("projectionSourceDeclared");
+
+/** How a consumer reads a source: through the effectful face or the synchronous one. */
+export type ProjectionFace = "effect" | "sync";
+
+export interface ProjectionSourceDeclared {
+	readonly events: Schema.Top;
+	readonly subject?: PersonalSubject | undefined;
+	/** The same source and handlers, read through `protect`'s `face`. */
+	readonly rebind: (
+		protect: Protection<never>,
+		face: ProjectionFace,
+	) => ProjectionSource<any, any, any>;
+}
+
 export interface ProjectionSource<
 	E = never,
 	R = never,
 	Mode extends PayloadMode = PayloadMode,
 > {
 	readonly [projectionSourceMode]?: Mode | undefined;
+	readonly [projectionSourceDeclared]?: ProjectionSourceDeclared | undefined;
 	readonly aggregateType: string;
 	readonly eventTypes: ReadonlyArray<string>;
 	/**
@@ -282,13 +304,18 @@ export function projectionSource<
 				? "sync"
 				: undefined;
 
-	return projectionSourceFromTransform(
+	return declared(
 		source,
 		handlers,
 		options,
-		transform,
-		hasTransform,
-		mode as Mode | undefined,
+		projectionSourceFromTransform(
+			source,
+			handlers,
+			options,
+			transform,
+			hasTransform,
+			mode as Mode | undefined,
+		),
 	);
 }
 
@@ -353,15 +380,62 @@ export function projectionSourceSync<
 
 	const hasTransform = bound !== undefined || source.payload !== undefined;
 
-	return projectionSourceFromTransform<Event, E, Services, "sync">(
-		source as EventSource<Event, "sync">,
+	return declared(
+		source,
 		handlers,
 		options,
-		transform,
-		hasTransform,
-		"sync",
+		projectionSourceFromTransform<Event, E, Services, "sync">(
+			source as EventSource<Event, "sync">,
+			handlers,
+			options,
+			transform,
+			hasTransform,
+			"sync",
+		),
 	);
 }
+
+/**
+ * Marks a source that states no protection and no payload with what it was
+ * made from: under a preset that protects its repository, a consumer reads
+ * it through the same protection (`projectionSourceDeclared`).
+ */
+const declared = <S extends ProjectionSource<any, any, any>>(
+	source: EventSource<any, any>,
+	handlers: ProjectionHandlers<any, any, any>,
+	options: ProjectionSourceOptions,
+	made: S,
+): S => {
+	if (source.protect !== undefined || source.payload !== undefined) {
+		return made;
+	}
+
+	const rebind = (protect: Protection<never>, face: ProjectionFace) =>
+		face === "sync"
+			? projectionSourceSync(
+					{ ...source, protect } as EventSource<any> & {
+						readonly payload?: undefined;
+					},
+					handlers,
+					options,
+				)
+			: projectionSource(
+					{ ...source, protect } as EventSource<any> & {
+						readonly protect: Protection<never>;
+					},
+					handlers,
+					options,
+				);
+
+	return {
+		...made,
+		[projectionSourceDeclared]: {
+			events: source.events,
+			subject: source.subject,
+			rebind,
+		},
+	};
+};
 
 /**
  * `on`, through a protection's synchronous face: see

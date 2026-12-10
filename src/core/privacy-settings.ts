@@ -2,6 +2,7 @@ import { Context, Effect, Option, type Schema, Scope } from "effect";
 import {
 	type AggregateIdFormatter,
 	type AggregateIdMode,
+	aggregateIdFormatterOf,
 	type FailureText,
 	makeAggregateIdFormatter,
 } from "./observability";
@@ -25,6 +26,12 @@ import {
 	type PresetSettingName,
 	presetSettingValue,
 } from "./preset";
+import {
+	type Projection,
+	type ProjectionFace,
+	type ProjectionSource,
+	projectionSourceDeclared,
+} from "./projection";
 import { isUnprotected, type Protection } from "./protection";
 import {
 	isScopedSourceRetention,
@@ -88,7 +95,9 @@ export interface PrivacyConsumerSource {
 	readonly subject?: PersonalSubject | undefined;
 	/**
 	 * Whether it declares personal fields, for a source given without its
-	 * events, as a projection holds one.
+	 * events. A source given by its aggregate type alone, that no repository
+	 * under the preset has built, is held as declared: a consumer on a node
+	 * of its own still keeps values out.
 	 */
 	readonly personal?: boolean | undefined;
 }
@@ -106,7 +115,11 @@ export interface PrivacyConsumer {
 	/** Its name: the projection's, the subscription's or the queue's. */
 	readonly place: string;
 	readonly kind: PrivacyConsumerKind;
-	readonly sources: ReadonlyArray<PrivacyConsumerSource>;
+	/**
+	 * The sources it reads. Left out, or empty, it reads every source in the
+	 * log, and is held as a consumer of declared ones.
+	 */
+	readonly sources?: ReadonlyArray<PrivacyConsumerSource> | undefined;
 	/** A projection's `forget` hook, or `"nothing to do"`. */
 	readonly forget?: unknown;
 }
@@ -123,6 +136,13 @@ export interface PrivacyPlacement<C> {
 	readonly protect: Protection<never> | undefined;
 	/** That protection bound for the place's face: the store's payload transform. */
 	readonly payload: unknown;
+	/**
+	 * How the place writes its aggregate ids in spans and logs: the store's
+	 * way, or, for a source with declared fields under a preset that asks
+	 * for more, the preset's. A mode the store's options state is held to
+	 * the preset as an override, with its reason.
+	 */
+	readonly aggregateIds: AggregateIdFormatter;
 }
 
 /** A source as the preset holds it, with the retention in force for it. */
@@ -171,21 +191,54 @@ export interface PrivacySettings {
 	 * Register a consumer built under the preset, for the start check: a
 	 * projection over a declared source with no `forget` hook, where the
 	 * preset requires one, is a finding naming the projection, the source
-	 * and the clause. The consumer is recorded only when it passes.
+	 * and the clause. The consumer is recorded only when it passes, one per
+	 * place: a consumer built again at a place takes the earlier one's.
 	 */
 	readonly consumer: (
 		consumer: PrivacyConsumer,
 	) => ReadonlyArray<PolicyFinding>;
-	/** The consumers registered under the preset. */
+	/**
+	 * Take a consumer out of force — its scope closed — with the overrides
+	 * at its place, unless another has been registered there since.
+	 */
+	readonly release: (consumer: PrivacyConsumer) => void;
+	/** The consumers registered under the preset and in force. */
 	readonly consumers: () => ReadonlyArray<PrivacyConsumer>;
 	/**
 	 * The categories `sources` declare: those of the fields their events
-	 * declare, or, for a source given by its aggregate type alone, of the
-	 * source built under the preset with that type.
+	 * declare; for a source given by its aggregate type alone, those of the
+	 * source built under the preset with that type, or every one (`"*"`)
+	 * when there is none; every one for no sources at all. Read once per
+	 * events schema.
 	 */
 	readonly categoriesOf: (
-		sources: ReadonlyArray<PrivacyConsumerSource>,
+		sources: ReadonlyArray<PrivacyConsumerSource> | undefined,
 	) => ReadonlyArray<string>;
+	/**
+	 * Hold the settings given at one place, all at once, to the preset: each
+	 * is judged as `override` judges it, and only when every one passes do
+	 * they replace what was recorded at the place for `settings`. One that
+	 * fails records nothing, and the findings say why; an empty list clears
+	 * the place, so a consumer started again with the preset's defaults
+	 * lists none.
+	 */
+	readonly replace: (
+		place: string,
+		settings: ReadonlyArray<PresetSettingName>,
+		overrides: ReadonlyArray<PrivacyOverride>,
+	) => ReadonlyArray<PolicyFinding>;
+	/**
+	 * The protection a consumer reads `source` through when the source
+	 * states none: the one the preset gives its repository, bound for the
+	 * consumer's face. Nothing where the source declares nothing the preset
+	 * protects. Dies with `PolicyViolation` where the layer lacks the key
+	 * service the face reads, or the source's repository under the preset
+	 * states a protection of its own the consumer cannot know.
+	 */
+	readonly readerProtection: (
+		source: PrivacyConsumerSource & { readonly events: Schema.Top },
+		face: PrivacyFace,
+	) => Effect.Effect<Protection<never> | undefined>;
 	/** The settings in force: the preset's, then each accepted override at its place. */
 	readonly describe: () => ReadonlyArray<PresetSetting>;
 }
@@ -435,10 +488,15 @@ export const makePrivacySettings = (
 	const sources = new Map<string, PrivacySource>();
 	const checkedSources = new Map<string, PolicySource>();
 	const consumers = new Map<string, PrivacyConsumer>();
+	/** The sources whose repository states a protection of its own. */
+	const ownProtected = new Set<string>();
 
 	const categoriesOf = (
-		given: ReadonlyArray<PrivacyConsumerSource>,
+		given: ReadonlyArray<PrivacyConsumerSource> | undefined,
 	): ReadonlyArray<string> => {
+		// A consumer of every source reads declared ones among them.
+		if (given === undefined || given.length === 0) return ["*"];
+
 		const found = new Set<string>();
 
 		for (const source of given) {
@@ -446,27 +504,19 @@ export const makePrivacySettings = (
 			const events = source.events ?? built?.events;
 
 			if (events === undefined) {
-				// Declared, in categories the preset cannot see: every one of them.
-				if (source.personal === true) found.add("*");
+				// Unknown here — a repository on another node, or none built
+				// yet: held as declared, in every category, unless it says not.
+				if (source.personal !== false) found.add("*");
 
 				continue;
 			}
 
-			let fields: ReadonlyArray<SourceField>;
-
-			try {
-				fields = fieldsOf({
-					aggregateType: source.aggregateType,
-					events,
-					subject: source.subject ?? built?.subject,
-				});
-			} catch {
-				// A declaration its store refuses is still one: held as declared.
-				found.add("*");
-				continue;
+			for (const category of schemaCategories(
+				events,
+				source.events === undefined ? built?.subject : source.subject,
+			)) {
+				found.add(category);
 			}
-
-			for (const field of fields) found.add(field.category);
 		}
 
 		return [...found];
@@ -706,6 +756,101 @@ export const makePrivacySettings = (
 		return effect;
 	};
 
+	/** Whether a setting given at one place holds to the preset; nothing recorded. */
+	const judge = (
+		given: PrivacyOverride,
+	): {
+		readonly findings: ReadonlyArray<PolicyFinding>;
+		readonly recorded: PresetSetting;
+	} => {
+		const clause = entryOf(given.setting, given.category)?.clause;
+		const path =
+			given.path ??
+			(given.category === undefined
+				? given.setting
+				: `${given.setting}[${given.category}]`);
+
+		const recorded: PresetSetting = {
+			setting: given.setting,
+			...(given.category === undefined ? {} : { category: given.category }),
+			value: given.value,
+			preset: preset.name,
+			from: "override",
+			place: given.place,
+			...(given.reason === undefined ? {} : { reason: given.reason }),
+			...(clause === undefined ? {} : { clause }),
+		};
+
+		const refuse = (detail: string) => ({
+			recorded,
+			findings: [
+				{
+					rule: given.setting,
+					source: given.place,
+					schema: given.schema ?? "events",
+					event: "",
+					path,
+					...(given.category === undefined ? {} : { category: given.category }),
+					...(clause === undefined ? {} : { clause }),
+					message: `${given.place} sets ${given.setting}${given.category === undefined ? "" : ` for ${given.category}`} to ${JSON.stringify(given.value)}, ${detail}, under ${preset.name}${clause === undefined ? "" : `: ${clause}`}`,
+				},
+			],
+		});
+
+		try {
+			presetSettingValue(given.setting, given.value);
+		} catch (error) {
+			return refuse(
+				`which is no value of the setting (${(error as Error).message})`,
+			);
+		}
+
+		const entry = entryOf(given.setting, given.category);
+
+		if (
+			entry === undefined ||
+			isAsStrict(given.setting, entry.value, given.value)
+		) {
+			return { recorded, findings: [] };
+		}
+
+		const hasReason =
+			typeof given.reason === "string" && given.reason.trim() !== "";
+
+		if (weakenable.has(given.setting) && hasReason) {
+			return { recorded, findings: [] };
+		}
+
+		return refuse(
+			`where ${preset.name} sets ${JSON.stringify(entry.value)}, ${
+				weakenable.has(given.setting)
+					? "which weakens it without a reason on record"
+					: "which weakens it, and the preset's setting may not be weakened"
+			}`,
+		);
+	};
+
+	const replace = (
+		place: string,
+		names: ReadonlyArray<PresetSettingName>,
+		given: ReadonlyArray<PrivacyOverride>,
+	): ReadonlyArray<PolicyFinding> => {
+		const judged = given.map(judge);
+		const findings = judged.flatMap((each) => each.findings);
+
+		if (findings.length > 0) return findings;
+
+		for (const [key, entry] of overrides) {
+			if (entry.place === place && names.includes(entry.setting)) {
+				overrides.delete(key);
+			}
+		}
+
+		for (const each of judged) record(each.recorded);
+
+		return [];
+	};
+
 	const settings: PrivacySettings = {
 		preset,
 		place: (config, at) =>
@@ -738,8 +883,19 @@ export const makePrivacySettings = (
 								chosen === undefined ? undefined : namedOnly(chosen.name),
 						};
 
+				// Aggregate ids in the place's spans: the store's, held to the
+				// preset where they are stated, else the preset's where stricter.
+				const spans = spanSettings(
+					settings,
+					config.aggregateType,
+					"events",
+					[...new Set(fields.map((field) => field.category))],
+					aggregateIdFormatterOf(at.store),
+				);
+
 				const findings = [
 					...changed,
+					...spans.overrides.flatMap((each) => judge(each).findings),
 					...policyFindings(frameworkPolicy, { sources: [checked] })
 						.filter(
 							(each) =>
@@ -814,6 +970,17 @@ export const makePrivacySettings = (
 						sources.set(source.aggregateType, source);
 						checkedSources.delete(source.aggregateType);
 						checkedSources.set(source.aggregateType, checked);
+						replace(
+							config.aggregateType,
+							["spans.aggregate-id"],
+							spans.overrides,
+						);
+
+						if (statesProtect && !isUnprotected(config.protect)) {
+							ownProtected.add(source.aggregateType);
+						} else {
+							ownProtected.delete(source.aggregateType);
+						}
 
 						if (statesProtect) {
 							const clause = clausesOf(["protection"], categories);
@@ -851,6 +1018,7 @@ export const makePrivacySettings = (
 							} as PrivacyPlaceConfig,
 							protect: chosen?.protect,
 							payload: bound,
+							aggregateIds: spans.aggregateIds,
 						});
 					}),
 				);
@@ -866,79 +1034,14 @@ export const makePrivacySettings = (
 				),
 			),
 		override: (given) => {
-			const clause = entryOf(given.setting, given.category)?.clause;
-			const path =
-				given.path ??
-				(given.category === undefined
-					? given.setting
-					: `${given.setting}[${given.category}]`);
+			const judged = judge(given);
 
-			const refuse = (detail: string): ReadonlyArray<PolicyFinding> => [
-				{
-					rule: given.setting,
-					source: given.place,
-					schema: given.schema ?? "events",
-					event: "",
-					path,
-					...(given.category === undefined ? {} : { category: given.category }),
-					...(clause === undefined ? {} : { clause }),
-					message: `${given.place} sets ${given.setting}${given.category === undefined ? "" : ` for ${given.category}`} to ${JSON.stringify(given.value)}, ${detail}, under ${preset.name}${clause === undefined ? "" : `: ${clause}`}`,
-				},
-			];
+			if (judged.findings.length === 0) record(judged.recorded);
 
-			try {
-				presetSettingValue(given.setting, given.value);
-			} catch (error) {
-				return refuse(
-					`which is no value of the setting (${(error as Error).message})`,
-				);
-			}
-
-			const entry = entryOf(given.setting, given.category);
-
-			const recorded: PresetSetting = {
-				setting: given.setting,
-				...(given.category === undefined ? {} : { category: given.category }),
-				value: given.value,
-				preset: preset.name,
-				from: "override",
-				place: given.place,
-				...(given.reason === undefined ? {} : { reason: given.reason }),
-				...(clause === undefined ? {} : { clause }),
-			};
-
-			if (
-				entry === undefined ||
-				isAsStrict(given.setting, entry.value, given.value)
-			) {
-				record(recorded);
-
-				return [];
-			}
-
-			const hasReason =
-				typeof given.reason === "string" && given.reason.trim() !== "";
-
-			if (weakenable.has(given.setting) && hasReason) {
-				record(recorded);
-
-				return [];
-			}
-
-			return refuse(
-				`where ${preset.name} sets ${JSON.stringify(entry.value)}, ${
-					weakenable.has(given.setting)
-						? "which weakens it without a reason on record"
-						: "which weakens it, and the preset's setting may not be weakened"
-				}`,
-			);
+			return judged.findings;
 		},
 		sources: () => [...sources.values()],
 		consumer: (given) => {
-			const declared = given.sources.filter(
-				(source) => categoriesOf([source]).length > 0,
-			);
-
 			const hook = entryOf("forget.hook");
 			const findings: Array<PolicyFinding> = [];
 
@@ -948,6 +1051,10 @@ export const makePrivacySettings = (
 				hook !== undefined &&
 				hook.value === "required"
 			) {
+				const declared = (given.sources ?? []).filter(
+					(source) => categoriesOf([source]).length > 0,
+				);
+
 				for (const source of declared) {
 					findings.push({
 						rule: "forget.hook",
@@ -965,8 +1072,66 @@ export const makePrivacySettings = (
 
 			return findings;
 		},
+		release: (given) => {
+			if (consumers.get(given.place) !== given) return;
+
+			consumers.delete(given.place);
+			replace(given.place, consumerSettings, []);
+		},
 		consumers: () => [...consumers.values()],
 		categoriesOf: (given) => categoriesOf(given),
+		replace,
+		readerProtection: (source, face) =>
+			Effect.suspend(() => {
+				let fields: ReadonlyArray<SourceField>;
+
+				try {
+					fields = fieldsOf({ ...source, events: source.events });
+				} catch {
+					// Its repository refuses the declaration, and so the preset.
+					return Effect.succeed(undefined);
+				}
+
+				if (fields.length === 0) return Effect.succeed(undefined);
+
+				const categories = [...new Set(fields.map((field) => field.category))];
+				const clause = clausesOf(["protection"], categories);
+
+				const refuse = (detail: string) =>
+					Effect.die(
+						new PolicyViolation([
+							{
+								rule: "protection",
+								source: source.aggregateType,
+								schema: "projection",
+								event: "",
+								path: "",
+								...(clause === undefined ? {} : { clause }),
+								message: `a consumer reads ${source.aggregateType} through no protection of its own, ${detail}, under ${preset.name}${clause === undefined ? "" : `: ${clause}`}`,
+							},
+						]),
+					);
+
+				if (ownProtected.has(source.aggregateType)) {
+					return refuse(
+						"where its repository states one of its own: give the consumer's source the same protect",
+					);
+				}
+
+				const chosen = protectionFor(fields);
+
+				if (chosen === undefined) return Effect.succeed(undefined);
+
+				const lacking = protections.lacks?.(chosen.name, face);
+
+				if (lacking !== undefined) {
+					return refuse(
+						`and reads it through ${chosen.name} from ${preset.name}, which layerPrivacy was not given ${lacking} for: provide it under layerPrivacy`,
+					);
+				}
+
+				return Effect.succeed(chosen.protect);
+			}),
 		describe: () => [...preset.settings, ...overrides.values()],
 	};
 
@@ -1002,51 +1167,96 @@ export const underPrivacy = <C extends PrivacyPlaceConfig>(
 					: config,
 				protect: undefined,
 				payload: undefined,
+				aggregateIds: aggregateIdFormatterOf(at.store),
 			},
 		);
 	});
 
+/** The settings a consumer gives at run time, which its place holds. */
+const consumerSettings: ReadonlyArray<PresetSettingName> = [
+	"failure-text",
+	"spans.aggregate-id",
+];
+
+/** The categories each events schema declares, by the subject it is read with. */
+const categoriesBySchema = new WeakMap<
+	object,
+	Map<unknown, ReadonlyArray<string>>
+>();
+
 /**
- * Register a consumer with the preset in force, when it is built: one that
- * breaks it — a projection over a declared source with no `forget` hook
- * where the preset requires one — dies with `PolicyViolation`, so the
- * layers that build it fail at start. With no preset, nothing happens.
+ * The categories an events schema declares, walked once per schema and
+ * subject: a consumer reads them when it starts, a repository when it is
+ * built. A declaration the walk refuses is still one: every category.
  */
-export const registerPrivacyConsumer = (
-	consumer: PrivacyConsumer,
-): Effect.Effect<void> =>
-	Effect.flatMap(Effect.serviceOption(PrivacySettings), (option) => {
-		if (Option.isNone(option)) return Effect.void;
+const schemaCategories = (
+	events: Schema.Top,
+	subject: PersonalSubject | undefined,
+): ReadonlyArray<string> => {
+	let bySubject = categoriesBySchema.get(events);
 
-		const findings = option.value.consumer(consumer);
+	if (bySubject === undefined) {
+		bySubject = new Map();
+		categoriesBySchema.set(events, bySubject);
+	}
 
-		return findings.length === 0
-			? Effect.void
-			: Effect.die(new PolicyViolation(findings));
-	});
+	const known = bySubject.get(subject);
 
-/** What a consumer gives at run time, held to the preset in force. */
-export interface ConsumerPrivacyOptions {
-	/** The consumer's name. */
-	readonly place: string;
-	readonly kind: PrivacyConsumerKind;
-	/** The sources it reads; every source built under the preset when it reads them all. */
-	readonly sources?: ReadonlyArray<PrivacyConsumerSource> | undefined;
-	/** The failure text given at the place, if any. */
-	readonly failureText?: FailureText | undefined;
-	/** Why the place's failure text is weaker than the preset's. */
-	readonly failureTextReason?: string | undefined;
-	/** How the consumer's store writes aggregate ids in spans. */
-	readonly aggregateIds: AggregateIdFormatter;
-}
+	if (known !== undefined) return known;
 
-/** What a consumer runs with. */
-export interface ConsumerPrivacy {
-	readonly failureText: FailureText;
-	readonly aggregateIds: AggregateIdFormatter;
-}
+	let categories: ReadonlyArray<string>;
 
-/** One formatter per preset and mode: every consumer under it hashes alike. */
+	try {
+		categories = [
+			...new Set(
+				declaredPersonalFields(events, { subject }).map(
+					(field) => field.category,
+				),
+			),
+		];
+	} catch {
+		categories = ["*"];
+	}
+
+	bySubject.set(subject, categories);
+
+	return categories;
+};
+
+/**
+ * The preset's entries for `setting` over `categories`: each category's
+ * own, else the one for every category; every entry of the setting for
+ * `"*"`.
+ */
+const entriesFor = (
+	settings: PrivacySettings,
+	setting: PresetSettingName,
+	categories: ReadonlyArray<string>,
+): ReadonlyArray<PresetSetting> => {
+	const all = settings.preset.settings.filter(
+		(entry) => entry.setting === setting,
+	);
+
+	const found = new Map<string | undefined, PresetSetting>();
+
+	for (const category of categories) {
+		const entries =
+			category === "*"
+				? all
+				: [
+						all.find((entry) => entry.category === category) ??
+							all.find((entry) => entry.category === undefined),
+					];
+
+		for (const entry of entries) {
+			if (entry !== undefined) found.set(entry.category, entry);
+		}
+	}
+
+	return [...found.values()];
+};
+
+/** One formatter per preset and mode: every place under it hashes alike. */
 const presetFormatters = new WeakMap<
 	PrivacySettings,
 	Map<AggregateIdMode, AggregateIdFormatter>
@@ -1073,151 +1283,390 @@ const presetFormatter = (
 	return formatter;
 };
 
+const idModes: ReadonlyArray<AggregateIdMode> = ["plain", "hashed", "omit"];
+
 /**
- * The failure text and the span ids a consumer runs with, read when it
- * starts, before any delivery. With no preset, or for a consumer of no
- * declared source, they are what the place gives (`"full"` by default) and
- * its store's. Under a preset: failure text the place leaves out is the
- * preset's; one as strict is recorded as an override at the place; a weaker
- * one — `"full"`, or a formatter of the application's own, which may print
- * anything — needs `failureTextReason`, and is then recorded with it, and
- * otherwise dies with `PolicyViolation` naming the place, the path and the
- * clause. Aggregate ids in spans are the stricter of the store's and the
- * preset's.
+ * How a place over `categories` writes aggregate ids in spans. A mode the
+ * store's options state is the place's own setting: it is kept, and held to
+ * the preset as an override — a weaker one needs the store's
+ * `aggregateIdReason`. A mode left to the default yields to the preset's
+ * where that asks for more.
  */
-export const consumerPrivacy = (
-	options: ConsumerPrivacyOptions,
-): Effect.Effect<ConsumerPrivacy> =>
-	Effect.flatMap(Effect.serviceOption(PrivacySettings), (option) => {
-		const given = {
-			failureText: options.failureText ?? "full",
-			aggregateIds: options.aggregateIds,
+const spanSettings = (
+	settings: PrivacySettings,
+	place: string,
+	schema: PolicyFindingSchema,
+	categories: ReadonlyArray<string>,
+	store: AggregateIdFormatter,
+): {
+	readonly aggregateIds: AggregateIdFormatter;
+	readonly overrides: ReadonlyArray<PrivacyOverride>;
+} => {
+	if (categories.length === 0) return { aggregateIds: store, overrides: [] };
+
+	const entries = entriesFor(settings, "spans.aggregate-id", categories);
+
+	if (store.stated === true) {
+		return {
+			aggregateIds: store,
+			overrides: (entries.length === 0 ? [undefined] : entries).map(
+				(entry) => ({
+					setting: "spans.aggregate-id",
+					...(entry?.category === undefined
+						? {}
+						: { category: entry.category }),
+					place,
+					schema,
+					path: "aggregateId",
+					value: store.mode,
+					reason: store.reason,
+				}),
+			),
 		};
+	}
 
-		if (Option.isNone(option)) return Effect.succeed(given);
-
-		const settings = option.value;
-		const categories = settings.categoriesOf(
-			options.sources ?? settings.sources(),
+	const holds = (mode: AggregateIdMode) =>
+		entries.every((entry) =>
+			isAsStrict("spans.aggregate-id", entry.value, mode),
 		);
 
-		if (categories.length === 0) return Effect.succeed(given);
+	if (holds(store.mode)) return { aggregateIds: store, overrides: [] };
 
-		const entryOf = (setting: PresetSettingName, category?: string) =>
-			(category === undefined
-				? undefined
-				: settings.preset.settings.find(
-						(entry) => entry.setting === setting && entry.category === category,
-					)) ??
-			settings.preset.settings.find(
-				(entry) => entry.setting === setting && entry.category === undefined,
-			);
+	const mode = idModes.find(holds) ?? "omit";
 
-		// One check per entry the categories fall under: the category's own,
-		// or the preset's for every category.
-		const failureEntries = new Map<string | undefined, PresetSetting>();
+	return { aggregateIds: presetFormatter(settings, mode), overrides: [] };
+};
 
-		for (const category of categories) {
-			const entries =
-				category === "*"
-					? settings.preset.settings.filter(
-							(entry) => entry.setting === "failure-text",
-						)
-					: [entryOf("failure-text", category)];
+/**
+ * The failure text a consumer over `categories` runs with. Left out, the
+ * preset's: `"safe"` where any entry asks for it. Given, it is held to the
+ * preset as an override; `"full"`, or a formatter of the application's
+ * own, which may print anything, is weaker than `"safe"`.
+ */
+const failureSettings = (
+	settings: PrivacySettings,
+	place: string,
+	schema: PolicyFindingSchema,
+	categories: ReadonlyArray<string>,
+	given: FailureText | undefined,
+	reason: string | undefined,
+): {
+	readonly failureText: FailureText;
+	readonly overrides: ReadonlyArray<PrivacyOverride>;
+} => {
+	const entries = entriesFor(settings, "failure-text", categories);
 
-			for (const entry of entries) {
-				if (entry !== undefined) failureEntries.set(entry.category, entry);
-			}
+	if (given === undefined) {
+		return {
+			failureText: entries.some((entry) => entry.value === "safe")
+				? "safe"
+				: "full",
+			overrides: [],
+		};
+	}
+
+	const value = typeof given === "function" ? "full" : given;
+
+	return {
+		failureText: given,
+		overrides: (entries.length === 0 ? [undefined] : entries).map((entry) => ({
+			setting: "failure-text",
+			...(entry?.category === undefined ? {} : { category: entry.category }),
+			place,
+			schema,
+			path: "failureText",
+			value,
+			reason,
+		})),
+	};
+};
+
+/** What a consumer gives at run time: its run, relay or work options. */
+export interface ConsumerRunPrivacy {
+	/** The failure text given at the place, if any. */
+	readonly failureText?: FailureText | undefined;
+	/** Why the place's failure text is weaker than the preset's. */
+	readonly failureTextReason?: string | undefined;
+}
+
+/** What a consumer runs with. */
+export interface ConsumerPrivacy {
+	readonly failureText: FailureText;
+	readonly aggregateIds: AggregateIdFormatter;
+}
+
+/**
+ * A consumer as the preset in force when it was built holds it: made by
+ * `consumerUnderPrivacy`, which registers it, and kept by the consumer for
+ * every run, wherever the run is called from.
+ */
+export interface ConsumerUnderPrivacy {
+	readonly place: string;
+	/** The preset in force when the consumer was built; none without one. */
+	readonly settings: PrivacySettings | undefined;
+	/**
+	 * The failure text and the span ids a run goes with, held to the preset
+	 * before anything is delivered: failure text left out is the preset's;
+	 * one given, and aggregate ids the store's options state, are judged as
+	 * overrides at the place, all of them at once, and replace what an
+	 * earlier run recorded there. One the preset refuses dies with
+	 * `PolicyViolation` naming the place, the path and the clause. With no
+	 * preset, or for a consumer of no declared source, what the place gives
+	 * (`"full"` by default) and its store's. The same options are judged
+	 * once.
+	 */
+	readonly resolve: (
+		options?: ConsumerRunPrivacy | undefined,
+	) => Effect.Effect<ConsumerPrivacy>;
+}
+
+/**
+ * Build a consumer under the preset in force, if any: it is registered
+ * for the start check — a projection over a declared source with no
+ * `forget` hook, where the preset requires one, dies with
+ * `PolicyViolation`, so the layers that build it fail at start — and the
+ * preset is kept for its runs. Built in a scope, it is taken out of force,
+ * with its overrides, when the scope closes. With no preset, nothing is
+ * registered and each run goes as the place says.
+ */
+export const consumerUnderPrivacy = (
+	consumer: PrivacyConsumer & {
+		/** How the consumer's store writes aggregate ids in spans. */
+		readonly aggregateIds: AggregateIdFormatter;
+	},
+): Effect.Effect<ConsumerUnderPrivacy> =>
+	Effect.gen(function* () {
+		const option = yield* Effect.serviceOption(PrivacySettings);
+
+		if (Option.isNone(option)) {
+			return {
+				place: consumer.place,
+				settings: undefined,
+				resolve: (options) =>
+					Effect.succeed({
+						failureText: options?.failureText ?? "full",
+						aggregateIds: consumer.aggregateIds,
+					}),
+			};
 		}
 
-		let failureText: FailureText = given.failureText;
+		const settings = option.value;
+		const findings = settings.consumer(consumer);
 
-		if (options.failureText === undefined) {
-			const safe = [...failureEntries.values()].some(
-				(entry) => entry.value === "safe",
-			);
-
-			failureText = safe ? "safe" : "full";
-		} else {
-			const value =
-				typeof options.failureText === "function"
-					? "full"
-					: options.failureText;
-
-			const findings = [
-				...(failureEntries.size === 0 ? [undefined] : failureEntries.keys()),
-			].flatMap((category) =>
-				settings.override({
-					setting: "failure-text",
-					...(category === undefined ? {} : { category }),
-					place: options.place,
-					schema: options.kind === "projection" ? "projection" : "queue",
-					path: "failureText",
-					value,
-					reason: options.failureTextReason,
-				}),
-			);
-
-			if (findings.length > 0) {
-				return Effect.die(new PolicyViolation(findings));
-			}
+		if (findings.length > 0) {
+			return yield* Effect.die(new PolicyViolation(findings));
 		}
 
-		const spans = entryOf("spans.aggregate-id");
-		let aggregateIds = given.aggregateIds;
+		const scope = yield* Effect.serviceOption(Scope.Scope);
 
-		if (
-			spans !== undefined &&
-			!isAsStrict("spans.aggregate-id", spans.value, aggregateIds.mode)
-		) {
-			aggregateIds = presetFormatter(settings, spans.value as AggregateIdMode);
+		if (Option.isSome(scope)) {
+			yield* Scope.addFinalizer(
+				scope.value,
+				Effect.sync(() => settings.release(consumer)),
+			);
 		}
 
-		return Effect.succeed({ failureText, aggregateIds });
+		const schema: PolicyFindingSchema =
+			consumer.kind === "projection" ? "projection" : "queue";
+
+		let last:
+			| {
+					readonly failureText: FailureText | undefined;
+					readonly reason: string | undefined;
+					readonly answer: ConsumerPrivacy;
+			  }
+			| undefined;
+
+		const resolve = (options?: ConsumerRunPrivacy) =>
+			Effect.suspend(() => {
+				const failureText = options?.failureText;
+				const reason = options?.failureTextReason;
+
+				if (
+					last !== undefined &&
+					last.failureText === failureText &&
+					last.reason === reason &&
+					settings.consumers().includes(consumer)
+				) {
+					return Effect.succeed(last.answer);
+				}
+
+				const categories = settings.categoriesOf(consumer.sources);
+
+				if (categories.length === 0) {
+					settings.replace(consumer.place, consumerSettings, []);
+
+					const answer = {
+						failureText: failureText ?? "full",
+						aggregateIds: consumer.aggregateIds,
+					};
+
+					last = { failureText, reason, answer };
+
+					return Effect.succeed(answer);
+				}
+
+				const failure = failureSettings(
+					settings,
+					consumer.place,
+					schema,
+					categories,
+					failureText,
+					reason,
+				);
+
+				const spans = spanSettings(
+					settings,
+					consumer.place,
+					schema,
+					categories,
+					consumer.aggregateIds,
+				);
+
+				const refused = settings.replace(consumer.place, consumerSettings, [
+					...failure.overrides,
+					...spans.overrides,
+				]);
+
+				if (refused.length > 0) {
+					return Effect.die(new PolicyViolation(refused));
+				}
+
+				// Registered again, if a scope released it: a run is in force.
+				if (!settings.consumers().includes(consumer)) {
+					settings.consumer(consumer);
+				}
+
+				const answer = {
+					failureText: failure.failureText,
+					aggregateIds: spans.aggregateIds,
+				};
+
+				last = { failureText, reason, answer };
+
+				return Effect.succeed(answer);
+			});
+
+		return { place: consumer.place, settings, resolve };
+	});
+
+/** The `PrivacyConsumer` view of a projection's sources. */
+const consumerSources = (
+	sources: ReadonlyArray<ProjectionSource<any, any, any>>,
+): ReadonlyArray<PrivacyConsumerSource> =>
+	sources.map((source) => {
+		const declared = source[projectionSourceDeclared];
+
+		return {
+			aggregateType: source.aggregateType,
+			...(declared === undefined
+				? {}
+				: { events: declared.events, subject: declared.subject }),
+			personal: source.personal === true,
+		};
 	});
 
 /**
- * What `consumerPrivacy` checks, alone: a layer that runs a consumer calls
- * it before it forks the run, so a setting the preset refuses fails the
- * layer at start and not a fiber no one awaits.
+ * Build a consumer of a projection — a projector, a process manager, a
+ * bus that runs it inline — under the preset in force, if any. It is
+ * registered as `consumerUnderPrivacy` registers it, and its sources that
+ * state no protection of their own read through the one the preset gives
+ * their repositories, bound for the consumer's face, so a handler is given
+ * the values as they were written. With no preset the projection comes
+ * back as it is.
+ */
+export const projectionUnderPrivacy = <P extends Projection<any, any, any>>(
+	projection: P,
+	consumer: {
+		readonly place: string;
+		readonly kind?: PrivacyConsumerKind | undefined;
+		/** How the consumer reads: the effectful face, or SQLite's synchronous one. */
+		readonly face: ProjectionFace;
+		readonly aggregateIds: AggregateIdFormatter;
+	},
+): Effect.Effect<{
+	readonly projection: P;
+	readonly privacy: ConsumerUnderPrivacy;
+}> =>
+	Effect.gen(function* () {
+		const kind = consumer.kind ?? "projection";
+
+		const privacy = yield* consumerUnderPrivacy({
+			place: consumer.place,
+			kind,
+			sources: consumerSources(projection.sources),
+			...(kind === "projection" ? { forget: projection.forget } : {}),
+			aggregateIds: consumer.aggregateIds,
+		});
+
+		const settings = privacy.settings;
+
+		if (settings === undefined) return { projection, privacy };
+
+		const face: PrivacyFace =
+			consumer.face === "sync" ? "syncTransform" : "transform";
+
+		const sources = yield* Effect.forEach(projection.sources, (source) => {
+			const declared = source[projectionSourceDeclared];
+
+			if (declared === undefined) return Effect.succeed(source);
+
+			return Effect.flatMap(
+				settings.readerProtection(
+					{
+						aggregateType: source.aggregateType,
+						events: declared.events,
+						subject: declared.subject,
+					},
+					face,
+				),
+				(protect) =>
+					protect === undefined
+						? Effect.succeed(source)
+						: Effect.sync(() => declared.rebind(protect, consumer.face)),
+			);
+		});
+
+		return {
+			projection: { ...projection, sources } as P,
+			privacy,
+		};
+	});
+
+const consumersOf = new WeakMap<object, ConsumerUnderPrivacy>();
+
+/**
+ * Bind a consumer's privacy to what its maker answers — a projector, a
+ * subscription, a queue — so the layer that runs it can check its run
+ * options first (`checkConsumerPrivacy`). Returns `owner`.
+ */
+export const bindConsumerPrivacy = <A extends object>(
+	owner: A,
+	privacy: ConsumerUnderPrivacy,
+): A => {
+	consumersOf.set(owner, privacy);
+
+	return owner;
+};
+
+/** The privacy bound to `owner` with `bindConsumerPrivacy`, if any. */
+export const consumerPrivacyOf = (
+	owner: object,
+): ConsumerUnderPrivacy | undefined => consumersOf.get(owner);
+
+/**
+ * What a run of `owner` would be held to, checked alone: a layer that runs
+ * a consumer calls it before it forks the run, so a setting the preset
+ * refuses fails the layer at start and not a fiber no one awaits. The run
+ * then finds it judged. Nothing for a consumer built with no preset.
  */
 export const checkConsumerPrivacy = (
-	options: Omit<ConsumerPrivacyOptions, "aggregateIds">,
-): Effect.Effect<void> =>
-	Effect.asVoid(
-		consumerPrivacy({
-			...options,
-			aggregateIds: makeAggregateIdFormatter(),
-		}),
-	);
+	owner: object,
+	options?: ConsumerRunPrivacy | undefined,
+): Effect.Effect<void> => {
+	const privacy = consumersOf.get(owner);
 
-/**
- * How a consumer writes the ids of `aggregateType` in its spans: the
- * store's way, or, under a preset that asks for more of a declared source,
- * the preset's. With no preset, the store's.
- */
-export const aggregateIdsUnderPrivacy = (
-	formatter: AggregateIdFormatter,
-	aggregateType: string | undefined,
-): Effect.Effect<AggregateIdFormatter> =>
-	Effect.map(Effect.serviceOption(PrivacySettings), (option) => {
-		if (Option.isNone(option) || aggregateType === undefined) {
-			return formatter;
-		}
-
-		const settings = option.value;
-
-		if (settings.categoriesOf([{ aggregateType }]).length === 0) {
-			return formatter;
-		}
-
-		const spans = settings.preset.settings.find(
-			(entry) =>
-				entry.setting === "spans.aggregate-id" && entry.category === undefined,
-		);
-
-		return spans === undefined ||
-			isAsStrict("spans.aggregate-id", spans.value, formatter.mode)
-			? formatter
-			: presetFormatter(settings, spans.value as AggregateIdMode);
-	});
+	return privacy === undefined
+		? Effect.void
+		: Effect.asVoid(privacy.resolve(options));
+};

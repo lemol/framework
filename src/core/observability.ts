@@ -438,6 +438,13 @@ export interface ObservabilityOptions {
 	 */
 	readonly aggregateId?: AggregateIdMode | undefined;
 	/**
+	 * Why `aggregateId` is weaker than the preset in force asks: required
+	 * for it under a preset, which otherwise refuses it where a repository
+	 * or a consumer of a declared source is built, and listed by
+	 * `describePrivacy` with it.
+	 */
+	readonly aggregateIdReason?: string | undefined;
+	/**
 	 * Key for `aggregateId: "hashed"`. When omitted, a random 32-byte key is
 	 * generated once, when the store's layer is made: every build of that
 	 * layer in the process hashes alike, without persisting the key. Another
@@ -454,6 +461,13 @@ export interface ObservabilityOptions {
 export interface AggregateIdFormatter {
 	readonly mode: AggregateIdMode;
 	readonly format: (id: string) => string | undefined;
+	/**
+	 * Whether the store's options state the mode. One left to the default
+	 * yields to a preset that asks for more; one stated is held to it as an
+	 * override, with its `reason`.
+	 */
+	readonly stated?: boolean | undefined;
+	readonly reason?: string | undefined;
 }
 
 // Pure-TS SHA-256 (FIPS 180-4) and HMAC-SHA256 (RFC 2104) so keyed hashing
@@ -637,13 +651,25 @@ export const makeAggregateIdFormatter = (
 ): AggregateIdFormatter => {
 	const mode = options.aggregateId ?? "plain";
 
-	if (mode === "plain") return plain;
+	const stated =
+		options.aggregateId === undefined
+			? {}
+			: {
+					stated: true,
+					...(options.aggregateIdReason === undefined
+						? {}
+						: { reason: options.aggregateIdReason }),
+				};
 
-	if (mode === "omit") return { mode, format: () => undefined };
+	if (mode === "plain") {
+		return options.aggregateId === undefined ? plain : { ...plain, ...stated };
+	}
+
+	if (mode === "omit") return { mode, format: () => undefined, ...stated };
 
 	const key = keyBytesOf(options.aggregateIdKey);
 
-	return { mode, format: (id) => hmacSha256Hex(key, id) };
+	return { mode, format: (id) => hmacSha256Hex(key, id), ...stated };
 };
 
 const bound = new WeakMap<object, AggregateIdFormatter>();

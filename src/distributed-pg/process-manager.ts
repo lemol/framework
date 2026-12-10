@@ -6,7 +6,9 @@ import {
 	type StoredEvent,
 	type Tagged,
 	applyProjection,
+	aggregateIdFormatterOf,
 	checkConsumerPrivacy,
+	projectionUnderPrivacy,
 	eventMetadata,
 	prepareProjection,
 	projectionSource,
@@ -21,7 +23,7 @@ import {
 	makePgSubscription,
 } from "@lemol/framework/utils-pg";
 import { Duration, Effect, Layer, Option, Predicate } from "effect";
-import type { SqlClient } from "effect/sql/SqlClient";
+import { SqlClient } from "effect/sql/SqlClient";
 import type { CommandQueue } from "./commands";
 
 /**
@@ -156,7 +158,7 @@ export interface ProcessManagerConfig<Command, E, R> {
 export const makeProcessManager = <Command, E = never, R = never>(
 	config: ProcessManagerConfig<Command, E, R>,
 ): Effect.Effect<PgSubscription<E | DataError, R>, DataError, SqlClient> => {
-	const process: Projection<E | DataError, R> = {
+	const defined: Projection<E | DataError, R> = {
 		name: config.name,
 		sources: config.on.map((reaction, index) =>
 			reaction((stored, commands) => {
@@ -213,34 +215,50 @@ export const makeProcessManager = <Command, E = never, R = never>(
 		),
 	};
 
-	const interest = projectionInterest(process);
+	const interest = projectionInterest(defined);
 
-	return makePgSubscription<E | DataError, R>({
-		name: config.name,
-		// The system reading for itself: what it opens is not recorded as a
-		// read unless the access log is told to.
-		handle: (event) =>
-			readingAs("process-manager")(applyProjection(process, event)),
-		prepare: (page) =>
-			readingAs("process-manager")(
-				Effect.map(
-					prepareProjection(process, page),
-					(apply) => (stored: StoredEvent) =>
-						readingAs("process-manager")(apply(stored)),
+	return Effect.gen(function* () {
+		const client = yield* SqlClient;
+
+		// Held to the preset in force, if any, when it is built: a source the
+		// preset protects is read through its protection.
+		const { projection: process, privacy } = yield* projectionUnderPrivacy(
+			defined,
+			{
+				place: config.name,
+				kind: "process-manager",
+				face: "effect",
+				aggregateIds: aggregateIdFormatterOf(client),
+			},
+		);
+
+		return yield* makePgSubscription<E | DataError, R>({
+			name: config.name,
+			// The system reading for itself: what it opens is not recorded as a
+			// read unless the access log is told to.
+			handle: (event) =>
+				readingAs("process-manager")(applyProjection(process, event)),
+			prepare: (page) =>
+				readingAs("process-manager")(
+					Effect.map(
+						prepareProjection(process, page),
+						(apply) => (stored: StoredEvent) =>
+							readingAs("process-manager")(apply(stored)),
+					),
 				),
-			),
-		filter: {
-			aggregateTypes: interest.aggregateTypes,
-			eventTypes: interest.eventTypes,
-			partition: config.partition,
-		},
-		batchSize: config.batchSize,
-		startFrom: config.startFrom,
-		eventsTable: config.eventsTable,
-		checkpointsTable: config.checkpointsTable,
-		deadLettersTable: config.deadLettersTable,
-		parkedAggregatesTable: config.parkedAggregatesTable,
-		consumer: { kind: "process-manager", sources: process.sources },
+			filter: {
+				aggregateTypes: interest.aggregateTypes,
+				eventTypes: interest.eventTypes,
+				partition: config.partition,
+			},
+			batchSize: config.batchSize,
+			startFrom: config.startFrom,
+			eventsTable: config.eventsTable,
+			checkpointsTable: config.checkpointsTable,
+			deadLettersTable: config.deadLettersTable,
+			parkedAggregatesTable: config.parkedAggregatesTable,
+			privacy,
+		});
 	});
 };
 
@@ -257,14 +275,7 @@ export const layerProcessManager = <Command, E, R, RQ>(
 			const manager = yield* makeProcessManager({ ...config, queue });
 
 			// A setting the preset refuses fails the layer, not the fiber.
-			yield* checkConsumerPrivacy({
-				place: config.name,
-				kind: "process-manager",
-				// What it reads: the reactions' sources, with nowhere to emit to.
-				sources: config.on.map((reaction) => reaction(() => Effect.void)),
-				failureText: options?.failureText,
-				failureTextReason: options?.failureTextReason,
-			});
+			yield* checkConsumerPrivacy(manager, options);
 			yield* Effect.forkScoped(manager.run(options));
 		}),
 	);

@@ -6,9 +6,9 @@ import {
 	type DispatchOptions,
 	type FailureText,
 	type Protection,
+	bindConsumerPrivacy,
 	checkConsumerPrivacy,
-	consumerPrivacy,
-	makeAggregateIdFormatter,
+	consumerPrivacyOf,
 	storedContext,
 } from "@lemol/framework/core";
 import type { PgCommandBus } from "@lemol/framework/monolith-pg";
@@ -92,7 +92,9 @@ export interface CommandWorkerOptions<Command, Error> {
 		| undefined;
 	/**
 	 * What is kept about a command failure in `effect_queue.last_failure`, the
-	 * relay's warnings, and the default rejection warning. Defaults to `"full"`.
+	 * relay's warnings, and the default rejection warning. Defaults to `"full"`,
+	 * or, under a preset, to the preset's for commands that declare personal
+	 * fields.
 	 */
 	readonly failureText?: FailureText | undefined;
 	/**
@@ -217,6 +219,9 @@ export const makeCommandQueue = Effect.fnUntraced(function* <
 			: { protect: options.protect, part: commandPart(options.commands) },
 	);
 
+	// The queue's consumer, as the preset in force held it when it was built.
+	const privacy = consumerPrivacyOf(outbox)!;
+
 	const maxAttempts = options.maxAttempts ?? 10;
 
 	// Idempotency keys are one namespace per bus. Prefixed, a command's key
@@ -242,18 +247,10 @@ export const makeCommandQueue = Effect.fnUntraced(function* <
 		bus: PgCommandBus<Command, Error>,
 		workOptions?: CommandWorkerOptions<Command, Error>,
 	): Effect.Effect<never> =>
-		// Held to the preset in force before anything is delivered; the relay
-		// is given what the worker was, and holds it alike.
-		Effect.flatMap(
-			consumerPrivacy({
-				place: outbox.name,
-				kind: "outbox",
-				sources: [{ aggregateType: outbox.name, events: envelope }],
-				failureText: workOptions?.failureText,
-				failureTextReason: workOptions?.failureTextReason,
-				aggregateIds: makeAggregateIdFormatter(),
-			}),
-			({ failureText }) => workWith(failureText, bus, workOptions),
+		// Held to the preset its queue was built under before anything is
+		// delivered; the relay is given what the worker was, and holds it alike.
+		Effect.flatMap(privacy.resolve(workOptions), ({ failureText }) =>
+			workWith(failureText, bus, workOptions),
 		);
 
 	const workWith = <Error>(
@@ -327,15 +324,18 @@ export const makeCommandQueue = Effect.fnUntraced(function* <
 		);
 	};
 
-	return {
-		name: outbox.name,
-		enqueue,
-		cancel: outbox.cancel,
-		work,
-		idempotencyKey,
-		bus: { dispatch: enqueue },
-		depth: outbox.depth,
-	};
+	return bindConsumerPrivacy(
+		{
+			name: outbox.name,
+			enqueue,
+			cancel: outbox.cancel,
+			work,
+			idempotencyKey,
+			bus: { dispatch: enqueue },
+			depth: outbox.depth,
+		},
+		privacy,
+	);
 });
 
 /**
@@ -354,18 +354,7 @@ export const layerCommandWorkers = <Command, Error, Id, R = never>(
 			const dispatcher = yield* Effect.service(bus);
 
 			// A setting the preset refuses fails the layer, not the fiber.
-			yield* checkConsumerPrivacy({
-				place: commands.name,
-				kind: "outbox",
-				sources: [
-					{
-						aggregateType: commands.name,
-						events: envelopeOf(queue.commands) as Schema.Top,
-					},
-				],
-				failureText: options?.failureText,
-				failureTextReason: options?.failureTextReason,
-			});
+			yield* checkConsumerPrivacy(commands, options);
 			yield* Effect.forkScoped(commands.work(dispatcher, options));
 		}),
 	);

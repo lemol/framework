@@ -1,16 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
+	type AggregateModel,
+	decideWorkflow,
 	defineProjection,
 	on,
 	personal,
 	PolicyViolation,
+	PrivacySettings,
 	type Projection,
+	SpanAttributes,
+	Spans,
 } from "@lemol/framework/core";
 import {
 	installPgEventStore,
 	makePgRepository,
+	type PgRepository,
 } from "@lemol/framework/eventstore-pg";
-import { makePgCommandBusLayer } from "@lemol/framework/monolith-pg";
+import {
+	installPgCommandBus,
+	makePgCommandBusLayer,
+	PgCommandBus,
+} from "@lemol/framework/monolith-pg";
 import { describePrivacy, gdpr, layerPrivacy } from "@lemol/framework/privacy";
 import {
 	installPgSubjectKeys,
@@ -19,8 +29,20 @@ import {
 import {
 	installPgSubscriptions,
 	makePgProjector,
+	makePgSubscription,
 } from "@lemol/framework/utils-pg";
-import { Cause, Effect, Exit, Layer, Schedule, Schema } from "effect";
+import {
+	Cause,
+	Context,
+	Effect,
+	Exit,
+	Layer,
+	Option,
+	Result,
+	Schedule,
+	Schema,
+} from "effect";
+import { SqlClient } from "effect/sql/SqlClient";
 import { metadata } from "../support/customer";
 import { eventually } from "../support/eventually";
 import {
@@ -53,6 +75,69 @@ const members = {
 
 const email = "ada@example.org";
 
+const JoinMember = Schema.TaggedStruct("JoinMember", {
+	id: Schema.String,
+	email: Schema.String,
+});
+
+type MemberRepository = PgRepository<string, number, typeof MemberJoined.Type>;
+
+const MemberRepository = Context.Service<MemberRepository>(
+	"test/privacy-pg/consumers/MemberRepository",
+);
+
+const memberModel: AggregateModel<
+	string,
+	number,
+	typeof MemberJoined.Type,
+	never,
+	typeof JoinMember.Type,
+	MemberRepository
+> = {
+	commands: JoinMember,
+	events: memberSource.events,
+	evolve: (count) => count + 1,
+	decide: (_state, command) =>
+		Result.succeed([
+			{ _tag: "MemberJoined", id: command.id, email: command.email },
+		]),
+	repositoryService: MemberRepository,
+};
+
+const memberWorkflows = {
+	JoinMember: decideWorkflow(memberModel, JoinMember, (command) => command.id),
+};
+
+/** A projection that keeps the emails it is given, as it is given them. */
+const recording = (name: string) => {
+	const seen: Array<string> = [];
+
+	return {
+		seen,
+		projection: defineProjection({
+			name,
+			on: [
+				on(memberSource, {
+					MemberJoined: (event) =>
+						Effect.sync(() => {
+							seen.push(event.email);
+						}),
+				}),
+			],
+			forget: "nothing to do",
+		}),
+	};
+};
+
+/** Every value of `aggregate.id` the spans of `name` carry. */
+const spanIds = (
+	telemetry: ReturnType<typeof makeTelemetry>,
+	name: string,
+): ReadonlyArray<unknown> =>
+	telemetry
+		.named(name)
+		.map((span) => span.attributes.get(SpanAttributes.aggregateId));
+
 /** Fails on every customer, with the customer's id and email in its message. */
 const failing = defineProjection({
 	name: "failing_members",
@@ -66,6 +151,11 @@ const failing = defineProjection({
 	],
 	forget: "nothing to do",
 });
+
+/** The settings in force now, under a preset; none without one. */
+const inForce = Effect.map(Effect.serviceOption(PrivacySettings), (settings) =>
+	Option.isSome(settings) ? settings.value.describe() : [],
+);
 
 const defectOf = (exit: Exit.Exit<unknown, unknown>): unknown =>
 	Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
@@ -122,7 +212,10 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 
 						yield* eventually(projector.parked, (rows) => rows.length === 1);
 
-						return (yield* projector.parked)[0]!;
+						return {
+							parked: (yield* projector.parked)[0]!,
+							described: yield* inForce,
+						};
 					}),
 				).pipe(Effect.provide(telemetry.layer)),
 			};
@@ -135,7 +228,7 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 			await node.run(save(id));
 
 			const { program, telemetry } = park({});
-			const parked = await node.run(program);
+			const { parked } = await node.run(program);
 
 			expect(parked.aggregateId).toBe(id);
 			expect(parked.error).toBe("Error");
@@ -159,7 +252,7 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 
 			await node.run(save(id));
 
-			const parked = await node.run(park({}).program);
+			const { parked } = await node.run(park({}).program);
 
 			expect(parked.error).toContain(`cannot project ${id}`);
 		});
@@ -250,11 +343,10 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 				failureTextReason: reason,
 			});
 
-			const parked = await node.run(program);
+			const { parked, described } = await node.run(program);
 
-			expect(parked.error).toContain(`cannot project ${id}`);
-
-			const described = await node.run(describePrivacy());
+			// The handler read the value as written, not its ciphertext.
+			expect(parked.error).toContain(`cannot project ${id} ${email}`);
 
 			expect(
 				described.filter((entry) => entry.from === "override"),
@@ -278,14 +370,252 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 
 			const { program, name } = park({ failureText: "safe" });
 
-			expect((await node.run(program)).error).toBe("Error");
+			const { parked, described } = await node.run(program);
 
-			const described = await node.run(describePrivacy());
+			expect(parked.error).toBe("Error");
 
 			expect(
 				described.filter((entry) => entry.from === "override"),
 			).toMatchObject([
 				{ setting: "failure-text", value: "safe", place: name },
+			]);
+		});
+		it("under gdpr(), a projector's handler is given a declared value as written, and the events table holds none of it", async () => {
+			const node = await under(gdpr());
+			const id = `cus-${crypto.randomUUID()}`;
+			const { seen, projection } = recording(`seen-${crypto.randomUUID()}`);
+
+			await node.run(save(id));
+			await node.run(
+				Effect.scoped(
+					Effect.flatMap(makePgProjector(projection), (p) => p.catchUp),
+				),
+			);
+
+			expect(seen).toEqual([email]);
+
+			const rows = await node.run(
+				Effect.flatMap(
+					SqlClient,
+					(sql) =>
+						sql<{ readonly payload: string }>`
+							SELECT payload::text AS payload FROM events WHERE aggregate_type = 'Member'
+						`,
+				),
+			);
+
+			expect(rows.length).toBe(1);
+			expect(rows[0]!.payload).not.toContain(email);
+		});
+
+		it("under gdpr(), a command bus gives its inline projection the value as written, and its dispatch spans no raw id", async () => {
+			const node = await under(gdpr());
+			const id = `cus-${crypto.randomUUID()}`;
+			const { seen, projection } = recording(`inline-${crypto.randomUUID()}`);
+			const telemetry = makeTelemetry();
+			const Bus = PgCommandBus<typeof JoinMember.Type, never>();
+
+			await node.run(installPgCommandBus());
+			const bus = makePgCommandBusLayer<
+				typeof JoinMember.Type,
+				never,
+				MemberRepository
+			>({
+				workflows: memberWorkflows,
+				projections: [projection],
+			}).pipe(
+				Layer.provideMerge(
+					Layer.effect(MemberRepository, makePgRepository(members)),
+				),
+			);
+
+			await node.run(
+				Effect.flatMap(Effect.service(Bus), (dispatcher) =>
+					dispatcher.dispatch({ _tag: "JoinMember", id, email }),
+				).pipe(Effect.provide(bus), Effect.provide(telemetry.layer)),
+			);
+
+			expect(seen).toEqual([email]);
+
+			const ids = [
+				...spanIds(telemetry, Spans.load),
+				...spanIds(telemetry, Spans.append),
+			];
+
+			expect(ids.length).toBeGreaterThan(0);
+
+			for (const each of ids) {
+				expect(each).toBeDefined();
+				expect(each).not.toBe(id);
+			}
+		});
+
+		it("a projector built under gdpr() holds to it when it is run with no preset in its context", async () => {
+			const node = await under(gdpr());
+			const id = `cus-${crypto.randomUUID()}`;
+
+			await node.run(save(id));
+
+			const parked = await node.run(
+				Effect.scoped(
+					Effect.gen(function* () {
+						const projector = yield* makePgProjector(failing, {
+							name: `outside-${crypto.randomUUID()}`,
+						});
+
+						// The run is called where no preset is in context.
+						yield* Effect.forkScoped(
+							projector
+								.run(runOptions)
+								.pipe(
+									Effect.updateContext(Context.omit(PrivacySettings)),
+								) as Effect.Effect<never>,
+						);
+
+						yield* eventually(projector.parked, (rows) => rows.length === 1);
+
+						return (yield* projector.parked)[0]!;
+					}),
+				),
+			);
+
+			expect(parked.error).toBe("Error");
+		});
+
+		it("a subscription on a node of its own, whose preset has built no repository, keeps values out of its failure text, filtered or not", async () => {
+			const producer = await under(gdpr());
+			const consumer = await under(gdpr());
+			const id = `cus-${crypto.randomUUID()}`;
+
+			await producer.run(save(id));
+
+			const parkedBy = (
+				filter: { readonly aggregateTypes: ReadonlyArray<string> } | undefined,
+			) =>
+				Effect.scoped(
+					Effect.gen(function* () {
+						const subscription = yield* makePgSubscription({
+							name: `apart-${crypto.randomUUID()}`,
+							handle: (event) =>
+								Effect.sync(() => {
+									throw new Error(`cannot handle ${event.aggregateId}`);
+								}),
+							...(filter === undefined ? {} : { filter }),
+						});
+
+						yield* Effect.forkScoped(subscription.run(runOptions));
+						yield* eventually(subscription.parked, (rows) => rows.length === 1);
+
+						return (yield* subscription.parked)[0]!;
+					}),
+				);
+
+			const filtered = await consumer.run(
+				parkedBy({ aggregateTypes: ["Member"] }),
+			);
+
+			const unfiltered = await consumer.run(parkedBy(undefined));
+
+			expect(filtered.error).toBe("Error");
+			expect(unfiltered.error).toBe("Error");
+
+			// With no preset on the consumer's node, the full text, as before.
+			const plain = await pg.node(keys);
+
+			expect(
+				(await plain.run(parkedBy({ aggregateTypes: ["Member"] }))).error,
+			).toContain(`cannot handle ${id}`);
+		});
+
+		it("under gdpr(), a repository's spans carry its ids hashed; a store that states plain ids is refused without a reason, and listed as an override with one", async () => {
+			const id = `cus-${crypto.randomUUID()}`;
+			const telemetry = makeTelemetry();
+
+			const on = (observability: Parameters<typeof pg.store>[0]) =>
+				layerPrivacy(gdpr()).pipe(
+					Layer.provideMerge(
+						layerPgSubjectKeys().pipe(Layer.provideMerge(wrapLayer)),
+					),
+					Layer.provideMerge(pg.store(observability)),
+				);
+
+			const loadAndSave = Effect.gen(function* () {
+				const repository = yield* makePgRepository(members);
+
+				yield* repository.save(
+					id,
+					0,
+					[{ _tag: "MemberJoined", id, email }],
+					metadata,
+				);
+				yield* repository.load(id);
+
+				return yield* describePrivacy();
+			});
+
+			await Effect.runPromise(
+				Effect.scoped(loadAndSave).pipe(
+					Effect.provide(on({})),
+					Effect.provide(telemetry.layer),
+				),
+			);
+
+			const ids = [
+				...spanIds(telemetry, Spans.load),
+				...spanIds(telemetry, Spans.append),
+			];
+
+			expect(ids.length).toBe(2);
+
+			for (const each of ids) {
+				expect(typeof each).toBe("string");
+				expect(each).not.toBe(id);
+			}
+
+			const refused = await Effect.runPromise(
+				Effect.scoped(loadAndSave).pipe(
+					Effect.provide(on({ aggregateId: "plain" })),
+					Effect.exit,
+				),
+			);
+
+			expect(defectOf(refused)).toBeInstanceOf(PolicyViolation);
+			expect((defectOf(refused) as PolicyViolation).findings).toMatchObject([
+				{
+					rule: "spans.aggregate-id",
+					source: "Member",
+					path: "aggregateId",
+					clause: expect.any(String),
+				},
+			]);
+
+			const reason = "ids are opaque and the traces stay in the region";
+			const kept = makeTelemetry();
+
+			const described = await Effect.runPromise(
+				Effect.scoped(
+					Effect.andThen(
+						Effect.flatMap(SqlClient, (sql) => sql`DELETE FROM events`),
+						loadAndSave,
+					),
+				).pipe(
+					Effect.provide(
+						on({ aggregateId: "plain", aggregateIdReason: reason }),
+					),
+					Effect.provide(kept.layer),
+				),
+			);
+
+			expect(spanIds(kept, Spans.load)).toEqual([id]);
+			expect(
+				described.filter((entry) => entry.from === "override"),
+			).toMatchObject([
+				{
+					setting: "spans.aggregate-id",
+					value: "plain",
+					place: "Member",
+					reason,
+				},
 			]);
 		});
 	},
