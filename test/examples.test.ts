@@ -342,6 +342,38 @@ describe("examples", () => {
 				);
 				expect(result.exitCode).toBe(0);
 			}, 60_000);
+
+			it(`pg-adopt runs on the ${driver} driver`, async () => {
+				const result = await runOnPg(
+					"examples/pg-adopt/main.ts",
+					"example_pg_adopt",
+					driver,
+				);
+
+				expect(result.output).toContain("names in events before: true");
+				expect(result.output).toContain(
+					"adopted 8 events; stale: customers; left: 0",
+				);
+				expect(result.output).toContain(
+					"concurrent dispatches: 6 succeeded, 0 failed",
+				);
+				expect(result.output).toContain(
+					"names in events after: false; snapshots left: 0; rewrite records: 8",
+				);
+				expect(result.output).toContain(
+					"rebuilt read model matches before: true",
+				);
+				expect(result.output).toContain(
+					"redacted note: card in events: false; position and version kept: true",
+				);
+				expect(result.output).toContain(
+					"cust-1 loads erased: (, erased@invalid.example) at v2; remaining: 0",
+				);
+				expect(result.output).toContain(
+					"cust-2 intact: Bob (bob+2@example.com) at v3",
+				);
+				expect(result.exitCode).toBe(0);
+			}, 60_000);
 		}
 	});
 });

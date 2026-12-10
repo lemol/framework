@@ -14,6 +14,7 @@ one small bank running each way.
 | `@lemol/framework/eventstore-sqlite` | Event store, snapshots, reader and checkpoints on SQLite. |
 | `@lemol/framework/eventstore-sqlite/bun-sqlite` | Driver: `bun:sqlite`. |
 | `@lemol/framework/eventstore-sqlite/node-sqlite` | Driver: `node:sqlite`, which Node and Bun both ship. |
+| `@lemol/framework/eventstore-sqlite/rewrite` | Rewriting stored payloads in place on SQLite and D1, with `event_rewrites` records. |
 | `@lemol/framework/eventstore-sqlite/contract` | A test suite any SQLite driver has to pass. |
 | `@lemol/framework/eventstore-d1` | Driver and schema for Cloudflare D1. |
 | `@lemol/framework/eventstore-do` | Driver and schema for SQLite-backed Cloudflare Durable Objects. |
@@ -23,13 +24,16 @@ one small bank running each way.
 | `@lemol/framework/eventstore-pg` | Event store, snapshots, gap-free reader and checkpoints on Postgres, tagged events with a conditional append, and the driver interface. |
 | `@lemol/framework/eventstore-pg/effect-pg` | Driver: `@effect/sql-pg`. The only module that needs it. |
 | `@lemol/framework/eventstore-pg/bun-sql` | Driver: Bun's built-in Postgres client. Nothing to install. |
+| `@lemol/framework/eventstore-pg/rewrite` | Rewriting stored payloads in place on Postgres, with `event_rewrites` records. |
 | `@lemol/framework/monolith-pg` | Command bus: one dispatch, one Postgres transaction, with idempotency keys. |
 | `@lemol/framework/utils-pg` | Subscriptions, projectors and dead letters for Postgres. |
 | `@lemol/framework/distributed-pg` | Outbox, durable command queue, process managers, partitioned projectors. |
 | `@lemol/framework/testing` | Given/when/then for a model's rules, and stored events to feed a projection. No store. |
 | `@lemol/framework/privacy` | Wrapped per-subject keys (`SubjectKeys`), `KeyWrap`, master-key rotation, expiry and an in-memory store; the access log (`withAccess`, `accesses`, `recordAccess`). Imports only `core`. |
 | `@lemol/framework/privacy-pg` | Postgres wrapped-key table, store and `LISTEN`/`NOTIFY` destroy invalidation; the `subject_access` table. |
+| `@lemol/framework/privacy-pg/rewrite` | Adopting protection (`adoptPgProtection`) and redacting one event (`redactPgEvent`) on Postgres. |
 | `@lemol/framework/privacy-sqlite` | SQLite and D1 wrapped-key table, stores and append-path key helpers; the `subject_access` table. |
+| `@lemol/framework/privacy-sqlite/rewrite` | Adopting protection (`adoptSqliteProtection`, `adoptSqliteAsyncProtection`) and redacting one event (`redactSqliteEvent`, `redactSqliteAsyncEvent`) on SQLite and D1. |
 | `@lemol/framework/integrity` | Tamper evidence with no store: canonical JSON (RFC 8785), event and seal hashes, HMAC and Ed25519 seal signing, and the verification every store shares. |
 | `@lemol/framework/integrity-pg` | The log sealer and `verifyLog` on Postgres, and the grant that takes `UPDATE` and `DELETE` on events away from a role. |
 | `@lemol/framework/integrity-sqlite` | The log sealer and `verifyLog` on SQLite and D1. |
@@ -688,7 +692,7 @@ only. Create the table with
 its events, and reads fail naming the builder. A table created after events
 were already written covers only the events written after it: earlier events
 were never indexed, so reads succeed with partial data. Indexing those older
-events belongs to rewriting stored payloads — adopting protection writes each
+events belongs to [rewriting stored payloads](#rewriting-stored-payloads) — adopting protection writes each
 rewritten event's index row. An export after `forget` still
 lists the subject's events, but every field of the subject reads as its
 declared erased value: what is still readable is handed over, and no live
@@ -1193,6 +1197,127 @@ reads as a phone number, so give such an id a prefix.
 [`examples/pg-forget`](examples/pg-forget/main.ts) keeps an address unique
 this way, refuses a second claim spelt another way, forgets the first
 claimant, and lets the address be claimed again.
+
+### Rewriting stored payloads
+
+An immutable log is a discipline, not a law, and two cases have no other
+answer: a log written before protection holds its personal data in the clear
+(declaring a field changes only what is written from then on), and personal
+data occasionally lands where no declaration covers it, such as a card number
+pasted into a free-text note. Rewriting is rare, explicit, and kept on the
+record:
+
+```ts
+import { installPgEventRewrites } from "@lemol/framework/eventstore-pg/rewrite";
+import {
+	adoptPgProtection,
+	redactPgEvent,
+} from "@lemol/framework/privacy-pg/rewrite";
+
+yield* installPgEventRewrites();
+
+// 1. Adopt protection over a log written in the clear (wire `protect` on writers first).
+const adopted = yield* adoptPgProtection(customerSource, {
+	reason: "adopt field encryption",
+	actor: "ops-1",
+	batchSize: 500,
+	projections: [customers, mailingList],
+	snapshots: { Customer: "snapshots" },
+});
+// { rewritten: 18230, stale: ["customers", "mailing_list"], left: [] }
+
+// 2. Clear a card number someone pasted into an undeclared free-text note.
+yield* redactPgEvent(eventId, ["note"], {
+	sources: [customerSource],
+	reason: "card number in free text",
+	actor: "dpo-2",
+	projections: [customers],
+	snapshots: { Customer: "snapshots" },
+});
+```
+
+Both are built on `rewritePgEvents` (`@lemol/framework/eventstore-pg/rewrite`),
+which selects events by aggregate, event id list, event type, or whole source,
+and runs on both Postgres drivers. The same primitives exist for synchronous
+and asynchronous SQLite and D1: `rewriteSqliteEvents` /
+`rewriteSqliteAsyncEvents` in `@lemol/framework/eventstore-sqlite/rewrite`, and
+`adoptSqliteProtection` / `adoptSqliteAsyncProtection` and
+`redactSqliteEvent` / `redactSqliteAsyncEvent` in
+`@lemol/framework/privacy-sqlite/rewrite` (installed with
+`installSqliteEventRewrites` or `installSqliteAsyncEventRewrites`).
+
+- **Payload only, in bounded batches.** A rewrite changes `payload` and
+  nothing else — never `global_seq`, `version`, `event_type`, `schema_version`,
+  ids, metadata, or `occurred_at`. Each batch commits in its own transaction
+  (or guarded batch on SQLite and D1) while dispatches keep running, and
+  records its place in `event_rewrites_runs`: stopped halfway and started again
+  under the same `run` (or `reason`), it resumes where it left off and rewrites
+  no event twice.
+- **On the record.** Every changed event writes a row to `event_rewrites` with
+  `event_id`, `rewritten_at`, `reason`, `actor`, `payload_hash_before`, and
+  `payload_hash_after` — never the payload. In a [tamper-evident
+  log](#a-tamper-evident-log), `verifyLog` joins `event_rewrites` and reports a
+  recorded chain of rewrites as `rewritten` rather than `altered`.
+- **Adopting protection in place.** `adoptProtection` seals declared fields
+  without upcasting (each event keeps its `schema_version`), writes the event's
+  rows in the subject index, writes erased values for subjects already
+  forgotten, and skips fields already protected — so a newly declared field can
+  be sealed on an already-protected source. An event whose stored shape holds
+  no locatable declared field (or a partly sealed array) is left untouched and
+  named in `left`. Deploy the protection on writers before starting the run so
+  new events arrive already sealed.
+- **Redacting one event.** `redact` replaces each named path with its declared
+  erased value, or `null` where the event's source declares nothing there.
+
+#### When a rewrite is the right tool — and when it is not
+
+- **Use a rewrite** to adopt `encrypted()` or `keptApart()` on an existing log
+  written in the clear, to seal a field newly declared on an already-protected
+  source, or to redact sensitive data that was accidentally written into an
+  undeclared field.
+- **Do not use a rewrite** for routine erasure — use
+  [`forget`](#forgetting-a-subject), which destroys the subject's key or
+  deletes their kept-apart rows and appends a marker without mutating events.
+- **Do not use a rewrite** for routine corrections of domain facts or personal
+  data — append a new event, or use [`correct`](#correcting-a-subject) under
+  `keptApart()`.
+- **Do not use a rewrite** for schema migrations, renaming event types,
+  reordering streams, or copying a log into a new one — use upcasters on read;
+  a rewrite never changes `schema_version`, `event_type`, or positions.
+
+#### What a rewrite leaves stale
+
+- **Read models and checkpoints.** No checkpoint moves, and a rewrite is never
+  refused because a subscription is behind: a consumer already past the
+  rewritten events keeps whatever it derived from the old payloads, while a
+  lagging consumer will see the new ones. `stale` lists every projection passed
+  in `projections` that reads the touched event types — each read model that
+  already projected a redacted value stays stale until it is rebuilt (or
+  updated).
+- **Snapshots.** Snapshots of touched aggregates are deleted when their table
+  is named in `snapshots`. Because a concurrent `load` that read the old events
+  before a batch committed can still write a snapshot from the old payloads
+  afterwards, follow a redaction that must leave no copy by deleting that
+  aggregate's snapshot again (or superseding it).
+- **Copies outside the log.** Outbox deliveries, webhooks, mail, search
+  indexes, analytics, and application logs already written before the rewrite
+  are untouched and remain the application's to clear.
+
+#### Backups taken before a rewrite
+
+Rewriting an event updates the live row in place; it cannot reach historical
+copies. **Backups, database snapshots, delayed replicas, WAL/PITR archives, and
+D1 Time Travel taken before the rewrite still hold the old payloads** until
+they age out. On disk, old tuples or pages remain until Postgres `VACUUM`
+reclaims them or SQLite overwrites them (`PRAGMA secure_delete = ON`).
+Rewriting backups is out of scope.
+
+[`examples/pg-adopt`](examples/pg-adopt/main.ts) writes a customer log and
+snapshots in the clear, adopts `encrypted()` in bounded batches while a writer
+keeps dispatching, checks that the events table held names before and holds
+none after and that the read model rebuilt from the rewritten log matches what
+it held before, redacts a card number pasted into a free-text note, and forgets
+a customer whose events predated protection.
 
 ## Archiving and tombstoning an aggregate
 
