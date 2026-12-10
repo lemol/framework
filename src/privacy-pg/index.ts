@@ -30,6 +30,7 @@ import { type PgSubjectKeyStoreOptions, layerPgSubjectKeyStore } from "./store";
 export * from "./schema";
 export * from "./store";
 export * from "./notifications";
+export * from "./subjects";
 
 export interface PgSubjectKeysOptions
 	extends

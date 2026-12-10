@@ -23,6 +23,7 @@ import {
 	storageError,
 	streamDeleted,
 	subjectForgotten,
+	subjectsOfEvent,
 	toSafeInteger,
 } from "@lemol/framework/core";
 import { Clock, Effect, Result, Schema } from "effect";
@@ -39,6 +40,7 @@ import {
 	DEFAULT_EVENTS_TABLE,
 	DEFAULT_SNAPSHOTS_TABLE,
 	quoteIdentifier,
+	subjectsTableName,
 	tombstonesTableName,
 } from "./schema";
 import { transactional } from "./transaction";
@@ -202,6 +204,10 @@ const makeRepository = Effect.fnUntraced(function* <
 
 	const snapshotTable = sql(snapshots?.tableName ?? DEFAULT_SNAPSHOTS_TABLE);
 	const tombstones = sql(tombstonesTableName(eventsTableName));
+	const subjects = sql(subjectsTableName(eventsTableName));
+	const subjectsNameLiteral = sql.literal(
+		`'${subjectsTableName(eventsTableName).replaceAll("'", "''")}'`,
+	);
 
 	/**
 	 * One aggregate's turn: an exclusive lock for `tombstone`, a shared one
@@ -668,6 +674,43 @@ const makeRepository = Effect.fnUntraced(function* <
 					);
 				}
 
+				// The index commits with the events, in the same transaction,
+				// or not at all. Read off the codec-encoded payload, the way
+				// the protection reads its declarations, so an event is
+				// indexed whether or not its fields are sealed. An old store
+				// without the table still writes its events.
+				const indexCheck = yield* sql<{ readonly present: boolean }>`
+					SELECT to_regclass(${subjectsNameLiteral}) IS NOT NULL AS present
+				`.pipe(
+					Effect.mapError(toDataError(`Failed to read the subject index`)),
+				);
+
+				if (indexCheck[0]?.present === true) {
+					for (const event of pending) {
+						const entries = subjectsOfEvent({
+							events: config.events,
+							subject: config.subject,
+							eventType: event.event_type,
+							payload: event.payload,
+							aggregateId: id,
+						});
+
+						for (const entry of entries) {
+							yield* sql`
+								INSERT INTO ${subjects} (event_id, subject, paths)
+								VALUES (${event.event_id}::uuid, ${entry.subject}, ${JSON.stringify(entry.paths)}::jsonb)
+								ON CONFLICT DO NOTHING
+							`.pipe(
+								Effect.mapError(
+									toDataError(
+										`Failed to index the subjects of ${event.event_id}`,
+									),
+								),
+							);
+						}
+					}
+				}
+
 				return [rows, written] as const;
 			}),
 		);
@@ -758,6 +801,24 @@ const makeRepository = Effect.fnUntraced(function* <
 				`.pipe(
 					Effect.mapError(toDataError(`Failed to tombstone aggregate ${id}`)),
 				);
+
+				const [indexPresent] = yield* sql<{ readonly present: boolean }>`
+					SELECT to_regclass(${subjectsNameLiteral}) IS NOT NULL AS present
+				`.pipe(
+					Effect.mapError(toDataError(`Failed to tombstone aggregate ${id}`)),
+				);
+
+				if (indexPresent?.present === true) {
+					yield* sql`
+						DELETE FROM ${subjects}
+						WHERE event_id IN (
+							SELECT event_id FROM ${table}
+							WHERE aggregate_type = ${aggregateType} AND aggregate_id = ${id}
+						)
+					`.pipe(
+						Effect.mapError(toDataError(`Failed to tombstone aggregate ${id}`)),
+					);
+				}
 
 				yield* sql`
 					DELETE FROM ${table}

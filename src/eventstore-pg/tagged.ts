@@ -23,6 +23,7 @@ import {
 	eventTypeOf,
 	serializationError,
 	storageError,
+	subjectsOfEvent,
 	toSafeInteger,
 	untaggedConditionItem,
 } from "@lemol/framework/core";
@@ -36,6 +37,7 @@ import { makePgEventStoreReader } from "./reader";
 import {
 	DEFAULT_EVENTS_TABLE,
 	quoteIdentifier,
+	subjectsTableName,
 	tagLocksTableName,
 	tagsTableName,
 } from "./schema";
@@ -340,6 +342,38 @@ const makePgTaggedStore = Effect.fnUntraced(function* <Event>(
 				SELECT i.global_seq, i.transaction_id::text AS transaction_text, i.event_id::text AS event_id
 				FROM inserted AS i
 			`.pipe(Effect.mapError(mapError("Failed to append tagged events")));
+
+			const subjects = sql(subjectsTableName(tableName));
+			const subjectsNameLiteral = sql.literal(
+				`'${subjectsTableName(tableName).replaceAll("'", "''")}'`,
+			);
+
+			// The index commits with the events, in the same transaction, or
+			// not at all: a failed append leaves none. An old store without
+			// the table still appends its events.
+			const indexCheck = yield* sql<{ readonly present: boolean }>`
+				SELECT to_regclass(${subjectsNameLiteral}) IS NOT NULL AS present
+			`.pipe(Effect.mapError(mapError("Failed to read the subject index")));
+
+			if (indexCheck[0]?.present === true) {
+				for (const event of pending) {
+					const entries = subjectsOfEvent({
+						events: config.events,
+						subject: config.subject,
+						eventType: event.event_type,
+						payload: event.payload,
+						aggregateId: event.event_id,
+					});
+
+					for (const entry of entries) {
+						yield* sql`
+							INSERT INTO ${subjects} (event_id, subject, paths)
+							VALUES (${event.event_id}::uuid, ${entry.subject}, ${JSON.stringify(entry.paths)}::jsonb)
+							ON CONFLICT DO NOTHING
+						`.pipe(Effect.mapError(mapError("Failed to index the subjects")));
+					}
+				}
+			}
 
 			return [rows, written] as const;
 		});

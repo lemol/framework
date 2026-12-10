@@ -24,10 +24,12 @@ import {
 	type SyncProtection,
 	type PersonalSubject,
 	refuseProtectWithPayload,
+	type EventSubject,
 	type PayloadContext,
 	isForgotten,
 	readablePayload,
 	subjectForgotten,
+	subjectsOfEvent,
 	eventPayloadContext,
 	decodePayloads,
 	type TaggedEvent,
@@ -686,6 +688,30 @@ export class SQLiteRepository<
 
 			if (Result.isFailure(marked)) return Result.fail(marked.failure);
 
+			const indexed = Result.try({
+				try: () => {
+					const subjects = eventSubjectsTableName(this.config.tableName);
+					const present = this.db.get(
+						"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+						subjects,
+					);
+
+					if (present == null) return;
+
+					this.db.run(
+						`DELETE FROM ${subjects}
+             WHERE event_id IN (SELECT event_id FROM ${this.config.tableName}
+               WHERE aggregate_type = ? AND aggregate_id = ?)`,
+						this.config.aggregateType,
+						id,
+					);
+				},
+				catch: (err): DataError =>
+					storageError(`Failed to tombstone aggregate ${id}`, err),
+			});
+
+			if (Result.isFailure(indexed)) return Result.fail(indexed.failure);
+
 			const events = Result.try({
 				try: () =>
 					this.db.run(
@@ -752,6 +778,16 @@ export class SQLiteRepository<
 		metadata: EventMetadata,
 	): RepositoryResult<void> {
 		const metadataJson = JSON.stringify(metadata);
+		const subjectsTable = eventSubjectsTableName(this.config.tableName);
+		const indexPresent = Result.try({
+			try: () => hasEventSubjectsTable(this.db, subjectsTable),
+			catch: (err): DataError =>
+				storageError(`Failed to read the subject index`, err),
+		});
+
+		if (Result.isFailure(indexPresent)) {
+			return Result.fail(indexPresent.failure);
+		}
 
 		let version = expectedVersion;
 
@@ -812,6 +848,28 @@ export class SQLiteRepository<
 			});
 
 			if (Result.isFailure(written)) return written;
+
+			if (indexPresent.success) {
+				const indexed = Result.try({
+					try: () =>
+						insertEventSubjects(
+							this.db,
+							subjectsTable,
+							eventId,
+							subjectsOfEvent({
+								events: this.config.events,
+								subject: this.config.subject,
+								eventType: eventTypeOf(event),
+								payload: encoded.success,
+								aggregateId: id,
+							}),
+						),
+					catch: (err): DataError =>
+						storageError(`Failed to index the subjects of ${eventId}`, err),
+				});
+
+				if (Result.isFailure(indexed)) return indexed;
+			}
 		}
 
 		return Result.succeed(undefined);
@@ -1386,6 +1444,30 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 		events: ReadonlyArray<Event>,
 		metadata: EventMetadata,
 	): Result.Result<ReadonlyArray<BatchStatement>, DataError> {
+		return Result.map(
+			this.plainEntries(id, expectedVersion, events, metadata),
+			(entries) => entries.map((entry) => entry.statement),
+		);
+	}
+
+	/**
+	 * Each event's insert with the id and the codec-encoded payload it was
+	 * built from, so `appendStatements` can index what the event holds.
+	 */
+	private plainEntries(
+		id: Id,
+		expectedVersion: number,
+		events: ReadonlyArray<Event>,
+		metadata: EventMetadata,
+	): Result.Result<
+		ReadonlyArray<{
+			readonly statement: BatchStatement;
+			readonly eventId: string;
+			readonly event: Event;
+			readonly payload: Schema.Json;
+		}>,
+		DataError
+	> {
 		if (this.config.payload !== undefined) {
 			return Result.fail(
 				storageError(
@@ -1395,7 +1477,13 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 			);
 		}
 
-		const statements: BatchStatement[] = [];
+		const entries: Array<{
+			readonly statement: BatchStatement;
+			readonly eventId: string;
+			readonly event: Event;
+			readonly payload: Schema.Json;
+		}> = [];
+
 		let version = expectedVersion;
 
 		for (const event of events) {
@@ -1404,19 +1492,24 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 
 			if (Result.isFailure(encoded)) return Result.fail(encoded.failure);
 
-			statements.push(
-				this.insertStatement(
-					crypto.randomUUID(),
+			const eventId = crypto.randomUUID();
+
+			entries.push({
+				statement: this.insertStatement(
+					eventId,
 					id,
 					version,
 					event,
 					encoded.success,
 					metadata,
 				),
-			);
+				eventId,
+				event,
+				payload: encoded.success,
+			});
 		}
 
-		return Result.succeed(statements);
+		return Result.succeed(entries);
 	}
 
 	/**
@@ -1433,21 +1526,71 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 	): Effect.Effect<AppendStatements, DataError> {
 		const transform = this.config.payload;
 
-		if (transform === undefined) {
-			return Effect.map(
-				Effect.fromResult(
-					this.saveStatements(id, expectedVersion, events, metadata),
-				),
-				(statements) => ({
-					statements,
-					inserts: statements.map((_, index) => index),
-				}),
-			);
-		}
-
 		const config = this.config;
+		const db = this.db;
 		const encodeEvent = this.encodeEvent.bind(this);
 		const insertStatement = this.insertStatement.bind(this);
+		const plainEntries = this.plainEntries.bind(this);
+		const subjectsTable = eventSubjectsTableName(config.tableName);
+
+		const indexOf = (
+			items: ReadonlyArray<{
+				readonly eventId: string;
+				readonly event: Event;
+				readonly payload: Schema.Json;
+			}>,
+		): Effect.Effect<
+			ReadonlyMap<string, ReadonlyArray<BatchStatement>>,
+			DataError
+		> =>
+			Effect.tryPromise({
+				try: () => hasEventSubjectsTableAsync(db, subjectsTable),
+				catch: (err): DataError =>
+					storageError("Failed to read the subject index", err),
+			}).pipe(
+				Effect.map(
+					(present): ReadonlyMap<string, ReadonlyArray<BatchStatement>> =>
+						present
+							? new Map(
+									items.map((item) => [
+										item.eventId,
+										subjectIndexStatements(
+											subjectsTable,
+											subjectsOfEvent({
+												events: config.events,
+												subject: config.subject,
+												eventType: eventTypeOf(item.event),
+												payload: item.payload,
+												aggregateId: id,
+											}).map((entry) => ({ ...entry, eventId: item.eventId })),
+										),
+									]),
+								)
+							: new Map(),
+				),
+			);
+
+		if (transform === undefined) {
+			return Effect.gen(function* () {
+				const entries = yield* Effect.fromResult(
+					plainEntries(id, expectedVersion, events, metadata),
+				);
+
+				const indexed = yield* indexOf(entries);
+				const statements: BatchStatement[] = [];
+				const inserts: number[] = [];
+
+				for (const entry of entries) {
+					inserts.push(statements.length);
+					statements.push(
+						entry.statement,
+						...(indexed.get(entry.eventId) ?? []),
+					);
+				}
+
+				return { statements, inserts };
+			});
+		}
 
 		return Effect.gen(function* () {
 			const statements: BatchStatement[] = [];
@@ -1499,6 +1642,14 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 					);
 				}
 
+				const indexed = yield* indexOf(
+					prepared.map((item, position) => ({
+						eventId: item.eventId,
+						event: item.event,
+						payload: entries[position]?.payload as Schema.Json,
+					})),
+				);
+
 				for (const [index, each] of transformed.entries()) {
 					const item = prepared[index]!;
 
@@ -1519,6 +1670,7 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 							metadata,
 						),
 						...(each.statements ?? []),
+						...(indexed.get(item.eventId) ?? []),
 					);
 				}
 
@@ -1526,6 +1678,12 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 			}
 
 			let version = expectedVersion;
+
+			const plain: Array<{
+				readonly eventId: string;
+				readonly event: Event;
+				readonly payload: Schema.Json;
+			}> = [];
 
 			for (const event of events) {
 				version += 1;
@@ -1559,6 +1717,13 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 					),
 					...transformed.statements,
 				);
+				plain.push({ eventId, event, payload: encoded.success });
+			}
+
+			const indexed = yield* indexOf(plain);
+
+			for (const { eventId } of plain) {
+				statements.push(...(indexed.get(eventId) ?? []));
 			}
 
 			return { statements, inserts };
@@ -1753,18 +1918,35 @@ export class AsyncSQLiteRepository<Id extends string, State, Event> {
 
 			const tombstones = tombstonesTableName(config.tableName);
 
+			const subjectsTable = eventSubjectsTableName(config.tableName);
+			const indexPresent = yield* Effect.tryPromise({
+				try: () => hasEventSubjectsTableAsync(db, subjectsTable),
+				catch: (err): DataError =>
+					storageError(`Failed to read the subject index`, err),
+			});
+
 			const statements: Array<BatchStatement> = [
 				{
 					sql: `INSERT OR IGNORE INTO ${tombstones} (aggregate_type, aggregate_id, tombstoned_at)
              VALUES (?, ?, ?)`,
 					params: [config.aggregateType, id, new Date().toISOString()],
 				},
-				{
-					sql: `DELETE FROM ${config.tableName}
-             WHERE aggregate_type = ? AND aggregate_id = ?`,
-					params: [config.aggregateType, id],
-				},
 			];
+
+			if (indexPresent) {
+				statements.push({
+					sql: `DELETE FROM ${subjectsTable}
+             WHERE event_id IN (SELECT event_id FROM ${config.tableName}
+               WHERE aggregate_type = ? AND aggregate_id = ?)`,
+					params: [config.aggregateType, id],
+				});
+			}
+
+			statements.push({
+				sql: `DELETE FROM ${config.tableName}
+             WHERE aggregate_type = ? AND aggregate_id = ?`,
+				params: [config.aggregateType, id],
+			});
 
 			if (config.snapshots) {
 				statements.push({
@@ -2478,6 +2660,103 @@ export const eventTagsTableName = (eventsTable: string): string =>
 	`${eventsTable}_tags`;
 
 /**
+ * Where the events of `eventsTable` are indexed by the subjects they hold
+ * declared data of, one row per event and subject. Derived from the events
+ * table, the way the tags table is, so two logs in one database never share
+ * one. Written with each event, in its transaction or batch; read by
+ * `subjectEvents`, `aggregatesOf`, `subjectsIn` and `exportSubject`.
+ */
+export const eventSubjectsTableName = (eventsTable: string): string =>
+	`${eventsTable}_subjects`;
+
+/**
+ * The subject index beside the events: which events hold declared data of
+ * which subject, with the paths that are theirs. `paths` is a JSON array of
+ * declared paths, read back without decoding the payload. An old store
+ * without this table keeps writing: every write guards on `sqlite_master`,
+ * so a missing table inserts nothing instead of failing.
+ */
+export function makeEventSubjectsTableSql(eventsTable = "events"): string {
+	const subjects = eventSubjectsTableName(eventsTable);
+
+	return `CREATE TABLE IF NOT EXISTS ${subjects} (
+    event_id TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    paths TEXT NOT NULL,
+    PRIMARY KEY (event_id, subject)
+  );
+  CREATE INDEX IF NOT EXISTS ${subjects}_by_subject ON ${subjects} (subject);`;
+}
+
+/** One row of the subject index, as `insertEventSubjects` writes it. */
+export interface EventSubjectRow {
+	readonly eventId: string;
+	readonly subject: string;
+	readonly paths: ReadonlyArray<string>;
+}
+
+/**
+ * The statements that index an event's subjects, for a caller that batches
+ * them with the event's own insert: one row per subject. Only batched when
+ * the table is there — the caller checks `hasEventSubjectsTable` first — so
+ * an old store without it still writes its events.
+ */
+export function subjectIndexStatements(
+	subjectsTable: string,
+	rows: ReadonlyArray<EventSubjectRow>,
+): ReadonlyArray<BatchStatement> {
+	return rows.map((row) => ({
+		sql: `INSERT OR IGNORE INTO ${subjectsTable} (event_id, subject, paths) VALUES (?, ?, ?)`,
+		params: [row.eventId, row.subject, JSON.stringify(row.paths)],
+	}));
+}
+
+/**
+ * Whether the subject index table is there. An old store written before the
+ * index keeps writing without it: its callers check this first and skip the
+ * index rows when it is missing.
+ */
+export const hasEventSubjectsTable = (
+	db: SqliteDatabase,
+	subjectsTable: string,
+): boolean =>
+	db.get(
+		"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+		subjectsTable,
+	) != null;
+
+/** `hasEventSubjectsTable`, for a store reached asynchronously, D1 among them. */
+export const hasEventSubjectsTableAsync = (
+	db: SqliteAsyncDatabase,
+	subjectsTable: string,
+): Promise<boolean> =>
+	db
+		.get<{ readonly name: string } | undefined>(
+			"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+			subjectsTable,
+		)
+		.then((row) => row != null);
+
+/**
+ * Inserts an event's index rows through an open synchronous transaction, so
+ * they commit with the event or not at all. Only called when the table is
+ * there — the caller checked `hasEventSubjectsTable` first.
+ */
+export const insertEventSubjects = (
+	db: SqliteDatabase,
+	subjectsTable: string,
+	eventId: string,
+	subjects: ReadonlyArray<EventSubject>,
+): void => {
+	for (const statement of subjectIndexStatements(
+		subjectsTable,
+		subjects.map((entry) => ({ ...entry, eventId })),
+	)) {
+		db.run(statement.sql, ...(statement.params ?? []));
+	}
+};
+
+/**
  * Tags of events in the log, each tag once per event, indexed by tag: a query
  * with a tag starts from the tags table instead of scanning the log.
  */
@@ -3015,6 +3294,30 @@ function makeSqliteTaggedStore<Event>(
 							}
 						}
 
+						if (hasEventSubjectsTable(db, eventSubjectsTableName(tableName))) {
+							const indexed = Result.try({
+								try: () =>
+									insertEventSubjects(
+										db,
+										eventSubjectsTableName(tableName),
+										each.event_id,
+										subjectsOfEvent({
+											events: config.events,
+											subject: config.subject,
+											eventType: each.event_type,
+											payload: each.payload,
+											aggregateId: each.event_id,
+										}),
+									),
+								catch: (err): DataError =>
+									storageError("Failed to append tagged events", err),
+							});
+
+							if (Result.isFailure(indexed)) {
+								return Result.fail(indexed.failure);
+							}
+						}
+
 						sequenced.push({
 							event: events[each.ordinal]?.event as Event,
 							stored: {
@@ -3356,6 +3659,8 @@ function makeSqliteAsyncTaggedStore<Event>(
 				const now = new Date(yield* Clock.currentTimeMillis);
 				const pending: Array<PendingTaggedEvent> = [];
 				const sideStatements = new Map<string, ReadonlyArray<BatchStatement>>();
+				const subjectsTable = eventSubjectsTableName(tableName);
+				const subjectsById = new Map<string, ReadonlyArray<EventSubject>>();
 
 				const entries: Array<{
 					payload: Schema.Json;
@@ -3375,6 +3680,17 @@ function makeSqliteAsyncTaggedStore<Event>(
 					}
 
 					const eventId = crypto.randomUUID();
+
+					subjectsById.set(
+						eventId,
+						subjectsOfEvent({
+							events: config.events,
+							subject: config.subject,
+							eventType: eventTypeOf(event),
+							payload: encoded.success,
+							aggregateId: eventId,
+						}),
+					);
 
 					const context: Extract<PayloadContext, { kind: "event" }> = {
 						kind: "event",
@@ -3480,6 +3796,13 @@ function makeSqliteAsyncTaggedStore<Event>(
 					}
 				}
 
+				const indexPresent = yield* Effect.tryPromise({
+					try: () =>
+						hasEventSubjectsTableAsync(db, eventSubjectsTableName(tableName)),
+					catch: (err): DataError =>
+						storageError("Failed to read the subject index", err),
+				});
+
 				const statements: Array<BatchStatement> = [...guards];
 
 				for (const each of pending) {
@@ -3509,6 +3832,18 @@ function makeSqliteAsyncTaggedStore<Event>(
 					}
 
 					statements.push(...(sideStatements.get(each.event_id) ?? []));
+
+					if (indexPresent) {
+						statements.push(
+							...subjectIndexStatements(
+								subjectsTable,
+								(subjectsById.get(each.event_id) ?? []).map((entry) => ({
+									...entry,
+									eventId: each.event_id,
+								})),
+							),
+						);
+					}
 				}
 
 				const committed = yield* Effect.tryPromise({

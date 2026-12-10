@@ -501,6 +501,14 @@ export interface Projection<
 	readonly sources: ReadonlyArray<ProjectionSource<E, R, Mode>>;
 	/** Empties the read model so a rebuild can replay the log into it. */
 	readonly reset?: Effect.Effect<unknown, E, R> | undefined;
+	/**
+	 * What the read model holds of one subject, for the subject's export
+	 * (`exportSubject`). A read model over a source with declared fields and
+	 * no `export` is listed as not covered instead, by name.
+	 */
+	readonly export?:
+		| ((subject: string) => Effect.Effect<unknown, E, R>)
+		| undefined;
 }
 
 /**
@@ -534,6 +542,9 @@ export function defineProjection<
 	readonly version?: number | undefined;
 	readonly on: Sources;
 	readonly reset?: Effect.Effect<unknown, E, R>;
+	readonly export?:
+		| ((subject: string) => Effect.Effect<unknown, E, R>)
+		| undefined;
 }): Projection<
 	SourceError<Sources[number]> | E,
 	SourceServices<Sources[number]> | R,
@@ -554,6 +565,7 @@ export function defineProjection<
 			>
 		>,
 		reset: definition.reset,
+		export: definition.export,
 	};
 }
 

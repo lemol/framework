@@ -565,6 +565,53 @@ synchronous SQLite's `makeSqliteKeyAccess` unwraps inside an open synchronous
 transaction and therefore requires `wrapSync` and `unwrapSync`, refusing a
 network-only `KeyWrap` when created.
 
+### Exporting and finding one subject's data
+
+A person may ask what is held about them and to have it in a form a machine
+can read (GDPR Art. 15 and 20; CCPA's right to know). In an event store the
+answer is scattered: an event of someone else's aggregate may name them, and
+nothing lists which. Every repository and tagged event store therefore keeps
+a subject index beside the events — one row per event and subject, with the
+paths that are the subject's — written with the event in its transaction or
+batch. An event of one customer's aggregate that names a second customer is
+in both exports, each with its own fields only. Create the table with
+`makeEventSubjectsTableSql()` on SQLite (D1 included) or
+`makePgEventSubjectsTableSql()` on Postgres; a store without it still writes
+its events, and reads fail naming the builder. An export after `forget` still
+lists the subject's events, but every field of the subject reads as its
+declared erased value: what is still readable is handed over, and no live
+value of the subject leaves.
+
+```ts
+import { makeSqliteSubjectIndex } from "@lemol/framework/privacy-sqlite";
+
+const index = yield* makeSqliteSubjectIndex({ sources: [customerSource] });
+
+yield* index.subjectEvents("cus-1"); // the events, in log order, decoded
+yield* index.aggregatesOf("cus-1"); // every aggregate with an event of theirs
+yield* index.subjectsIn({ from: 1, to: 4095 }); // who has data in a range
+yield* index.exportSubject("cus-1", { actedAs: true }); // one JSON document
+// { subject, exportedAt,
+//   events: [{ type, at, aggregate, data }],
+//   readModels: { customers: […] },
+//   notCovered: ["mailing_list"] }
+```
+
+`subjectEvents`, `aggregatesOf` and `exportSubject` take `{ actedAs: true }`
+to include events whose `actor` is the subject: what a person did is also
+data about them. `exportSubject` hands over the subject's own declared fields
+by default and leaves everyone else's out (GDPR Art. 15(4)); pass
+`{ full: true }` for the whole decoded event. What each read model holds comes
+from `defineProjection({ export: (subject) => … })`; a read model over a
+source with declared fields and no `export` is listed in `notCovered` by
+name, so the document says plainly what it does not cover.
+
+Data the application keeps outside events and declared read models — a
+hand-rolled table, a search index, a log file — is its own to add: the export
+covers the log and the read models that state an `export`, nothing else. The
+same holds after `forget`: erasing a read model follows the forget in the
+task on forgetting as an event, so plan the read-model side the same way.
+
 ## Archiving and tombstoning an aggregate
 
 The log only grows. A finished aggregate can leave the hot path, and one that

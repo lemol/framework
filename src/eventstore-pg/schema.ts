@@ -167,6 +167,34 @@ export const tagsTableName = (eventsTable: string): string =>
 export const tagLocksTableName = (eventsTable: string): string =>
 	derivedName(eventsTable, "_tag_locks");
 
+/** Where an events table keeps its subject index. */
+export const subjectsTableName = (eventsTable: string): string =>
+	derivedName(eventsTable, "_subjects");
+
+/**
+ * The subject index beside the events: one row per event and subject, with
+ * the paths that are the subject's as JSON. Written with each event, in its
+ * transaction; read by `subjectEvents`, `aggregatesOf`, `subjectsIn` and
+ * `exportSubject`. A store without this table keeps writing: every write
+ * guards on `to_regclass`, so a missing table inserts nothing instead of
+ * failing.
+ */
+export function makePgEventSubjectsTableSql(
+	eventsTable = DEFAULT_EVENTS_TABLE,
+): ReadonlyArray<string> {
+	const subjects = subjectsTableName(eventsTable);
+
+	return [
+		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(subjects)} (
+    event_id UUID NOT NULL,
+    subject TEXT NOT NULL,
+    paths JSONB NOT NULL,
+    PRIMARY KEY (event_id, subject)
+  )`,
+		`CREATE INDEX IF NOT EXISTS ${localName(subjects, "_by_subject")} ON ${quoteIdentifier(subjects)} (subject)`,
+	];
+}
+
 /**
  * Tags in a table beside the events, one row per tag of an event, indexed by
  * tag and position, so a query starts from a tag instead of scanning the log.

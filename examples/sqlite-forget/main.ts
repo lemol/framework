@@ -8,6 +8,7 @@ import {
 } from "@lemol/framework/core";
 import {
 	SqliteDatabase,
+	makeEventSubjectsTableSql,
 	makeSQLiteRepository,
 	makeSqliteTaggedEventStore,
 } from "@lemol/framework/eventstore-sqlite";
@@ -27,6 +28,7 @@ import {
 import {
 	installSqliteSubjectKeys,
 	layerSqliteSubjectKeys,
+	makeSqliteSubjectIndex,
 } from "@lemol/framework/privacy-sqlite";
 import {
 	execute,
@@ -69,6 +71,11 @@ const directory = defineProjection({
 		),
 	],
 	reset: execute("DELETE FROM directory"),
+	export: (subject: string) =>
+		query<{ readonly id: string; readonly name: string }>(
+			"SELECT id, name FROM directory WHERE id = ?",
+			subject,
+		),
 });
 
 const db = (process.env.SQLITE_DRIVER === "node" ? nodeSqlite : bunSqlite)({
@@ -76,6 +83,7 @@ const db = (process.env.SQLITE_DRIVER === "node" ? nodeSqlite : bunSqlite)({
 	schemaStatements: [
 		...makeSqliteEventStoreSchemaSql({ snapshotTables: ["snapshots"] }),
 		"CREATE TABLE directory (id TEXT PRIMARY KEY, name TEXT NOT NULL)",
+		makeEventSubjectsTableSql(),
 	],
 });
 
@@ -264,6 +272,43 @@ const program = Effect.gen(function* () {
 				tags: ["customer"],
 			},
 		]);
+
+		const index = yield* makeSqliteSubjectIndex({
+			sources: [source, { ...source, aggregateType: "TaggedCustomer" }],
+			projections: [directory],
+		});
+
+		const exported = yield* index.exportSubject("a");
+		const names = exported.events.map(
+			(event) => (event.data as { readonly name?: unknown }).name,
+		);
+
+		if (
+			exported.events.length !== 2 ||
+			!exported.events.every((event) => event.type === "Registered") ||
+			!names.every((name) => name === "Alice") ||
+			Object.keys(exported.events[0]?.data ?? {}).join() !== "name" ||
+			exported.readModels.directory === undefined ||
+			exported.notCovered.length !== 0
+		) {
+			throw new Error(
+				`Unexpected export before the forget: ${JSON.stringify(exported)}`,
+			);
+		}
+
+		const aggregates = yield* index.aggregatesOf("a");
+		const subjects = yield* index.subjectsIn({ from: 1, to: 1_000_000 });
+
+		if (
+			aggregates.length !== 2 ||
+			!subjects.includes("a") ||
+			!subjects.includes("b")
+		) {
+			throw new Error(
+				`Unexpected subject index: ${JSON.stringify({ aggregates, subjects })}`,
+			);
+		}
+
 		yield* keys.destroy("a");
 		const taggedRead = yield* tagged.query({ items: [{ tags: ["customer"] }] });
 
@@ -289,6 +334,21 @@ const program = Effect.gen(function* () {
 			rows[0]?.name !== "Bob"
 		) {
 			throw new Error("Unexpected erasure or directory");
+		}
+
+		const after = yield* index.exportSubject("a");
+		const erased = after.events.map(
+			(event) => (event.data as { readonly name?: unknown }).name,
+		);
+
+		if (
+			after.events.length !== 2 ||
+			!erased.every((name) => name === "") ||
+			JSON.stringify(after).includes("Alice")
+		) {
+			throw new Error(
+				`Unexpected export after the forget: ${JSON.stringify(after)}`,
+			);
 		}
 
 		console.log("forgotten customer erased; other customer intact");
