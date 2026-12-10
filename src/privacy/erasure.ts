@@ -323,7 +323,7 @@ export const refuseUnprotectedSources = (
 
 		if (declared) {
 			throw new Error(
-				`${source.aggregateType} declares personal fields and is not protected: forget can neither erase nor hold off its data; give it protect: encrypted()`,
+				`${source.aggregateType} declares personal fields and is not protected: forget can neither erase nor hold off its data; give it protect: encrypted() or keptApart()`,
 			);
 		}
 	}

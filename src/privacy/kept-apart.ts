@@ -163,24 +163,32 @@ export const parseKeptReference = (
  * metadata, its tags, every undeclared field, and each declared field's
  * label and erased value.
  */
-export const keptApart = (): Protection<KeptValues> => ({
-	_tag: "Protection",
-	bind: (target: ProtectionTarget) => {
-		const events = planOf(target.events, target.subject ?? aggregateSubject);
-		const snapshots =
-			target.snapshots === undefined
-				? undefined
-				: planOf(target.snapshots, aggregateSubject);
+/** Whether a protection keeps values apart rather than sealing them. */
+export const isKeptApartProtection = (protect: unknown): boolean =>
+	typeof protect === "object" &&
+	protect !== null &&
+	(protect as { readonly keptApart?: unknown }).keptApart === true;
 
-		const transform = Effect.gen(function* () {
-			const values = yield* Effect.service(KeptValues);
+export const keptApart = (): Protection<KeptValues> =>
+	({
+		_tag: "Protection",
+		keptApart: true as const,
+		bind: (target: ProtectionTarget) => {
+			const events = planOf(target.events, target.subject ?? aggregateSubject);
+			const snapshots =
+				target.snapshots === undefined
+					? undefined
+					: planOf(target.snapshots, aggregateSubject);
 
-			return makeTransform(values, events, snapshots, yield* builtAccessLog);
-		});
+			const transform = Effect.gen(function* () {
+				const values = yield* Effect.service(KeptValues);
 
-		return { transform, projectionTransform: transform };
-	},
-});
+				return makeTransform(values, events, snapshots, yield* builtAccessLog);
+			});
+
+			return { transform, projectionTransform: transform };
+		},
+	}) as Protection<KeptValues>;
 
 const makeTransform = (
 	values: KeptValues,

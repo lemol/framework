@@ -35,6 +35,7 @@ import {
 	type ErasureSource,
 	type ForgetOptions,
 	type Forgotten,
+	KeptValues,
 	type Restricted,
 	type RestrictionLifted,
 	type RestrictionOptions,
@@ -43,6 +44,7 @@ import {
 	erasureRequestOf,
 	forgottenMarker,
 	inlineForgetFailed,
+	isKeptApartProtection,
 	reapplyReason,
 	refuseUnprotectedSources,
 	restrictedMarker,
@@ -57,6 +59,7 @@ import {
 } from "@lemol/framework/privacy";
 import { Clock, Effect, Option, type Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
+import { DEFAULT_KEPT_VALUES_TABLE } from "./kept-apart";
 import {
 	DEFAULT_SUBJECT_KEYS_TABLE,
 	DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
@@ -75,6 +78,8 @@ export interface PgErasureOptions<P> extends ErasureOptions<P> {
 	readonly eventsTable?: string | undefined;
 	/** The wrapped-key table; `subject_keys` by default. */
 	readonly keysTable?: string | undefined;
+	/** The kept-apart values table; `personal_values` by default. */
+	readonly keptValuesTable?: string | undefined;
 	/** The restricted-subjects table; `subject_restrictions` by default. */
 	readonly restrictionsTable?: string | undefined;
 	/** Snapshot tables to clear; `["snapshots"]` by default. */
@@ -340,11 +345,7 @@ export const makePgErasure = <
 	P extends Projection<any, any, any> = Projection<never, never>,
 >(
 	options: PgErasureOptions<P>,
-): Effect.Effect<
-	Erasure<InlineProjectionServices<P>>,
-	DataError,
-	SqlClient | SubjectKeys | SubjectKeyStore
-> =>
+): Effect.Effect<Erasure<InlineProjectionServices<P>>, DataError, SqlClient> =>
 	Effect.gen(function* () {
 		yield* Effect.try({
 			try: () => refuseUnprotectedSources(options.sources),
@@ -355,12 +356,51 @@ export const makePgErasure = <
 				),
 		});
 
+		const needsKeys = options.sources.some(
+			(source) =>
+				source.protect !== undefined && !isKeptApartProtection(source.protect),
+		);
+
+		const needsValues = options.sources.some((source) =>
+			isKeptApartProtection(source.protect),
+		);
+
 		const client = yield* SqlClient;
 		const sql = client.withoutTransforms();
-		const keys = yield* SubjectKeys;
-		const keyStore = yield* SubjectKeyStore;
+		const keysOption = yield* Effect.serviceOption(SubjectKeys);
+		const keyStoreOption = yield* Effect.serviceOption(SubjectKeyStore);
+		const keptOption = yield* Effect.serviceOption(KeptValues);
 
-		if (keyStore.transactionBinding !== client) {
+		if (
+			needsKeys &&
+			(Option.isNone(keysOption) || Option.isNone(keyStoreOption))
+		) {
+			return yield* Effect.fail(
+				storageError(
+					"forget destroys the subject's key: an encrypted source needs SubjectKeys and SubjectKeyStore in context",
+					undefined,
+				),
+			);
+		}
+
+		if (needsValues && Option.isNone(keptOption)) {
+			return yield* Effect.fail(
+				storageError(
+					"forget deletes the subject's kept values: a kept-apart source needs KeptValues in context (layerPgKeptValues)",
+					undefined,
+				),
+			);
+		}
+
+		const keys = Option.isSome(keysOption)
+			? keysOption.value
+			: (undefined as unknown as SubjectKeys);
+
+		const keyStore = Option.isSome(keyStoreOption)
+			? keyStoreOption.value
+			: (undefined as unknown as SubjectKeyStore);
+
+		if (needsKeys && keyStore.transactionBinding !== client) {
 			return yield* Effect.fail(
 				storageError(
 					"forget destroys the subject's key in the transaction that appends the marker: the subject keys must be stored through the erasure's own SqlClient",
@@ -373,11 +413,14 @@ export const makePgErasure = <
 		const subjectsTable = subjectsTableName(eventsTableName);
 		const coverageTable = subjectsCoverageTableName(eventsTableName);
 		const keysTableName = options.keysTable ?? DEFAULT_SUBJECT_KEYS_TABLE;
+		const keptValuesTableName =
+			options.keptValuesTable ?? DEFAULT_KEPT_VALUES_TABLE;
 
 		const events = sql(eventsTableName);
 		const index = sql(subjectsTable);
 		const coverage = sql(coverageTable);
 		const keysTable = sql(keysTableName);
+		const keptValues = sql(keptValuesTableName);
 		const restrictionsTableName =
 			options.restrictionsTable ?? DEFAULT_SUBJECT_RESTRICTIONS_TABLE;
 
@@ -621,16 +664,34 @@ export const makePgErasure = <
 						// waits for this transaction, or this one for it.
 						const applying = yield* admitted;
 
-						const [keysPresent] = yield* sql<{ readonly present: boolean }>`
-							SELECT to_regclass(${literal(keysTableName)}) IS NOT NULL AS present
-						`.pipe(asDataError("Failed to look for the subject keys"));
+						if (needsValues) {
+							const [valuesPresent] = yield* sql<{ readonly present: boolean }>`
+								SELECT to_regclass(${literal(keptValuesTableName)}) IS NOT NULL AS present
+							`.pipe(asDataError("Failed to look for the kept values"));
 
-						if (keysPresent?.present !== true) {
-							return yield* Effect.fail(
-								storageError(
-									`The subject keys table ${keysTableName} is missing: create it with installPgSubjectKeys()`,
-									undefined,
-								),
+							if (valuesPresent?.present !== true) {
+								return yield* Effect.fail(
+									storageError(
+										`The kept values table ${keptValuesTableName} is missing: create it with installPgKeptValues()`,
+										undefined,
+									),
+								);
+							}
+
+							// The subject's turn, exclusively: an append holds
+							// it shared and commits before the marker, and one
+							// after reads the marker and is refused. The rows
+							// go in the same transaction as the marker.
+							yield* sql`
+								SELECT pg_advisory_xact_lock(hashtext('kept-subject'), hashtext(${subject}))
+							`.pipe(
+								asDataError(`Failed to lock the kept values of ${subject}`),
+							);
+
+							yield* sql`
+								DELETE FROM ${keptValues} WHERE subject = ${subject}
+							`.pipe(
+								asDataError(`Failed to delete the kept values of ${subject}`),
 							);
 						}
 
@@ -639,16 +700,31 @@ export const makePgErasure = <
 							asDataError(`Failed to lock lifecycle of ${subject}`),
 						);
 
-						// The key row first, before anything is written: an
-						// append holding it commits before the marker, and one
-						// after reads it destroyed.
-						yield* sql`
-							SELECT version FROM ${keysTable}
-							WHERE subject = ${subject} AND version = 1
-							FOR UPDATE
-						`.pipe(asDataError(`Failed to lock the key of ${subject}`));
+						if (needsKeys) {
+							const [keysPresent] = yield* sql<{ readonly present: boolean }>`
+								SELECT to_regclass(${literal(keysTableName)}) IS NOT NULL AS present
+							`.pipe(asDataError("Failed to look for the subject keys"));
 
-						yield* keys.destroy(subject);
+							if (keysPresent?.present !== true) {
+								return yield* Effect.fail(
+									storageError(
+										`The subject keys table ${keysTableName} is missing: create it with installPgSubjectKeys()`,
+										undefined,
+									),
+								);
+							}
+
+							// The key row first, before anything is written: an
+							// append holding it commits before the marker, and one
+							// after reads it destroyed.
+							yield* sql`
+								SELECT version FROM ${keysTable}
+								WHERE subject = ${subject} AND version = 1
+								FOR UPDATE
+							`.pipe(asDataError(`Failed to lock the key of ${subject}`));
+
+							yield* keys.destroy(subject);
+						}
 
 						yield* sql`
 							DELETE FROM ${restrictionsTable} WHERE subject = ${subject}
@@ -818,20 +894,28 @@ export const makePgErasure = <
 					ORDER BY e.transaction_id, e.global_seq
 				`.pipe(asDataError(`Failed to read the events of ${subject}`));
 
-				const status = yield* keys.status(subject);
-
-				const evidence = {
-					keyIds: new Set(
-						(yield* keyStore.versions(subject)).map((row) => row.keyId),
-					),
-					destroyed: status.state !== "active",
-				};
+				const evidence = needsKeys
+					? {
+							keyIds: new Set(
+								(yield* keyStore.versions(subject)).map((row) => row.keyId),
+							),
+							destroyed: (yield* keys.status(subject)).state !== "active",
+						}
+					: { keyIds: new Set<string>(), destroyed: true };
 
 				const remaining: Array<ErasureRemainder> = [];
 
 				for (const row of indexed) {
+					const source = sourceOf.get(row.aggregate_type);
+
+					// Kept-apart events hold references, not sealed values: what
+					// remains of them is the values table, read below.
+					if (source !== undefined && isKeptApartProtection(source.protect)) {
+						continue;
+					}
+
 					const reason = storedEventRemainder(
-						sourceOf.get(row.aggregate_type),
+						source,
 						{
 							eventType: row.event_type,
 							schemaVersion: Number(row.schema_version),
@@ -866,6 +950,12 @@ export const makePgErasure = <
 					`.pipe(asDataError(`Failed to read the snapshots of ${subject}`));
 
 					for (const row of rows) {
+						const source = sourceOf.get(row.aggregate_type);
+
+						if (source !== undefined && isKeptApartProtection(source.protect)) {
+							continue;
+						}
+
 						const reason = snapshotRemainder(
 							JSON.parse(row.payload) as Schema.Json,
 							row.aggregate_id,
@@ -880,6 +970,39 @@ export const makePgErasure = <
 								table,
 								aggregate: [row.aggregate_type, row.aggregate_id] as const,
 								reason,
+							});
+						}
+					}
+				}
+
+				// A kept-apart event whose subject still has rows, and a values
+				// row left for a forgotten subject: each row is a remainder,
+				// by owner — an event's, or a snapshot's.
+				if (needsValues) {
+					const valueRows = yield* sql<{
+						readonly owner: string;
+						readonly aggregate_type: string;
+						readonly aggregate_id: string;
+					}>`
+						SELECT owner, aggregate_type, aggregate_id FROM ${keptValues}
+						WHERE subject = ${subject}
+						ORDER BY owner
+					`.pipe(asDataError(`Failed to read the kept values of ${subject}`));
+
+					for (const row of valueRows) {
+						if (row.owner.startsWith("snapshot:")) {
+							remaining.push({
+								kind: "snapshot",
+								table: keptValuesTableName,
+								aggregate: [row.aggregate_type, row.aggregate_id] as const,
+								reason: "readable",
+							});
+						} else {
+							remaining.push({
+								kind: "event",
+								eventId: row.owner,
+								aggregate: [row.aggregate_type, row.aggregate_id] as const,
+								reason: "readable",
 							});
 						}
 					}

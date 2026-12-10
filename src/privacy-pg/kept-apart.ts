@@ -1,5 +1,10 @@
-import type { DataError } from "@lemol/framework/core";
 import {
+	type DataError,
+	forgottenStream,
+	subjectForgotten,
+} from "@lemol/framework/core";
+import {
+	DEFAULT_EVENTS_TABLE,
 	asDataError,
 	installSchema,
 	quoteIdentifier,
@@ -21,6 +26,8 @@ export const DEFAULT_KEPT_VALUES_TABLE = "personal_values";
 export interface PgKeptValuesOptions {
 	/** The values table; `personal_values` by default. */
 	readonly table?: string | undefined;
+	/** The events table the marker is read from; `events` by default. */
+	readonly eventsTable?: string | undefined;
 }
 
 /**
@@ -87,6 +94,7 @@ export const layerPgKeptValues = (
 		Effect.gen(function* () {
 			const sql = (yield* SqlClient).withoutTransforms();
 			const table = sql(options.table ?? DEFAULT_KEPT_VALUES_TABLE);
+			const events = sql(options.eventsTable ?? DEFAULT_EVENTS_TABLE);
 
 			const insertRows = (rows: ReadonlyArray<KeptRow>) => sql`
 				INSERT INTO ${table} (owner, subject, aggregate_type, aggregate_id, fields)
@@ -95,18 +103,77 @@ export const layerPgKeptValues = (
 					AS r(owner text, subject text, aggregate_type text, aggregate_id text, fields jsonb)
 			`;
 
+			// Holds the subject's turn, as the key row does for encryption:
+			// a shared lock for an append, so appends run together, and the
+			// forgetting transaction takes it exclusively. Then reads the
+			// marker: one there refuses the write with `SubjectForgotten`.
+			const refused = (subject: string) =>
+				Effect.gen(function* () {
+					yield* sql`
+						SELECT pg_advisory_xact_lock_shared(hashtext('kept-subject'), hashtext(${subject}))
+					`.pipe(asDataError("Failed to lock the kept subject"));
+
+					const marker = yield* sql<{ readonly present: number }>`
+						SELECT 1 AS present FROM ${events}
+						WHERE aggregate_type = ${forgottenStream} AND aggregate_id = ${subject}
+						LIMIT 1
+					`.pipe(asDataError("Failed to read the marker"));
+
+					return marker.length > 0;
+				});
+
+			const liveOnly = (rows: ReadonlyArray<KeptRow>) =>
+				Effect.gen(function* () {
+					const live: Array<KeptRow> = [];
+					const seen = new Set<string>();
+
+					for (const row of rows) {
+						if (seen.has(row.subject)) {
+							if (live.some((kept) => kept.subject === row.subject)) {
+								live.push(row);
+							}
+
+							continue;
+						}
+
+						seen.add(row.subject);
+
+						if (yield* refused(row.subject)) continue;
+
+						live.push(row);
+					}
+
+					return live;
+				});
+
 			return KeptValues.of({
 				insert: (rows) =>
-					insertRows(rows).pipe(
+					Effect.gen(function* () {
+						for (const row of rows) {
+							if (yield* refused(row.subject)) {
+								return yield* Effect.fail(
+									subjectForgotten(
+										row.aggregateType,
+										row.aggregateId,
+										row.owner,
+									),
+								);
+							}
+						}
+
+						yield* insertRows(rows);
+					}).pipe(
 						Effect.asVoid,
 						asDataError("Failed to write the kept values"),
 					),
 				// An upsert, not a delete and an insert: two loads may write one
 				// aggregate's snapshot at once, and the later one waits on the
-				// earlier's rows instead of colliding with them.
+				// earlier's rows instead of colliding with them. A forgotten
+				// subject's rows are left out: its references read as erased.
 				replace: (owner, rows) =>
 					Effect.gen(function* () {
-						const records = recordsOf(rows);
+						const live = yield* liveOnly(rows);
+						const records = recordsOf(live);
 
 						yield* sql`
 							DELETE FROM ${table}
@@ -117,7 +184,7 @@ export const layerPgKeptValues = (
 								)
 						`;
 
-						if (rows.length > 0) {
+						if (live.length > 0) {
 							yield* sql`
 								INSERT INTO ${table} (owner, subject, aggregate_type, aggregate_id, fields)
 								SELECT r.owner, r.subject, r.aggregate_type, r.aggregate_id, r.fields
