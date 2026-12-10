@@ -26,6 +26,7 @@ import {
 	isConcurrencyConflict,
 	isDecisionWorkflowDef,
 	makeEventMetadata,
+	readingAs,
 	storageError,
 	storedContext,
 	tally,
@@ -345,7 +346,11 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 					}
 
 					return rootId;
-				}).pipe((dispatched) => countConflicts(root._tag, dispatched));
+				}).pipe(
+					// Its events are its record: its reads are not recorded as reads.
+					readingAs("dispatch"),
+					(dispatched) => countConflicts(root._tag, dispatched),
+				);
 
 			return { dispatch };
 		}),
@@ -700,7 +705,11 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 					yield* afterCommit(state);
 
 					return rootId;
-				}).pipe((dispatched) => countConflicts(command._tag, dispatched));
+				}).pipe(
+					// Its events are its record: its reads are not recorded as reads.
+					readingAs("dispatch"),
+					(dispatched) => countConflicts(command._tag, dispatched),
+				);
 
 			return { dispatch: dispatchInTransaction };
 		}),

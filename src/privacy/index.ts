@@ -47,3 +47,4 @@ export * from "./cipher";
 export * from "./protected-value";
 export * from "./encrypted";
 export * from "./subjects";
+export * from "./access";

@@ -11,3 +11,4 @@ export * from "./boundary";
 
 export * from "./personal";
 export * from "./subjects";
+export * from "./access";

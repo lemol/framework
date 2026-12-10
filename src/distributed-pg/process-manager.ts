@@ -9,6 +9,7 @@ import {
 	eventMetadata,
 	prepareProjection,
 	projectionSource,
+	readingAs,
 	projectionInterest,
 	storageError,
 } from "@lemol/framework/core";
@@ -215,8 +216,18 @@ export const makeProcessManager = <Command, E = never, R = never>(
 
 	return makePgSubscription<E | DataError, R>({
 		name: config.name,
-		handle: (event) => applyProjection(process, event),
-		prepare: (page) => prepareProjection(process, page),
+		// The system reading for itself: what it opens is not recorded as a
+		// read unless the access log is told to.
+		handle: (event) =>
+			readingAs("process-manager")(applyProjection(process, event)),
+		prepare: (page) =>
+			readingAs("process-manager")(
+				Effect.map(
+					prepareProjection(process, page),
+					(apply) => (stored: StoredEvent) =>
+						readingAs("process-manager")(apply(stored)),
+				),
+			),
 		filter: {
 			aggregateTypes: interest.aggregateTypes,
 			eventTypes: interest.eventTypes,

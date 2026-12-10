@@ -25,6 +25,7 @@ import {
 	isDecisionWorkflowDef,
 	makeEventMetadata,
 	projectionVersionName,
+	readingAs,
 	storedContext,
 	storageError,
 	tally,
@@ -728,7 +729,9 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 					},
 				);
 
-				return Effect.withSpan(retried, Spans.dispatch, {
+				// A dispatch's reads are not recorded as reads: its events are
+				// its record.
+				return Effect.withSpan(readingAs("dispatch")(retried), Spans.dispatch, {
 					attributes: { [SpanAttributes.command]: command._tag },
 				});
 			};

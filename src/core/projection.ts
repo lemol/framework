@@ -1,8 +1,10 @@
 import { Effect, Predicate, Result, type Schema } from "effect";
+import { readingAs } from "./access";
 import type { Tagged } from "./event";
 import {
 	type PayloadContext,
 	type PayloadDecoder,
+	type PayloadEntry,
 	type SyncPayloadDecoder,
 	effectPayloadDecoder,
 	decodePayloads,
@@ -361,6 +363,17 @@ export function onSync<
 	>(source, handlers, options);
 }
 
+const readingAsProjector = (decoder: PayloadDecoder): PayloadDecoder => ({
+	decode: (payload, context) =>
+		readingAs("projector")(decoder.decode(payload, context)),
+	...(decoder.decodeMany === undefined
+		? {}
+		: {
+				decodeMany: (entries: ReadonlyArray<PayloadEntry>) =>
+					readingAs("projector")(decoder.decodeMany!(entries)),
+			}),
+});
+
 /**
  * `projectionSource` and `projectionSourceSync`, below the face: handlers,
  * erased labels and the page-ahead `prepare` are the same either way.
@@ -374,10 +387,16 @@ function projectionSourceFromTransform<
 	source: EventSource<Event, Mode>,
 	handlers: ProjectionHandlers<Event, E, R>,
 	options: ProjectionSourceOptions,
-	transform: Effect.Effect<PayloadDecoder | undefined, never, R>,
+	unmarked: Effect.Effect<PayloadDecoder | undefined, never, R>,
 	hasTransform: boolean,
 	mode: Mode | undefined,
 ): ProjectionSource<E, R, Mode> {
+	// A projector is the system reading for itself: what it opens is not
+	// recorded as a read unless the access log is told to.
+	const transform = Effect.map(unmarked, (decoder) =>
+		decoder === undefined ? undefined : readingAsProjector(decoder),
+	);
+
 	const byTag = handlers as Readonly<
 		Record<
 			string,

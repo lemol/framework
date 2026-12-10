@@ -23,7 +23,13 @@ import {
 	serializationError,
 	storageError,
 } from "@lemol/framework/core";
-import { Effect, Predicate, Result, Schema } from "effect";
+import { Effect, Option, Predicate, Result, Schema } from "effect";
+import {
+	AccessLog,
+	type OpenedData,
+	currentAccessLog,
+	provideCallerAccess,
+} from "./access";
 import {
 	type FieldCipher,
 	type FieldCipherError,
@@ -316,6 +322,45 @@ const cipherFailed =
 			error,
 		);
 
+/** What a transform needs of the keys: `SubjectKeys`, or the synchronous pair lifted. */
+type TransformKeys = Pick<SubjectKeys, "keyFor" | "open" | "openWithSubject">;
+
+/** The access log in scope when the transform is made, if there is one. */
+const builtAccessLog: Effect.Effect<AccessLog | undefined> = Effect.map(
+	Effect.serviceOption(AccessLog),
+	Option.getOrUndefined,
+);
+
+const sameLocation = (a: Location, b: Location): boolean =>
+	a.length === b.length && a.every((step, index) => step === b[index]);
+
+/**
+ * Whose a protected value is, from the declarations, for keys that cannot
+ * say: the field declared at its place, else the aggregate.
+ */
+const plannedSubjectAt = (
+	plan: Plan | undefined,
+	payload: Schema.Json,
+	context: PayloadContext,
+	at: Location,
+): string => {
+	if (plan !== undefined) {
+		for (const field of fieldsFor(plan, payload)) {
+			const placed = locate(payload, field.steps).some((each) =>
+				sameLocation(each.at, at),
+			);
+
+			if (!placed) continue;
+
+			const subject = subjectOf(field, payload, context);
+
+			if (subject !== undefined) return subject;
+		}
+	}
+
+	return context.aggregateId;
+};
+
 export interface EncryptedOptions {
 	/** The cipher; `defaultFieldCipher()` when omitted. */
 	readonly cipher?: FieldCipher | undefined;
@@ -387,7 +432,9 @@ export function encrypted(
 
 			const syncTransform = !syncCapable
 				? undefined
-				: Effect.map(Effect.service(SyncSubjectKeys), (keys) => {
+				: Effect.gen(function* () {
+						const keys = yield* Effect.service(SyncSubjectKeys);
+						const built = yield* builtAccessLog;
 						const syncCipher = cipher as SyncFieldCipher;
 						const effectKeys = {
 							keyFor: (subject: string) =>
@@ -402,6 +449,16 @@ export function encrypted(
 									catch: (error) =>
 										error as SubjectForgotten | KeyWrapError | DataError,
 								}),
+							...(keys.openWithSubject === undefined
+								? {}
+								: {
+										openWithSubject: (id: string, version: number) =>
+											Effect.try({
+												try: () => keys.openWithSubject!(id, version),
+												catch: (error) =>
+													error as SubjectForgotten | KeyWrapError | DataError,
+											}),
+									}),
 						};
 
 						const effectCipher: FieldCipher = {
@@ -423,10 +480,15 @@ export function encrypted(
 							effectCipher,
 							events,
 							snapshots,
+							built,
 						);
 
+						// The reader and the kind of read are the calling fiber's:
+						// the effect runs on a fiber of its own.
 						const run = <A>(effect: Effect.Effect<A, DataError>): A => {
-							const result = Effect.runSync(Effect.result(effect));
+							const result = Effect.runSync(
+								Effect.result(provideCallerAccess(effect)),
+							);
 
 							if (Result.isFailure(result)) throw result.failure;
 
@@ -445,15 +507,30 @@ export function encrypted(
 						} satisfies SyncPayloadTransform;
 					});
 
-			const transform = Effect.map(Effect.service(SubjectKeys), (keys) =>
-				makeTransform(keys, cipher, events, snapshots),
-			);
+			const transform = Effect.gen(function* () {
+				const keys = yield* Effect.service(SubjectKeys);
+
+				return makeTransform(
+					keys,
+					cipher,
+					events,
+					snapshots,
+					yield* builtAccessLog,
+				);
+			});
 
 			const batchTransform = Effect.gen(function* () {
 				const keys = yield* Effect.service(SubjectKeys);
 				const batchKeys = yield* Effect.service(BatchSubjectKeys);
 
-				return makeBatchTransform(keys, batchKeys, cipher, events, snapshots);
+				return makeBatchTransform(
+					keys,
+					batchKeys,
+					cipher,
+					events,
+					snapshots,
+					yield* builtAccessLog,
+				);
 			});
 
 			// The effectful face, whatever the cipher: an effect projection with
@@ -518,13 +595,14 @@ const sealLocated = (
 	});
 
 const makeBatchTransform = (
-	keys: Pick<SubjectKeys, "keyFor" | "open">,
+	keys: TransformKeys,
 	batchKeys: BatchSubjectKeys,
 	cipher: FieldCipher,
 	events: Plan,
 	snapshots: Plan | undefined,
+	built: AccessLog | undefined,
 ): BatchPayloadTransform => {
-	const base = makeTransform(keys, cipher, events, snapshots);
+	const base = makeTransform(keys, cipher, events, snapshots, built);
 
 	const encodeOne = (
 		payload: Schema.Json,
@@ -643,10 +721,11 @@ const makeBatchTransform = (
 };
 
 const makeTransform = (
-	keys: Pick<SubjectKeys, "keyFor" | "open">,
+	keys: TransformKeys,
 	cipher: FieldCipher,
 	events: Plan,
 	snapshots: Plan | undefined,
+	built: AccessLog | undefined,
 ): PayloadTransform & {
 	readonly decodeMany: (
 		entries: ReadonlyArray<LoadEntry>,
@@ -758,7 +837,10 @@ const makeTransform = (
 			}
 
 			// Each key the page names, opened once; undefined once it is gone.
-			const opened = new Map<string, Uint8Array | undefined>();
+			const opened = new Map<
+				string,
+				{ readonly key: Uint8Array; readonly subject?: string } | undefined
+			>();
 
 			for (const values of parsed) {
 				for (const { value } of values) {
@@ -766,10 +848,26 @@ const makeTransform = (
 
 					if (opened.has(name)) continue;
 
+					const opening: Effect.Effect<
+						{ readonly key: Uint8Array; readonly subject?: string },
+						SubjectForgotten | KeyWrapError | DataError
+					> =
+						keys.openWithSubject === undefined
+							? Effect.map(keys.open(value.keyId, value.version), (key) => ({
+									key,
+								}))
+							: keys.openWithSubject(value.keyId, value.version);
+
 					opened.set(
 						name,
-						yield* keys.open(value.keyId, value.version).pipe(
-							Effect.map((key): Uint8Array | undefined => key),
+						yield* opening.pipe(
+							Effect.map(
+								(
+									found,
+								):
+									| { readonly key: Uint8Array; readonly subject?: string }
+									| undefined => found,
+							),
 							Effect.catchTag("SubjectForgotten", () =>
 								Effect.succeed(undefined),
 							),
@@ -781,6 +879,7 @@ const makeTransform = (
 				}
 			}
 
+			const reads: Array<OpenedData> = [];
 			const decoded: Array<DecodedPayload> = [];
 
 			for (const [index, entry] of entries.entries()) {
@@ -796,18 +895,37 @@ const makeTransform = (
 				const erased: Array<string> = [];
 
 				for (const { at, value } of values) {
-					const key = opened.get(`${value.keyId}:${value.version}`);
+					const found = opened.get(`${value.keyId}:${value.version}`);
 
-					if (key === undefined) {
+					if (found === undefined) {
 						out = setAt(out, at, value.erased);
 						erased.push(value.label);
 
 						continue;
 					}
 
+					const subject =
+						found.subject ??
+						plannedSubjectAt(
+							entry.context.kind === "event" ? events : snapshots,
+							entry.payload,
+							entry.context,
+							at,
+						);
+
+					reads.push({
+						subject,
+						what: {
+							aggregate: [
+								entry.context.aggregateType,
+								entry.context.aggregateId,
+							],
+						},
+					});
+
 					const plaintext = yield* cipher
 						.open(
-							key,
+							found.key,
 							{ nonce: value.nonce, ciphertext: value.ciphertext },
 							associatedDataOf(value, at, entry.context),
 						)
@@ -817,6 +935,14 @@ const makeTransform = (
 				}
 
 				decoded.push(erasedPayload(out, erased));
+			}
+
+			// Recorded before anything is handed back: a read whose record
+			// cannot be written, or that needs a reader it has not, fails.
+			if (reads.length > 0) {
+				const log = yield* currentAccessLog(built);
+
+				if (log !== undefined) yield* log.opened(reads);
 			}
 
 			return decoded;

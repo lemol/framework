@@ -280,7 +280,9 @@ export function runSqliteTransaction<A, E>(
 				typeof err === "object" &&
 				err !== null &&
 				"_tag" in err &&
-				(err._tag === "SerializationError" || err._tag === "StorageError")
+				(err._tag === "SerializationError" ||
+					err._tag === "StorageError" ||
+					err._tag === "AccessNotDeclared")
 			) {
 				return Result.fail(err as DataError);
 			}

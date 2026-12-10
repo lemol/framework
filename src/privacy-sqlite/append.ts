@@ -12,6 +12,7 @@ import type {
 import {
 	type KeyWrap,
 	type KeyWrapError,
+	type OpenedSubjectKey,
 	type SubjectForgotten,
 	type SubjectKey,
 	subjectKeyForgotten,
@@ -60,26 +61,36 @@ export function makeSqliteKeyAccess(
 	const unwrapSync = wrap.unwrapSync;
 	const table = tableOf(options.table);
 
+	const openWithSubject = (
+		keyId: string,
+		version: number,
+	): OpenedSubjectKey => {
+		const raw = db.get(
+			`SELECT * FROM ${table} WHERE key_id = ? AND version = ?`,
+			keyId,
+			version,
+		) as Row | null | undefined;
+
+		if (raw == null) {
+			throw storageError(`No subject key ${keyId} v${version}`, undefined);
+		}
+
+		const row = rowOf(raw);
+
+		if (isGone(row, Date.now()) || row.wrappedKey === undefined) {
+			throw subjectKeyForgotten(row.subject, row.destroyedAt);
+		}
+
+		return {
+			key: unwrapSync(row.keyId, row.version, row.wrappedKey),
+			subject: row.subject,
+		};
+	};
+
 	return {
-		open(keyId: string, version: number): Uint8Array {
-			const raw = db.get(
-				`SELECT * FROM ${table} WHERE key_id = ? AND version = ?`,
-				keyId,
-				version,
-			) as Row | null | undefined;
-
-			if (raw == null) {
-				throw storageError(`No subject key ${keyId} v${version}`, undefined);
-			}
-
-			const row = rowOf(raw);
-
-			if (isGone(row, Date.now()) || row.wrappedKey === undefined) {
-				throw subjectKeyForgotten(row.subject, row.destroyedAt);
-			}
-
-			return unwrapSync(row.keyId, row.version, row.wrappedKey);
-		},
+		open: (keyId: string, version: number): Uint8Array =>
+			openWithSubject(keyId, version).key,
+		openWithSubject,
 		/** Throws `SubjectForgotten` for a destroyed or expired subject. */
 		keyFor(
 			subject: string,

@@ -10,6 +10,8 @@ import {
 	decodeStoredEvent,
 	effectPayloadDecoder,
 	eventMetadata,
+	oneAccessCall,
+	readingFor,
 	storageError,
 	subjectPaths,
 } from "@lemol/framework/core";
@@ -291,6 +293,8 @@ export const makePgSubjectIndex = <P extends Projection<any, any, any> = never>(
 				`
 			).pipe(Effect.mapError(asDataError("Failed to read the subject index")));
 
+		// Every field it opens is recorded as read for this subject's export,
+		// once per subject for the whole call.
 		const subjectEvents = (
 			subject: string,
 			query: SubjectQueryOptions = {},
@@ -301,7 +305,7 @@ export const makePgSubjectIndex = <P extends Projection<any, any, any> = never>(
 				const rows = yield* indexedEvents(subject, query.actedAs === true);
 
 				return yield* decodePage(rows, subject);
-			});
+			}).pipe(readingFor({ export: subject }), oneAccessCall);
 
 		// No decoding: an aggregate counts whether or not its events still
 		// decode — a forgotten event reads as erased, but it still names the
@@ -395,7 +399,7 @@ export const makePgSubjectIndex = <P extends Projection<any, any, any> = never>(
 						sources: options.sources,
 					}),
 				} satisfies SubjectReport;
-			});
+			}).pipe(readingFor({ export: subject }), oneAccessCall);
 
 		return { subjectEvents, aggregatesOf, subjectsIn, exportSubject };
 	});

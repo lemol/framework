@@ -5,6 +5,7 @@ import {
 	type Result,
 	type Schema,
 } from "effect";
+import type { AccessNotDeclared } from "./access";
 import { rememberFrameworkError } from "./diagnostics";
 import type { SubjectForgotten } from "./payload";
 
@@ -80,7 +81,8 @@ export type DataError =
 	| ConstraintViolation
 	| StreamDeleted
 	| LifecycleMigrationRequired
-	| SubjectForgotten;
+	| SubjectForgotten
+	| AccessNotDeclared;
 
 export const concurrencyConflict = (
 	aggregateId: string,

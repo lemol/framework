@@ -16,6 +16,7 @@ import {
 	decodePayloads,
 	decodeStoredEvent,
 	encodePayload,
+	oneAccessCall,
 	eventTypeOf,
 	readablePayload,
 	refuseProtectWithPayload,
@@ -535,7 +536,9 @@ const makeRepository = Effect.fnUntraced(function* <
 		}
 
 		return { id, version, state };
-	});
+		// The snapshot and the tail are one read: a subject opened in both is
+		// recorded once.
+	}, oneAccessCall);
 
 	const append = Effect.fn(Spans.append)(function* (
 		id: Id,

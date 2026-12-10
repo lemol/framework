@@ -268,6 +268,7 @@ const dataTags: ReadonlySet<unknown> = new Set([
 	"StreamDeleted",
 	"LifecycleMigrationRequired",
 	"SubjectForgotten",
+	"AccessNotDeclared",
 ]);
 
 const isDataError = (error: unknown): error is DataError =>
