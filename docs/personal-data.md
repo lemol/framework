@@ -23,7 +23,7 @@ application must assess which obligations apply and implement the remaining work
 | HIPAA 164.528 | `accesses`, `recordAccess` | Identify and record actual reportable disclosures, including recipients and details, even when a protected read was logged. |
 | PCI DSS 3 | `definePolicy`, `checkPolicy`, `encrypted` | Forbid card-verification data after authorization under 3.3.1; encryption does not permit its retention. Control keys and retention. |
 | PCI DSS 10 | `withAccess`, `recordAccess` | Collect, protect, review and retain audit logs across systems. |
-| GDPR, HIPAA and PCI DSS: presets | `gdpr`, `hipaa`, `pciDss`, `definePreset`, `combine`, `PresetConflict`, `layerPrivacy`, `describePrivacy`, `PrivacySettings`, `unprotected`, `isAsStrict`, `presetSettingValue`, `claimPrivacyStores`, `releasePrivacyStores`, `refuseOutsidePrivacy`, `registerPrivacyConsumer`, `consumerPrivacy`, `checkConsumerPrivacy`, `aggregateIdsUnderPrivacy` | Choose the regimes that apply, decide where two disagree, and meet what each regime asks that no setting provides. A preset serves the clauses it names, and certifies nothing. |
+| GDPR, HIPAA and PCI DSS: presets | `gdpr`, `hipaa`, `pciDss`, `definePreset`, `combine`, `PresetConflict`, `layerPrivacy`, `describePrivacy`, `PrivacySettings`, `unprotected`, `isAsStrict`, `presetSettingValue`, `claimPrivacyStores`, `releasePrivacyStores`, `refuseOutsidePrivacy`, `consumerUnderPrivacy`, `projectionUnderPrivacy`, `bindConsumerPrivacy`, `consumerPrivacyOf`, `checkConsumerPrivacy` | Choose the regimes that apply, decide where two disagree, and meet what each regime asks that no setting provides. A preset serves the clauses it names, and certifies nothing. |
 | Protection reference operations | `keptValuePrefix`, `KeptValues`, `SyncKeptValues`, `BatchKeptValues`, `snapshotOwner`, `messageOwnerPrefix`, `messageOwner`, `parseMessageOwner`, `slotOf`, `formatKeptReference`, `parseKeptReference`, `isKeptApartProtection`, `hasKeptReference` | Operate the value store and protect its references and copies, including queued message values. |
 | GDPR Art. 5 and 30: declaration and inventory | `PersonalDeclarationError`, `personalAnnotationKey`, `notPersonalAnnotationKey`, `knownPersonalCategories`, `specialPersonalCategories`, `aggregateSubject`, `isAggregateSubject`, `classifyPersonalCategory`, `isSpecialPersonalCategory`, `resolvePersonalLabel`, `personalFields`, `declaredPersonalFields`, `undeclaredFields`, `checkSourceSubject`, `warnUnretainedSources` | Declare fields accurately and maintain a complete inventory. |
 | HIPAA 164.312: read scope | `ReadScope`, `readingAs`, `readingFor`, `AccessCall`, `oneAccessCall`, `accessKey`, `accessNotDeclared`, `isAccessNotDeclared` | Authenticate callers and supply accurate purpose and identity. |
@@ -164,19 +164,38 @@ nothing changes.
 
 Consumers read the preset too: projectors and subscriptions on Postgres and
 SQLite, batch projectors, outbox relays, command workers, process managers
-and the inline projections of a command bus. Each registers when it is
-built, and a projection over a declared source with no `forget` hook, where
-the preset requires one, fails there with a `forget.hook` finding. Failure
-text stays an option of `run`, `relay` and `work`, and is checked when the
-consumer starts, before anything is delivered: a consumer of a declared
-source that gives none takes the preset's; one as strict is listed as an
-override at its place; `"full"`, or a formatter of the application's own,
-under a preset that asks for `"safe"`, needs `failureTextReason` beside it and
-otherwise dies with `PolicyViolation` naming the place, `failureText` and the
-clause. The `layer…` helpers that run a consumer check before they fork it,
-so the layer fails at start. A consumer of a declared source writes
-aggregate ids in its spans and log lines the stricter way of its store's
-and the preset's; a hashed id is keyed once per `layerPrivacy`.
+and the inline projections of a command bus. Each takes the preset in force
+when it is built and keeps it for every run, wherever the run is called
+from. It registers there, and a projection over a declared source with no
+`forget` hook, where the preset requires one, fails with a `forget.hook`
+finding. A projection's source that states no protection of its own reads
+through the one the preset gives its repository, on the consumer's face (the
+synchronous one on SQLite), so a handler is given the values as they were
+written; a source whose repository states its own, `keptApart()` say, states
+it in the projection too, or the consumer is refused when it is built.
+
+Failure text stays an option of `run`, `relay` and `work`, and is checked
+when the consumer starts, before anything is delivered: a consumer of a
+declared source that gives none takes the preset's; one as strict is listed
+as an override at its place; `"full"`, or a formatter of the application's
+own, under a preset that asks for `"safe"`, needs `failureTextReason` beside
+it and otherwise dies with `PolicyViolation` naming the place, `failureText`
+and the clause. What a run gives is judged whole, and replaces what an
+earlier run listed at the place, so a consumer started again with the
+preset's defaults lists none; a consumer whose scope closes is listed no
+more. The `layer…` helpers that run a consumer check before they fork it, so
+the layer fails at start. A source a consumer knows by its aggregate type
+alone, which no repository under its own `layerPrivacy` has built — a
+consumer on a node of its own — is held as declared, and so is a
+subscription with no filter.
+
+Aggregate ids in spans and log lines follow the same rule for repositories
+and consumers of declared sources. A mode the store's options leave to the
+default yields to the preset's where that asks for more, keyed once per
+`layerPrivacy`. A mode they state (`aggregateId`) is the place's own
+setting: it is kept, listed as an override, and, weaker than the preset's,
+needs `aggregateIdReason` beside it, or the repository or consumer is
+refused when it is built or started.
 
 A preset's own `rules` run over every source built under it so far, the one
 being built with them, so a rule over the whole application refuses the
