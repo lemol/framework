@@ -21,11 +21,13 @@ import {
 	readablePayload,
 	refuseProtectWithPayload,
 	refuseReservedAggregateType,
+	forgottenStream,
 	serializationError,
 	storageError,
 	streamDeleted,
 	subjectForgotten,
 	subjectsOfEvent,
+	onHold,
 	toSafeInteger,
 } from "@lemol/framework/core";
 import { Clock, Effect, Result, Schema } from "effect";
@@ -93,6 +95,13 @@ export interface PgRepositoryConfig<
 	/** Which instant the event happened at; the clock's now when omitted. */
 	readonly occurredAt?: ((event: Event) => Date) | undefined;
 	readonly snapshots?: PgSnapshotConfig<State> | undefined;
+	/**
+	 * The retention holds table `tombstone` consults; `retention_holds` by
+	 * default, as `installPgErasure` creates it. While a hold stands over
+	 * the id — its own subject hold, or an aggregate hold over this
+	 * aggregate — `tombstone` changes nothing and fails with `OnHold`.
+	 */
+	readonly holdsTable?: string | undefined;
 }
 
 export interface PgRepository<
@@ -132,7 +141,8 @@ export interface PgRepository<
 	 * `archive` fail with `StreamDeleted` from then on. Say goodbye with
 	 * an event of the consumer's own first — a tombstoned consumer that is
 	 * still behind never sees what it missed, and the store does not check
-	 * for that farewell. Idempotent.
+	 * for that farewell. Idempotent. While a hold stands over the id, it
+	 * changes nothing and fails with `OnHold` instead.
 	 */
 	readonly tombstone: (id: Id) => Effect.Effect<void, DataError>;
 }
@@ -210,6 +220,15 @@ const makeRepository = Effect.fnUntraced(function* <
 	const subjects = sql(subjectsTableName(eventsTableName));
 	const subjectsNameLiteral = sql.literal(
 		`'${subjectsTableName(eventsTableName).replaceAll("'", "''")}'`,
+	);
+
+	// The privacy layer's holds table, by default where it installs it: the
+	// probe is silent while it is missing, so a store without erasure keeps
+	// working.
+	const holdsTableName = config.holdsTable ?? "retention_holds";
+	const holdsTable = sql(holdsTableName);
+	const holdsNameLiteral = sql.literal(
+		`'${quoteIdentifier(holdsTableName).replaceAll("'", "''")}'`,
 	);
 
 	// A positive probe is cached: every save would otherwise pay a round trip
@@ -806,6 +825,59 @@ const makeRepository = Effect.fnUntraced(function* <
 		);
 	});
 
+	/**
+	 * Fails with `OnHold` while a hold stands over the id: its subject hold,
+	 * this aggregate's hold, or a subject hold over anyone the subject index
+	 * names in its events. It takes the id's lifecycle lock first, the one
+	 * `placeHold` takes, so a hold placed concurrently either committed
+	 * before this read and is seen, or waits for this transaction.
+	 */
+	const refuseHeld = Effect.fnUntraced(function* (
+		id: Id,
+	): Effect.fn.Return<void, DataError> {
+		const [present] = yield* sql<{ readonly present: boolean }>`
+			SELECT to_regclass(${holdsNameLiteral}) IS NOT NULL AS present
+		`.pipe(Effect.mapError(toDataError(`Failed to read the holds of ${id}`)));
+
+		if (present?.present !== true) return;
+
+		yield* sql`SELECT pg_advisory_xact_lock(hashtext(${`${forgottenStream}/${id}`}))`.pipe(
+			Effect.mapError(toDataError(`Failed to lock lifecycle of ${id}`)),
+		);
+
+		if (!subjectIndexPresent) {
+			const [indexPresent] = yield* sql<{ readonly present: boolean }>`
+				SELECT to_regclass(${subjectsNameLiteral}) IS NOT NULL AS present
+			`.pipe(Effect.mapError(toDataError(`Failed to read the holds of ${id}`)));
+
+			subjectIndexPresent = indexPresent?.present === true;
+		}
+
+		const indexed = subjectIndexPresent
+			? sql`
+				OR h.subject IN (
+					SELECT x.subject FROM ${subjects} AS x
+					JOIN ${table} AS e ON e.event_id = x.event_id
+					WHERE e.aggregate_type = ${aggregateType} AND e.aggregate_id = ${id}
+				)
+			`
+			: sql``;
+
+		const [hold] = yield* sql<{ readonly reason: string }>`
+			SELECT h.reason FROM ${holdsTable} AS h
+			WHERE h.subject = ${id}
+				OR (h.aggregate_type = ${aggregateType} AND h.aggregate_id = ${id})
+				${indexed}
+			LIMIT 1
+		`.pipe(Effect.mapError(toDataError(`Failed to read the holds of ${id}`)));
+
+		if (hold !== undefined) {
+			return yield* Effect.fail(
+				onHold({ aggregate: [aggregateType, id], reason: hold.reason }),
+			);
+		}
+	});
+
 	const tombstone = Effect.fnUntraced(function* (
 		id: Id,
 	): Effect.fn.Return<void, DataError> {
@@ -822,6 +894,8 @@ const makeRepository = Effect.fnUntraced(function* <
 				const isolation = yield* acquireAggregateLock(id, true);
 
 				yield* refuseUnlessReadCommitted(id, isolation);
+
+				yield* refuseHeld(id);
 
 				yield* sql`
 					INSERT INTO ${tombstones} (aggregate_type, aggregate_id)

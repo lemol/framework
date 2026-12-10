@@ -55,6 +55,7 @@ import {
 	lifecycleMigrationRequired,
 	personalTagsOf,
 	serializationError,
+	onHold,
 	storageError,
 	streamDeleted,
 	tagValue,
@@ -213,6 +214,14 @@ export interface SQLiteRepositoryConfig<
 	readonly payload?: SqlitePayloadTransform | undefined;
 	readonly protect?: SyncProtection<any, R> | undefined;
 	readonly subject?: PersonalSubject | undefined;
+	/**
+	 * The retention holds table `tombstone` consults; `retention_holds` by
+	 * default, as the SQLite erasure installs it. While a hold stands over
+	 * the id — its own subject hold, this aggregate's hold, or a subject
+	 * hold over anyone its events name — `tombstone` changes nothing and
+	 * fails with `OnHold`.
+	 */
+	readonly holdsTable?: string | undefined;
 }
 
 export function makeSQLiteRepository<
@@ -680,7 +689,8 @@ export class SQLiteRepository<
 	 * `archive` fail with `StreamDeleted` from then on. Say goodbye with
 	 * an event of the consumer's own first — a tombstoned consumer that is
 	 * still behind never sees what it missed, and the store does not check
-	 * for that farewell. Idempotent.
+	 * for that farewell. Idempotent. While a hold stands over the id, it
+	 * changes nothing and fails with `OnHold` instead.
 	 */
 	tombstone(id: Id): RepositoryResult<void> {
 		const ensured = this.ensureLifecycleSchema();
@@ -688,6 +698,21 @@ export class SQLiteRepository<
 		if (Result.isFailure(ensured)) return Result.fail(ensured.failure);
 
 		return this.transaction(() => {
+			// The transaction is already serialised, so the hold check joins
+			// it: a hold placed after it waits for this commit.
+			const held = this.heldReason(id);
+
+			if (Result.isFailure(held)) return Result.fail(held.failure);
+
+			if (held.success !== undefined) {
+				return Result.fail(
+					onHold({
+						aggregate: [this.config.aggregateType, id],
+						reason: held.success,
+					}),
+				);
+			}
+
 			const tombstones = tombstonesTableName(this.config.tableName);
 
 			const marked = Result.try({
@@ -760,6 +785,56 @@ export class SQLiteRepository<
 				catch: (err): DataError =>
 					storageError(`Failed to tombstone aggregate ${id}`, err),
 			});
+		});
+	}
+
+	/**
+	 * The reason of a hold standing over the id: its subject hold, this
+	 * aggregate's hold, or a subject hold over anyone its events name.
+	 * Nothing while the holds table is missing.
+	 */
+	private heldReason(id: Id): Result.Result<string | undefined, DataError> {
+		const holdsName = this.config.holdsTable ?? "retention_holds";
+
+		return Result.try({
+			try: () => {
+				const present =
+					this.db.get(
+						"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+						holdsName,
+					) != null;
+
+				if (!present) return undefined;
+
+				const holds = `"${holdsName.replaceAll('"', '""')}"`;
+				const subjects = eventSubjectsTableName(this.config.tableName);
+
+				const indexed =
+					this.subjectsTablePresent ||
+					this.db.get(
+						"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+						subjects,
+					) != null;
+
+				const row = this.db.get(
+					`SELECT h.reason AS reason FROM ${holds} AS h
+           WHERE h.subject = ? OR (h.aggregate_type = ? AND h.aggregate_id = ?)${
+							indexed
+								? ` OR h.subject IN (SELECT x.subject FROM ${subjects} AS x
+                 JOIN ${this.config.tableName} AS e ON e.event_id = x.event_id
+                 WHERE e.aggregate_type = ? AND e.aggregate_id = ?)`
+								: ""
+						}
+           LIMIT 1`,
+					...(indexed
+						? [id, this.config.aggregateType, id, this.config.aggregateType, id]
+						: [id, this.config.aggregateType, id]),
+				) as { reason: string } | undefined | null;
+
+				return row?.reason ?? undefined;
+			},
+			catch: (err): DataError =>
+				storageError(`Failed to read the holds of ${id}`, err),
 		});
 	}
 

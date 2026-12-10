@@ -5,7 +5,9 @@ import {
 	type SubjectStatus,
 	declaredPersonalFields,
 	evaluateRetention,
+	isOnHold,
 	isScopedSourceRetention,
+	onHold,
 	parseRetentionDuration,
 	resolveRetentionRule,
 	storageError,
@@ -500,11 +502,28 @@ export const dueRetentionActions = (
 };
 
 /**
+ * What the sweeper leaves alone: a held subject is never forgotten, and a
+ * held aggregate never archived, while the hold stands. Absent, the walk
+ * judges every candidate on its rule alone.
+ */
+export interface RetentionHolds {
+	readonly isSubjectHeld: (
+		subject: string,
+	) => Effect.Effect<boolean, DataError>;
+	readonly isAggregateHeld: (
+		aggregateType: string,
+		aggregateId: string,
+	) => Effect.Effect<boolean, DataError>;
+}
+
+/**
  * Walks the deferred requests whose date has come, then every plan, in
  * pages of `batchSize`, and hands each page's due actions to `onPage`
  * before the next page is read. A subject still under a minimum is left
  * out: a deferred request's date is moved when `moving`, which only a
- * sweep is.
+ * sweep is. A held subject or aggregate is left out the same way, except
+ * a held request whose minimum moved still moves: the date stays true
+ * while the hold stands, so the release completes it on time.
  */
 const walk = <E, R>(
 	plans: ReadonlyArray<RetentionPlan>,
@@ -516,6 +535,7 @@ const walk = <E, R>(
 	onPage: (
 		actions: ReadonlyArray<RetentionAction>,
 	) => Effect.Effect<void, E, R>,
+	held?: RetentionHolds | undefined,
 ): Effect.Effect<void, E | DataError, R> =>
 	Effect.gen(function* () {
 		const seen = new Set<string>();
@@ -532,6 +552,15 @@ const walk = <E, R>(
 
 				if (kept !== undefined) {
 					if (moving) yield* store.redefer(request.subject, kept);
+
+					continue;
+				}
+
+				if (
+					held !== undefined &&
+					(yield* held.isSubjectHeld(request.subject))
+				) {
+					seen.add(request.subject);
 
 					continue;
 				}
@@ -568,6 +597,24 @@ const walk = <E, R>(
 							continue;
 						}
 
+						if (held !== undefined) {
+							if (
+								action.then === "archive" &&
+								(yield* held.isAggregateHeld(...action.aggregate))
+							) {
+								continue;
+							}
+
+							if (
+								action.then !== "archive" &&
+								(yield* held.isSubjectHeld(action.subject))
+							) {
+								seen.add(action.subject);
+
+								continue;
+							}
+						}
+
 						actions.push(action);
 					}
 				}
@@ -593,6 +640,7 @@ export const makeRetentionSweeper = <R>(
 	sources: ReadonlyArray<ErasureSource>,
 	categoryRules: CategoryRetentionRules | undefined,
 	store: RetentionStore<R>,
+	held?: RetentionHolds | undefined,
 ): RetentionSweeper<R> => {
 	const plans = makeRetentionPlans(sources, categoryRules);
 	const keptUntil = makeRetentionKeptUntil(plans, store);
@@ -611,10 +659,18 @@ export const makeRetentionSweeper = <R>(
 
 			const due: Array<RetentionAction> = [];
 
-			yield* walk(plans, store, keptUntil, at, batchSize, false, (actions) =>
-				Effect.sync(() => {
-					due.push(...actions);
-				}),
+			yield* walk(
+				plans,
+				store,
+				keptUntil,
+				at,
+				batchSize,
+				false,
+				(actions) =>
+					Effect.sync(() => {
+						due.push(...actions);
+					}),
+				held,
 			);
 
 			return due;
@@ -626,22 +682,34 @@ export const makeRetentionSweeper = <R>(
 			const at = DateTime.toDateUtc(yield* DateTime.now);
 			const done: Array<RetentionAction> = [];
 
-			yield* walk(plans, store, keptUntil, at, batchSize, true, (actions) =>
-				Effect.gen(function* () {
-					for (const action of actions) {
-						const changed =
-							action.then === "archive"
-								? yield* store.archive(...action.aggregate)
-								: action.then === "forget-deferred"
-									? yield* store.forget(action.subject, deferredForgetOptions)
-									: yield* store.forget(
-											action.subject,
-											retentionForgetOptions(action.aggregate[0]),
-										);
+			yield* walk(
+				plans,
+				store,
+				keptUntil,
+				at,
+				batchSize,
+				true,
+				(actions) =>
+					Effect.gen(function* () {
+						for (const action of actions) {
+							// A hold placed after the walk still stops the action:
+							// the store fails it with `OnHold`, and the sweep
+							// leaves it for after the release.
+							const changed = yield* (
+								action.then === "archive"
+									? store.archive(...action.aggregate)
+									: action.then === "forget-deferred"
+										? store.forget(action.subject, deferredForgetOptions)
+										: store.forget(
+												action.subject,
+												retentionForgetOptions(action.aggregate[0]),
+											)
+							).pipe(Effect.catchIf(isOnHold, () => Effect.succeed(false)));
 
-						if (changed) done.push(action);
-					}
-				}),
+							if (changed) done.push(action);
+						}
+					}),
+				held,
 			);
 
 			return done;
@@ -657,6 +725,14 @@ export interface DeferringErasure<R> {
 		subject: string,
 	) => Effect.Effect<SubjectStatus, DataError>;
 	/**
+	 * The standing hold's reason over the subject — a subject hold, or an
+	 * aggregate hold on one of its aggregates — or undefined when none
+	 * stands. A forgotten subject is never held. Absent, nothing is held.
+	 */
+	readonly heldReasonOf?:
+		| ((subject: string) => Effect.Effect<string | undefined, DataError>)
+		| undefined;
+	/**
 	 * Restricts the subject for the request's reason and actor, and records
 	 * the request deferred until `until`, keeping its first date: answers the
 	 * ledger's entry.
@@ -666,6 +742,20 @@ export interface DeferringErasure<R> {
 		until: Date,
 		options: ForgetOptions,
 	) => Effect.Effect<ErasureRequest, DataError, R>;
+	/**
+	 * Records the refused request deferred until `until` — the end of a
+	 * minimum, or now — keeping its first date, so the ledger shows it held
+	 * while the hold stands and the first sweep after the release completes
+	 * it. Restricts nothing. Absent, the request is not recorded before the
+	 * `OnHold` failure.
+	 */
+	readonly recordHeld?:
+		| ((
+				subject: string,
+				until: Date,
+				options: ForgetOptions,
+		  ) => Effect.Effect<ErasureRequest, DataError, R>)
+		| undefined;
 	/** Forgets the subject, its minimum already judged. */
 	readonly forget: (
 		subject: string,
@@ -674,9 +764,13 @@ export interface DeferringErasure<R> {
 }
 
 /**
- * `forget` as every store offers it: inside a minimum, at the clock's now,
- * it restricts the subject and defers the request instead of erasing; a
- * subject already forgotten is forgotten again, which changes nothing.
+ * `forget` as every store offers it: under a hold it records the request
+ * deferred — until its minimum ends, or now — and fails with `OnHold`,
+ * leaving the data alone, so the first sweep after the release erases it;
+ * inside a minimum, at
+ * the clock's now, it restricts the subject and defers the request instead
+ * of erasing; a subject already forgotten is forgotten again, which changes
+ * nothing.
  */
 export const forgetOrDefer =
 	<R>(parts: DeferringErasure<R>) =>
@@ -685,26 +779,38 @@ export const forgetOrDefer =
 		options: ForgetOptions,
 	): Effect.Effect<ForgetOutcome, DataError, R> =>
 		Effect.gen(function* () {
-			const at = DateTime.toDateUtc(yield* DateTime.now);
-			const until = yield* parts.keptUntil(subject, at);
+			if ((yield* parts.subjectStatus(subject)) !== "forgotten") {
+				const held =
+					parts.heldReasonOf === undefined
+						? undefined
+						: yield* parts.heldReasonOf(subject);
 
-			if (
-				until !== undefined &&
-				(yield* parts.subjectStatus(subject)) !== "forgotten"
-			) {
-				const request = yield* parts.defer(subject, until, options);
+				const at = DateTime.toDateUtc(yield* DateTime.now);
+				const until = yield* parts.keptUntil(subject, at);
 
-				return {
-					status: "deferred",
-					subject,
-					until: until.toISOString(),
-					restricted: true,
-					requestedAt: request.requestedAt,
-					forgottenAt: undefined,
-					appended: false,
-					snapshotsDeleted: 0,
-					tagsDeleted: 0,
-				} as const;
+				if (held !== undefined) {
+					if (parts.recordHeld !== undefined) {
+						yield* parts.recordHeld(subject, until ?? at, options);
+					}
+
+					return yield* Effect.fail(onHold({ subject, reason: held }));
+				}
+
+				if (until !== undefined) {
+					const request = yield* parts.defer(subject, until, options);
+
+					return {
+						status: "deferred",
+						subject,
+						until: until.toISOString(),
+						restricted: true,
+						requestedAt: request.requestedAt,
+						forgottenAt: undefined,
+						appended: false,
+						snapshotsDeleted: 0,
+						tagsDeleted: 0,
+					} as const;
+				}
 			}
 
 			return yield* parts.forget(subject, options);

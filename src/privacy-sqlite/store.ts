@@ -16,6 +16,7 @@ import {
 import { Effect, Layer } from "effect";
 import { makeSqliteKeyAccess, prepareSqliteBatchKey } from "./append";
 import {
+	DEFAULT_RETENTION_HOLDS_TABLE,
 	DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
 	type Row,
 	type SqliteSubjectKeysSchemaOptions,
@@ -41,11 +42,15 @@ const makeStore = (
 	db: Adapter,
 	tableName?: string,
 	restrictionsTableName?: string,
+	holdsTableName?: string,
 ): SubjectKeyStore => {
 	const table = tableOf(tableName);
 	const restrictionsTable = tableOf(
 		restrictionsTableName ?? DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
 	);
+
+	const holdsName = holdsTableName ?? DEFAULT_RETENTION_HOLDS_TABLE;
+	const holdsTable = tableOf(holdsName);
 
 	const attempt = <A>(message: string, f: () => Promise<A>) =>
 		Effect.tryPromise({ try: f, catch: (e) => storageError(message, e) });
@@ -153,6 +158,24 @@ const makeStore = (
 						)
 					).length > 0,
 			),
+		isHeld: (subject) =>
+			attempt(`Failed to read the hold of ${subject}`, async () => {
+				const tables = await db.all(
+					`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
+					[holdsName],
+				);
+
+				if (tables.length === 0) return false;
+
+				return (
+					(
+						await db.all(
+							`SELECT subject FROM ${holdsTable} WHERE subject = ?`,
+							[subject],
+						)
+					).length > 0
+				);
+			}),
 	};
 };
 
@@ -182,6 +205,7 @@ export const layerSqliteSubjectKeyStore = (
 				},
 				options.table,
 				options.restrictionsTable,
+				options.holdsTable,
 			),
 		),
 	);
@@ -199,6 +223,7 @@ export const layerSqliteAsyncSubjectKeyStore = (
 				},
 				options.table,
 				options.restrictionsTable,
+				options.holdsTable,
 			),
 		),
 	);

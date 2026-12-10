@@ -77,6 +77,13 @@ export interface SubjectKeyStore {
 		| ((subject: string) => Effect.Effect<boolean, DataError>)
 		| undefined;
 	/**
+	 * Whether a retention hold currently stands over `subject`. Absent on
+	 * stores that do not track holds: nothing is held there.
+	 */
+	readonly isHeld?:
+		| ((subject: string) => Effect.Effect<boolean, DataError>)
+		| undefined;
+	/**
 	 * The connection the store writes through, where it has one: an erasure
 	 * compares it with its own, and refuses keys it cannot destroy in the
 	 * transaction that appends the marker.

@@ -13,6 +13,7 @@ import { Effect, Layer } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 import {
+	DEFAULT_RETENTION_HOLDS_TABLE,
 	DEFAULT_SUBJECT_KEYS_TABLE,
 	DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
 } from "./schema";
@@ -22,6 +23,8 @@ export interface PgSubjectKeyStoreOptions {
 	readonly table?: string | undefined;
 	/** The restricted-subjects table; `subject_restrictions` by default. */
 	readonly restrictionsTable?: string | undefined;
+	/** The retention holds table; `retention_holds` by default. */
+	readonly holdsTable?: string | undefined;
 }
 
 /**
@@ -94,6 +97,9 @@ export const makePgSubjectKeyStore = Effect.fnUntraced(function* (
 		options.restrictionsTable ?? DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
 	);
 
+	const holdsTableName = options.holdsTable ?? DEFAULT_RETENTION_HOLDS_TABLE;
+	const holdsTable = sql(holdsTableName);
+
 	const quoted = quoteIdentifier(tableName);
 	const columns = sql.literal(COLUMNS);
 
@@ -136,6 +142,22 @@ export const makePgSubjectKeyStore = Effect.fnUntraced(function* (
 				asDataError(`Failed to read the restriction of ${subject}`),
 				Effect.map((rows) => rows.length > 0),
 			),
+		isHeld: (subject) =>
+			Effect.gen(function* () {
+				const [present] = yield* sql<{ readonly present: boolean }>`
+					SELECT to_regclass(${sql.literal(`'${quoteIdentifier(holdsTableName).replaceAll("'", "''")}'`)}) IS NOT NULL AS present
+				`.pipe(asDataError(`Failed to look for the holds of ${subject}`));
+
+				if (present?.present !== true) return false;
+
+				return yield* sql<{ readonly subject: string }>`
+					SELECT subject FROM ${holdsTable}
+					WHERE subject = ${subject}
+				`.pipe(
+					asDataError(`Failed to read the hold of ${subject}`),
+					Effect.map((rows) => rows.length > 0),
+				);
+			}),
 		insert: (row) => {
 			const insert = sql<{ readonly version: number }>`
 				INSERT INTO ${table}

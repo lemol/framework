@@ -7,6 +7,8 @@ export const DEFAULT_SUBJECT_KEYS_TABLE = "subject_keys";
 
 export const DEFAULT_SUBJECT_RESTRICTIONS_TABLE = "subject_restrictions";
 
+export const DEFAULT_RETENTION_HOLDS_TABLE = "retention_holds";
+
 export interface PgSubjectKeysSchemaOptions {
 	/** The wrapped-key table; `subject_keys` by default. */
 	readonly table?: string | undefined;
@@ -60,6 +62,38 @@ export const makePgSubjectRestrictionsTableSql = (
 		actor text NOT NULL
 	)`,
 ];
+
+/**
+ * The retention holds table, beside the restrictions: one row while a hold
+ * stands, over a subject or over an aggregate — exactly one of the two.
+ * A subject hold names it in `subject`; an aggregate hold in
+ * `aggregate_type` and `aggregate_id`.
+ */
+export const makePgRetentionHoldsTableSql = (
+	table: string = DEFAULT_RETENTION_HOLDS_TABLE,
+): ReadonlyArray<string> => {
+	const bare = table.split(".").at(-1) ?? table;
+
+	return [
+		`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(table)} (
+			subject text,
+			aggregate_type text,
+			aggregate_id text,
+			reason text NOT NULL,
+			actor text NOT NULL,
+			placed_at timestamptz NOT NULL,
+			CONSTRAINT retention_hold_target CHECK (
+				(subject IS NOT NULL AND aggregate_type IS NULL AND aggregate_id IS NULL)
+				OR (subject IS NULL AND aggregate_type IS NOT NULL AND aggregate_id IS NOT NULL)
+			),
+			CONSTRAINT retention_hold_subject UNIQUE (subject),
+			CONSTRAINT retention_hold_aggregate UNIQUE (aggregate_type, aggregate_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS ${quoteIdentifier(`${bare}_aggregate`)}
+			ON ${quoteIdentifier(table)} (aggregate_type, aggregate_id)
+			WHERE subject IS NULL`,
+	];
+};
 
 /**
  * Creates the wrapped-key and restriction tables if they are missing. Safe to

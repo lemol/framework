@@ -957,8 +957,9 @@ What it asks of the application, and refuses otherwise:
   open with its `age`, so a deadline of a month can be watched. Each entry's
   `status` is `open`, `deferred` (until its `deferredUntil`: a retention rule's
   `keepAtLeast` holds the data, so `forget` restricted the subject and the
-  sweeper erases on that date) or `done`. The ledger holds a subject's id and
-  dates, nothing else.
+  sweeper erases on that date), `held` (a hold stands over the subject:
+  `heldReason` says which, and the request runs once it is released) or
+  `done`. The ledger holds a subject's id and dates, nothing else.
 - **The evidence.** `verifyForgotten` answers with what of the subject the
   framework's own tables still hold, by the subject index, read off the stored
   values themselves: an event whose value at one of the subject's paths is in
@@ -1113,6 +1114,98 @@ yield* erasure.liftRestriction("cus-1", {
   not intercept queries against application read-model tables; use the
   projection's `restrict`/`liftRestriction` hooks to flag or hide rows, or
   check `subjectStatus(subject)` on query paths the framework does not see.
+
+### Ending data on a schedule
+
+Data kept "no longer than necessary" (GDPR Art. 5(1)(e)) needs something that
+ends it without anyone asking, and some data must be kept a while first. A
+source states how long, counted from what, and then what:
+
+```ts
+const customerSource = {
+  aggregateType: "Customer",
+  events: Schema.toCodecJson(CustomerEvent),
+  schemaVersion: 1,
+  subject: "id",
+  protect: encrypted(),
+  retention: {
+    // Invoices are kept seven years; then the customer is forgotten.
+    keepAtLeast: "7 years",
+    after: "7 years",
+    from: { event: "AccountClosed" },
+    then: "forget-subject",
+  },
+} as const;
+
+const erasure = yield* makePgErasure({ sources: [customerSource] });
+
+yield* erasure.retentionDue(); // what a sweep would do now, doing none of it
+yield* erasure.sweepRetention(); // does it, and answers what it changed
+
+yield* erasure.forget("cus-1", { reason: "erasure request", actor: "dpo-1" });
+// { status: "deferred", until: "2033-03-01T00:00:00.000Z", restricted: true, … }
+
+yield* erasure.placeHold({ subject: "cus-2" }, { reason: "claim 2026-114", actor: "legal-1" });
+yield* erasure.forget("cus-2", { reason: "erasure request", actor: "dpo-1" });
+// fails: { _tag: "OnHold", subject: "cus-2", reason: "claim 2026-114" }
+```
+
+- **The rule.** `after` is how long, in calendar units (`"30 days"`, `"6
+  months"`, `"7 years"`), from `from`: the event's own instant (`"event"`),
+  the aggregate's last event (`"last-event"`), or a closing event the source
+  names (`{ event: "AccountClosed" }`) — which, while the aggregate has none,
+  falls back to its last event, so a rule always ends somewhere. `then` is
+  `"forget-subject"` (the subject's key is destroyed, as `forget` does) or
+  `"archive"` (the aggregate leaves the hot path). A rule never deletes an
+  event: a consumer behind it still finds it at its position. Tombstoning stays
+  a person's act, after the domain says goodbye. A source may instead carry
+  `{ default, byCategory }`, and the erasure a `retention` by category across
+  every source; `describePersonalData` lists each field's rule. A source with
+  declared fields and no rule logs a warning when the erasure starts.
+- **The sweeper.** `sweepRetention({ batchSize })` reads the aggregates in
+  pages (100 by default) and acts on each page before reading the next. Run
+  it from every instance on a schedule of your own, as you prune idempotency
+  keys: two nodes sweeping at once forget a subject once, and each change is
+  answered by the run that made it. `retentionDue({ at })` lists what a run at
+  `at` would do. Both are on every store: Postgres on both drivers, SQLite,
+  D1 and the other asynchronous SQLite stores.
+- **What it does not reach.** The sweeper ends what the framework stores: the
+  events' readable values, by destroying keys, and the archived flag.
+  A forgotten subject's snapshots and personal tags go too, as with
+  `forget`. Read models, mail already sent, exports, a partner's copy, logs
+  and backups are the application's: a projection follows the
+  `SubjectForgotten` marker like any other; a backup ages out on its own
+  retention, which should be no longer than the erasure deadline.
+- **A minimum.** `keepAtLeast` keeps the data that long, whatever is asked.
+  `forget` inside it does not fail and does not erase: it restricts the
+  subject (see [Restricting processing](#restricting-processing)), records
+  the request in the ledger as deferred until the minimum ends, and answers
+  `{ status: "deferred", until, restricted: true }`. The sweeper completes
+  it on that date, and moves the date if a later minimum now holds the
+  subject.
+- **A hold.** `placeHold({ subject } | { aggregate: [type, id] }, { reason,
+  actor })` and `releaseHold` each append a marker to the framework's
+  `$subject` stream (`SubjectHoldPlaced`, `SubjectHoldReleased`), so the
+  record of holds is in the log. While one stands, `forget`, the sweeper,
+  `tombstone`, `redactPgEvent`/`redactSqliteEvent` and a key's expiry leave
+  the data alone: each fails with `OnHold`, naming the subject or aggregate
+  and the reason, except the sweeper, which skips it, and a key past its end,
+  which stays readable and is not destroyed. A `forget` refused by a hold is
+  recorded deferred, and the ledger shows it `held`; on release the first
+  sweep erases it, or on its minimum's date when that is later. A hold and a
+  racing erasure are serialised: on Postgres by the subject's lock, which
+  both take before they read; on SQLite by the transaction, or on an
+  asynchronous store by a guard in the erasure's batch. A reason names the
+  dispute, never the person.
+- **How long is the application's decision.** The framework carries out the
+  periods it is given; it does not know what a tax law, a contract or a
+  regulator asks of a given business, and it offers no defaults. Choosing the
+  periods, and who may place a hold, is the controller's.
+
+[`examples/pg-retention`](examples/pg-retention/main.ts) runs three
+customers on a test clock: one past the rule and swept, one who asks early
+and is deferred then erased, and one held, refused, and erased once the hold
+is released.
 
 ### Pseudonyms and opaque ids
 
@@ -1364,7 +1457,10 @@ table) holding the aggregate type, the id and when. From then on `load`,
 used again, even to start over. On D1 the marker and the deletions go in one
 batch instead. Every other aggregate, the log's order and
 every checkpoint are untouched; the deleted positions are simply gone.
-Tombstoning twice is a no-op.
+Tombstoning twice is a no-op. While a retention hold stands over the
+aggregate, its id or anyone its events name (see [Ending data on a
+schedule](#ending-data-on-a-schedule)), `tombstone` changes nothing and fails
+with `OnHold`.
 
 **Say goodbye first.** A consumer that has not yet read a tombstoned
 aggregate's events never will, and one behind an archived aggregate's events

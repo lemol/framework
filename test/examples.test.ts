@@ -321,6 +321,28 @@ describe("examples", () => {
 				expect(result.exitCode).toBe(0);
 			});
 
+			it(`pg-retention runs on the ${driver} driver`, async () => {
+				const result = await runOnPg(
+					"examples/pg-retention/main.ts",
+					"example_pg_retention",
+					driver,
+				);
+
+				expect(result.output).toContain(
+					"cus-2 asks early: deferred until 2027-01-01T00:00:00.000Z, restricted: restricted",
+				);
+				expect(result.output).toContain("cus-3 asks: OnHold (claim 2026-114)");
+				expect(result.output).toContain("ledger: cus-2 deferred, cus-3 held");
+				expect(result.output).toContain(
+					"2028-01-01 sweep: forget-subject cus-1; cus-3 still reads Cy",
+				);
+				expect(result.output).toContain("after release: forget-deferred cus-3");
+				expect(result.output).toContain(
+					"retention: swept by rule, deferred, held",
+				);
+				expect(result.exitCode).toBe(0);
+			}, 60_000);
+
 			it(`pg-tamper runs on the ${driver} driver`, async () => {
 				const result = await runOnPg(
 					"examples/pg-tamper/main.ts",

@@ -1,5 +1,8 @@
 import {
 	type DataError,
+	type Hold,
+	type HoldReleased,
+	type HoldTarget,
 	type Projection,
 	type StoredEvent,
 	type SubjectStatus,
@@ -10,6 +13,7 @@ import {
 	isForgottenMarker,
 	isSubjectMarker,
 	makeEventMetadata,
+	onHold,
 	projectionVersionName,
 	serializationError,
 	storageError,
@@ -64,6 +68,9 @@ import {
 	erasureRequestOf,
 	forgottenMarker,
 	hasKeptReference,
+	holdPlacedMarker,
+	holdReleasedMarker,
+	holdStreamOf,
 	inlineCorrectFailed,
 	inlineForgetFailed,
 	isKeptApartProtection,
@@ -87,8 +94,10 @@ import { SqlClient } from "effect/sql/SqlClient";
 import type { Fragment } from "effect/sql/Statement";
 import { DEFAULT_KEPT_VALUES_TABLE } from "./kept-apart";
 import {
+	DEFAULT_RETENTION_HOLDS_TABLE,
 	DEFAULT_SUBJECT_KEYS_TABLE,
 	DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
+	makePgRetentionHoldsTableSql,
 	makePgSubjectRestrictionsTableSql,
 } from "./schema";
 
@@ -108,6 +117,8 @@ export interface PgErasureOptions<P> extends ErasureOptions<P> {
 	readonly keptValuesTable?: string | undefined;
 	/** The restricted-subjects table; `subject_restrictions` by default. */
 	readonly restrictionsTable?: string | undefined;
+	/** The retention holds table; `retention_holds` by default. */
+	readonly holdsTable?: string | undefined;
 	/** Snapshot tables to clear; `["snapshots"]` by default. */
 	readonly snapshotsTables?: ReadonlyArray<string> | undefined;
 	/** The bus's projection versions table, for an inline version's handover. */
@@ -206,6 +217,7 @@ export const installPgErasure = (options: {
 	readonly eventsTable?: string | undefined;
 	readonly ledgerTable?: string | undefined;
 	readonly restrictionsTable?: string | undefined;
+	readonly holdsTable?: string | undefined;
 }): Effect.Effect<void, DataError, SqlClient> =>
 	Effect.gen(function* () {
 		const sql = (yield* SqlClient).withoutTransforms();
@@ -225,6 +237,7 @@ export const installPgErasure = (options: {
 			...makePgSubjectsCoverageSql(eventsTableName),
 			...makePgErasureLedgerSql(options.ledgerTable),
 			...makePgSubjectRestrictionsTableSql(options.restrictionsTable),
+			...makePgRetentionHoldsTableSql(options.holdsTable),
 		];
 
 		const sweep = (
@@ -502,6 +515,8 @@ export const makePgErasure = <
 			options.restrictionsTable ?? DEFAULT_SUBJECT_RESTRICTIONS_TABLE;
 
 		const restrictionsTable = sql(restrictionsTableName);
+		const holdsTableName = options.holdsTable ?? DEFAULT_RETENTION_HOLDS_TABLE;
+		const holdsTable = sql(holdsTableName);
 		const ledger = sql(options.ledgerTable ?? DEFAULT_LEDGER_TABLE);
 		const personalTagsName = personalTagsTableName(eventsTableName);
 		const personalTags = sql(personalTagsName);
@@ -659,7 +674,11 @@ export const makePgErasure = <
 					: Effect.void,
 		);
 
-		const toRequest = (row: LedgerRow, now: number): ErasureRequest =>
+		const toRequest = (
+			row: LedgerRow,
+			now: number,
+			heldReason?: string | undefined,
+		): ErasureRequest =>
 			erasureRequestOf(
 				{
 					subject: row.subject,
@@ -670,6 +689,7 @@ export const makePgErasure = <
 						row.deferred_until == null
 							? undefined
 							: new Date(row.deferred_until),
+					heldReason,
 				},
 				now,
 			);
@@ -681,6 +701,118 @@ export const makePgErasure = <
 			JOIN ${index} AS x ON x.event_id = e.event_id
 			WHERE x.subject = ${subject}
 		`;
+
+		interface HoldRow {
+			readonly subject: string | null;
+			readonly aggregate_type: string | null;
+			readonly aggregate_id: string | null;
+			readonly reason: string;
+			readonly actor: string;
+			readonly placed_at: Date | string;
+		}
+
+		// The holds table is installed beside the restrictions; a positive
+		// answer is cached, an absence is asked again.
+		let holdsPresentCached = false;
+
+		const holdsPresent: Effect.Effect<boolean, DataError> = Effect.gen(
+			function* () {
+				if (holdsPresentCached) return true;
+
+				const [found] = yield* sql<{ readonly present: boolean }>`
+					SELECT to_regclass(${literal(holdsTableName)}) IS NOT NULL AS present
+				`.pipe(asDataError("Failed to look for the retention holds"));
+
+				if (found?.present === true) {
+					holdsPresentCached = true;
+
+					return true;
+				}
+
+				return false;
+			},
+		);
+
+		const findSubjectHold = (subject: string) =>
+			sql<HoldRow>`
+				SELECT subject, aggregate_type, aggregate_id, reason, actor, placed_at
+				FROM ${holdsTable}
+				WHERE subject = ${subject}
+			`.pipe(asDataError(`Failed to read the hold of ${subject}`));
+
+		const findAggregateHold = (aggregateType: string, aggregateId: string) =>
+			sql<HoldRow>`
+				SELECT subject, aggregate_type, aggregate_id, reason, actor, placed_at
+				FROM ${holdsTable}
+				WHERE aggregate_type = ${aggregateType} AND aggregate_id = ${aggregateId}
+			`.pipe(
+				asDataError(
+					`Failed to read the hold of ${aggregateType}/${aggregateId}`,
+				),
+			);
+
+		/**
+		 * The standing hold's reason over the subject: its own hold, or one
+		 * over an aggregate the subject index names for it. A forgotten
+		 * subject is never held. Best-effort outside a transaction; the
+		 * guarded operations check again under the subject's lock.
+		 */
+		const heldReasonOf = (
+			subject: string,
+		): Effect.Effect<string | undefined, DataError> =>
+			Effect.gen(function* () {
+				if (!(yield* holdsPresent)) return undefined;
+
+				const [direct] = yield* findSubjectHold(subject);
+
+				if (direct !== undefined) return direct.reason;
+
+				const [indexed] = yield* sql<{ readonly present: boolean }>`
+					SELECT to_regclass(${literal(subjectsTable)}) IS NOT NULL AS present
+				`.pipe(asDataError("Failed to look for the subject index"));
+
+				if (indexed?.present !== true) return undefined;
+
+				const aggregates = (yield* aggregatesOf(subject).pipe(
+					asDataError(`Failed to read the aggregates of ${subject}`),
+				)) as ReadonlyArray<{
+					readonly aggregate_type: string;
+					readonly aggregate_id: string;
+				}>;
+
+				for (const aggregate of aggregates) {
+					const [hold] = yield* findAggregateHold(
+						aggregate.aggregate_type,
+						aggregate.aggregate_id,
+					);
+
+					if (hold !== undefined) return hold.reason;
+				}
+
+				return undefined;
+			});
+
+		const isSubjectHeld = (
+			subject: string,
+		): Effect.Effect<boolean, DataError> =>
+			Effect.map(heldReasonOf(subject), (reason) => reason !== undefined);
+
+		const isAggregateHeld = (
+			aggregateType: string,
+			aggregateId: string,
+		): Effect.Effect<boolean, DataError> =>
+			Effect.gen(function* () {
+				if (!(yield* holdsPresent)) return false;
+
+				const [hold] = yield* findAggregateHold(aggregateType, aggregateId);
+
+				return hold !== undefined;
+			});
+
+		const findHold = (target: HoldTarget) =>
+			"subject" in target
+				? findSubjectHold(target.subject)
+				: findAggregateHold(target.aggregate[0], target.aggregate[1]);
 
 		/** The inline projections this transaction feeds, admitted before it writes. */
 		const admitted = Effect.gen(function* () {
@@ -752,7 +884,9 @@ export const makePgErasure = <
 			eventType:
 				| "SubjectForgotten"
 				| "SubjectRestricted"
-				| "SubjectRestrictionLifted",
+				| "SubjectRestrictionLifted"
+				| "SubjectHoldPlaced"
+				| "SubjectHoldReleased",
 			payload: Schema.Json,
 			actor: string,
 		) =>
@@ -846,18 +980,30 @@ export const makePgErasure = <
 							`.pipe(
 								asDataError(`Failed to lock the kept values of ${subject}`),
 							);
-
-							yield* sql`
-								DELETE FROM ${keptValues} WHERE subject = ${subject}
-							`.pipe(
-								asDataError(`Failed to delete the kept values of ${subject}`),
-							);
 						}
 
 						// Serialize lifecycle transitions for this subject even before a key exists.
 						yield* sql`SELECT pg_advisory_xact_lock(hashtext(${`${forgottenStream}/${subject}`}))`.pipe(
 							asDataError(`Failed to lock lifecycle of ${subject}`),
 						);
+
+						// A hold stops every guarded change before its first
+						// write: `placeHold` takes this same lock in its own
+						// transaction, so one committed before this check is
+						// seen here, and one after waits for this commit.
+						const held = yield* heldReasonOf(subject);
+
+						if (held !== undefined) {
+							return yield* Effect.fail(onHold({ subject, reason: held }));
+						}
+
+						if (needsValues) {
+							yield* sql`
+								DELETE FROM ${keptValues} WHERE subject = ${subject}
+							`.pipe(
+								asDataError(`Failed to delete the kept values of ${subject}`),
+							);
+						}
 
 						if (needsKeys) {
 							const [keysPresent] = yield* sql<{ readonly present: boolean }>`
@@ -1006,7 +1152,7 @@ export const makePgErasure = <
 					RETURNING subject, requested_at, forgotten_at, deferred_until
 				`.pipe(asDataError(`Failed to record the request of ${subject}`));
 
-				return toRequest(rows[0]!, now);
+				return toRequest(rows[0]!, now, yield* heldReasonOf(subject));
 			});
 
 		const erasureRequests: Erasure["erasureRequests"] = (listOptions) =>
@@ -1014,14 +1160,14 @@ export const makePgErasure = <
 				const now = yield* Clock.currentTimeMillis;
 				const status = listOptions?.status ?? "all";
 
+				// Held is derived from the holds table, not stored: every
+				// unforgotten row is read, marked, and then filtered.
 				const where =
-					status === "open"
-						? sql`WHERE forgotten_at IS NULL AND deferred_until IS NULL`
-						: status === "deferred"
-							? sql`WHERE forgotten_at IS NULL AND deferred_until IS NOT NULL`
-							: status === "met" || status === "done"
-								? sql`WHERE forgotten_at IS NOT NULL`
-								: sql``;
+					status === "met" || status === "done"
+						? sql`WHERE forgotten_at IS NOT NULL`
+						: status === "all"
+							? sql``
+							: sql`WHERE forgotten_at IS NULL`;
 
 				const rows = yield* sql<LedgerRow>`
 					SELECT subject, requested_at, forgotten_at, deferred_until FROM ${ledger}
@@ -1029,7 +1175,26 @@ export const makePgErasure = <
 					ORDER BY requested_at, subject
 				`.pipe(asDataError("Failed to read the erasure requests"));
 
-				return rows.map((row) => toRequest(row, now));
+				const entries: Array<ErasureRequest> = [];
+
+				for (const row of rows) {
+					const held =
+						row.forgotten_at === null
+							? yield* heldReasonOf(row.subject)
+							: undefined;
+
+					const entry = toRequest(row, now, held);
+
+					if (
+						status === "all" ||
+						status === entry.status ||
+						(status === "met" && entry.status === "done")
+					) {
+						entries.push(entry);
+					}
+				}
+
+				return entries;
 			});
 
 		const verifyForgotten: Erasure["verifyForgotten"] = (subject) =>
@@ -1192,11 +1357,16 @@ export const makePgErasure = <
 					WHERE subject = ${subject}
 				`.pipe(asDataError(`Failed to read the request of ${subject}`));
 
+				const held =
+					entry[0] === undefined || entry[0].forgotten_at !== null
+						? undefined
+						: yield* heldReasonOf(subject);
+
 				return {
 					subject,
 					remaining,
 					request:
-						entry[0] === undefined ? undefined : toRequest(entry[0], now),
+						entry[0] === undefined ? undefined : toRequest(entry[0], now, held),
 				};
 			});
 
@@ -1925,16 +2095,30 @@ export const makePgErasure = <
 					(done) => done.appended,
 				),
 			archive: (aggregateType, aggregateId) =>
-				sql`
-					UPDATE ${events} SET archived = true
-					WHERE aggregate_type = ${aggregateType}
-						AND aggregate_id = ${aggregateId}
-						AND archived = false
-					RETURNING 1 AS archived
-				`.pipe(
-					Effect.map((rows) => rows.length > 0),
-					asDataError(`Failed to archive ${aggregateType} ${aggregateId}`),
-				),
+				Effect.gen(function* () {
+					// A hold placed after the walk still stops the action.
+					if (yield* isAggregateHeld(aggregateType, aggregateId)) {
+						const [hold] = yield* findAggregateHold(aggregateType, aggregateId);
+
+						return yield* Effect.fail(
+							onHold({
+								aggregate: [aggregateType, aggregateId],
+								reason: hold?.reason ?? "on hold",
+							}),
+						);
+					}
+
+					return yield* sql`
+						UPDATE ${events} SET archived = true
+						WHERE aggregate_type = ${aggregateType}
+							AND aggregate_id = ${aggregateId}
+							AND archived = false
+						RETURNING 1 AS archived
+					`.pipe(
+						Effect.map((rows) => rows.length > 0),
+						asDataError(`Failed to archive ${aggregateType} ${aggregateId}`),
+					);
+				}),
 		};
 
 		const sweeper = yield* Effect.try({
@@ -1943,6 +2127,10 @@ export const makePgErasure = <
 					options.sources,
 					options.retention,
 					retentionStore,
+					{
+						isSubjectHeld,
+						isAggregateHeld,
+					},
 				),
 			catch: (error) =>
 				storageError(
@@ -1951,6 +2139,43 @@ export const makePgErasure = <
 				),
 		});
 
+		const recordHeld: (
+			subject: string,
+			until: Date,
+		) => Effect.Effect<
+			ErasureRequest,
+			DataError,
+			InlineProjectionServices<P>
+		> = (subject, until) =>
+			transactional(
+				sql,
+				`Failed to record the held request of ${subject}`,
+			)(
+				Effect.gen(function* () {
+					yield* sql`SELECT pg_advisory_xact_lock(hashtext(${`${forgottenStream}/${subject}`}))`.pipe(
+						asDataError(`Failed to lock lifecycle of ${subject}`),
+					);
+
+					const nowMillis = yield* Clock.currentTimeMillis;
+					const now = new Date(nowMillis).toISOString();
+
+					// A request met already keeps its dates.
+					const rows = yield* sql<LedgerRow>`
+						INSERT INTO ${ledger} AS l (subject, requested_at, deferred_until)
+						VALUES (${subject}, ${now}::timestamptz, ${until.toISOString()}::timestamptz)
+						ON CONFLICT (subject) DO UPDATE SET deferred_until = CASE
+							WHEN l.forgotten_at IS NULL THEN excluded.deferred_until
+							ELSE l.deferred_until
+						END
+						RETURNING subject, requested_at, forgotten_at, deferred_until
+					`.pipe(
+						asDataError(`Failed to record the held request of ${subject}`),
+					);
+
+					return toRequest(rows[0]!, nowMillis, yield* heldReasonOf(subject));
+				}),
+			);
+
 		const forget: Erasure<InlineProjectionServices<P>>["forget"] =
 			forgetOrDefer({
 				keptUntil: makeRetentionKeptUntil(
@@ -1958,6 +2183,8 @@ export const makePgErasure = <
 					retentionStore,
 				),
 				subjectStatus,
+				heldReasonOf,
+				recordHeld,
 				// The restriction and the deferral commit together.
 				defer: (subject, until, forgetOptions) =>
 					transactional(
@@ -1987,6 +2214,154 @@ export const makePgErasure = <
 					forgetWith(subject, forgetOptions, {}),
 			});
 
+		const placeHold: Erasure<InlineProjectionServices<P>>["placeHold"] = (
+			target,
+			holdOptions,
+		) =>
+			transactional(
+				sql,
+				"Failed to place the hold",
+			)(
+				Effect.gen(function* () {
+					if (!(yield* holdsPresent)) {
+						return yield* Effect.fail(
+							storageError(
+								`The retention holds table ${holdsTableName} is missing: create it with installPgErasure()`,
+								undefined,
+							),
+						);
+					}
+
+					const stream = holdStreamOf(target);
+
+					yield* sql`SELECT pg_advisory_xact_lock(hashtext(${`${forgottenStream}/${stream}`}))`.pipe(
+						asDataError("Failed to lock the hold"),
+					);
+
+					if (
+						"subject" in target &&
+						(yield* subjectStatus(target.subject)) === "forgotten"
+					) {
+						return yield* Effect.fail(
+							subjectForgotten(forgottenStream, target.subject),
+						);
+					}
+
+					const [existing] = yield* findHold(target);
+					const now = new Date(yield* Clock.currentTimeMillis).toISOString();
+
+					if (existing !== undefined) {
+						return {
+							stream,
+							...("subject" in target
+								? { subject: target.subject }
+								: { aggregate: target.aggregate }),
+							reason: existing.reason,
+							actor: existing.actor,
+							placedAt: new Date(existing.placed_at).toISOString(),
+							appended: false,
+						} satisfies Hold;
+					}
+
+					if ("subject" in target) {
+						yield* sql`
+							INSERT INTO ${holdsTable} (subject, aggregate_type, aggregate_id, reason, actor, placed_at)
+							VALUES (${target.subject}, NULL, NULL, ${holdOptions.reason}, ${holdOptions.actor}, ${now}::timestamptz)
+						`.pipe(asDataError("Failed to place the hold"));
+					} else {
+						yield* sql`
+							INSERT INTO ${holdsTable} (subject, aggregate_type, aggregate_id, reason, actor, placed_at)
+							VALUES (NULL, ${target.aggregate[0]}, ${target.aggregate[1]}, ${holdOptions.reason}, ${holdOptions.actor}, ${now}::timestamptz)
+						`.pipe(asDataError("Failed to place the hold"));
+					}
+
+					const markers = yield* readSubjectStream(stream);
+
+					yield* appendSubjectMarker(
+						stream,
+						markers.nextVersion,
+						"SubjectHoldPlaced",
+						holdPlacedMarker(target, holdOptions),
+						holdOptions.actor,
+					);
+
+					return {
+						stream,
+						...("subject" in target
+							? { subject: target.subject }
+							: { aggregate: target.aggregate }),
+						reason: holdOptions.reason,
+						actor: holdOptions.actor,
+						placedAt: now,
+						appended: true,
+					} satisfies Hold;
+				}),
+			);
+
+		const releaseHold: Erasure<InlineProjectionServices<P>>["releaseHold"] = (
+			target,
+			holdOptions,
+		) =>
+			transactional(
+				sql,
+				"Failed to release the hold",
+			)(
+				Effect.gen(function* () {
+					if (!(yield* holdsPresent)) {
+						return yield* Effect.fail(
+							storageError(
+								`The retention holds table ${holdsTableName} is missing: create it with installPgErasure()`,
+								undefined,
+							),
+						);
+					}
+
+					const stream = holdStreamOf(target);
+
+					yield* sql`SELECT pg_advisory_xact_lock(hashtext(${`${forgottenStream}/${stream}`}))`.pipe(
+						asDataError("Failed to lock the hold"),
+					);
+
+					const [standing] = yield* findHold(target);
+					const now = new Date(yield* Clock.currentTimeMillis).toISOString();
+
+					if (standing === undefined) {
+						return {
+							stream,
+							releasedAt: now,
+							appended: false,
+						} satisfies HoldReleased;
+					}
+
+					if ("subject" in target) {
+						yield* sql`
+							DELETE FROM ${holdsTable} WHERE subject = ${target.subject}
+						`.pipe(asDataError("Failed to release the hold"));
+					} else {
+						yield* sql`
+							DELETE FROM ${holdsTable}
+							WHERE aggregate_type = ${target.aggregate[0]} AND aggregate_id = ${target.aggregate[1]}
+						`.pipe(asDataError("Failed to release the hold"));
+					}
+
+					const markers = yield* readSubjectStream(stream);
+
+					yield* appendSubjectMarker(
+						stream,
+						markers.nextVersion,
+						"SubjectHoldReleased",
+						holdReleasedMarker(target, holdOptions),
+						holdOptions.actor,
+					);
+
+					return {
+						stream,
+						releasedAt: now,
+						appended: true,
+					} satisfies HoldReleased;
+				}),
+			);
+
 		return {
 			forget,
 			correct,
@@ -1997,6 +2372,8 @@ export const makePgErasure = <
 			restrict,
 			liftRestriction,
 			subjectStatus,
+			placeHold,
+			releaseHold,
 			...sweeper,
 		};
 	});

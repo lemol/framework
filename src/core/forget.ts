@@ -66,11 +66,49 @@ export type SubjectRestrictionLiftedEvent = Schema.Schema.Type<
 	typeof SubjectRestrictionLiftedEvent
 >;
 
+/**
+ * The hold marker: while it stands, `forget`, the sweeper, `tombstone`,
+ * `redact` and a key's expiry leave the data alone and fail with `OnHold`.
+ * A subject hold names it in `subject`; an aggregate hold names the
+ * aggregate in `aggregateType` and `aggregateId` and travels on the
+ * `$subject` stream of the aggregate's id. A reason names the dispute,
+ * never the person.
+ */
+export const SubjectHoldPlacedEvent = Schema.TaggedStruct("SubjectHoldPlaced", {
+	subject: Schema.String,
+	aggregateType: Schema.optional(Schema.String),
+	aggregateId: Schema.optional(Schema.String),
+	reason: Schema.String,
+	actor: Schema.String,
+});
+
+export type SubjectHoldPlacedEvent = Schema.Schema.Type<
+	typeof SubjectHoldPlacedEvent
+>;
+
+/** The marker appended when a hold is released. */
+export const SubjectHoldReleasedEvent = Schema.TaggedStruct(
+	"SubjectHoldReleased",
+	{
+		subject: Schema.String,
+		aggregateType: Schema.optional(Schema.String),
+		aggregateId: Schema.optional(Schema.String),
+		reason: Schema.String,
+		actor: Schema.String,
+	},
+);
+
+export type SubjectHoldReleasedEvent = Schema.Schema.Type<
+	typeof SubjectHoldReleasedEvent
+>;
+
 /** Every lifecycle marker the framework appends to a subject's `$subject` stream. */
 export const SubjectEvent = Schema.Union([
 	SubjectForgottenEvent,
 	SubjectRestrictedEvent,
 	SubjectRestrictionLiftedEvent,
+	SubjectHoldPlacedEvent,
+	SubjectHoldReleasedEvent,
 ]);
 
 export type SubjectEvent = Schema.Schema.Type<typeof SubjectEvent>;
@@ -200,6 +238,8 @@ interface MarkerCandidate {
 const isForgottenPayload = Schema.is(SubjectForgottenEvent);
 const isRestrictedPayload = Schema.is(SubjectRestrictedEvent);
 const isRestrictionLiftedPayload = Schema.is(SubjectRestrictionLiftedEvent);
+const isHoldPlacedPayload = Schema.is(SubjectHoldPlacedEvent);
+const isHoldReleasedPayload = Schema.is(SubjectHoldReleasedEvent);
 const isCorrectedPayload = Schema.is(SubjectCorrectedEvent);
 
 const isSubjectStreamEvent = (
@@ -246,6 +286,26 @@ export const isRestrictionLiftedMarker = (
 	isRestrictionLiftedPayload(event.payload) &&
 	event.payload.subject === subject;
 
+/** Whether a stored event is a `SubjectHoldPlaced` marker of `subject`. */
+export const isHoldPlacedMarker = (
+	event: MarkerCandidate,
+	subject: string,
+): boolean =>
+	isSubjectStreamEvent(event, subject) &&
+	event.eventType === "SubjectHoldPlaced" &&
+	isHoldPlacedPayload(event.payload) &&
+	event.payload.subject === subject;
+
+/** Whether a stored event is a `SubjectHoldReleased` marker of `subject`. */
+export const isHoldReleasedMarker = (
+	event: MarkerCandidate,
+	subject: string,
+): boolean =>
+	isSubjectStreamEvent(event, subject) &&
+	event.eventType === "SubjectHoldReleased" &&
+	isHoldReleasedPayload(event.payload) &&
+	event.payload.subject === subject;
+
 /** Whether a stored event is any framework lifecycle marker of `subject`. */
 export const isSubjectMarker = (
 	event: MarkerCandidate,
@@ -253,7 +313,85 @@ export const isSubjectMarker = (
 ): boolean =>
 	isForgottenMarker(event, subject) ||
 	isRestrictedMarker(event, subject) ||
-	isRestrictionLiftedMarker(event, subject);
+	isRestrictionLiftedMarker(event, subject) ||
+	isHoldPlacedMarker(event, subject) ||
+	isHoldReleasedMarker(event, subject);
+
+/**
+ * What `placeHold` and `releaseHold` are given: the subject held, or the
+ * aggregate held as its type and id.
+ */
+export type HoldTarget =
+	| { readonly subject: string }
+	| { readonly aggregate: readonly [string, string] };
+
+/** Why a hold is placed or released, and by whom: stored in the marker. */
+export interface HoldOptions {
+	/** Names the dispute, never the person: it is stored for good. */
+	readonly reason: string;
+	readonly actor: string;
+}
+
+/** One hold as `placeHold` reports it. */
+export interface Hold {
+	/** The stream the marker went to: the subject, or the aggregate's id. */
+	readonly stream: string;
+	/** The held subject, when a subject is held. */
+	readonly subject?: string | undefined;
+	/** The held aggregate, when one is held. */
+	readonly aggregate?: readonly [string, string] | undefined;
+	readonly reason: string;
+	readonly actor: string;
+	/** When the hold took effect, as ISO. */
+	readonly placedAt: string;
+	/** Whether this call appended the marker; false when already held. */
+	readonly appended: boolean;
+}
+
+/** What one `releaseHold` did. */
+export interface HoldReleased {
+	/** The stream the marker went to: the subject, or the aggregate's id. */
+	readonly stream: string;
+	/** When the hold was lifted, as ISO. */
+	readonly releasedAt: string;
+	/** Whether this call appended the marker; false when no hold stood. */
+	readonly appended: boolean;
+}
+
+/**
+ * While a hold stands, `forget`, the sweeper, `tombstone`, `redact` and a
+ * key's expiry leave the data alone and fail with this, naming what is held
+ * and why. Releasing the hold lets whatever was deferred run.
+ */
+export interface OnHold {
+	readonly _tag: "OnHold";
+	/** The held subject, when a subject's erasure was refused. */
+	readonly subject?: string | undefined;
+	/** The held aggregate, when an aggregate's change was refused. */
+	readonly aggregate?: readonly [string, string] | undefined;
+	readonly reason: string;
+	readonly message: string;
+}
+
+export const onHold = (
+	values: Omit<OnHold, "_tag" | "message"> & { readonly message?: string },
+): OnHold => {
+	const where =
+		values.subject !== undefined
+			? `subject ${values.subject}`
+			: values.aggregate !== undefined
+				? `aggregate ${values.aggregate[0]}/${values.aggregate[1]}`
+				: "data";
+
+	return {
+		...values,
+		_tag: "OnHold",
+		message: values.message ?? `${where} is on hold: ${values.reason}`,
+	};
+};
+
+export const isOnHold = (error: unknown): error is OnHold =>
+	(error as { readonly _tag?: unknown } | null)?._tag === "OnHold";
 
 /** Whether a stored event is a `SubjectCorrected` marker of `subject`. */
 export const isCorrectedMarker = (

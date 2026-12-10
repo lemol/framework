@@ -8,9 +8,12 @@ import { Effect } from "effect";
 
 export const DEFAULT_SUBJECT_RESTRICTIONS_TABLE = "subject_restrictions";
 
+export const DEFAULT_RETENTION_HOLDS_TABLE = "retention_holds";
+
 export interface SqliteSubjectKeysSchemaOptions {
 	readonly table?: string | undefined;
 	readonly restrictionsTable?: string | undefined;
+	readonly holdsTable?: string | undefined;
 }
 
 export const tableOf = (table = "subject_keys"): string =>

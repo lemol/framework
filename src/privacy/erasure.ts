@@ -4,6 +4,10 @@ import {
 	type DataError,
 	type EventSource,
 	type EventSubject,
+	type Hold,
+	type HoldOptions,
+	type HoldReleased,
+	type HoldTarget,
 	type PersonalSubject,
 	type SubjectCorrectedEvent,
 	type SubjectForgottenEvent,
@@ -140,18 +144,24 @@ export interface Corrected {
 
 /**
  * Which entries of the ledger to list: `open` ones wait on nobody but the
- * controller, `deferred` ones on a duty to keep, `done` (or `met`, its older
- * name) ones are erased.
+ * controller, `deferred` ones on a duty to keep, `held` ones on a hold,
+ * `done` (or `met`, its older name) ones are erased.
  */
-export type ErasureStatus = "open" | "deferred" | "done" | "met" | "all";
+export type ErasureStatus =
+	| "open"
+	| "deferred"
+	| "held"
+	| "done"
+	| "met"
+	| "all";
 
 /** Where one request stands. */
-export type ErasureRequestStatus = "open" | "deferred" | "done";
+export type ErasureRequestStatus = "open" | "deferred" | "held" | "done";
 
 /**
  * One entry of the ledger: a subject's id and dates, nothing else. `age` is
- * how long it waited — until now while open or deferred, until it was met
- * once met — so a deadline of a month can be watched.
+ * how long it waited — until now while open, deferred or held, until it was
+ * met once met — so a deadline of a month can be watched.
  */
 export interface ErasureRequest {
 	readonly subject: string;
@@ -163,6 +173,11 @@ export interface ErasureRequest {
 	 */
 	readonly deferredUntil: string | undefined;
 	readonly forgottenAt: string | undefined;
+	/**
+	 * Why the subject is held, as the hold names it: present only while a
+	 * hold stands over the subject, and gone on release.
+	 */
+	readonly heldReason?: string | undefined;
 	readonly age: Duration.Duration;
 }
 
@@ -286,6 +301,27 @@ export interface Erasure<R = never> extends RetentionSweeper<R> {
 	readonly subjectStatus: (
 		subject: string,
 	) => Effect.Effect<SubjectStatus, DataError>;
+	/**
+	 * Holds the target's data where it is (GDPR Art. 17(3)(e)): appends a
+	 * `SubjectHoldPlaced` marker to the framework's stream, and from then
+	 * on `forget`, the sweeper, `tombstone`, `redact` and a key's expiry
+	 * leave it alone and fail with `OnHold`. Run again, it appends nothing
+	 * and reports the standing hold; on a forgotten subject it fails with
+	 * `SubjectForgotten`.
+	 */
+	readonly placeHold: (
+		target: HoldTarget,
+		options: HoldOptions,
+	) => Effect.Effect<Hold, DataError, R>;
+	/**
+	 * Lifts a hold: removes it and appends `SubjectHoldReleased` to the
+	 * framework's stream. Whatever was deferred runs on the next `forget`
+	 * or sweep. Run where no hold stands, it appends nothing.
+	 */
+	readonly releaseHold: (
+		target: HoldTarget,
+		options: HoldOptions,
+	) => Effect.Effect<HoldReleased, DataError, R>;
 }
 
 /**
@@ -380,6 +416,53 @@ export const restrictionLiftedMarker = (
 	actor: options.actor,
 });
 
+/** The stream a hold marker goes to: the subject, or the aggregate's id. */
+export const holdStreamOf = (target: HoldTarget): string =>
+	"subject" in target ? target.subject : target.aggregate[1];
+
+/**
+ * The `SubjectHoldPlaced` marker as it is appended. The annotation is left
+ * off so the inferred union carries no `undefined`: it assigns to both
+ * `SubjectHoldPlacedEvent` and `Schema.Json`.
+ */
+export const holdPlacedMarker = (target: HoldTarget, options: HoldOptions) =>
+	"subject" in target
+		? {
+				_tag: "SubjectHoldPlaced",
+				subject: target.subject,
+				reason: options.reason,
+				actor: options.actor,
+			}
+		: {
+				_tag: "SubjectHoldPlaced",
+				subject: target.aggregate[1],
+				aggregateType: target.aggregate[0],
+				aggregateId: target.aggregate[1],
+				reason: options.reason,
+				actor: options.actor,
+			};
+
+/**
+ * The `SubjectHoldReleased` marker as it is appended, with the same
+ * inference as `holdPlacedMarker`.
+ */
+export const holdReleasedMarker = (target: HoldTarget, options: HoldOptions) =>
+	"subject" in target
+		? {
+				_tag: "SubjectHoldReleased",
+				subject: target.subject,
+				reason: options.reason,
+				actor: options.actor,
+			}
+		: {
+				_tag: "SubjectHoldReleased",
+				subject: target.aggregate[1],
+				aggregateType: target.aggregate[0],
+				aggregateId: target.aggregate[1],
+				reason: options.reason,
+				actor: options.actor,
+			};
+
 /** What a `correct` call addresses, without the replacement value. */
 export const correctionTarget = (options: CorrectOptions): CorrectionTarget =>
 	"category" in options
@@ -405,6 +488,7 @@ export const erasureRequestOf = (
 		readonly requestedAt: Date;
 		readonly forgottenAt: Date | undefined;
 		readonly deferredUntil?: Date | undefined;
+		readonly heldReason?: string | undefined;
 	},
 	now: number,
 ): ErasureRequest => ({
@@ -412,12 +496,16 @@ export const erasureRequestOf = (
 	status:
 		row.forgottenAt !== undefined
 			? "done"
-			: row.deferredUntil !== undefined
-				? "deferred"
-				: "open",
+			: row.heldReason !== undefined
+				? "held"
+				: row.deferredUntil !== undefined
+					? "deferred"
+					: "open",
 	requestedAt: row.requestedAt.toISOString(),
 	deferredUntil: row.deferredUntil?.toISOString(),
 	forgottenAt: row.forgottenAt?.toISOString(),
+	// Only while held: an entry otherwise holds its id and dates alone.
+	...(row.heldReason === undefined ? {} : { heldReason: row.heldReason }),
 	age: Duration.millis(
 		Math.max(
 			0,

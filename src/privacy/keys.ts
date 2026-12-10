@@ -62,7 +62,8 @@ export interface SubjectKeys {
 	 * Finds the subject's current key, minting it in `insert` when unseen. A
 	 * lost mint race reads back the winner's row, so concurrent callers agree.
 	 * Fails with `SubjectForgotten` once the subject is destroyed — never a
-	 * new key — and lazily destroys keys past their end.
+	 * new key — and lazily destroys keys past their end, unless a hold
+	 * stands: the key stays usable and the read never fails for it.
 	 */
 	readonly keyFor: (
 		subject: string,
@@ -104,7 +105,10 @@ export interface SubjectKeys {
 	readonly rotateSubject: (
 		subject: string,
 	) => Effect.Effect<SubjectKey, SubjectForgotten | KeyWrapError | DataError>;
-	/** Destroys every key past its end; concurrent sweepers destroy once. */
+	/**
+	 * Destroys every key past its end; concurrent sweepers destroy once. A
+	 * hold stops a key's expiry: the destroy waits for the release.
+	 */
 	readonly sweepExpired: (
 		now?: DateTime.DateTime | undefined,
 	) => Effect.Effect<{ readonly destroyed: number }, DataError>;
@@ -323,11 +327,25 @@ export const layerSubjectKeys = (
 					return { keyId: row.keyId, version: row.version, key };
 				});
 
+			const isHeld =
+				store.isHeld === undefined
+					? (_subject: string) => Effect.succeed(false)
+					: store.isHeld;
+
+			// A hold stops a key's expiry: the destroy is skipped while one
+			// stands, the key stays usable, and the read never fails for it.
 			const expireRow = (
 				row: SubjectKeyRow,
 				nowMillis: number,
-			): Effect.Effect<SubjectKey, SubjectForgotten | DataError> =>
+			): Effect.Effect<
+				SubjectKey,
+				SubjectForgotten | KeyWrapError | DataError
+			> =>
 				Effect.gen(function* () {
+					if (yield* isHeld(row.subject)) {
+						return yield* useLiveRow(row);
+					}
+
 					yield* store.markDestroyed(
 						row.subject,
 						DateTime.formatIso(DateTime.makeUnsafe(nowMillis)),
@@ -437,7 +455,13 @@ export const layerSubjectKeys = (
 						return yield* Effect.fail(forgottenOf(row));
 					}
 
-					if (row.expiresAt !== undefined && row.expiresAt <= nowMillis) {
+					// A hold keeps an expired key readable: it is neither
+					// destroyed nor refused while the hold stands.
+					if (
+						row.expiresAt !== undefined &&
+						row.expiresAt <= nowMillis &&
+						!(yield* isHeld(row.subject))
+					) {
 						yield* expireRow(row, nowMillis);
 
 						return yield* Effect.fail(forgottenOf(row));
@@ -527,6 +551,10 @@ export const layerSubjectKeys = (
 					let destroyed = 0;
 
 					for (const subject of subjects) {
+						// A hold stops a key's expiry: the destroy waits for
+						// the release, and the sweep leaves the key alone.
+						if (yield* isHeld(subject)) continue;
+
 						const transitioned = yield* store.markDestroyed(subject, iso);
 
 						if (transitioned) {

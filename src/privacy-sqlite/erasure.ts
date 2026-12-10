@@ -2,6 +2,10 @@ import {
 	type BatchStatement,
 	type CategoryRetentionRules,
 	type DataError,
+	type Hold,
+	type HoldOptions,
+	type HoldReleased,
+	type HoldTarget,
 	type Projection,
 	type StoredEvent,
 	type SubjectStatus,
@@ -11,8 +15,10 @@ import {
 	declaredPersonalFields,
 	forgottenStream,
 	isForgottenMarker,
+	isOnHold,
 	isSubjectMarker,
 	serializationError,
+	onHold,
 	storageError,
 	subjectForgotten,
 	toSafeInteger,
@@ -60,6 +66,9 @@ import {
 	forgottenMarker,
 	hasKeptReference,
 	inlineCorrectFailed,
+	holdPlacedMarker,
+	holdReleasedMarker,
+	holdStreamOf,
 	inlineForgetFailed,
 	isKeptApartProtection,
 	makeRetentionKeptUntil,
@@ -89,6 +98,7 @@ import {
 } from "effect";
 import { DEFAULT_KEPT_VALUES_TABLE } from "./kept-apart";
 import {
+	DEFAULT_RETENTION_HOLDS_TABLE,
 	DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
 	makeSqliteSubjectRestrictionsTableSql,
 	tableOf,
@@ -132,12 +142,37 @@ export interface SqliteErasureOptions<P> extends ErasureOptions<P> {
 	readonly keysTable?: string | undefined;
 	/** The restricted-subjects table; `subject_restrictions` by default. */
 	readonly restrictionsTable?: string | undefined;
+	/** The retention holds table; `retention_holds` by default. */
+	readonly holdsTable?: string | undefined;
 	/**
 	 * The snapshot tables to clear. A SQLite snapshot table holds one
 	 * aggregate type's snapshots by id, so each is named with its type.
 	 */
 	readonly snapshots?: ReadonlyArray<SqliteSnapshotTable> | undefined;
 }
+
+/**
+ * The retention holds table: one row while a hold stands, over a subject
+ * or over an aggregate — exactly one of the two.
+ */
+export const makeSqliteRetentionHoldsTableSql = (
+	table: string = DEFAULT_RETENTION_HOLDS_TABLE,
+): ReadonlyArray<string> => [
+	`CREATE TABLE IF NOT EXISTS ${tableOf(table)} (
+	subject TEXT,
+	aggregate_type TEXT,
+	aggregate_id TEXT,
+	reason TEXT NOT NULL,
+	actor TEXT NOT NULL,
+	placed_at TEXT NOT NULL,
+	CHECK (
+		(subject IS NOT NULL AND aggregate_type IS NULL AND aggregate_id IS NULL)
+		OR (subject IS NULL AND aggregate_type IS NOT NULL AND aggregate_id IS NOT NULL)
+	)
+)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS ${tableOf(`${table}_subject`)} ON ${tableOf(table)} (subject) WHERE subject IS NOT NULL`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS ${tableOf(`${table}_aggregate`)} ON ${tableOf(table)} (aggregate_type, aggregate_id) WHERE subject IS NULL`,
+];
 
 /**
  * The ledger of erasure requests: a subject's id and its dates. A ledger
@@ -199,6 +234,17 @@ interface InstallOptions {
 	readonly eventsTable?: string | undefined;
 	readonly ledgerTable?: string | undefined;
 	readonly restrictionsTable?: string | undefined;
+	readonly holdsTable?: string | undefined;
+}
+
+/** One row of the holds table. */
+interface HoldRow {
+	readonly subject: string | null;
+	readonly aggregate_type: string | null;
+	readonly aggregate_id: string | null;
+	readonly reason: string;
+	readonly actor: string;
+	readonly placed_at: string;
 }
 
 const BACKFILL_PAGE = 500;
@@ -237,6 +283,7 @@ const installStatements = (options: InstallOptions) => {
 			makeSqliteSubjectsCoverageSql(eventsTable),
 			...makeSqliteErasureLedgerSql(options.ledgerTable),
 			makeSqliteSubjectRestrictionsTableSql(options.restrictionsTable),
+			...makeSqliteRetentionHoldsTableSql(options.holdsTable),
 		],
 		ledger: makeSqliteErasureLedgerUpgrade(options.ledgerTable),
 		recorded: `SELECT aggregate_type, fingerprint, swept_through FROM ${coverageTable}`,
@@ -741,10 +788,14 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 		options.restrictionsTable ?? DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
 	);
 
+	const holdsName = options.holdsTable ?? DEFAULT_RETENTION_HOLDS_TABLE;
+	const holdsTable = tableOf(holdsName);
+
 	const ledgerTable = tableOf(options.ledgerTable ?? DEFAULT_LEDGER_TABLE);
 	const snapshots = options.snapshots ?? [];
 
 	const aggregatesOf = `SELECT e.aggregate_id FROM ${eventsTable} AS e JOIN ${subjectsTable} AS x ON x.event_id = e.event_id WHERE x.subject = ? AND e.aggregate_type = ?`;
+	const aggregatesOfSubject = `SELECT DISTINCT e.aggregate_type, e.aggregate_id FROM ${eventsTable} AS e JOIN ${subjectsTable} AS x ON x.event_id = e.event_id WHERE x.subject = ?`;
 	const tagsTable = eventTagsTableName(eventsTable);
 	const personalTable = eventPersonalTagsTableName(eventsTable);
 	const keptValuesTableBare =
@@ -838,6 +889,77 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 			sql: `DELETE FROM ${restrictionsTable} WHERE subject = ?`,
 			params: [subject],
 		}),
+		/** Present on a store installed with the holds table. */
+		holdsPresent: `SELECT name FROM sqlite_master WHERE type = 'table' AND name = '${holdsName.replaceAll("'", "''")}'`,
+		aggregatesOfSubject,
+		findSubjectHold: (subject: string): BatchStatement => ({
+			sql: `SELECT subject, aggregate_type, aggregate_id, reason, actor, placed_at FROM ${holdsTable} WHERE subject = ?`,
+			params: [subject],
+		}),
+		findAggregateHold: (
+			aggregateType: string,
+			aggregateId: string,
+		): BatchStatement => ({
+			sql: `SELECT subject, aggregate_type, aggregate_id, reason, actor, placed_at FROM ${holdsTable} WHERE aggregate_type = ? AND aggregate_id = ?`,
+			params: [aggregateType, aggregateId],
+		}),
+		insertSubjectHold: (
+			subject: string,
+			reason: string,
+			actor: string,
+			at: string,
+		): BatchStatement => ({
+			sql: `INSERT INTO ${holdsTable} (subject, aggregate_type, aggregate_id, reason, actor, placed_at) VALUES (?, NULL, NULL, ?, ?, ?)`,
+			params: [subject, reason, actor, at],
+		}),
+		insertAggregateHold: (
+			aggregateType: string,
+			aggregateId: string,
+			reason: string,
+			actor: string,
+			at: string,
+		): BatchStatement => ({
+			sql: `INSERT INTO ${holdsTable} (subject, aggregate_type, aggregate_id, reason, actor, placed_at) VALUES (NULL, ?, ?, ?, ?, ?)`,
+			params: [aggregateType, aggregateId, reason, actor, at],
+		}),
+		deleteSubjectHold: (subject: string): BatchStatement => ({
+			sql: `DELETE FROM ${holdsTable} WHERE subject = ?`,
+			params: [subject],
+		}),
+		deleteAggregateHold: (
+			aggregateType: string,
+			aggregateId: string,
+		): BatchStatement => ({
+			sql: `DELETE FROM ${holdsTable} WHERE aggregate_type = ? AND aggregate_id = ?`,
+			params: [aggregateType, aggregateId],
+		}),
+		/**
+		 * Fails the batch when a hold stands over the subject: its own
+		 * hold, or one over an aggregate `aggregates` names for it. A
+		 * batch holds no read, so the guard carries the check inside it —
+		 * like `guardNotForgotten` — and the batch writes nothing when a
+		 * hold row exists. Only added when the holds table is there.
+		 */
+		guardNotHeld: (
+			subject: string,
+			aggregates: ReadonlyArray<{
+				readonly aggregate_type: string;
+				readonly aggregate_id: string;
+			}>,
+		): BatchStatement => {
+			const conditions = ["h.subject = ?"];
+			const params: Array<string> = [subject];
+
+			for (const aggregate of aggregates) {
+				conditions.push("(h.aggregate_type = ? AND h.aggregate_id = ?)");
+				params.push(aggregate.aggregate_type, aggregate.aggregate_id);
+			}
+
+			return {
+				sql: `INSERT INTO ${holdsTable} (subject, aggregate_type, aggregate_id, reason, actor, placed_at) SELECT NULL, NULL, NULL, NULL, NULL, NULL WHERE EXISTS (SELECT 1 FROM ${holdsTable} AS h WHERE ${conditions.join(" OR ")})`,
+				params,
+			};
+		},
 		guardNotForgotten: (subject: string): BatchStatement => ({
 			sql: `INSERT INTO ${keysTable} (subject,version,key_id,wrapped_key,wrapped_by,created_at) SELECT ?,NULL,'',NULL,'','' WHERE EXISTS (SELECT 1 FROM ${keysTable} WHERE subject = ? AND destroyed_at IS NOT NULL)`,
 			params: [subject, subject],
@@ -862,7 +984,9 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 			eventType:
 				| "SubjectForgotten"
 				| "SubjectRestricted"
-				| "SubjectRestrictionLifted",
+				| "SubjectRestrictionLifted"
+				| "SubjectHoldPlaced"
+				| "SubjectHoldReleased",
 			payload: Schema.Json,
 			actor: string,
 			at: string,
@@ -1071,7 +1195,11 @@ const inspectSubjectStream = (
 	return Result.succeed({ forgotten, nextVersion: lastVersion + 1 });
 };
 
-const requestOf = (row: LedgerRow, now: number): ErasureRequest =>
+const requestOf = (
+	row: LedgerRow,
+	now: number,
+	heldReason?: string | undefined,
+): ErasureRequest =>
 	erasureRequestOf(
 		{
 			subject: row.subject,
@@ -1080,6 +1208,7 @@ const requestOf = (row: LedgerRow, now: number): ErasureRequest =>
 				row.forgotten_at === null ? undefined : new Date(row.forgotten_at),
 			deferredUntil:
 				row.deferred_until == null ? undefined : new Date(row.deferred_until),
+			heldReason,
 		},
 		now,
 	);
@@ -1122,6 +1251,7 @@ const verification = (
 		readonly kept: ReadonlyArray<KeptRemainderRow>;
 		readonly keptTable: string;
 		readonly request: LedgerRow | undefined;
+		readonly heldReason?: string | undefined;
 	},
 	now: number,
 ): ErasureVerification => {
@@ -1204,7 +1334,9 @@ const verification = (
 		subject,
 		remaining,
 		request:
-			read.request === undefined ? undefined : requestOf(read.request, now),
+			read.request === undefined
+				? undefined
+				: requestOf(read.request, now, read.heldReason),
 	};
 };
 
@@ -1323,6 +1455,65 @@ export const makeSqliteErasure = <
 			);
 		};
 
+		const holdOf = (statement: BatchStatement): HoldRow | undefined =>
+			(db.get(statement.sql, ...(statement.params ?? [])) as
+				| HoldRow
+				| null
+				| undefined) ?? undefined;
+
+		/**
+		 * The standing hold's reason over the subject: its own hold, or one
+		 * over an aggregate the index names for it. The transaction is
+		 * already serialised, so the check joins it.
+		 */
+		const syncHeldReasonOf = (subject: string): string | undefined => {
+			if (db.get(statements.holdsPresent) == null) return undefined;
+
+			const direct = holdOf(statements.findSubjectHold(subject));
+
+			if (direct !== undefined) return direct.reason;
+
+			let aggregates: ReadonlyArray<{
+				readonly aggregate_type: string;
+				readonly aggregate_id: string;
+			}>;
+
+			try {
+				aggregates = db.all(
+					statements.aggregatesOfSubject,
+					subject,
+				) as ReadonlyArray<{
+					readonly aggregate_type: string;
+					readonly aggregate_id: string;
+				}>;
+			} catch {
+				return undefined;
+			}
+
+			for (const aggregate of aggregates) {
+				const hold = holdOf(
+					statements.findAggregateHold(
+						aggregate.aggregate_type,
+						aggregate.aggregate_id,
+					),
+				);
+
+				if (hold !== undefined) return hold.reason;
+			}
+
+			return undefined;
+		};
+
+		const syncAggregateHoldReasonOf = (
+			aggregateType: string,
+			aggregateId: string,
+		): string | undefined => {
+			if (db.get(statements.holdsPresent) == null) return undefined;
+
+			return holdOf(statements.findAggregateHold(aggregateType, aggregateId))
+				?.reason;
+		};
+
 		let covered = expected.length === 0;
 
 		const requireCoverage = Effect.suspend(() =>
@@ -1402,6 +1593,18 @@ export const makeSqliteErasure = <
 				const at = new Date(yield* Clock.currentTimeMillis).toISOString();
 
 				const body = Effect.gen(function* () {
+					// A hold stops every guarded change before its first
+					// write: the transaction is already serialised, so the
+					// check joins it.
+					const held = yield* attempt(
+						`Failed to read the hold of ${subject}`,
+						() => syncHeldReasonOf(subject),
+					);
+
+					if (held !== undefined) {
+						return yield* Effect.fail(onHold({ subject, reason: held }));
+					}
+
 					for (const statement of statements.destroyKey(subject, at)) {
 						run(statement);
 					}
@@ -1523,6 +1726,230 @@ export const makeSqliteErasure = <
 				};
 			});
 
+		const holdBody = (
+			target: HoldTarget,
+			place: boolean,
+			holdOptions: HoldOptions,
+			at: string,
+		) =>
+			Effect.gen(function* () {
+				if (db.get(statements.holdsPresent) == null) {
+					return yield* Effect.fail(
+						storageError(
+							`The retention holds table is missing: create it with installSqliteErasure()`,
+							undefined,
+						),
+					);
+				}
+
+				const stream = holdStreamOf(target);
+
+				const markers = yield* Effect.fromResult(
+					inspectSubjectStream(
+						stream,
+						db.all(
+							statements.markerRows,
+							forgottenStream,
+							stream,
+						) as ReadonlyArray<MarkerRow>,
+					),
+				);
+
+				if (place && "subject" in target && markers.forgotten) {
+					return yield* Effect.fail(
+						subjectForgotten(forgottenStream, target.subject),
+					);
+				}
+
+				const existing =
+					"subject" in target
+						? holdOf(statements.findSubjectHold(target.subject))
+						: holdOf(
+								statements.findAggregateHold(
+									target.aggregate[0],
+									target.aggregate[1],
+								),
+							);
+
+				if (!place) {
+					if (existing === undefined) {
+						return {
+							kind: "released" as const,
+							stream,
+							releasedAt: at,
+							appended: false,
+						};
+					}
+
+					run(
+						"subject" in target
+							? statements.deleteSubjectHold(target.subject)
+							: statements.deleteAggregateHold(
+									target.aggregate[0],
+									target.aggregate[1],
+								),
+					);
+				} else {
+					if (existing !== undefined) {
+						return {
+							kind: "placed" as const,
+							stream,
+							reason: existing.reason,
+							actor: existing.actor,
+							placedAt: existing.placed_at,
+							appended: false,
+						};
+					}
+
+					run(
+						"subject" in target
+							? statements.insertSubjectHold(
+									target.subject,
+									holdOptions.reason,
+									holdOptions.actor,
+									at,
+								)
+							: statements.insertAggregateHold(
+									target.aggregate[0],
+									target.aggregate[1],
+									holdOptions.reason,
+									holdOptions.actor,
+									at,
+								),
+					);
+				}
+
+				const eventId = crypto.randomUUID();
+				const payload = place
+					? holdPlacedMarker(target, holdOptions)
+					: holdReleasedMarker(target, holdOptions);
+
+				run(
+					statements.subjectMarker(
+						eventId,
+						stream,
+						markers.nextVersion,
+						place ? "SubjectHoldPlaced" : "SubjectHoldReleased",
+						payload,
+						holdOptions.actor,
+						at,
+					),
+				);
+
+				return place
+					? {
+							kind: "placed" as const,
+							stream,
+							reason: holdOptions.reason,
+							actor: holdOptions.actor,
+							placedAt: at,
+							appended: true,
+						}
+					: {
+							kind: "released" as const,
+							stream,
+							releasedAt: at,
+							appended: true,
+						};
+			});
+
+		const runHoldSync = (
+			target: HoldTarget,
+			place: boolean,
+			holdOptions: HoldOptions,
+		) =>
+			Effect.gen(function* () {
+				const context =
+					yield* Effect.context<SqliteInlineProjectionServices<P>>();
+
+				const at = new Date(yield* Clock.currentTimeMillis).toISOString();
+
+				if (place && "subject" in target) {
+					const keyStatus = yield* keys.status(target.subject);
+					const now = Date.parse(at);
+
+					if (
+						keyStatus.state === "destroyed" ||
+						(keyStatus.state === "active" &&
+							keyStatus.expiresAt !== undefined &&
+							keyStatus.expiresAt <= now)
+					) {
+						return yield* Effect.fail(
+							subjectForgotten(forgottenStream, target.subject),
+						);
+					}
+				}
+
+				return yield* Effect.fromResult(
+					runSqliteImmediateTransaction(db, () =>
+						runNow(
+							Effect.catchDefect(
+								holdBody(target, place, holdOptions, at),
+								(defect) =>
+									Effect.fail(
+										storageError(
+											place
+												? `Failed to place the hold`
+												: `Failed to release the hold`,
+											defect,
+										),
+									),
+							),
+							context,
+						),
+					),
+				);
+			});
+
+		const placeHoldSync = (
+			target: HoldTarget,
+			holdOptions: HoldOptions,
+		): Effect.Effect<Hold, DataError, SqliteInlineProjectionServices<P>> =>
+			Effect.gen(function* () {
+				const done = yield* runHoldSync(target, true, holdOptions);
+
+				if (done.kind !== "placed") {
+					return yield* Effect.fail(
+						storageError("Failed to place the hold", undefined),
+					);
+				}
+
+				return {
+					stream: done.stream,
+					...("subject" in target
+						? { subject: target.subject }
+						: { aggregate: target.aggregate }),
+					reason: done.reason,
+					actor: done.actor,
+					placedAt: done.placedAt,
+					appended: done.appended,
+				} satisfies Hold;
+			});
+
+		const releaseHoldSync = (
+			target: HoldTarget,
+			holdOptions: HoldOptions,
+		): Effect.Effect<
+			HoldReleased,
+			DataError,
+			SqliteInlineProjectionServices<P>
+		> =>
+			Effect.gen(function* () {
+				const done = yield* runHoldSync(target, false, holdOptions);
+
+				if (done.kind !== "released") {
+					return yield* Effect.fail(
+						storageError("Failed to release the hold", undefined),
+					);
+				}
+
+				return {
+					stream: done.stream,
+					releasedAt: done.releasedAt,
+					appended: done.appended,
+				} satisfies HoldReleased;
+			});
+
 		return makeErasure({
 			sources: options.sources,
 			retention: options.retention,
@@ -1535,6 +1962,17 @@ export const makeSqliteErasure = <
 				(statement) =>
 					attempt("Failed to archive by retention", () => run(statement)),
 			),
+			heldReasonOf: (subject) =>
+				attempt(`Failed to read the hold of ${subject}`, () =>
+					syncHeldReasonOf(subject),
+				),
+			aggregateHoldReasonOf: (aggregateType, aggregateId) =>
+				attempt(
+					`Failed to read the hold of ${aggregateType}/${aggregateId}`,
+					() => syncAggregateHoldReasonOf(aggregateType, aggregateId),
+				),
+			placeHold: placeHoldSync,
+			releaseHold: releaseHoldSync,
 			forgetOnce,
 			onForgotten: options.onForgotten,
 			requestErasure: (subject, receivedAt) =>
@@ -1562,8 +2000,14 @@ export const makeSqliteErasure = <
 					const now = yield* Clock.currentTimeMillis;
 					const evidence = yield* keyEvidence(keys, keyStore, subject);
 
-					return yield* attempt(`Failed to verify ${subject}`, () =>
-						verification(
+					return yield* attempt(`Failed to verify ${subject}`, () => {
+						const found =
+							(db.get(statements.readRequest, subject) as
+								| LedgerRow
+								| null
+								| undefined) ?? undefined;
+
+						return verification(
 							subject,
 							reading,
 							{
@@ -1594,15 +2038,15 @@ export const makeSqliteErasure = <
 												subject,
 											) as ReadonlyArray<KeptRemainderRow>),
 								keptTable: keptTable,
-								request:
-									(db.get(statements.readRequest, subject) as
-										| LedgerRow
-										| null
-										| undefined) ?? undefined,
+								request: found,
+								heldReason:
+									found === undefined || found.forgotten_at !== null
+										? undefined
+										: syncHeldReasonOf(subject),
 							},
 							now,
-						),
-					);
+						);
+					});
 				}),
 			restrict: (subject, restrictOptions) =>
 				Effect.gen(function* () {
@@ -2269,6 +2713,96 @@ export const makeSqliteAsyncErasure = <
 						keyStatus.expiresAt <= now),
 			);
 
+		const asyncHoldOf = (
+			statement: BatchStatement,
+		): Effect.Effect<HoldRow | undefined, DataError> =>
+			Effect.map(
+				attempt(`Failed to read the hold`, () =>
+					db.get<HoldRow>(statement.sql, ...(statement.params ?? [])),
+				),
+				(row) => row ?? undefined,
+			);
+
+		const asyncHoldsPresent: Effect.Effect<boolean, DataError> = Effect.map(
+			attempt("Failed to look for the retention holds", () =>
+				db.get(statements.holdsPresent),
+			),
+			(row) => row != null,
+		);
+
+		const asyncAggregatesOfSubject = (
+			subject: string,
+		): Effect.Effect<
+			ReadonlyArray<{
+				readonly aggregate_type: string;
+				readonly aggregate_id: string;
+			}>,
+			DataError
+		> =>
+			Effect.gen(function* () {
+				const indexed = yield* attempt(
+					"Failed to look for the subject index",
+					() =>
+						db.get(
+							`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '${statements.subjectsTable.replaceAll("'", "''")}'`,
+						),
+				);
+
+				if (indexed == null) return [];
+
+				return yield* attempt(
+					`Failed to read the aggregates of ${subject}`,
+					() =>
+						db.all<{
+							readonly aggregate_type: string;
+							readonly aggregate_id: string;
+						}>(statements.aggregatesOfSubject, subject),
+				);
+			});
+
+		/**
+		 * The standing hold's reason over the subject, read before the
+		 * batch: the batch's guard carries the same check inside it, so a
+		 * hold placed after this read still stops the write.
+		 */
+		const asyncHeldReasonOf = (
+			subject: string,
+		): Effect.Effect<string | undefined, DataError> =>
+			Effect.gen(function* () {
+				if (!(yield* asyncHoldsPresent)) return undefined;
+
+				const direct = yield* asyncHoldOf(statements.findSubjectHold(subject));
+
+				if (direct !== undefined) return direct.reason;
+
+				const aggregates = yield* asyncAggregatesOfSubject(subject);
+
+				for (const aggregate of aggregates) {
+					const hold = yield* asyncHoldOf(
+						statements.findAggregateHold(
+							aggregate.aggregate_type,
+							aggregate.aggregate_id,
+						),
+					);
+
+					if (hold !== undefined) return hold.reason;
+				}
+
+				return undefined;
+			});
+
+		const asyncAggregateHoldReasonOf = (
+			aggregateType: string,
+			aggregateId: string,
+		): Effect.Effect<string | undefined, DataError> =>
+			Effect.gen(function* () {
+				if (!(yield* asyncHoldsPresent)) return undefined;
+
+				return (yield* asyncHoldOf(
+					statements.findAggregateHold(aggregateType, aggregateId),
+				))?.reason;
+			});
+
 		const batchOnce = (
 			subject: string,
 			forget: ForgetOptions,
@@ -2276,10 +2810,23 @@ export const makeSqliteAsyncErasure = <
 		) =>
 			Effect.gen(function* () {
 				const at = new Date(yield* Clock.currentTimeMillis).toISOString();
+
+				// A hold stops the batch before it writes: the guard below
+				// carries the same check inside the batch, so a hold placed
+				// after this read still stops the write.
+				const held = yield* asyncHeldReasonOf(subject);
+
+				if (held !== undefined) {
+					return yield* Effect.fail(onHold({ subject, reason: held }));
+				}
+
+				const aggregates = yield* asyncAggregatesOfSubject(subject);
+				const present = yield* asyncHoldsPresent;
 				const stream = yield* readSubjectStream(subject);
 				const append = !stream.forgotten;
 
 				const batch: Array<BatchStatement> = [
+					...(present ? [statements.guardNotHeld(subject, aggregates)] : []),
 					...statements.destroyKey(subject, at),
 					statements.deleteRestriction(subject),
 				];
@@ -2350,7 +2897,26 @@ export const makeSqliteAsyncErasure = <
 							? storageError(`Failed to forget ${subject}`, error)
 							: constraintViolation(constraint, error);
 					},
-				});
+				}).pipe(
+					Effect.catch((error) =>
+						Effect.gen(function* () {
+							if (isOnHold(error)) return yield* Effect.fail(error);
+
+							// A guard fails the batch when a hold landed after
+							// the read: the batch wrote nothing, and the
+							// erasure is refused.
+							const raced = yield* asyncHeldReasonOf(subject).pipe(
+								Effect.orElseSucceed(() => undefined as string | undefined),
+							);
+
+							if (raced !== undefined) {
+								return yield* Effect.fail(onHold({ subject, reason: raced }));
+							}
+
+							return yield* Effect.fail(error);
+						}),
+					),
+				);
 
 				const snapshotsDeleted = results
 					.slice(snapshotsFrom, snapshotsFrom + statements.snapshots.length)
@@ -2409,6 +2975,226 @@ export const makeSqliteAsyncErasure = <
 				};
 			});
 
+		const findHoldAsync = (target: HoldTarget) =>
+			"subject" in target
+				? asyncHoldOf(statements.findSubjectHold(target.subject))
+				: asyncHoldOf(
+						statements.findAggregateHold(
+							target.aggregate[0],
+							target.aggregate[1],
+						),
+					);
+
+		const holdMarkerBatch = (
+			target: HoldTarget,
+			place: boolean,
+			holdOptions: HoldOptions,
+			at: string,
+			version: number,
+		): Array<BatchStatement> => {
+			const eventId = crypto.randomUUID();
+			const stream = holdStreamOf(target);
+
+			return [
+				...("subject" in target && place
+					? [statements.guardNotForgotten(stream)]
+					: []),
+				place
+					? "subject" in target
+						? statements.insertSubjectHold(
+								target.subject,
+								holdOptions.reason,
+								holdOptions.actor,
+								at,
+							)
+						: statements.insertAggregateHold(
+								target.aggregate[0],
+								target.aggregate[1],
+								holdOptions.reason,
+								holdOptions.actor,
+								at,
+							)
+					: "subject" in target
+						? statements.deleteSubjectHold(target.subject)
+						: statements.deleteAggregateHold(
+								target.aggregate[0],
+								target.aggregate[1],
+							),
+				statements.subjectMarker(
+					eventId,
+					stream,
+					version,
+					place ? "SubjectHoldPlaced" : "SubjectHoldReleased",
+					place
+						? holdPlacedMarker(target, holdOptions)
+						: holdReleasedMarker(target, holdOptions),
+					holdOptions.actor,
+					at,
+				),
+			];
+		};
+
+		const placeHoldAsync = (
+			target: HoldTarget,
+			holdOptions: HoldOptions,
+		): Effect.Effect<Hold, DataError, SqliteInlineProjectionServices<P>> =>
+			Effect.gen(function* () {
+				if (!(yield* asyncHoldsPresent)) {
+					return yield* Effect.fail(
+						storageError(
+							`The retention holds table is missing: create it with installSqliteAsyncErasure()`,
+							undefined,
+						),
+					);
+				}
+
+				const at = new Date(yield* Clock.currentTimeMillis).toISOString();
+				const stream = holdStreamOf(target);
+
+				if (
+					"subject" in target &&
+					(yield* isKeyForgotten(target.subject, Date.parse(at)))
+				) {
+					return yield* Effect.fail(
+						subjectForgotten(forgottenStream, target.subject),
+					);
+				}
+
+				const markers = yield* readSubjectStream(stream);
+
+				if ("subject" in target && markers.forgotten) {
+					return yield* Effect.fail(
+						subjectForgotten(forgottenStream, target.subject),
+					);
+				}
+
+				const existing = yield* findHoldAsync(target);
+
+				if (existing !== undefined) {
+					return {
+						stream,
+						...("subject" in target
+							? { subject: target.subject }
+							: { aggregate: target.aggregate }),
+						reason: existing.reason,
+						actor: existing.actor,
+						placedAt: existing.placed_at,
+						appended: false,
+					} satisfies Hold;
+				}
+
+				type PlaceOutcome =
+					| { readonly placed: true }
+					| { readonly placed: false; readonly current: HoldRow };
+
+				const outcome: PlaceOutcome = yield* attempt(
+					"Failed to place the hold",
+					() =>
+						db.batch(
+							holdMarkerBatch(
+								target,
+								true,
+								holdOptions,
+								at,
+								markers.nextVersion,
+							),
+						),
+				).pipe(
+					Effect.as({ placed: true } as const),
+					Effect.catch((error): Effect.Effect<PlaceOutcome, DataError> =>
+						Effect.gen(function* () {
+							const reread = yield* readSubjectStream(stream);
+
+							if ("subject" in target && reread.forgotten) {
+								return yield* Effect.fail(
+									subjectForgotten(forgottenStream, target.subject),
+								);
+							}
+
+							const current = yield* findHoldAsync(target);
+
+							if (current === undefined) return yield* Effect.fail(error);
+
+							return { placed: false, current };
+						}),
+					),
+				);
+
+				if (!outcome.placed) {
+					return {
+						stream,
+						...("subject" in target
+							? { subject: target.subject }
+							: { aggregate: target.aggregate }),
+						reason: outcome.current.reason,
+						actor: outcome.current.actor,
+						placedAt: outcome.current.placed_at,
+						appended: false,
+					} satisfies Hold;
+				}
+
+				return {
+					stream,
+					...("subject" in target
+						? { subject: target.subject }
+						: { aggregate: target.aggregate }),
+					reason: holdOptions.reason,
+					actor: holdOptions.actor,
+					placedAt: at,
+					appended: true,
+				} satisfies Hold;
+			});
+
+		const releaseHoldAsync = (
+			target: HoldTarget,
+			holdOptions: HoldOptions,
+		): Effect.Effect<
+			HoldReleased,
+			DataError,
+			SqliteInlineProjectionServices<P>
+		> =>
+			Effect.gen(function* () {
+				if (!(yield* asyncHoldsPresent)) {
+					return yield* Effect.fail(
+						storageError(
+							`The retention holds table is missing: create it with installSqliteAsyncErasure()`,
+							undefined,
+						),
+					);
+				}
+
+				const at = new Date(yield* Clock.currentTimeMillis).toISOString();
+				const stream = holdStreamOf(target);
+				const markers = yield* readSubjectStream(stream);
+				const existing = yield* findHoldAsync(target);
+
+				if (existing === undefined) {
+					return {
+						stream,
+						releasedAt: at,
+						appended: false,
+					} satisfies HoldReleased;
+				}
+
+				yield* attempt("Failed to release the hold", () =>
+					db.batch(
+						holdMarkerBatch(
+							target,
+							false,
+							holdOptions,
+							at,
+							markers.nextVersion,
+						),
+					),
+				);
+
+				return {
+					stream,
+					releasedAt: at,
+					appended: true,
+				} satisfies HoldReleased;
+			});
+
 		return makeErasure({
 			sources: options.sources,
 			retention: options.retention,
@@ -2426,6 +3212,10 @@ export const makeSqliteAsyncErasure = <
 						(results) => results[0]?.affectedRows ?? 0,
 					),
 			),
+			heldReasonOf: asyncHeldReasonOf,
+			aggregateHoldReasonOf: asyncAggregateHoldReasonOf,
+			placeHold: placeHoldAsync,
+			releaseHold: releaseHoldAsync,
 			forgetOnce,
 			onForgotten: options.onForgotten,
 			requestErasure: (subject, receivedAt) =>
@@ -2478,6 +3268,8 @@ export const makeSqliteAsyncErasure = <
 									db.all<KeptRemainderRow>(statements.keptRowsOf, subject),
 								);
 
+					const found = yield* readRequest(subject);
+
 					return verification(
 						subject,
 						reading,
@@ -2487,7 +3279,11 @@ export const makeSqliteAsyncErasure = <
 							snapshots: snapshots.flat(),
 							kept,
 							keptTable,
-							request: yield* readRequest(subject),
+							request: found,
+							heldReason:
+								found === undefined || found.forgotten_at !== null
+									? undefined
+									: yield* asyncHeldReasonOf(subject),
 						},
 						now,
 					);
@@ -2958,6 +3754,23 @@ const makeErasure = <R>(parts: {
 		at: string,
 		until: Date,
 	) => Effect.Effect<LedgerRow, DataError>;
+	/** The standing hold's reason over the subject, if any. */
+	readonly heldReasonOf: (
+		subject: string,
+	) => Effect.Effect<string | undefined, DataError>;
+	/** The standing hold's reason over the aggregate, if any. */
+	readonly aggregateHoldReasonOf: (
+		aggregateType: string,
+		aggregateId: string,
+	) => Effect.Effect<string | undefined, DataError>;
+	readonly placeHold: (
+		target: HoldTarget,
+		options: HoldOptions,
+	) => Effect.Effect<Hold, DataError, R>;
+	readonly releaseHold: (
+		target: HoldTarget,
+		options: HoldOptions,
+	) => Effect.Effect<HoldReleased, DataError, R>;
 	readonly listRequests: (
 		status: ErasureStatus,
 	) => Effect.Effect<ReadonlyArray<LedgerRow>, DataError>;
@@ -3000,6 +3813,15 @@ const makeErasure = <R>(parts: {
 			return forgotten;
 		});
 
+	const isSubjectHeld = (subject: string) =>
+		Effect.map(parts.heldReasonOf(subject), (reason) => reason !== undefined);
+
+	const isAggregateHeld = (aggregateType: string, aggregateId: string) =>
+		Effect.map(
+			parts.aggregateHoldReasonOf(aggregateType, aggregateId),
+			(reason) => reason !== undefined,
+		);
+
 	const store: RetentionStore<R> = {
 		...parts.retentionStore,
 		forget: (subject, forgetOptions) =>
@@ -3007,9 +3829,28 @@ const makeErasure = <R>(parts: {
 				forgetWith(subject, forgetOptions, {}),
 				(forgotten) => forgotten.appended,
 			),
+		archive: (aggregateType, aggregateId) =>
+			Effect.gen(function* () {
+				// A hold placed after the walk still stops the action.
+				const reason = yield* parts.aggregateHoldReasonOf(
+					aggregateType,
+					aggregateId,
+				);
+
+				if (reason !== undefined) {
+					return yield* Effect.fail(
+						onHold({ aggregate: [aggregateType, aggregateId], reason }),
+					);
+				}
+
+				return yield* parts.retentionStore.archive(aggregateType, aggregateId);
+			}),
 	};
 
-	const sweeper = makeRetentionSweeper(parts.sources, parts.retention, store);
+	const sweeper = makeRetentionSweeper(parts.sources, parts.retention, store, {
+		isSubjectHeld,
+		isAggregateHeld,
+	});
 
 	const forget = forgetOrDefer<R>({
 		keptUntil: makeRetentionKeptUntil(
@@ -3017,6 +3858,19 @@ const makeErasure = <R>(parts: {
 			store,
 		),
 		subjectStatus: parts.subjectStatus,
+		heldReasonOf: parts.heldReasonOf,
+		recordHeld: (subject, until) =>
+			Effect.gen(function* () {
+				const now = yield* Clock.currentTimeMillis;
+
+				const row = yield* parts.deferRequest(
+					subject,
+					new Date(now).toISOString(),
+					until,
+				);
+
+				return requestOf(row, now, yield* parts.heldReasonOf(subject));
+			}),
 		// A batch-only store has no transaction: the restriction goes first,
 		// and a rerun records the deferral a failure left out.
 		defer: (subject, until, forgetOptions) =>
@@ -3047,20 +3901,50 @@ const makeErasure = <R>(parts: {
 					requestOptions?.receivedAt ?? new Date(now)
 				).toISOString();
 
-				return requestOf(yield* parts.requestErasure(subject, receivedAt), now);
+				const row = yield* parts.requestErasure(subject, receivedAt);
+
+				return requestOf(
+					row,
+					now,
+					row.forgotten_at === null
+						? yield* parts.heldReasonOf(subject)
+						: undefined,
+				);
 			}),
 		erasureRequests: (listOptions) =>
 			Effect.gen(function* () {
 				const now = yield* Clock.currentTimeMillis;
-				const rows = yield* parts.listRequests(listOptions?.status ?? "all");
+				const status = listOptions?.status ?? "all";
+				const rows = yield* parts.listRequests(status);
 
-				return rows.map((row) => requestOf(row, now));
+				const entries: Array<ErasureRequest> = [];
+
+				for (const row of rows) {
+					const held =
+						row.forgotten_at === null
+							? yield* parts.heldReasonOf(row.subject)
+							: undefined;
+
+					const entry = requestOf(row, now, held);
+
+					if (
+						status === "all" ||
+						status === entry.status ||
+						(status === "met" && entry.status === "done")
+					) {
+						entries.push(entry);
+					}
+				}
+
+				return entries;
 			}),
 		verifyForgotten: parts.verifyForgotten,
 		restrict: parts.restrict,
 		liftRestriction: parts.liftRestriction,
 		subjectStatus: parts.subjectStatus,
 		correct: parts.correct,
+		placeHold: parts.placeHold,
+		releaseHold: parts.releaseHold,
 		reapplyErasures: (entries, reapplyOptions) =>
 			Effect.gen(function* () {
 				let appended = 0;

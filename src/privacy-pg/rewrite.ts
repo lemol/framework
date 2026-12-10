@@ -8,6 +8,7 @@ import {
 	encodePayload,
 	eventPayloadContext,
 	forgottenStream,
+	onHold,
 	storageError,
 } from "@lemol/framework/core";
 import {
@@ -265,7 +266,69 @@ export interface PgRedactOptions extends PgPrivacyRewriteOptions {
 	readonly sources: ReadonlyArray<
 		RewriteDeclarations & { readonly aggregateType: string }
 	>;
+	/** The retention holds table; `retention_holds` by default. */
+	readonly holdsTable?: string | undefined;
 }
+
+/**
+ * Fails with `OnHold` while a hold stands over the event: its aggregate's
+ * hold, a subject hold over the aggregate's id, or one over anyone the
+ * subject index names in it. Run inside the rewrite's transaction, after the
+ * aggregate id's lifecycle lock — the one `placeHold` takes — so a hold
+ * placed concurrently either committed first and is seen, or waits.
+ */
+const refuseHeldPg = (
+	event: StoredEvent,
+	options: PgRedactOptions,
+): Effect.Effect<void, DataError, SqlClient> =>
+	Effect.gen(function* () {
+		const sql = (yield* SqlClient).withoutTransforms();
+		const holdsName = options.holdsTable ?? "retention_holds";
+		const eventsName = options.eventsTable ?? DEFAULT_EVENTS_TABLE;
+		const subjectsName = subjectsTableName(eventsName);
+
+		const literal = (name: string) =>
+			sql.literal(`'${quoteIdentifier(name).replaceAll("'", "''")}'`);
+
+		const [present] = yield* sql<{
+			readonly holds: boolean;
+			readonly indexed: boolean;
+		}>`
+			SELECT to_regclass(${literal(holdsName)}) IS NOT NULL AS holds,
+				to_regclass(${literal(subjectsName)}) IS NOT NULL AS indexed
+		`.pipe(Effect.mapError(toDataError("Failed to read the holds")));
+
+		if (present?.holds !== true) return;
+
+		yield* sql`SELECT pg_advisory_xact_lock(hashtext(${`${forgottenStream}/${event.aggregateId}`}))`.pipe(
+			Effect.mapError(toDataError(`Failed to lock ${event.aggregateId}`)),
+		);
+
+		const indexed =
+			present.indexed === true
+				? sql`OR h.subject IN (
+						SELECT subject FROM ${sql(subjectsName)}
+						WHERE event_id = ${event.eventId}::uuid
+					)`
+				: sql``;
+
+		const [hold] = yield* sql<{ readonly reason: string }>`
+			SELECT h.reason FROM ${sql(holdsName)} AS h
+			WHERE h.subject = ${event.aggregateId}
+				OR (h.aggregate_type = ${event.aggregateType} AND h.aggregate_id = ${event.aggregateId})
+				${indexed}
+			LIMIT 1
+		`.pipe(Effect.mapError(toDataError("Failed to read the holds")));
+
+		if (hold !== undefined) {
+			return yield* Effect.fail(
+				onHold({
+					aggregate: [event.aggregateType, event.aggregateId],
+					reason: hold.reason,
+				}),
+			);
+		}
+	});
 
 const uuidPattern =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -277,7 +340,8 @@ const uuidPattern =
  * left as they were, and the change is recorded. A path that reaches
  * nothing, and an event that is not there, are refused. A snapshot written
  * by a load that read the event before the redaction committed still holds
- * the old value: see `rewritePgEvents`.
+ * the old value: see `rewritePgEvents`. While a hold stands over the event's
+ * aggregate or anyone it names, it changes nothing and fails with `OnHold`.
  */
 export const redactPgEvent = (
 	eventId: string,
@@ -304,6 +368,9 @@ export const redactPgEvent = (
 			...options,
 			select: { eventIds: [eventId] },
 			run: options.run ?? redactRunName(eventId, paths, options.reason),
-			transform: (event) => redactStoredEvent(options.sources, event, paths),
+			transform: (event) =>
+				Effect.flatMap(refuseHeldPg(event, options), () =>
+					redactStoredEvent(options.sources, event, paths),
+				),
 		});
 	});
