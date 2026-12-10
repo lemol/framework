@@ -2,8 +2,6 @@
 
 ## Testing and observability
 
-- [ ] [49 - A Durable Object test call survives a dropped connection to the local workerd](./testing-and-observability/49-a-durable-object-test-call-survives-a-dropped-connection-to.md)
-
 ## Projections and consumers
 
 ## Consistency boundaries
