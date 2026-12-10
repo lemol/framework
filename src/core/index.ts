@@ -13,3 +13,4 @@ export * from "./personal";
 export * from "./subjects";
 export * from "./access";
 export * from "./forget";
+export * from "./rewrite";
