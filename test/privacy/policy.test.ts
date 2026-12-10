@@ -458,3 +458,141 @@ describe("describePersonalData with a policy", () => {
 		expect(entry).not.toHaveProperty("status");
 	});
 });
+
+describe("policy review regressions", () => {
+	test("inventories snapshot fields with their evaluated protection", () => {
+		const State = Schema.Struct({
+			diagnosis: personal(Schema.String, { category: "health", erased: "" }),
+		});
+
+		const Event = Schema.TaggedStruct("Seen", { id: declaredId });
+
+		for (const [protect, status] of [
+			[undefined, "unmet"],
+			[encrypted(), "met"],
+		] as const) {
+			const entries = describePersonalData(
+				[sourceOf(Event, { snapshots: { codec: State }, protect })],
+				{ policy },
+			);
+
+			expect(
+				entries.find((entry) => entry.schema === "snapshot"),
+			).toMatchObject({ path: "diagnosis", status });
+		}
+	});
+	test("keeps findings with their source and category and reads protection once", () => {
+		const Variant = Schema.Union([
+			Schema.Struct({
+				data: personal(Schema.String, { category: "health", erased: "" }),
+			}),
+			Schema.Struct({
+				data: personal(Schema.String, { category: "name", erased: "" }),
+			}),
+		]);
+
+		let reads = 0;
+		const protectedSource = sourceOf(
+			Schema.TaggedStruct("Variant", { id: declaredId, ambiguous: Variant }),
+			{
+				payload: {
+					...identity,
+					get name() {
+						return ++reads === 1 ? "encrypted" : "masked";
+					},
+				},
+			},
+		);
+
+		const entries = describePersonalData(
+			[sourceOf(DiagnosisRecorded), protectedSource],
+			{ policy },
+		);
+
+		expect(reads).toBe(1);
+		expect(
+			entries
+				.filter((entry) => entry.event === "Variant")
+				.map((entry) => [entry.category, entry.protection, entry.status]),
+		).toEqual([
+			["health", "encrypted", "met"],
+			["name", "encrypted", "met"],
+		]);
+		const duplicate = describePersonalData(
+			[
+				sourceOf(DiagnosisRecorded),
+				sourceOf(DiagnosisRecorded, { protect: encrypted() }),
+			],
+			{ policy },
+		);
+
+		expect(duplicate.map((entry) => entry.status)).toEqual(["unmet", "met"]);
+		const variants = describePersonalData(
+			[
+				sourceOf(
+					Schema.TaggedStruct("Variant", {
+						id: declaredId,
+						ambiguous: Variant,
+					}),
+				),
+			],
+			{ policy },
+		);
+
+		expect(
+			variants.map((entry) => [
+				entry.category,
+				entry.findings?.map((finding) => finding.category),
+			]),
+		).toEqual([
+			["health", ["health"]],
+			["name", ["name"]],
+		]);
+	});
+	test("does not credit a decoder alone and refuses competing wiring", () => {
+		expect(
+			policyFindings(policy, {
+				sources: [
+					sourceOf(DiagnosisRecorded, {
+						payload: { name: "encrypted", decode: identity.decode },
+					}),
+				],
+			})[0]?.rule,
+		).toBe("protection");
+		expect(() =>
+			policyFindings(policy, {
+				sources: [
+					sourceOf(DiagnosisRecorded, {
+						payload: identity,
+						protect: encrypted(),
+					}),
+				],
+			}),
+		).toThrow(/both protect and payload/);
+	});
+	test("retains validated custom finding values", () => {
+		let reads = 0;
+		const own = definePolicy({
+			categories: {},
+			rules: [
+				() => [
+					{
+						rule: "audit",
+						source: "Patient",
+						schema: "events",
+						event: "E",
+						path: "p",
+						get message() {
+							return ++reads === 1 ? "valid" : (undefined as never);
+						},
+					},
+				],
+			],
+		});
+
+		const error = failureOf(checkPolicy(own, {})) as PolicyViolation;
+
+		expect(error.message).toContain("valid");
+		expect(reads).toBe(1);
+	});
+});

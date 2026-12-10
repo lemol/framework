@@ -508,7 +508,12 @@ describe("checkPolicy: completeness in strict mode", () => {
 			const protect = {
 				_tag: "Protection",
 				name: "encrypted",
-				bind: () => ({}),
+				bind: () => ({
+					transform: Effect.succeed({
+						encode: (payload: any) => Effect.succeed(payload),
+						decode: (payload: any) => Effect.succeed(payload),
+					}),
+				}),
 			} as never;
 
 			expect(

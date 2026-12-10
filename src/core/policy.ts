@@ -12,6 +12,7 @@ import {
 	undeclaredFields,
 } from "./personal";
 import type { EventSource } from "./projection";
+import { refuseProtectWithPayload } from "./protection";
 import {
 	parseRetentionDuration,
 	type RetentionDuration,
@@ -481,10 +482,29 @@ const noProtection: Wired = {
  * non-empty string, or one a policy reserves.
  */
 const wiredProtection = (source: PolicySource): Wired => {
+	refuseProtectWithPayload(source);
 	const kind = source.protect !== undefined ? "protection" : "transform";
 	const wired: unknown = source.protect ?? source.payload;
 
 	if (wired === undefined) return noProtection;
+
+	if (source.protect !== undefined) {
+		if (typeof source.protect.bind !== "function") return noProtection;
+
+		const bound = source.protect.bind({
+			aggregateType: source.aggregateType,
+			events: source.events,
+			subject: source.subject,
+			snapshots: source.snapshots?.codec,
+		});
+
+		if (!bound || !Effect.isEffect(bound.transform)) return noProtection;
+	} else if (
+		typeof source.payload?.encode !== "function" ||
+		typeof source.payload?.decode !== "function"
+	) {
+		return noProtection;
+	}
 
 	const name = (wired as { readonly name?: unknown }).name;
 
@@ -563,6 +583,7 @@ const schemaFindings = (
 	policy: Policy,
 	place: Place,
 	fields: Array<PolicyField>,
+	rows?: Array<{ field: PolicyField; findings: Array<PolicyFinding> }>,
 ): ReadonlyArray<PolicyFinding> => {
 	const findings: Array<PolicyFinding> = [];
 
@@ -600,14 +621,19 @@ const schemaFindings = (
 			category: field.category,
 		};
 
-		fields.push(
-			Object.freeze({
-				...base,
-				special: field.special,
-				subject: field.subject,
-				protection: place.wired.name,
-			}),
-		);
+		const evaluated = Object.freeze({
+			...base,
+			special: field.special,
+			subject: field.subject,
+			protection: place.wired.name,
+		});
+
+		const start = findings.length;
+
+		fields.push(evaluated);
+		const own: Array<PolicyFinding> = [];
+
+		rows?.push({ field: evaluated, findings: own });
 
 		if (entry === undefined) {
 			findings.push({
@@ -616,6 +642,7 @@ const schemaFindings = (
 				message: `${where} is declared ${field.category}, which this policy has no entry for (unknown-category)`,
 			});
 
+			own.push(...findings.slice(start));
 			continue;
 		}
 
@@ -626,6 +653,7 @@ const schemaFindings = (
 				message: `${where} is declared ${field.category}, which this policy forbids storing at all (forbidden-category)`,
 			});
 
+			own.push(...findings.slice(start));
 			continue;
 		}
 
@@ -636,6 +664,8 @@ const schemaFindings = (
 				message: `${where} is declared ${field.category}, which this policy requires ${requirementPhrase(entry.protection as PolicyProtection)}; ${place.wired.phrase} (protection)`,
 			});
 		}
+
+		own.push(...findings.slice(start));
 	}
 
 	return findings;
@@ -691,17 +721,27 @@ const ruleFindings = (
 			);
 		}
 
-		for (const finding of answered as ReadonlyArray<unknown>) {
-			const fault = findingFault(finding);
+		return (answered as ReadonlyArray<unknown>).map((finding) => {
+			const value =
+				typeof finding === "object" && finding !== null
+					? Object.fromEntries(
+							[...findingStrings, "schema", "category"].map((key) => [
+								key,
+								(finding as Record<string, unknown>)[key],
+							]),
+						)
+					: finding;
+
+			const fault = findingFault(value);
 
 			if (fault !== undefined) {
 				throw new TypeError(
 					`policy rule ${label} answered a finding without ${fault}`,
 				);
 			}
-		}
 
-		return answered as ReadonlyArray<PolicyFinding>;
+			return value as unknown as PolicyFinding;
+		});
 	});
 
 /**
@@ -780,54 +820,114 @@ export const describePersonalData = (
 
 	const entries: Array<PersonalDataEntry> = [];
 	const policy = options?.policy;
-
-	const findings =
-		policy === undefined ? [] : policyFindings(policy, { sources });
+	const fields: Array<PolicyField> = [];
+	const evaluated: Array<{
+		source: PersonalDataSource<any>;
+		rows: Array<{ field: PolicyField; findings: Array<PolicyFinding> }>;
+	}> = [];
 
 	for (const source of sources) {
 		validateSourceRetention(source.retention);
+		const eventFields = personalFields(source.events, {
+			subject: source.subject,
+		});
 
-		const fields = personalFields(source.events, { subject: source.subject });
+		checkSourceSubject(source, eventFields);
 
-		checkSourceSubject(source, fields);
+		if (policy === undefined) {
+			for (const field of eventFields) {
+				const retention = resolveRetentionRule(
+					source.retention,
+					field.category,
+					options?.retention,
+				);
 
-		const protection =
-			policy === undefined ? undefined : wiredProtection(source).name;
+				entries.push({
+					source: source.aggregateType,
+					event: field.event,
+					path: field.path,
+					category: field.category,
+					special: field.special,
+					subject: field.subject,
+					...(retention !== undefined ? { retention } : {}),
+				});
+			}
 
-		for (const field of fields) {
+			continue;
+		}
+
+		const rows: Array<{ field: PolicyField; findings: Array<PolicyFinding> }> =
+			[];
+
+		for (const place of placesOf(source)) {
+			schemaFindings(policy, place, fields, rows);
+		}
+
+		evaluated.push({ source, rows });
+	}
+
+	if (policy === undefined) return entries;
+
+	const custom = ruleFindings(policy, Object.freeze(fields), { sources });
+	const index = new Map<string, Array<PolicyFinding>>();
+
+	const key = (
+		source: string,
+		schema: string,
+		event: string,
+		path: string,
+		category: string | undefined,
+	) => JSON.stringify([source, schema, event, path, category]);
+
+	for (const finding of custom) {
+		const k = key(
+			finding.source,
+			finding.schema,
+			finding.event,
+			finding.path,
+			finding.category,
+		);
+
+		const list = index.get(k) ?? [];
+
+		list.push(finding);
+		index.set(k, list);
+	}
+
+	for (const { source, rows } of evaluated) {
+		for (const { field, findings } of rows) {
 			const retention = resolveRetentionRule(
 				source.retention,
 				field.category,
 				options?.retention,
 			);
 
-			const entry: PersonalDataEntry = {
-				source: source.aggregateType,
+			const found = [
+				...findings,
+				...(index.get(
+					key(
+						field.source,
+						field.schema,
+						field.event,
+						field.path,
+						field.category,
+					),
+				) ?? []),
+				...(index.get(
+					key(field.source, field.schema, field.event, field.path, undefined),
+				) ?? []),
+			];
+
+			entries.push({
+				source: field.source,
 				event: field.event,
 				path: field.path,
 				category: field.category,
 				special: field.special,
 				subject: field.subject,
+				...(field.schema === "snapshot" ? { schema: "snapshot" as const } : {}),
 				...(retention !== undefined ? { retention } : {}),
-			};
-
-			if (protection === undefined) {
-				entries.push(entry);
-
-				continue;
-			}
-
-			const found = findings.filter(
-				(finding) =>
-					finding.schema === "events" &&
-					finding.source === source.aggregateType &&
-					finding.event === field.event &&
-					finding.path === field.path,
-			);
-
-			entries.push({
-				...entry,
-				protection,
+				protection: field.protection,
 				status: found.length === 0 ? "met" : "unmet",
 				findings: found,
 			});

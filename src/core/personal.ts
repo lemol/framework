@@ -944,10 +944,12 @@ export interface PersonalDataSource<
 	Event extends Tagged,
 > extends EventSource<Event> {
 	readonly subject?: PersonalSubject | undefined;
+	readonly snapshots?: { readonly codec: Schema.Top } | undefined;
 }
 
 /** One row of the record of processing: what a system holds, and whose it is. */
 export interface PersonalDataEntry {
+	readonly schema?: "snapshot" | undefined;
 	readonly source: string;
 	readonly event: string;
 	readonly path: string;
