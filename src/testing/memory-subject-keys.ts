@@ -1,9 +1,10 @@
-import { type DateTime, Effect } from "effect";
+import { type StorageError, storageError } from "@lemol/framework/core";
+import { Clock, DateTime, Effect } from "effect";
 
 /**
  * Per-subject keys held in memory, with fixed bytes: what a spec over a model
  * whose source is `encrypted()` needs, and no store. It has the shape of
- * `privacy`'s `SubjectKeys`, built from nothing but `effect`, so a test
+ * `privacy`'s `SubjectKeys`, built from `core` and `effect` alone, so a test
  * provides it as that service:
  *
  *   Layer.succeed(SubjectKeys, makeMemorySubjectKeys())
@@ -47,7 +48,7 @@ export interface MemorySubjectKeys {
 	readonly open: (
 		keyId: string,
 		version: number,
-	) => Effect.Effect<Uint8Array, MemorySubjectForgotten>;
+	) => Effect.Effect<Uint8Array, MemorySubjectForgotten | StorageError>;
 	readonly subjectOf: (
 		keyId: string,
 		version: number,
@@ -57,7 +58,7 @@ export interface MemorySubjectKeys {
 	readonly status: (subject: string) => Effect.Effect<MemorySubjectKeyStatus>;
 	readonly rotateSubject: (
 		subject: string,
-	) => Effect.Effect<MemorySubjectKey, MemorySubjectForgotten>;
+	) => Effect.Effect<MemorySubjectKey, MemorySubjectForgotten | StorageError>;
 	readonly sweepExpired: (
 		now?: DateTime.DateTime | undefined,
 	) => Effect.Effect<{ readonly destroyed: number }>;
@@ -73,41 +74,66 @@ export interface MemorySubjectKeysOptions {
 
 const PREFIX = "mem-";
 
-const hex = (text: string) =>
-	Array.from(new TextEncoder().encode(text), (byte) =>
-		byte.toString(16).padStart(2, "0"),
-	).join("");
+/**
+ * A key id names its subject, each UTF-16 unit in four hex digits: only what
+ * a stored value can hold, and every string, lone surrogates and all, comes
+ * back the same.
+ */
+const keyIdOf = (subject: string) => {
+	let units = "";
 
-const unhex = (text: string): string | undefined => {
-	if (!/^(?:[0-9a-f]{2})*$/.test(text)) return undefined;
-
-	const bytes = new Uint8Array(text.length / 2);
-
-	for (let i = 0; i < bytes.length; i++) {
-		bytes[i] = Number.parseInt(text.slice(i * 2, i * 2 + 2), 16);
+	for (let i = 0; i < subject.length; i++) {
+		units += subject.charCodeAt(i).toString(16).padStart(4, "0");
 	}
 
-	return new TextDecoder().decode(bytes);
+	return `${PREFIX}${units}`;
 };
 
-/** A key id names its subject, in hex: only what a stored value can hold. */
-const keyIdOf = (subject: string) => `${PREFIX}${hex(subject)}`;
+const subjectOfKeyId = (keyId: string): string | undefined => {
+	if (!keyId.startsWith(PREFIX)) return undefined;
 
-const subjectOfKeyId = (keyId: string): string | undefined =>
-	keyId.startsWith(PREFIX) ? unhex(keyId.slice(PREFIX.length)) : undefined;
+	const units = keyId.slice(PREFIX.length);
 
+	if (!/^(?:[0-9a-f]{4})*$/.test(units)) return undefined;
+
+	let subject = "";
+
+	for (let i = 0; i < units.length; i += 4) {
+		subject += String.fromCharCode(Number.parseInt(units.slice(i, i + 4), 16));
+	}
+
+	return subject;
+};
+
+interface Held {
+	version: number;
+	expiresAt: number | undefined;
+}
+
+/**
+ * `SubjectKeys` in memory, for tests. What it does as the stored service
+ * does: a destroyed or expired subject fails with `SubjectForgotten`, an
+ * expired key is destroyed on use or by `sweepExpired`, and a key id it
+ * never gave, or a version past the one it holds, fails as unknown. What it
+ * does not: it holds no rows, so another instance, which has not seen the
+ * subject, opens any version of its key id with the same bytes — which is
+ * how one instance opens what another sealed.
+ */
 export const makeMemorySubjectKeys = (
 	options: MemorySubjectKeysOptions = {},
 ): MemorySubjectKeys => {
-	const bytes = options.key ?? new Uint8Array(32).fill(1);
+	const given = options.key ?? new Uint8Array(32).fill(1);
 
-	if (bytes.length !== 32) {
+	if (given.length !== 32) {
 		throw new Error(
-			`makeMemorySubjectKeys: a key is 32 bytes, not ${bytes.length}`,
+			`makeMemorySubjectKeys: a key is 32 bytes, not ${given.length}`,
 		);
 	}
 
-	const versions = new Map<string, number>();
+	// A copy: what the caller does to theirs, or to a key handed back, never
+	// changes the bytes.
+	const bytes = new Uint8Array(given);
+	const held = new Map<string, Held>();
 	const destroyed = new Map<string, string>();
 	const restricted = new Set(options.restricted ?? []);
 
@@ -117,46 +143,107 @@ export const makeMemorySubjectKeys = (
 		destroyedAt: destroyed.get(subject),
 	});
 
+	const unknown = (keyId: string, version: number) =>
+		storageError(`No subject key ${keyId} v${version}`, undefined);
+
 	const keyOf = (subject: string, version: number): MemorySubjectKey => ({
 		keyId: keyIdOf(subject),
 		version,
-		key: bytes,
+		key: new Uint8Array(bytes),
 	});
 
-	const keyFor: MemorySubjectKeys["keyFor"] = (subject) =>
-		Effect.suspend(() => {
-			if (destroyed.has(subject)) return Effect.fail(forgotten(subject));
+	const destroyAt = (subject: string, millis: number) => {
+		if (!destroyed.has(subject)) {
+			destroyed.set(subject, new Date(millis).toISOString());
+		}
 
-			const version = versions.get(subject) ?? 1;
+		held.delete(subject);
+	};
 
-			versions.set(subject, version);
+	/** Destroys the subject's key if it is past its end; whether it was. */
+	const expire = (subject: string, now: number): boolean => {
+		const expiresAt = held.get(subject)?.expiresAt;
 
-			return Effect.succeed(keyOf(subject, version));
-		});
+		if (expiresAt === undefined || expiresAt > now) return false;
 
-	const open: MemorySubjectKeys["open"] = (keyId) =>
-		Effect.suspend(() => {
-			const subject = subjectOfKeyId(keyId);
+		destroyAt(subject, now);
 
-			if (subject !== undefined && destroyed.has(subject)) {
+		return true;
+	};
+
+	/** The subject a key id and version name, if this instance could give them. */
+	const named = (keyId: string, version: number): string | undefined => {
+		const subject = subjectOfKeyId(keyId);
+
+		if (subject === undefined || !Number.isInteger(version) || version < 1) {
+			return undefined;
+		}
+
+		const current = held.get(subject)?.version;
+
+		return current !== undefined && version > current ? undefined : subject;
+	};
+
+	const keyFor: MemorySubjectKeys["keyFor"] = (subject, keyOptions) =>
+		Effect.flatMap(Clock.currentTimeMillis, (now) => {
+			if (destroyed.has(subject) || expire(subject, now)) {
 				return Effect.fail(forgotten(subject));
 			}
 
-			return Effect.succeed(bytes);
+			const current = held.get(subject);
+
+			if (current !== undefined) {
+				return Effect.succeed(keyOf(subject, current.version));
+			}
+
+			const expiresAt =
+				keyOptions?.expiresAt === undefined
+					? undefined
+					: DateTime.toEpochMillis(keyOptions.expiresAt);
+
+			held.set(subject, { version: 1, expiresAt });
+
+			// Minted already past its end, as the stored service reads it.
+			if (expire(subject, now)) return Effect.fail(forgotten(subject));
+
+			return Effect.succeed(keyOf(subject, 1));
 		});
+
+	const open: MemorySubjectKeys["open"] = (keyId, version) =>
+		Effect.flatMap(
+			Clock.currentTimeMillis,
+			(now): ReturnType<MemorySubjectKeys["open"]> => {
+				const subject = subjectOfKeyId(keyId);
+
+				if (subject !== undefined && destroyed.has(subject)) {
+					return Effect.fail(forgotten(subject));
+				}
+
+				if (subject === undefined || named(keyId, version) === undefined) {
+					return Effect.fail(unknown(keyId, version));
+				}
+
+				if (expire(subject, now)) return Effect.fail(forgotten(subject));
+
+				return Effect.succeed(new Uint8Array(bytes));
+			},
+		);
 
 	return {
 		keyFor,
 		open,
-		subjectOf: (keyId) => Effect.sync(() => subjectOfKeyId(keyId)),
-		destroy: (subject) =>
+		subjectOf: (keyId, version) =>
 			Effect.sync(() => {
-				if (!destroyed.has(subject)) {
-					destroyed.set(subject, new Date().toISOString());
-				}
+				const subject = named(keyId, version);
 
-				versions.delete(subject);
+				return subject === undefined || destroyed.has(subject)
+					? undefined
+					: subject;
 			}),
+		destroy: (subject) =>
+			Effect.flatMap(Clock.currentTimeMillis, (now) =>
+				Effect.sync(() => destroyAt(subject, now)),
+			),
 		evict: () => Effect.void,
 		status: (subject) =>
 			Effect.sync((): MemorySubjectKeyStatus => {
@@ -164,28 +251,54 @@ export const makeMemorySubjectKeys = (
 
 				if (at !== undefined) return { state: "destroyed", destroyedAt: at };
 
-				const version = versions.get(subject);
+				const current = held.get(subject);
 
-				return version === undefined
+				return current === undefined
 					? { state: "unknown", subject }
 					: {
 							state: "active",
 							keyId: keyIdOf(subject),
-							version,
-							expiresAt: undefined,
+							version: current.version,
+							expiresAt: current.expiresAt,
 						};
 			}),
 		rotateSubject: (subject) =>
-			Effect.suspend(() => {
-				if (destroyed.has(subject)) return Effect.fail(forgotten(subject));
+			Effect.flatMap(
+				Clock.currentTimeMillis,
+				(now): ReturnType<MemorySubjectKeys["rotateSubject"]> => {
+					if (destroyed.has(subject) || expire(subject, now)) {
+						return Effect.fail(forgotten(subject));
+					}
 
-				const version = (versions.get(subject) ?? 0) + 1;
+					const current = held.get(subject);
 
-				versions.set(subject, version);
+					if (current === undefined) {
+						return Effect.fail(
+							storageError(
+								`Cannot rotate ${subject}: no subject key yet`,
+								undefined,
+							),
+						);
+					}
 
-				return Effect.succeed(keyOf(subject, version));
-			}),
-		sweepExpired: () => Effect.succeed({ destroyed: 0 }),
+					current.version += 1;
+
+					return Effect.succeed(keyOf(subject, current.version));
+				},
+			),
+		sweepExpired: (at) =>
+			Effect.flatMap(Clock.currentTimeMillis, (now) =>
+				Effect.sync(() => {
+					const until = at === undefined ? now : DateTime.toEpochMillis(at);
+					let count = 0;
+
+					for (const subject of held.keys()) {
+						if (expire(subject, until)) count++;
+					}
+
+					return { destroyed: count };
+				}),
+			),
 		isRestricted: (subject) => Effect.sync(() => restricted.has(subject)),
 	};
 };
