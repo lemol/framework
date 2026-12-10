@@ -6,7 +6,12 @@ import {
 	eventPayloadContext,
 	on,
 } from "@lemol/framework/core";
+import { SqliteAsyncDatabase } from "@lemol/framework/eventstore-sqlite";
 import { SubjectKeys, encrypted } from "@lemol/framework/privacy";
+import {
+	installSqliteAsyncSubjectKeys,
+	layerSqliteAsyncSubjectKeys,
+} from "@lemol/framework/privacy-sqlite";
 import {
 	makeMemorySubjectKeys,
 	specify,
@@ -20,6 +25,8 @@ import {
 	evolveAccount,
 	initialAccount,
 } from "../../examples/bank/domain";
+import { sqliteDrivers } from "../support/sqlite";
+import { wrapLayer } from "../support/subject-keys-suite";
 
 const protectedAccount = { ...accountSource, protect: encrypted() } as const;
 
@@ -206,8 +213,12 @@ describe("makeMemorySubjectKeys", () => {
 			keys.keyFor("acc-ending", { expiresAt: future }),
 		);
 
+		// Minted past its end, as the stored service mints it; the next use
+		// destroys it.
+		await Effect.runPromise(keys.keyFor("acc-ended", { expiresAt: past }));
+
 		const ended = await Effect.runPromise(
-			keys.keyFor("acc-ended", { expiresAt: past }).pipe(Effect.flip),
+			keys.keyFor("acc-ended").pipe(Effect.flip),
 		);
 
 		expect(ended).toMatchObject({ _tag: "SubjectForgotten" });
@@ -272,5 +283,80 @@ describe("specify over a model with declared fields", () => {
 			.given([])
 			.when({ _tag: "OpenAccount", id: "acc-1", owner: "Ada Lovelace" })
 			.thenEmits([opened]);
+	});
+});
+
+/**
+ * The same calls on the stored service, over SQLite in memory, and on the
+ * memory keys: each answers the same way, success or the failure's tag.
+ */
+describe("makeMemorySubjectKeys answers as the stored service does", () => {
+	const sequence = (keys: {
+		readonly keyFor: SubjectKeys["keyFor"];
+		readonly open: SubjectKeys["open"];
+		readonly destroy: SubjectKeys["destroy"];
+	}) =>
+		Effect.gen(function* () {
+			const outcome = <A, E extends { readonly _tag: string }>(
+				effect: Effect.Effect<A, E>,
+			) =>
+				Effect.map(Effect.result(effect), (result) =>
+					result._tag === "Success" ? "Success" : result.failure._tag,
+				);
+
+			const past = DateTime.subtract(DateTime.makeUnsafe(Date.now()), {
+				minutes: 1,
+			});
+
+			const mintedPast = yield* outcome(
+				keys.keyFor("ended", { expiresAt: past }),
+			);
+
+			const usedPast = yield* outcome(keys.keyFor("ended"));
+			const kept = yield* keys.keyFor("kept");
+
+			yield* keys.destroy("kept");
+
+			const destroyedV1 = yield* outcome(keys.open(kept.keyId, 1));
+			const unissuedV2 = yield* outcome(keys.open(kept.keyId, 2));
+
+			return { mintedPast, usedPast, destroyedV1, unissuedV2 };
+		});
+
+	test("on minting past its end, and on a version after a destroy", async () => {
+		const [, open] = sqliteDrivers[0] as (typeof sqliteDrivers)[number];
+		const handle = open();
+
+		try {
+			const db = Layer.succeed(SqliteAsyncDatabase, handle.asyncDb);
+
+			await Effect.runPromise(
+				Effect.provide(installSqliteAsyncSubjectKeys(), db),
+			);
+
+			const stored = await Effect.runPromise(
+				Effect.flatMap(SubjectKeys, sequence).pipe(
+					Effect.provide(
+						layerSqliteAsyncSubjectKeys().pipe(
+							Layer.provide(Layer.merge(db, wrapLayer)),
+						),
+					),
+				),
+			);
+
+			const memory = await Effect.runPromise(
+				sequence(makeMemorySubjectKeys() as unknown as SubjectKeys),
+			);
+
+			expect(stored).toEqual({
+				mintedPast: "Success",
+				usedPast: "SubjectForgotten",
+				destroyedV1: "SubjectForgotten",
+				unissuedV2: "StorageError",
+			});
+			expect(memory).toEqual(stored);
+		} finally {
+			handle.close();
+		}
 	});
 });

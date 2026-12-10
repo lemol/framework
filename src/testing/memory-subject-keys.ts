@@ -113,8 +113,10 @@ interface Held {
 /**
  * `SubjectKeys` in memory, for tests. What it does as the stored service
  * does: a destroyed or expired subject fails with `SubjectForgotten`, an
- * expired key is destroyed on use or by `sweepExpired`, and a key id it
- * never gave, or a version past the one it holds, fails as unknown. What it
+ * expired key is destroyed on use or by `sweepExpired` — a key minted
+ * already past its end is handed back, and the next use destroys it — and a
+ * key id it never gave, or a version past the last it gave (before a
+ * destroy too), fails as unknown, with a `StorageError`. What it
  * does not: it holds no rows, so another instance, which has not seen the
  * subject, opens any version of its key id with the same bytes — which is
  * how one instance opens what another sealed.
@@ -134,13 +136,14 @@ export const makeMemorySubjectKeys = (
 	// changes the bytes.
 	const bytes = new Uint8Array(given);
 	const held = new Map<string, Held>();
-	const destroyed = new Map<string, string>();
+	/** When each destroyed subject was, and the last version it had. */
+	const destroyed = new Map<string, { at: string; version: number }>();
 	const restricted = new Set(options.restricted ?? []);
 
 	const forgotten = (subject: string): MemorySubjectForgotten => ({
 		_tag: "SubjectForgotten",
 		subject,
-		destroyedAt: destroyed.get(subject),
+		destroyedAt: destroyed.get(subject)?.at,
 	});
 
 	const unknown = (keyId: string, version: number) =>
@@ -154,7 +157,12 @@ export const makeMemorySubjectKeys = (
 
 	const destroyAt = (subject: string, millis: number) => {
 		if (!destroyed.has(subject)) {
-			destroyed.set(subject, new Date(millis).toISOString());
+			destroyed.set(subject, {
+				at: new Date(millis).toISOString(),
+				// A subject destroyed before its first key had version 1 all
+				// the same: the stored service writes that row to destroy it.
+				version: held.get(subject)?.version ?? 1,
+			});
 		}
 
 		held.delete(subject);
@@ -179,7 +187,8 @@ export const makeMemorySubjectKeys = (
 			return undefined;
 		}
 
-		const current = held.get(subject)?.version;
+		const current =
+			held.get(subject)?.version ?? destroyed.get(subject)?.version;
 
 		return current !== undefined && version > current ? undefined : subject;
 	};
@@ -201,10 +210,9 @@ export const makeMemorySubjectKeys = (
 					? undefined
 					: DateTime.toEpochMillis(keyOptions.expiresAt);
 
+			// Minted even past its end, as the stored service mints it: the end
+			// is read on the next use.
 			held.set(subject, { version: 1, expiresAt });
-
-			// Minted already past its end, as the stored service reads it.
-			if (expire(subject, now)) return Effect.fail(forgotten(subject));
 
 			return Effect.succeed(keyOf(subject, 1));
 		});
@@ -213,15 +221,11 @@ export const makeMemorySubjectKeys = (
 		Effect.flatMap(
 			Clock.currentTimeMillis,
 			(now): ReturnType<MemorySubjectKeys["open"]> => {
-				const subject = subjectOfKeyId(keyId);
+				const subject = named(keyId, version);
 
-				if (subject !== undefined && destroyed.has(subject)) {
-					return Effect.fail(forgotten(subject));
-				}
+				if (subject === undefined) return Effect.fail(unknown(keyId, version));
 
-				if (subject === undefined || named(keyId, version) === undefined) {
-					return Effect.fail(unknown(keyId, version));
-				}
+				if (destroyed.has(subject)) return Effect.fail(forgotten(subject));
 
 				if (expire(subject, now)) return Effect.fail(forgotten(subject));
 
@@ -249,7 +253,9 @@ export const makeMemorySubjectKeys = (
 			Effect.sync((): MemorySubjectKeyStatus => {
 				const at = destroyed.get(subject);
 
-				if (at !== undefined) return { state: "destroyed", destroyedAt: at };
+				if (at !== undefined) {
+					return { state: "destroyed", destroyedAt: at.at };
+				}
 
 				const current = held.get(subject);
 
