@@ -27,9 +27,9 @@ one small bank running each way.
 | `@lemol/framework/utils-pg` | Subscriptions, projectors and dead letters for Postgres. |
 | `@lemol/framework/distributed-pg` | Outbox, durable command queue, process managers, partitioned projectors. |
 | `@lemol/framework/testing` | Given/when/then for a model's rules, and stored events to feed a projection. No store. |
-| `@lemol/framework/privacy` | Wrapped per-subject keys (`SubjectKeys`), `KeyWrap`, master-key rotation, expiry and an in-memory store. Imports only `core`. |
-| `@lemol/framework/privacy-pg` | Postgres wrapped-key table, store and `LISTEN`/`NOTIFY` destroy invalidation. |
-| `@lemol/framework/privacy-sqlite` | SQLite and D1 wrapped-key table, stores and append-path key helpers. |
+| `@lemol/framework/privacy` | Wrapped per-subject keys (`SubjectKeys`), `KeyWrap`, master-key rotation, expiry and an in-memory store; the access log (`withAccess`, `accesses`, `recordAccess`). Imports only `core`. |
+| `@lemol/framework/privacy-pg` | Postgres wrapped-key table, store and `LISTEN`/`NOTIFY` destroy invalidation; the `subject_access` table. |
+| `@lemol/framework/privacy-sqlite` | SQLite and D1 wrapped-key table, stores and append-path key helpers; the `subject_access` table. |
 | `@lemol/framework/integrity` | Tamper evidence with no store: canonical JSON (RFC 8785), event and seal hashes, HMAC and Ed25519 seal signing, and the verification every store shares. |
 | `@lemol/framework/integrity-pg` | The log sealer and `verifyLog` on Postgres, and the grant that takes `UPDATE` and `DELETE` on events away from a role. |
 | `@lemol/framework/integrity-sqlite` | The log sealer and `verifyLog` on SQLite and D1. |
@@ -618,6 +618,96 @@ hand-rolled table, a search index, a log file — is its own to add: the export
 covers the log and the read models that state an `export`, nothing else. The
 same holds after `forget`: erasing a read model follows the forget, so plan
 the read-model side the same way.
+
+### Recording who read protected data
+
+A write is on the record already: it is an event, with its actor. A read
+leaves no trace unless one is written, and rules for sensitive data ask for
+one: HIPAA's audit controls (45 CFR 164.312(b)) and its accounting of
+disclosures (164.528), PCI DSS 10.2.1.1, ISO/IEC 27001 A.8.15. Opening a
+declared field is where the framework sees a read, so that is where it
+records one: `withAccess` names who is reading and why, and the access log
+writes one row per subject and per call — not per field — to
+`subject_access`.
+
+```ts
+import { accesses, recordAccess, withAccess } from "@lemol/framework/privacy";
+import {
+	installPgSubjectAccess,
+	layerPgAccessLog,
+} from "@lemol/framework/privacy-pg";
+
+yield* installPgSubjectAccess();
+// provide layerPgAccessLog({ emergencyPurposes: ["emergency"] }) beside the keys
+
+const chart = yield* withAccess(
+	{ actor: "dr-7", purpose: "treatment" },
+	patients.load("pat-1"),
+);
+
+yield* accesses({ subject: "pat-1", from: lastYear });
+// [{ id, subject: "pat-1", actor: "dr-7", purpose: "treatment",
+//    emergency: false, what: { aggregate: ["Patient", "pat-1"] },
+//    at: "2026-12-08T10:00:00.000Z", instance: "host:1234", kind: "query" }]
+```
+
+What is recorded: a declared field opened outside a dispatch — a `load` made
+by a query, `subjectEvents` and `exportSubject` (recorded as
+`{ export: subject }`). A record names whose data was opened, by the subject
+whose key opened it, so reading one customer's aggregate that holds a second
+customer's field records a read of each; `accesses({ subject })` lists both.
+Two loads of the same aggregate in one `withAccess` write one record. The
+purpose is one of the application's own codes; the actor an opaque id.
+
+What is not, by default, and why:
+
+- **A dispatch.** Its events are its record, with their actor and context.
+- **A projector, and a process manager.** They are the system reading for
+  itself, and would write a record per event for ever.
+- **A read model.** The framework cannot see a query over a table it does not
+  own. Call `recordAccess(subject, { what: { readModel: "invoices" } })`
+  where the application reads one: reads of read models are recorded only
+  there.
+- **A field whose key is gone.** It reads as its erased value: nothing was
+  opened.
+
+`layerPgAccessLog({ record: { dispatches, projectors, processManagers } })`
+turns each of the first two on, and `record: { queries: false }` turns
+queries off. A purpose listed in `emergencyPurposes` is break-glass access:
+it is recorded whatever else is off, and `accesses({ emergency: true })`
+lists those reads for review (164.312(a)(2)(ii)). With `requireAccess: true`
+a read that would be recorded and is made outside `withAccess` fails with
+`AccessNotDeclared`, a `DataError`, and hands nothing back; off, such a read
+is recorded with a null actor. Without an access log in context nothing is
+recorded and nothing is required.
+
+`accesses({ subject, actor, purpose, from, to, emergency })` reads the
+record back in the order it was written: `from` is inclusive, `to`
+exclusive, and `purpose` takes one code or a list. It is the raw material
+of an accounting of disclosures; HIPAA leaves treatment, payment and
+operations out of one, and filtering by purpose is how an application does.
+
+A record cannot be lost: it is written before the read hands anything back,
+in the reader's own transaction where there is one (a synchronous SQLite
+load, a Postgres read inside `withTransaction`), and a read whose record
+cannot be written fails. A read-only replica therefore cannot serve a
+recorded read alone. Provide the log's `AccessSink` over a client to the
+primary, or one of your own that buffers, which then owns its loss.
+Records are kept for ever: the table refuses `UPDATE`, `DELETE` and, on
+Postgres, `TRUNCATE` by trigger, and nothing prunes it; HIPAA asks six
+years, PCI DSS twelve months, and only the application knows which it is
+under. The record holds ids and codes, and `forget` leaves it: it is
+evidence, and it names the subject only by an id that no longer leads
+anywhere. It is not sealed by the tamper-evident log yet.
+
+On SQLite, `layerSqliteAccessLog()` writes synchronously inside a
+synchronous load's transaction, and `layerSqliteAsyncAccessLog()` writes a
+batch of its own on D1 and libSQL; install with `installSqliteSubjectAccess()`
+or `installSqliteAsyncSubjectAccess()`. A synchronous repository's `load`
+reads its reader off the fiber that calls it, so call it inside the effect
+`withAccess` wraps — `Effect.suspend(() => Effect.fromResult(repo.load(id)))`
+— not while building it. Out of scope: deciding who may read, alerting on
+unusual access, and reads made with SQL outside the framework.
 
 ## Archiving and tombstoning an aggregate
 
