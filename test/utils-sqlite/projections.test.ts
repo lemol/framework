@@ -112,6 +112,39 @@ describe("makeSqliteProjector", () => {
 		expect(error.message).toBe("Invalid version 0 for projection totals");
 	});
 
+	it("steps one batch at a time, of the size the step asks for", async () => {
+		save("a", 0, counted("a", 1n), counted("a", 2n), counted("a", 3n));
+
+		const result = await run(
+			Effect.gen(function* () {
+				const projector = yield* makeSqliteProjector(totals, { batchSize: 2 });
+				const one = yield* projector.step(1);
+				const afterOne = yield* readTotals;
+				const batch = yield* projector.step();
+				const none = yield* projector.step(1);
+				const refused = yield* Effect.flip(projector.step(0));
+
+				return {
+					one,
+					afterOne,
+					batch,
+					none,
+					refused: refused._tag,
+					position: yield* projector.position,
+					rows: yield* readTotals,
+				};
+			}),
+		);
+
+		expect(result.one).toBe(1);
+		expect(result.afterOne).toEqual([{ id: "a", total: 1n, events: 1n }]);
+		expect(result.batch).toBe(2);
+		expect(result.none).toBe(0);
+		expect(result.refused).toBe("StorageError");
+		expect(result.position).toBe(3);
+		expect(result.rows).toEqual([{ id: "a", total: 6n, events: 3n }]);
+	});
+
 	it("applies each event once, a batch per transaction", async () => {
 		save("a", 0, counted("a", 1n), counted("a", 2n), counted("a", 3n));
 		save("b", 0, counted("b", 10n), counted("b", 20n));

@@ -90,6 +90,15 @@ export interface SqliteProjector<E = never, R = never> {
 		R
 	>;
 	/**
+	 * Applies at most one batch after the checkpoint, in one transaction, and
+	 * resolves to how many log entries it stepped over: 0 once nothing is
+	 * left. `batchSize` is this step's alone, so `step(1)` moves a read model
+	 * one event at a time. Fails as `catchUp` does.
+	 */
+	readonly step: (
+		batchSize?: number,
+	) => Effect.Effect<number, E | DataError | SubscriptionRemoved, R>;
+	/**
 	 * Empties the read model and replays the whole log into it. To change a
 	 * model that is being read, build a new version beside it instead. Refused
 	 * for a version that has gone live inline, and with `SubscriptionRemoved`
@@ -263,6 +272,7 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 	const batch = (
 		context: Context.Context<R>,
 		locked = false,
+		size = batchSize,
 	): Result.Result<Stepped, E | DataError | SubscriptionRemoved> =>
 		runSqliteTransaction(
 			db,
@@ -277,7 +287,7 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 
 				const rows = reader.readAll(
 					from.success,
-					batchSize,
+					size,
 					options.includeArchived ?? false,
 				);
 
@@ -328,11 +338,12 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 	const step = (
 		inline: boolean,
 		locked = false,
+		size = batchSize,
 	): Effect.Effect<Stepped, E | DataError | SubscriptionRemoved, R> =>
 		Effect.gen(function* () {
 			const context = yield* Effect.context<R>();
 
-			const stepped = yield* Effect.fromResult(batch(context, locked));
+			const stepped = yield* Effect.fromResult(batch(context, locked, size));
 
 			yield* Effect.annotateCurrentSpan({
 				[SpanAttributes.outcome]: stepped.stepped === 0 ? "idle" : "processed",
@@ -574,6 +585,15 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 		name,
 		version,
 		catchUp,
+		step: (size) =>
+			size !== undefined && (!Number.isInteger(size) || size < 1)
+				? Effect.fail(
+						storageError(
+							`Projection ${name} steps a whole number of events, at least 1; got ${size}`,
+							undefined,
+						),
+					)
+				: Effect.map(step(false, true, size), (done) => done.stepped),
 		rebuild,
 		goLive,
 		retire,
