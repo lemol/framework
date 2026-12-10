@@ -1,4 +1,4 @@
-import type { Effect, Schema } from "effect";
+import { Effect, type Schema } from "effect";
 import type {
 	BatchPayloadTransform,
 	PayloadTransform,
@@ -126,3 +126,40 @@ export const refuseProtectWithPayload = (config: {
 		);
 	}
 };
+
+const unprotectedMark: unique symbol = Symbol.for(
+	"@lemol/framework/core/unprotected",
+);
+
+/**
+ * A place's own word that its declared fields are stored as they are: no
+ * protection. With no preset in force it changes nothing, as no `protect`
+ * would; under `layerPrivacy` it stops the preset's protection from being
+ * applied, and the check at start refuses it wherever the preset asks for
+ * protection, naming the source, the path and the clause.
+ */
+export const unprotected = (): SyncBatchProtection<never, never, never> =>
+	({
+		_tag: "Protection",
+		[unprotectedMark]: true,
+		bind: () => ({
+			transform: Effect.succeed({
+				encode: (payload: Schema.Json) => Effect.succeed(payload),
+				decode: (payload: Schema.Json) => Effect.succeed(payload),
+			}),
+			syncTransform: Effect.succeed({
+				encode: (payload: Schema.Json) => payload,
+				decode: (payload: Schema.Json) => payload,
+			}),
+			batchTransform: Effect.succeed({
+				encode: (payload: Schema.Json) => Effect.succeed({ payload }),
+				decode: (payload: Schema.Json) => Effect.succeed(payload),
+			}),
+		}),
+	}) as SyncBatchProtection<never, never, never>;
+
+/** Whether a `protect` is `unprotected()`. */
+export const isUnprotected = (protect: unknown): boolean =>
+	typeof protect === "object" &&
+	protect !== null &&
+	(protect as Record<symbol, unknown>)[unprotectedMark] === true;

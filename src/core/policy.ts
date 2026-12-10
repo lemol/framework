@@ -12,7 +12,7 @@ import {
 	undeclaredFields,
 } from "./personal";
 import type { EventSource } from "./projection";
-import { refuseProtectWithPayload } from "./protection";
+import { isUnprotected, refuseProtectWithPayload } from "./protection";
 import {
 	addRetentionDuration,
 	parseRetentionDuration,
@@ -152,6 +152,11 @@ export interface PolicyFinding {
 	 */
 	readonly path: string;
 	readonly category?: string | undefined;
+	/**
+	 * The clause the broken setting serves, when a preset states one: set by
+	 * the check `layerPrivacy` runs where a place is built.
+	 */
+	readonly clause?: string | undefined;
 	/** A sentence naming the source, the event, the path and the rule. */
 	readonly message: string;
 }
@@ -580,6 +585,10 @@ const wiredProtection = (source: PolicySource): Wired => {
 	const wired: unknown = source.protect ?? source.payload;
 
 	if (wired === undefined) return noProtection;
+
+	if (isUnprotected(source.protect)) {
+		return { name: "none", phrase: "its source turns protection off" };
+	}
 
 	if (source.protect !== undefined) {
 		if (typeof source.protect.bind !== "function") return noProtection;

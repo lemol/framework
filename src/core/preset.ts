@@ -43,9 +43,10 @@ export type PresetSettingName =
 
 /**
  * Where a setting came from: the preset's own text, an option its caller
- * chose, or an application's decision between two presets that disagree.
+ * chose, an application's decision between two presets that disagree, or
+ * a setting given at one place built under `layerPrivacy`.
  */
-export type PresetFrom = "preset" | "option" | "decision";
+export type PresetFrom = "preset" | "option" | "decision" | "override";
 
 /**
  * One setting of a preset, as `describePrivacy` lists it. `category` is
@@ -61,6 +62,10 @@ export interface PresetSetting {
 	readonly from: PresetFrom;
 	/** The clause the setting serves, or several joined by `; `. */
 	readonly clause?: string | undefined;
+	/** For an override: the source, queue or consumer it was given at. */
+	readonly place?: string | undefined;
+	/** For an override that weakens the preset: the reason on record. */
+	readonly reason?: string | undefined;
 }
 
 /** A setting as written: its value, or the value with what it serves. */
@@ -437,6 +442,31 @@ const specs: Readonly<Record<PresetSettingName, Spec>> = {
 	}),
 	"dispatch.actor": ordered("global", ["optional", "required"]),
 	log: ordered("global", ["unsealed", "sealed"]),
+};
+
+/**
+ * Whether `given` asks for at least what `required` does, as `combine`
+ * orders the two: a protection the preset accepts, `safe` over `full`,
+ * the longer minimum. An unordered pair — two erasures, two rules — is
+ * not as strict unless the two are equal.
+ */
+export const isAsStrict = (
+	setting: PresetSettingName,
+	required: unknown,
+	given: unknown,
+): boolean => {
+	const spec = specs[setting];
+	let value: unknown;
+
+	try {
+		value = spec.normalize(given, setting);
+	} catch {
+		return false;
+	}
+
+	const merged = spec.merge(required, value);
+
+	return merged.kind === "second" || merged.kind === "equal";
 };
 
 /** Category settings, as written and as named, in the order they are listed. */

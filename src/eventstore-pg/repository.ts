@@ -29,6 +29,7 @@ import {
 	subjectsOfEvent,
 	onHold,
 	toSafeInteger,
+	underPrivacy,
 } from "@lemol/framework/core";
 import { Clock, Effect, Result, Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
@@ -181,18 +182,25 @@ export const makePgRepository = <Id extends string, State, Event, R = never>(
 		refuseProtectWithPayload(config);
 		refuseReservedAggregateType(config);
 
-		if (config.protect === undefined) return makeRepository(config);
+		// The preset in force, if any: its protection where the config states
+		// none, and the check that holds the repository to it.
+		return Effect.flatMap(underPrivacy(config), (placed) => {
+			const protect: Protection<any> | undefined =
+				placed.config.protect ?? placed.protect;
 
-		const bound = config.protect.bind({
-			aggregateType: config.aggregateType,
-			events: config.events,
-			subject: config.subject,
-			snapshots: config.snapshots?.codec,
+			if (protect === undefined) return makeRepository(placed.config);
+
+			const bound = protect.bind({
+				aggregateType: config.aggregateType,
+				events: config.events,
+				subject: config.subject,
+				snapshots: config.snapshots?.codec,
+			});
+
+			return Effect.flatMap(bound.transform, (payload) =>
+				makeRepository({ ...placed.config, protect: undefined, payload }),
+			);
 		});
-
-		return Effect.flatMap(bound.transform, (payload) =>
-			makeRepository({ ...config, payload }),
-		);
 	});
 
 const makeRepository = Effect.fnUntraced(function* <

@@ -31,6 +31,7 @@ import {
 	tagValue,
 	toSafeInteger,
 	untaggedConditionItem,
+	underPrivacy,
 } from "@lemol/framework/core";
 import { Clock, Effect, Result, Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
@@ -116,19 +117,24 @@ export const makePgTaggedEventStore = <Event, R = never>(
 		refuseProtectWithPayload(config);
 		refuseReservedAggregateType(config);
 
-		if (config.protect === undefined) {
-			return makePgTaggedStore({ ...config, protect: undefined });
-		}
+		return Effect.flatMap(underPrivacy(config), (placed) => {
+			const protect: Protection<any> | undefined =
+				placed.config.protect ?? placed.protect;
 
-		const bound = config.protect.bind({
-			aggregateType: config.aggregateType,
-			events: config.events,
-			subject: config.subject,
+			if (protect === undefined) {
+				return makePgTaggedStore({ ...placed.config, protect: undefined });
+			}
+
+			const bound = protect.bind({
+				aggregateType: config.aggregateType,
+				events: config.events,
+				subject: config.subject,
+			});
+
+			return Effect.flatMap(bound.transform, (payload) =>
+				makePgTaggedStore({ ...placed.config, protect: undefined, payload }),
+			);
 		});
-
-		return Effect.flatMap(bound.transform, (payload) =>
-			makePgTaggedStore({ ...config, protect: undefined, payload }),
-		);
 	});
 
 const makePgTaggedStore = Effect.fnUntraced(function* <Event>(

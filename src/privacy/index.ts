@@ -56,3 +56,4 @@ export * from "./rewrite";
 export * from "./find-values";
 export * from "./forget-check";
 export * from "./presets";
+export * from "./settings";
