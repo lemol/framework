@@ -55,6 +55,26 @@ export const liveSources = (): ReadonlyArray<string> =>
 		.map((each) => each.trim().replace(/\/+$/, ""))
 		.filter((each) => each !== "");
 
+/**
+ * A form reads a field's type to choose its input. An optional field's type
+ * says `| undefined` again, which `optional` already tells: without it a
+ * number that may be left out is still asked for as a number.
+ */
+const plainFields = (
+	actions: ReadonlyArray<ActionDescription>,
+): ReadonlyArray<ActionDescription> =>
+	actions.map((action) => ({
+		...action,
+		forms: action.forms.map((form) => ({
+			...form,
+			fields: form.fields.map((field) =>
+				field.optional
+					? { ...field, type: field.type.replace(/ \| undefined$/, "") }
+					: field,
+			),
+		})),
+	}));
+
 /** What the system offers to do; nothing when it answers that it offers none. */
 const actionsOf = async (
 	url: string,
@@ -64,7 +84,9 @@ const actionsOf = async (
 			signal: AbortSignal.timeout(2000),
 		});
 
-		return response.ok ? decodeActions(await response.json()).actions : [];
+		return response.ok
+			? plainFields(decodeActions(await response.json()).actions)
+			: [];
 	} catch {
 		return [];
 	}

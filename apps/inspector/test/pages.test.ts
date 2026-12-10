@@ -476,6 +476,11 @@ describe("a system that lets an inspector act", () => {
 											{ path: "amount", type: "bigint", optional: false },
 											{ path: "note", type: "string", optional: true },
 											{ path: "count", type: "number", optional: false },
+											{
+												path: "limit",
+												type: "number | undefined",
+												optional: true,
+											},
 											{ path: "urgent", type: "boolean", optional: false },
 										],
 									},
@@ -563,6 +568,7 @@ describe("a system that lets an inspector act", () => {
 				amount: "100",
 				note: "",
 				count: "2",
+				limit: "7",
 				urgent: "on",
 			});
 
@@ -575,6 +581,7 @@ describe("a system that lets an inspector act", () => {
 						id: "alice",
 						amount: "100",
 						count: 2,
+						limit: 7,
 						urgent: true,
 					},
 					dryRun: false,

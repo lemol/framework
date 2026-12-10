@@ -123,6 +123,25 @@ describe("examples", () => {
 	);
 
 	it.each(["bun", "node"])(
+		"sqlite-campus runs on the %s driver",
+		async (driver) => {
+			const result = await run("examples/sqlite-campus/main.ts", {
+				SQLITE_DRIVER: driver,
+				INSPECT_SERVE: "",
+			});
+
+			expect(result.output).toContain(
+				"u-1 as ana: done; u-2 as ana: UsernameTaken",
+			);
+			expect(result.output).toContain(
+				"played with: every rule as the application decides it",
+			);
+			expect(result.exitCode).toBe(0);
+		},
+		30_000,
+	);
+
+	it.each(["bun", "node"])(
 		"sqlite-playground runs on the %s driver",
 		async (driver) => {
 			const result = await run("examples/sqlite-playground/main.ts", {
@@ -131,6 +150,10 @@ describe("examples", () => {
 			});
 
 			expect(result.output).toContain("verified sound, then broken: altered");
+			expect(result.output).toContain("one step: 1 entry; another: 1");
+			expect(result.output).toContain(
+				"cut at 3: 3 events, then 4 after a withdrawal (done)",
+			);
 			expect(result.output).toContain(
 				"played with: every action through the application's own services",
 			);
@@ -215,6 +238,23 @@ describe("examples", () => {
 				expect(result.output).toContain(
 					"erin: load StreamDeleted, write StreamDeleted",
 				);
+				expect(result.exitCode).toBe(0);
+			}, 60_000);
+
+			it(`pg-playground runs on the ${driver} driver`, async () => {
+				const result = await runOnPg(
+					"examples/pg-playground/main.ts",
+					"example_pg_playground",
+					driver,
+				);
+
+				expect(result.output).toContain(
+					"a step: processed, 1 timeout waiting; another: 2; a third: idle",
+				);
+				expect(result.output).toContain(
+					"the log: OrderPlaced, OrderPlaced, OrderPaid, OrderCancelled",
+				);
+				expect(result.output).toContain("paused: paused; resumed: processed");
 				expect(result.exitCode).toBe(0);
 			}, 60_000);
 

@@ -122,7 +122,7 @@ and stores nothing. From the framework's root:
 
 ```sh
 INSPECT_SERVE=4701 bun examples/sqlite-playground/main.ts
-INSPECT_LIVE=http://127.0.0.1:4701/_inspect bun --cwd apps/inspector dev
+INSPECT_LIVE=http://127.0.0.1:4701/_inspect,http://127.0.0.1:4701/_fork bun --cwd apps/inspector dev
 ```
 
 A form posts to the inspector's own server, which asks the system and
@@ -133,11 +133,31 @@ from its own pages; the system decides what an action is, and whoever can
 reach either can ask for every one. Offer actions over a store that is
 thrown away.
 
-The playground offers the bank's commands, a read model to catch up,
-archiving and tombstoning, sealing, tampering and verifying, an account's
-path as a spec, and, over customers whose names are sealed: register,
-restrict, hold, forget, a clock to send ahead and the retention sweep that
-then finds them due.
+The playground offers the bank's commands, a read model to catch up or to
+step one event at a time, archiving and tombstoning, sealing, tampering and
+verifying, an account's path as a spec, and, over customers whose names are
+sealed and whose addresses are kept apart: register, restrict, hold, correct,
+forget, a clock to send ahead and the retention sweep that then finds them
+due. "What is held about a subject" names the events and the fields and
+gives no value.
+
+Forking it makes a second store, served at `/_fork` and shown as
+`playground-fork` once it exists: every table as it stands, or the log cut
+at a position with its read models rebuilt and its seals begun anew. Keys,
+holds and the erasure ledger have no position, so a cut carries them as
+they stand: a key destroyed since stays destroyed. The fork takes the same
+actions, and a new fork takes the place of the last.
+
+Two more playgrounds stay up the same way:
+
+```sh
+INSPECT_SERVE=4702 bun examples/sqlite-campus/main.ts   # rules no aggregate owns
+INSPECT_SERVE=4703 bun examples/pg-playground/main.ts   # orders and their timeout, on Postgres
+```
+
+In the second nothing runs the process manager: an action steps it one event
+at a time, and the cancellation it scheduled can be read under Operations,
+in the queue, until a worker takes it or a payment withdraws it.
 
 ## How it is built
 

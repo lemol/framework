@@ -6,7 +6,6 @@ import {
 	type SubjectSummary,
 	duration,
 	isMarkerStream,
-	short,
 } from "../../data.ts";
 import {
 	type RecordedEvent,
@@ -981,36 +980,6 @@ export const operationsPage = (
 							</li>
 						))}
 					</ol>
-				</section>
-			)}
-
-			{recording.messages.length === 0 ? null : (
-				<section>
-					<div class="sec-head">
-						<h2>Queues</h2>
-					</div>
-					{table(
-						"messages",
-						"Messages and where each stands",
-						["Queue", "Message", "State", "Attempts"],
-						recording.messages.map((message) => (
-							<tr key={message.id}>
-								<th scope="row">{message.queue}</th>
-								<td class="mono">{message.label ?? short(message.id)}</td>
-								<td>
-									{chip(
-										message.state === "dead"
-											? "danger"
-											: message.state === "done"
-												? "success"
-												: "plain",
-										message.state,
-									)}
-								</td>
-								<td class="num">{message.attempts ?? 0}</td>
-							</tr>
-						)),
-					)}
 				</section>
 			)}
 		</>
