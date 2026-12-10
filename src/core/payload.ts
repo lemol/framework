@@ -217,6 +217,12 @@ export interface PayloadTransform extends PayloadDecoder {
  * `encode` answers.
  */
 export interface PayloadDecoder {
+	/**
+	 * The name a policy requires this transform by, as it requires
+	 * `encrypted`: give one where it is wired. `none`, `either` and
+	 * `unnamed` are a policy's own words and cannot be a name.
+	 */
+	readonly name?: string | undefined;
 	readonly decode: (
 		payload: Schema.Json,
 		context: PayloadContext,
@@ -244,6 +250,12 @@ export interface SyncPayloadTransform extends SyncPayloadDecoder {
 
 /** `PayloadDecoder`, for a store whose reads cannot wait for an `Effect`. */
 export interface SyncPayloadDecoder {
+	/**
+	 * The name a policy requires this transform by, as it requires
+	 * `encrypted`: give one where it is wired. `none`, `either` and
+	 * `unnamed` are a policy's own words and cannot be a name.
+	 */
+	readonly name?: string | undefined;
 	readonly decode: (
 		payload: Schema.Json,
 		context: PayloadContext,

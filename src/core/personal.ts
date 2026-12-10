@@ -1,5 +1,6 @@
 import { Effect, Result, Schema, SchemaAST } from "effect";
 import type { Tagged } from "./event";
+import type { Policy, PolicyFinding } from "./policy";
 import type { EventSource } from "./projection";
 import {
 	type CategoryRetentionRules,
@@ -954,11 +955,23 @@ export interface PersonalDataEntry {
 	readonly special: boolean;
 	readonly subject: PersonalSubject;
 	readonly retention?: RetentionRule | undefined;
+	/**
+	 * Given a policy: the protection the source is wired with, by name —
+	 * `encrypted`, `kept-apart`, one of the application's own, `unnamed`
+	 * for a transform or protection given no name, or `none`.
+	 */
+	readonly protection?: string | undefined;
+	/** Given a policy: `met` when no check finds anything at this field. */
+	readonly status?: "met" | "unmet" | undefined;
+	/** Given a policy: what every check, the policy's own rules included, finds at this field. */
+	readonly findings?: ReadonlyArray<PolicyFinding> | undefined;
 }
 
 /** Optional system-wide retention rules keyed by personal data category. */
 export interface DescribePersonalDataOptions {
 	readonly retention?: CategoryRetentionRules | undefined;
+	/** Report each field's protection and its status against this policy. */
+	readonly policy?: Policy | undefined;
 }
 
 const eventFieldsByTag = (
@@ -992,67 +1005,31 @@ const eventFieldsByTag = (
 };
 
 /**
- * Answer the whole of what a system's sources hold as JSON: source, event
- * type, path, category, whether the category is GDPR Art. 9 special, and the
- * subject the field is about. A declaration by itself protects nothing; this
- * is the raw material of a record of processing (GDPR Art. 30).
- *
- * A source states its subject once — a field's name, or the aggregate — and a
- * field states its own only when it is about someone else. The walk refuses
- * what it cannot stand behind, naming the event type and the path.
+ * Refuses a source that states its subject as a field's name when an event
+ * declaring personal fields has no such field, naming the event and the
+ * first declared path in it.
  */
-export const describePersonalData = (
-	sources: ReadonlyArray<PersonalDataSource<any>>,
-	options?: DescribePersonalDataOptions | undefined,
-): ReadonlyArray<PersonalDataEntry> => {
-	validateCategoryRetentionRules(options?.retention);
+export const checkSourceSubject = (
+	source: PersonalDataSource<any>,
+	fields: ReadonlyArray<PersonalField>,
+): void => {
+	if (typeof source.subject !== "string") return;
 
-	const entries: Array<PersonalDataEntry> = [];
+	const byTag = eventFieldsByTag(source.events);
 
-	for (const source of sources) {
-		validateSourceRetention(source.retention);
+	for (const event of new Set(fields.map((field) => field.event))) {
+		const names = byTag.get(event);
 
-		const fields = personalFields(source.events, { subject: source.subject });
+		if (names !== undefined && !names.has(source.subject)) {
+			const path = fields.find((field) => field.event === event)?.path ?? "";
 
-		if (typeof source.subject === "string") {
-			const byTag = eventFieldsByTag(source.events);
-
-			for (const event of new Set(fields.map((field) => field.event))) {
-				const names = byTag.get(event);
-
-				if (names !== undefined && !names.has(source.subject)) {
-					const path =
-						fields.find((field) => field.event === event)?.path ?? "";
-
-					throw new PersonalDeclarationError(
-						event,
-						path,
-						`declared source subject "${source.subject}" names no field of the event`,
-					);
-				}
-			}
-		}
-
-		for (const field of fields) {
-			const retention = resolveRetentionRule(
-				source.retention,
-				field.category,
-				options?.retention,
+			throw new PersonalDeclarationError(
+				event,
+				path,
+				`declared source subject "${source.subject}" names no field of the event`,
 			);
-
-			entries.push({
-				source: source.aggregateType,
-				event: field.event,
-				path: field.path,
-				category: field.category,
-				special: field.special,
-				subject: field.subject,
-				...(retention !== undefined ? { retention } : {}),
-			});
 		}
 	}
-
-	return entries;
 };
 
 const unretainedWarnings = (

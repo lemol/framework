@@ -236,6 +236,7 @@ export const keptApart = (): SyncBatchProtection<
 > =>
 	({
 		_tag: "Protection",
+		name: "kept-apart",
 		keptApart: true as const,
 		bind: (target: ProtectionTarget) => {
 			const events = planOf(target.events, target.subject ?? aggregateSubject);

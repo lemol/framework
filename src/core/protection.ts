@@ -42,6 +42,13 @@ export interface BoundProtection<R = never> {
  */
 export interface Protection<R = never> {
 	readonly _tag: "Protection";
+	/**
+	 * The name a policy requires this protection by: `encrypted()` is
+	 * `encrypted`, `keptApart()` is `kept-apart`, and one of the
+	 * application's own is named where it is made. `none`, `either` and
+	 * `unnamed` are a policy's own words and cannot be a name.
+	 */
+	readonly name?: string | undefined;
 	readonly bind: (target: ProtectionTarget) => BoundProtection<R>;
 }
 

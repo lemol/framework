@@ -176,6 +176,7 @@ export function encrypted(
 
 	return {
 		_tag: "Protection",
+		name: "encrypted",
 		bind: (target: ProtectionTarget) => {
 			const events = planOf(target.events, target.subject ?? aggregateSubject);
 			const snapshots =

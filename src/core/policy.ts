@@ -1,13 +1,24 @@
 import { Effect, type Schema } from "effect";
 import {
 	aggregateSubject,
+	checkSourceSubject,
 	declaredPersonalFields,
+	type DescribePersonalDataOptions,
+	type PersonalDataEntry,
+	type PersonalDataSource,
 	PersonalDeclarationError,
 	type PersonalSubject,
+	personalFields,
 	undeclaredFields,
 } from "./personal";
 import type { EventSource } from "./projection";
-import { parseRetentionDuration, type RetentionDuration } from "./retention";
+import {
+	parseRetentionDuration,
+	type RetentionDuration,
+	resolveRetentionRule,
+	validateCategoryRetentionRules,
+	validateSourceRetention,
+} from "./retention";
 
 /**
  * How a category's fields must be protected at rest: `encrypted` and
@@ -67,6 +78,11 @@ export interface PolicyDefinition {
 	/** Erasure for every category that states none of its own. */
 	readonly erasure?: PolicyErasure | undefined;
 	readonly categories: Readonly<Record<string, CategoryPolicy>>;
+	/**
+	 * Checks of the application's own, run after the framework's: each is
+	 * given the declared fields and the wiring, and answers with findings.
+	 */
+	readonly rules?: ReadonlyArray<PolicyCheck> | undefined;
 }
 
 /** A policy `definePolicy` accepted. */
@@ -75,13 +91,15 @@ export interface Policy {
 	readonly strict: boolean;
 	readonly erasure?: PolicyErasure | undefined;
 	readonly categories: Readonly<Record<string, CategoryPolicy>>;
+	readonly rules: ReadonlyArray<PolicyCheck>;
 }
 
 /** The checks the framework runs; a rule of the application's own names itself. */
 export type BuiltInPolicyRule =
 	| "undeclared-field"
 	| "unknown-category"
-	| "forbidden-category";
+	| "forbidden-category"
+	| "protection";
 
 export type PolicyRule = BuiltInPolicyRule | (string & {});
 
@@ -132,6 +150,39 @@ export interface PolicyWiring {
 	readonly sources?: ReadonlyArray<PolicySource> | undefined;
 }
 
+/**
+ * One declared field of the wiring, as a rule of the application's own is
+ * given it: where it is, what it is, and the protection its source is wired
+ * with — `encrypted`, `kept-apart`, a name of the application's own,
+ * `unnamed` for a transform or protection given no name, or `none`.
+ */
+export interface PolicyField {
+	readonly source: string;
+	readonly schema: "events" | "snapshot";
+	/** The event's tag; empty for a snapshot. */
+	readonly event: string;
+	readonly path: string;
+	readonly category: string;
+	readonly special: boolean;
+	readonly subject: PersonalSubject;
+	readonly protection: string;
+}
+
+/** What a rule of the application's own is given. */
+export interface PolicyRuleInput {
+	readonly policy: Policy;
+	readonly fields: ReadonlyArray<PolicyField>;
+	readonly wiring: PolicyWiring;
+}
+
+/**
+ * A rule of the application's own: answers what the wiring lacks, as
+ * findings in the form the framework's checks use, or none.
+ */
+export type PolicyCheck = (
+	input: PolicyRuleInput,
+) => ReadonlyArray<PolicyFinding>;
+
 /** A model that breaks its policy, with every finding at once. */
 export class PolicyViolation extends Error {
 	readonly _tag = "PolicyViolation" as const;
@@ -162,6 +213,14 @@ const policyKeys: ReadonlySet<string> = new Set([
 	"strict",
 	"erasure",
 	"categories",
+	"rules",
+]);
+
+/** Names a policy gives a meaning of its own, so no wiring may carry them. */
+const reservedProtections: ReadonlySet<string> = new Set([
+	"none",
+	"either",
+	"unnamed",
 ]);
 
 const categoryKeys: ReadonlySet<string> = new Set([
@@ -294,6 +353,12 @@ const normalizeCategory = (name: string, input: unknown): CategoryPolicy => {
 		refuse(`${at} protection must be a non-empty name`);
 	}
 
+	if (entry.protection === "unnamed") {
+		refuse(
+			`${at} protection "unnamed" names a protection given no name, which a policy cannot require; name the protection where it is wired`,
+		);
+	}
+
 	if (
 		entry.failureText !== undefined &&
 		!failureTexts.has(entry.failureText as string)
@@ -312,12 +377,28 @@ const normalizeCategory = (name: string, input: unknown): CategoryPolicy => {
 	return Object.freeze(entry) as CategoryPolicy;
 };
 
+const normalizeRules = (given: unknown): ReadonlyArray<PolicyCheck> => {
+	if (given === undefined) return Object.freeze([]);
+
+	if (!Array.isArray(given)) refuse("rules must be an array of functions");
+
+	const rules = [...(given as ReadonlyArray<unknown>)];
+
+	for (const [index, rule] of rules.entries()) {
+		if (typeof rule !== "function") refuse(`rule ${index} must be a function`);
+	}
+
+	return Object.freeze(rules as Array<PolicyCheck>);
+};
+
 /**
  * State what each category of data requires: its protection at rest,
  * whether its consumers keep only safe failure text, whether reads are
  * recorded, a retention rule and its minimum, whether erasure is allowed,
  * deferred or never, whether it is special — or that it may not be stored at
- * all. Takes plain objects — literals, or null-prototype objects — at every
+ * all. A protection is `encrypted`, `kept-apart`, `either`, `none`, or the
+ * name of one of the application's own, as it is wired. `rules` are checks
+ * of the application's own, run after the framework's. Takes plain objects — literals, or null-prototype objects — at every
  * level, and refuses a class instance or an inherited setting; refuses a
  * setting it does not know, a non-enumerable one included, naming the
  * category. Each setting is read once, and the policy keeps what was
@@ -334,6 +415,7 @@ export const definePolicy = (definition: PolicyDefinition): Policy => {
 		strict,
 		erasure,
 		categories: given,
+		rules: givenRules,
 	} = settingsOf(definition, policyKeys);
 
 	refuseNonBoolean("strict", strict);
@@ -362,6 +444,7 @@ export const definePolicy = (definition: PolicyDefinition): Policy => {
 		strict: strict === true,
 		...(erasure !== undefined ? { erasure: erasure as PolicyErasure } : {}),
 		categories: Object.freeze(categories),
+		rules: normalizeRules(givenRules),
 	});
 };
 
@@ -379,35 +462,107 @@ const placeOf = (
 	return `${where} "${path === "" ? "(root)" : path}"`;
 };
 
-interface Place {
-	readonly source: string;
-	readonly schema: PolicyFindingSchema;
-	readonly codec: Schema.Top;
-	readonly subject: PersonalSubject | undefined;
+/** The protection a source is wired with, by name, and how a finding says it. */
+interface Wired {
+	readonly name: string;
+	readonly phrase: string;
 }
 
-const placesOf = (source: PolicySource): ReadonlyArray<Place> => [
-	{
-		source: source.aggregateType,
-		schema: "events",
-		codec: source.events,
-		subject: source.subject,
-	},
-	...(source.snapshots === undefined
-		? []
-		: [
-				{
-					source: source.aggregateType,
-					schema: "snapshot" as const,
-					codec: source.snapshots.codec,
-					subject: aggregateSubject,
-				},
-			]),
-];
+const noProtection: Wired = {
+	name: "none",
+	phrase: "its source has no protection",
+};
+
+/**
+ * Read the name of what protects the source: its `protect`, or else its
+ * `payload` transform. `encrypted()` is named `encrypted` and
+ * `keptApart()` `kept-apart`; a transform or protection of the
+ * application's own is named where it is wired. Refuses a name that is not a
+ * non-empty string, or one a policy reserves.
+ */
+const wiredProtection = (source: PolicySource): Wired => {
+	const kind = source.protect !== undefined ? "protection" : "transform";
+	const wired: unknown = source.protect ?? source.payload;
+
+	if (wired === undefined) return noProtection;
+
+	const name = (wired as { readonly name?: unknown }).name;
+
+	if (name === undefined) {
+		return {
+			name: "unnamed",
+			phrase: `its source is protected by a ${kind} with no name`,
+		};
+	}
+
+	if (typeof name !== "string" || name === "") {
+		throw new RangeError(
+			`${source.aggregateType} is wired with an empty protection name; name its ${kind}, or leave the name out`,
+		);
+	}
+
+	if (reservedProtections.has(name)) {
+		throw new RangeError(
+			`${source.aggregateType} is wired with the protection name "${name}", which a policy reserves; name its ${kind} otherwise`,
+		);
+	}
+
+	return { name, phrase: `its source is protected by ${name}` };
+};
+
+const meetsProtection = (
+	required: PolicyProtection | undefined,
+	wired: string,
+): boolean => {
+	if (required === undefined || required === "none") return true;
+
+	if (required === "either") {
+		return wired === "encrypted" || wired === "kept-apart";
+	}
+
+	return wired === required;
+};
+
+const requirementPhrase = (required: PolicyProtection): string =>
+	required === "either" ? "encrypted or kept-apart" : required;
+
+interface Place {
+	readonly source: string;
+	readonly schema: "events" | "snapshot";
+	readonly codec: Schema.Top;
+	readonly subject: PersonalSubject | undefined;
+	readonly wired: Wired;
+}
+
+const placesOf = (source: PolicySource): ReadonlyArray<Place> => {
+	const wired = wiredProtection(source);
+
+	return [
+		{
+			source: source.aggregateType,
+			schema: "events",
+			codec: source.events,
+			subject: source.subject,
+			wired,
+		},
+		...(source.snapshots === undefined
+			? []
+			: [
+					{
+						source: source.aggregateType,
+						schema: "snapshot" as const,
+						codec: source.snapshots.codec,
+						subject: aggregateSubject,
+						wired,
+					},
+				]),
+	];
+};
 
 const schemaFindings = (
 	policy: Policy,
 	place: Place,
+	fields: Array<PolicyField>,
 ): ReadonlyArray<PolicyFinding> => {
 	const findings: Array<PolicyFinding> = [];
 
@@ -445,6 +600,15 @@ const schemaFindings = (
 			category: field.category,
 		};
 
+		fields.push(
+			Object.freeze({
+				...base,
+				special: field.special,
+				subject: field.subject,
+				protection: place.wired.name,
+			}),
+		);
+
 		if (entry === undefined) {
 			findings.push({
 				...base,
@@ -461,33 +625,119 @@ const schemaFindings = (
 				rule: "forbidden-category",
 				message: `${where} is declared ${field.category}, which this policy forbids storing at all (forbidden-category)`,
 			});
+
+			continue;
+		}
+
+		if (!meetsProtection(entry.protection, place.wired.name)) {
+			findings.push({
+				...base,
+				rule: "protection",
+				message: `${where} is declared ${field.category}, which this policy requires ${requirementPhrase(entry.protection as PolicyProtection)}; ${place.wired.phrase} (protection)`,
+			});
 		}
 	}
 
 	return findings;
 };
 
+const findingSchemas: ReadonlySet<unknown> = new Set([
+	"events",
+	"snapshot",
+	"projection",
+	"queue",
+	"read-model",
+]);
+
+const findingStrings = ["rule", "source", "event", "path", "message"] as const;
+
+/** What a finding answered by a rule lacks, or `undefined` when it has it all. */
+const findingFault = (finding: unknown): string | undefined => {
+	if (typeof finding !== "object" || finding === null) return "being an object";
+
+	const fields = finding as Record<string, unknown>;
+
+	for (const key of findingStrings) {
+		if (typeof fields[key] !== "string") return `a string ${key}`;
+	}
+
+	if (fields.rule === "" || fields.message === "") {
+		return "a non-empty rule and message";
+	}
+
+	if (!findingSchemas.has(fields.schema)) {
+		return "a schema of events, snapshot, projection, queue or read-model";
+	}
+
+	if (fields.category !== undefined && typeof fields.category !== "string") {
+		return "a string category";
+	}
+
+	return undefined;
+};
+
+const ruleFindings = (
+	policy: Policy,
+	fields: ReadonlyArray<PolicyField>,
+	wiring: PolicyWiring,
+): ReadonlyArray<PolicyFinding> =>
+	policy.rules.flatMap((rule, index) => {
+		const label = rule.name === "" ? String(index) : rule.name;
+		const answered: unknown = rule({ policy, fields, wiring });
+
+		if (!Array.isArray(answered)) {
+			throw new TypeError(
+				`policy rule ${label} answered something that is not a list of findings`,
+			);
+		}
+
+		for (const finding of answered as ReadonlyArray<unknown>) {
+			const fault = findingFault(finding);
+
+			if (fault !== undefined) {
+				throw new TypeError(
+					`policy rule ${label} answered a finding without ${fault}`,
+				);
+			}
+		}
+
+		return answered as ReadonlyArray<PolicyFinding>;
+	});
+
 /**
  * Answer what the wiring lacks against the policy, as findings: in strict
  * mode a string, record or unknown JSON field declared neither way; a
  * declared category the policy has no entry for; a forbidden category in any
- * event or snapshot schema, whatever its wiring. Throws
- * `PersonalDeclarationError` where the declarations themselves are refused.
+ * event or snapshot schema, whatever its wiring; a field whose source, events
+ * and snapshot alike, is not wired with the protection its category
+ * requires. Then whatever the policy's own rules answer, in their order.
+ * Throws `PersonalDeclarationError` where the declarations themselves are
+ * refused, a `RangeError` where a source is wired under a name a policy
+ * reserves, and a `TypeError` where a rule answers something that is not a
+ * list of findings.
  */
 export const policyFindings = (
 	policy: Policy,
 	wiring: PolicyWiring,
-): ReadonlyArray<PolicyFinding> =>
-	(wiring.sources ?? []).flatMap((source) =>
-		placesOf(source).flatMap((place) => schemaFindings(policy, place)),
+): ReadonlyArray<PolicyFinding> => {
+	const fields: Array<PolicyField> = [];
+
+	const findings = (wiring.sources ?? []).flatMap((source) =>
+		placesOf(source).flatMap((place) => schemaFindings(policy, place, fields)),
 	);
+
+	if (policy.rules.length === 0) return findings;
+
+	return [...findings, ...ruleFindings(policy, Object.freeze(fields), wiring)];
+};
 
 /**
  * Hold the wiring to the policy where the layers are built. Fails with
- * `PolicyViolation`, carrying every finding at once, when the model breaks
- * it, whatever the environment; an application that would rather warn
- * catches it and logs the findings. Fails with `PersonalDeclarationError`
- * where a declaration is refused.
+ * `PolicyViolation`, carrying every finding at once — the framework's and
+ * the policy's own rules' — when the model breaks it, whatever the
+ * environment; an application that would rather warn catches it and logs the
+ * findings. Fails with `PersonalDeclarationError` where a declaration is
+ * refused.
  */
 export const checkPolicy = Effect.fnUntraced(function* (
 	policy: Policy,
@@ -506,3 +756,83 @@ export const checkPolicy = Effect.fnUntraced(function* (
 		return yield* Effect.fail(new PolicyViolation(findings));
 	}
 });
+
+/**
+ * Answer the whole of what a system's sources hold as JSON: source, event
+ * type, path, category, whether the category is GDPR Art. 9 special, and the
+ * subject the field is about. A declaration by itself protects nothing; this
+ * is the raw material of a record of processing (GDPR Art. 30).
+ *
+ * Given a policy, each entry also names the protection its source is wired
+ * with, and its status against the policy: `met` when no check — the
+ * framework's or the policy's own rules — finds anything at that field, and
+ * `unmet` with what they find.
+ *
+ * A source states its subject once — a field's name, or the aggregate — and a
+ * field states its own only when it is about someone else. The walk refuses
+ * what it cannot stand behind, naming the event type and the path.
+ */
+export const describePersonalData = (
+	sources: ReadonlyArray<PersonalDataSource<any>>,
+	options?: DescribePersonalDataOptions | undefined,
+): ReadonlyArray<PersonalDataEntry> => {
+	validateCategoryRetentionRules(options?.retention);
+
+	const entries: Array<PersonalDataEntry> = [];
+	const policy = options?.policy;
+
+	const findings =
+		policy === undefined ? [] : policyFindings(policy, { sources });
+
+	for (const source of sources) {
+		validateSourceRetention(source.retention);
+
+		const fields = personalFields(source.events, { subject: source.subject });
+
+		checkSourceSubject(source, fields);
+
+		const protection =
+			policy === undefined ? undefined : wiredProtection(source).name;
+
+		for (const field of fields) {
+			const retention = resolveRetentionRule(
+				source.retention,
+				field.category,
+				options?.retention,
+			);
+
+			const entry: PersonalDataEntry = {
+				source: source.aggregateType,
+				event: field.event,
+				path: field.path,
+				category: field.category,
+				special: field.special,
+				subject: field.subject,
+				...(retention !== undefined ? { retention } : {}),
+			};
+
+			if (protection === undefined) {
+				entries.push(entry);
+
+				continue;
+			}
+
+			const found = findings.filter(
+				(finding) =>
+					finding.schema === "events" &&
+					finding.source === source.aggregateType &&
+					finding.event === field.event &&
+					finding.path === field.path,
+			);
+
+			entries.push({
+				...entry,
+				protection,
+				status: found.length === 0 ? "met" : "unmet",
+				findings: found,
+			});
+		}
+	}
+
+	return entries;
+};

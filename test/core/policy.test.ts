@@ -503,9 +503,17 @@ describe("checkPolicy: completeness in strict mode", () => {
 				note: personal(field as Schema.Top, { category: "health", erased }),
 			});
 
-			expect(policyFindings(policy, { sources: [sourceOf(Admitted)] })).toEqual(
-				[],
-			);
+			// health requires encryption: wire a protection by that name, so
+			// what is left to find is completeness alone.
+			const protect = {
+				_tag: "Protection",
+				name: "encrypted",
+				bind: () => ({}),
+			} as never;
+
+			expect(
+				policyFindings(policy, { sources: [sourceOf(Admitted, { protect })] }),
+			).toEqual([]);
 		});
 
 		test(`an undeclared ${kind} field passes once declared not personal`, () => {
