@@ -1,7 +1,9 @@
 import {
 	type BatchStatement,
 	type DataError,
+	forgottenStream,
 	storageError,
+	subjectForgotten,
 } from "@lemol/framework/core";
 import {
 	SqliteAsyncDatabase,
@@ -30,6 +32,8 @@ export const DEFAULT_KEPT_VALUES_TABLE = "personal_values";
 export interface SqliteKeptValuesOptions {
 	/** The values table; `personal_values` by default. */
 	readonly table?: string | undefined;
+	/** The events table the forgetting marker is read from; `events` by default. */
+	readonly eventsTable?: string | undefined;
 }
 
 /**
@@ -174,6 +178,34 @@ const runAllSync = (
 	}
 };
 
+const forgottenMarkerSql = (eventsTable: string): string =>
+	`SELECT 1 AS forgotten FROM ${eventsTable} WHERE aggregate_type = '${forgottenStream}' AND aggregate_id = ? AND event_type = 'SubjectForgotten' LIMIT 1`;
+
+/** Whether the subject's forgetting marker is in the log: its rows read as erased. */
+const isForgottenSync = (
+	db: SqliteDatabase,
+	sql: string,
+	subject: string,
+): boolean => {
+	try {
+		return db.get(sql, subject) != null;
+	} catch {
+		// No events table yet: nothing is forgotten.
+		return false;
+	}
+};
+
+const refusedSync = (
+	rows: ReadonlyArray<KeptRow>,
+	isForgotten: (subject: string) => boolean,
+): KeptRow | undefined => rows.find((row) => isForgotten(row.subject));
+
+/** Rows of subjects still alive: a forgotten subject's references read as erased. */
+const liveOnlySync = (
+	rows: ReadonlyArray<KeptRow>,
+	isForgotten: (subject: string) => boolean,
+): ReadonlyArray<KeptRow> => rows.filter((row) => !isForgotten(row.subject));
+
 /**
  * `KeptValues` and `SyncKeptValues` over `SqliteDatabase`: rows are written
  * inside the append's transaction, and a load or projector page resolves
@@ -183,10 +215,26 @@ export const layerSqliteKeptValues = (
 	options: SqliteKeptValuesOptions = {},
 ): Layer.Layer<KeptValues | SyncKeptValues, never, SqliteDatabase> => {
 	const table = tableOf(options.table ?? DEFAULT_KEPT_VALUES_TABLE);
+	const eventsTable = options.eventsTable ?? "events";
+	const forgottenSql = forgottenMarkerSql(eventsTable);
 
 	const makeSync = (db: SqliteDatabase): SyncKeptValues => ({
 		insert: (rows) => {
 			if (rows.length === 0) return;
+
+			// An event of a forgotten subject is refused, as its key would be:
+			// its references read as erased.
+			const refused = refusedSync(rows, (subject) =>
+				isForgottenSync(db, forgottenSql, subject),
+			);
+
+			if (refused !== undefined) {
+				throw subjectForgotten(
+					refused.aggregateType,
+					refused.aggregateId,
+					refused.owner,
+				);
+			}
 
 			try {
 				runAllSync(db, insertStatements(table, rows, new Date().toISOString()));
@@ -195,11 +243,17 @@ export const layerSqliteKeptValues = (
 			}
 		},
 		replace: (owner, rows) => {
+			// A snapshot of a forgotten subject keeps no rows: what it would
+			// hold reads as erased.
+			const live = liveOnlySync(rows, (subject) =>
+				isForgottenSync(db, forgottenSql, subject),
+			);
+
 			try {
 				db.transaction(() => {
 					runAllSync(
 						db,
-						replaceStatements(table, owner, rows, new Date().toISOString()),
+						replaceStatements(table, owner, live, new Date().toISOString()),
 					);
 				})();
 			} catch (cause) {
@@ -269,6 +323,43 @@ export const layerSqliteAsyncKeptValues = (
 	options: SqliteKeptValuesOptions = {},
 ): Layer.Layer<KeptValues | BatchKeptValues, never, SqliteAsyncDatabase> => {
 	const table = tableOf(options.table ?? DEFAULT_KEPT_VALUES_TABLE);
+	const forgottenSql = forgottenMarkerSql(options.eventsTable ?? "events");
+
+	const isForgotten = (
+		db: SqliteAsyncDatabase,
+		subject: string,
+	): Effect.Effect<boolean, DataError> =>
+		Effect.tryPromise({
+			try: () => db.get(forgottenSql, subject),
+			catch: (cause) =>
+				storageError("Failed to read the forgetting marker", cause),
+		}).pipe(Effect.map((row) => row != null));
+
+	const refused = (
+		db: SqliteAsyncDatabase,
+		rows: ReadonlyArray<KeptRow>,
+	): Effect.Effect<KeptRow | undefined, DataError> =>
+		Effect.gen(function* () {
+			for (const row of rows) {
+				if (yield* isForgotten(db, row.subject)) return row;
+			}
+
+			return undefined;
+		});
+
+	const liveOnly = (
+		db: SqliteAsyncDatabase,
+		rows: ReadonlyArray<KeptRow>,
+	): Effect.Effect<ReadonlyArray<KeptRow>, DataError> =>
+		Effect.gen(function* () {
+			const live: Array<KeptRow> = [];
+
+			for (const row of rows) {
+				if (!(yield* isForgotten(db, row.subject))) live.push(row);
+			}
+
+			return live;
+		});
 
 	return Layer.merge(
 		Layer.effect(
@@ -278,30 +369,48 @@ export const layerSqliteAsyncKeptValues = (
 					insert: (rows) =>
 						rows.length === 0
 							? Effect.void
-							: Effect.tryPromise({
-									try: () =>
-										db.batch(
-											insertStatements(table, rows, new Date().toISOString()),
-										),
-									catch: (cause) =>
-										storageError("Failed to write the kept values", cause),
+							: Effect.gen(function* () {
+									const failed = yield* refused(db, rows);
+
+									if (failed !== undefined) {
+										return yield* Effect.fail(
+											subjectForgotten(
+												failed.aggregateType,
+												failed.aggregateId,
+												failed.owner,
+											),
+										);
+									}
+
+									yield* Effect.tryPromise({
+										try: () =>
+											db.batch(
+												insertStatements(table, rows, new Date().toISOString()),
+											),
+										catch: (cause) =>
+											storageError("Failed to write the kept values", cause),
+									});
 								}).pipe(Effect.asVoid),
 					replace: (owner, rows) =>
-						Effect.tryPromise({
-							try: () =>
-								db.batch(
-									replaceStatements(
-										table,
-										owner,
-										rows,
-										new Date().toISOString(),
+						Effect.gen(function* () {
+							const live = yield* liveOnly(db, rows);
+
+							yield* Effect.tryPromise({
+								try: () =>
+									db.batch(
+										replaceStatements(
+											table,
+											owner,
+											live,
+											new Date().toISOString(),
+										),
 									),
-								),
-							catch: (cause) =>
-								storageError(
-									`Failed to replace the kept values of ${owner}`,
-									cause,
-								),
+								catch: (cause) =>
+									storageError(
+										`Failed to replace the kept values of ${owner}`,
+										cause,
+									),
+							});
 						}).pipe(Effect.asVoid),
 					read: (owners) =>
 						owners.length === 0
@@ -320,18 +429,32 @@ export const layerSqliteAsyncKeptValues = (
 				}),
 			),
 		),
-		Layer.succeed(
+		Layer.effect(
 			BatchKeptValues,
-			BatchKeptValues.of({
-				insert: (rows) =>
-					Effect.sync(() =>
-						insertStatements(table, rows, new Date().toISOString()),
-					),
-				replace: (owner, rows) =>
-					Effect.sync(() =>
-						replaceStatements(table, owner, rows, new Date().toISOString()),
-					),
-			}),
+			Effect.map(SqliteAsyncDatabase, (db) =>
+				BatchKeptValues.of({
+					insert: (rows) =>
+						Effect.gen(function* () {
+							const failed = yield* refused(db, rows);
+
+							if (failed !== undefined) {
+								return yield* Effect.fail(
+									subjectForgotten(
+										failed.aggregateType,
+										failed.aggregateId,
+										failed.owner,
+									),
+								);
+							}
+
+							return insertStatements(table, rows, new Date().toISOString());
+						}),
+					replace: (owner, rows) =>
+						Effect.map(liveOnly(db, rows), (live) =>
+							replaceStatements(table, owner, live, new Date().toISOString()),
+						),
+				}),
+			),
 		),
 	);
 };

@@ -7,9 +7,12 @@ import {
 	type SubjectStatus,
 	applyProjection,
 	constraintViolation,
+	correctedStream,
+	declaredPersonalFields,
 	forgottenStream,
 	isForgottenMarker,
 	isSubjectMarker,
+	serializationError,
 	storageError,
 	subjectForgotten,
 	toSafeInteger,
@@ -27,6 +30,8 @@ import {
 } from "@lemol/framework/eventstore-sqlite";
 import {
 	DEFAULT_LEDGER_TABLE,
+	type CorrectOptions,
+	type Corrected,
 	type DeferredRequest,
 	type Erasure,
 	type ErasureLedgerEntry,
@@ -38,6 +43,7 @@ import {
 	type ErasureVerification,
 	type ForgetOptions,
 	type Forgotten,
+	type KeptField,
 	type Restricted,
 	type RestrictionLifted,
 	type RestrictionOptions,
@@ -47,10 +53,15 @@ import {
 	type SubjectKeyEvidence,
 	SubjectKeyStore,
 	SubjectKeys,
+	correctedMarker,
+	correctionTarget,
 	erasureRequestOf,
 	forgetOrDefer,
 	forgottenMarker,
+	hasKeptReference,
+	inlineCorrectFailed,
 	inlineForgetFailed,
+	isKeptApartProtection,
 	makeRetentionKeptUntil,
 	makeRetentionPlans,
 	makeRetentionSweeper,
@@ -76,6 +87,7 @@ import {
 	Result,
 	type Schema,
 } from "effect";
+import { DEFAULT_KEPT_VALUES_TABLE } from "./kept-apart";
 import {
 	DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
 	makeSqliteSubjectRestrictionsTableSql,
@@ -95,9 +107,27 @@ export interface SqliteSnapshotTable {
 	readonly table: string;
 }
 
+/** SQLite erasure, adding in-place correction for kept-apart sources. */
+export interface SqliteErasure<R = never> extends Erasure<R> {
+	/**
+	 * Replaces kept-apart values of `subject` — by category across all their
+	 * events, or by one event and declared path — in one transaction (one batch
+	 * on an asynchronous SQLite), deletes the subject's snapshots, appends a
+	 * `SubjectCorrected` marker to `$corrected` (never holding the value) and
+	 * runs admitted inline projections. Refused for a forgotten subject or an
+	 * encrypted source.
+	 */
+	readonly correct: (
+		subject: string,
+		options: CorrectOptions,
+	) => Effect.Effect<Corrected, DataError, R>;
+}
+
 export interface SqliteErasureOptions<P> extends ErasureOptions<P> {
 	/** The events table; `events` by default. */
 	readonly eventsTable?: string | undefined;
+	/** The kept-apart values table; `personal_values` by default. */
+	readonly keptValuesTable?: string | undefined;
 	/** The wrapped-key table; `subject_keys` by default. */
 	readonly keysTable?: string | undefined;
 	/** The restricted-subjects table; `subject_restrictions` by default. */
@@ -717,11 +747,61 @@ const makeStatements = <P>(options: SqliteErasureOptions<P>) => {
 	const aggregatesOf = `SELECT e.aggregate_id FROM ${eventsTable} AS e JOIN ${subjectsTable} AS x ON x.event_id = e.event_id WHERE x.subject = ? AND e.aggregate_type = ?`;
 	const tagsTable = eventTagsTableName(eventsTable);
 	const personalTable = eventPersonalTagsTableName(eventsTable);
+	const keptValuesTableBare =
+		options.keptValuesTable ?? DEFAULT_KEPT_VALUES_TABLE;
+
+	const keptValuesTable = tableOf(keptValuesTableBare);
+
+	const allAggregatesOf = `SELECT e.aggregate_type, e.aggregate_id FROM ${eventsTable} AS e JOIN ${subjectsTable} AS x ON x.event_id = e.event_id WHERE x.subject = ?`;
 
 	return {
 		eventsTable,
+		keptValuesTable,
+		keptValuesTableName: keptValuesTableBare,
 		/** Present on a log whose tags tables know personal tags. */
 		personalTagsPresent: `SELECT name FROM sqlite_master WHERE type = 'table' AND name = '${personalTable.replaceAll("'", "''")}'`,
+		/** Present once the kept-apart values table was installed. */
+		keptValuesPresent: `SELECT name FROM sqlite_master WHERE type = 'table' AND name = '${keptValuesTableBare.replaceAll("'", "''")}'`,
+		deleteKeptValues: (subject: string): BatchStatement => ({
+			sql: `DELETE FROM ${keptValuesTable} WHERE subject = ?`,
+			params: [subject],
+		}),
+		keptCandidateRows: `SELECT owner, fields FROM ${keptValuesTable} WHERE subject = ? AND owner NOT LIKE 'snapshot:%' ORDER BY owner`,
+		keptCandidateRow: `SELECT owner, fields FROM ${keptValuesTable} WHERE subject = ? AND owner = ? AND owner NOT LIKE 'snapshot:%'`,
+		updateKeptRow: (
+			owner: string,
+			subject: string,
+			fields: string,
+			at: string,
+		): BatchStatement => ({
+			sql: `UPDATE ${keptValuesTable} SET fields = ?, written_at = ? WHERE owner = ? AND subject = ?`,
+			params: [fields, at, owner, subject],
+		}),
+		deleteSnapshotKeptValues: (subject: string): BatchStatement => ({
+			sql: `DELETE FROM ${keptValuesTable} WHERE (subject = ? AND owner LIKE 'snapshot:%') OR owner IN (SELECT 'snapshot:' || a.aggregate_type || ':' || a.aggregate_id FROM (${allAggregatesOf}) AS a)`,
+			params: [subject, subject],
+		}),
+		keptRowsOf: `SELECT owner, aggregate_type, aggregate_id FROM ${keptValuesTable} WHERE subject = ? ORDER BY owner`,
+		correctedVersion: `SELECT coalesce(max(version), 0) AS version FROM ${eventsTable} WHERE aggregate_type = ? AND aggregate_id = ?`,
+		correctedMarker: (
+			eventId: string,
+			subject: string,
+			version: number,
+			payload: Schema.Json,
+			actor: string,
+			at: string,
+		): BatchStatement => ({
+			sql: `INSERT INTO ${eventsTable} (event_id, aggregate_type, aggregate_id, version, event_type, schema_version, payload, metadata, occurred_at) VALUES (?, ?, ?, ?, 'SubjectCorrected', 1, ?, ?, ?)`,
+			params: [
+				eventId,
+				correctedStream,
+				subject,
+				version,
+				JSON.stringify(payload),
+				JSON.stringify(markerMetadata(actor)),
+				at,
+			],
+		}),
 		/**
 		 * The subject's personal tags, then every row naming those tags: the
 		 * first statement's changes are the tags deleted. A row-value `IN`,
@@ -906,6 +986,38 @@ const subjectMarkerEvent = (
 	occurredAt: new Date(at),
 });
 
+const correctedMarkerEvent = (
+	eventId: string,
+	globalSeq: number,
+	subject: string,
+	version: number,
+	payload: Schema.Json,
+	actor: string,
+	at: string,
+): StoredEvent => ({
+	globalSeq,
+	eventId,
+	aggregateType: correctedStream,
+	aggregateId: subject,
+	version,
+	eventType: "SubjectCorrected",
+	schemaVersion: 1,
+	payload,
+	metadata: markerMetadata(actor),
+	occurredAt: new Date(at),
+});
+
+interface KeptCandidateRow {
+	readonly owner: string;
+	readonly fields: string;
+}
+
+interface KeptRemainderRow {
+	readonly owner: string;
+	readonly aggregate_type: string;
+	readonly aggregate_id: string;
+}
+
 interface RestrictionRow {
 	readonly subject: string;
 	readonly restricted_at: string;
@@ -1007,6 +1119,8 @@ const verification = (
 			readonly aggregateId: string;
 			readonly payload: string;
 		}>;
+		readonly kept: ReadonlyArray<KeptRemainderRow>;
+		readonly keptTable: string;
 		readonly request: LedgerRow | undefined;
 	},
 	now: number,
@@ -1014,8 +1128,16 @@ const verification = (
 	const remaining: Array<ErasureRemainder> = [];
 
 	for (const row of read.indexed) {
+		const source = reading.sources.get(row.aggregate_type);
+
+		// Kept-apart events hold references, not sealed values: what remains
+		// of them is the values table, read below.
+		if (source !== undefined && isKeptApartProtection(source.protect)) {
+			continue;
+		}
+
 		const reason = storedEventRemainder(
-			reading.sources.get(row.aggregate_type),
+			source,
 			{
 				eventType: row.event_type,
 				schemaVersion: Number(row.schema_version),
@@ -1036,6 +1158,12 @@ const verification = (
 	}
 
 	for (const row of read.snapshots) {
+		const source = reading.sources.get(row.aggregateType);
+
+		if (source !== undefined && isKeptApartProtection(source.protect)) {
+			continue;
+		}
+
 		const reason = snapshotRemainder(
 			JSON.parse(row.payload) as Schema.Json,
 			row.aggregateId,
@@ -1050,6 +1178,24 @@ const verification = (
 				table: row.table,
 				aggregate: [row.aggregateType, row.aggregateId] as const,
 				reason,
+			});
+		}
+	}
+
+	for (const row of read.kept) {
+		if (row.owner.startsWith("snapshot:")) {
+			remaining.push({
+				kind: "snapshot",
+				table: read.keptTable,
+				aggregate: [row.aggregate_type, row.aggregate_id] as const,
+				reason: "readable",
+			});
+		} else {
+			remaining.push({
+				kind: "event",
+				eventId: row.owner,
+				aggregate: [row.aggregate_type, row.aggregate_id] as const,
+				reason: "readable",
 			});
 		}
 	}
@@ -1110,7 +1256,7 @@ export const makeSqliteErasure = <
 >(
 	options: SqliteErasureOptions<P>,
 ): Effect.Effect<
-	Erasure<SqliteInlineProjectionServices<P>>,
+	SqliteErasure<SqliteInlineProjectionServices<P>>,
 	DataError,
 	SqliteDatabase | SubjectKeys | SubjectKeyStore
 > =>
@@ -1125,6 +1271,38 @@ export const makeSqliteErasure = <
 		const inline = options.projections ?? [];
 		const reading = readingOf(options.sources);
 		const expected = coverageOf(options.sources);
+		const keptTable = statements.keptValuesTableName;
+
+		const needsValues = options.sources.some((source) =>
+			isKeptApartProtection(source.protect),
+		);
+
+		const sourceOf = new Map(
+			options.sources.map((source) => [source.aggregateType, source] as const),
+		);
+
+		const encryptedCategoriesByType = new Map<string, ReadonlySet<string>>();
+
+		for (const source of options.sources) {
+			if (
+				source.protect === undefined ||
+				isKeptApartProtection(source.protect)
+			) {
+				continue;
+			}
+
+			try {
+				const categories = new Set(
+					declaredPersonalFields(source.events, {
+						subject: source.subject,
+					}).map((field) => field.category),
+				);
+
+				encryptedCategoriesByType.set(source.aggregateType, categories);
+			} catch {
+				encryptedCategoriesByType.set(source.aggregateType, new Set());
+			}
+		}
 
 		const attempt = <A>(message: string, run: () => A) =>
 			Effect.try({
@@ -1237,6 +1415,10 @@ export const makeSqliteErasure = <
 
 						tagsDeleted = run(tags!);
 						run(rows!);
+					}
+
+					if (db.get(statements.keptValuesPresent) != null) {
+						run(statements.deleteKeptValues(subject));
 					}
 
 					const stream = yield* Effect.fromResult(
@@ -1404,6 +1586,14 @@ export const makeSqliteErasure = <
 										payload: row.payload,
 									})),
 								),
+								kept:
+									db.get(statements.keptValuesPresent) == null
+										? []
+										: (db.all(
+												statements.keptRowsOf,
+												subject,
+											) as ReadonlyArray<KeptRemainderRow>),
+								keptTable: keptTable,
 								request:
 									(db.get(statements.readRequest, subject) as
 										| LedgerRow
@@ -1653,6 +1843,250 @@ export const makeSqliteErasure = <
 
 					return restricted ? "restricted" : "active";
 				}),
+			correct: (subject, correctOptions) =>
+				Effect.gen(function* () {
+					if (!needsValues) {
+						return yield* Effect.fail(
+							storageError(
+								"correct replaces kept-apart values: encrypted sources cannot be corrected in place",
+								undefined,
+							),
+						);
+					}
+
+					if (hasKeptReference(correctOptions.value)) {
+						return yield* Effect.fail(
+							serializationError(
+								`A corrected value for ${subject} holds a string that reads as a kept value's reference`,
+								undefined,
+							),
+						);
+					}
+
+					yield* requireCoverage;
+
+					const context =
+						yield* Effect.context<SqliteInlineProjectionServices<P>>();
+
+					const now = yield* Clock.currentTimeMillis;
+					const at = new Date(now).toISOString();
+					const keyStatus = yield* keys.status(subject);
+
+					const keyForgotten =
+						keyStatus.state === "destroyed" ||
+						(keyStatus.state === "active" &&
+							keyStatus.expiresAt !== undefined &&
+							keyStatus.expiresAt <= now);
+
+					const body = Effect.gen(function* () {
+						if (db.get(statements.keptValuesPresent) == null) {
+							return yield* Effect.fail(
+								storageError(
+									`The kept values table ${keptTable} is missing: create it with installSqliteKeptValues()`,
+									undefined,
+								),
+							);
+						}
+
+						const stream = yield* Effect.fromResult(
+							inspectSubjectStream(
+								subject,
+								db.all(
+									statements.markerRows,
+									forgottenStream,
+									subject,
+								) as ReadonlyArray<MarkerRow>,
+							),
+						);
+
+						if (stream.forgotten || keyForgotten) {
+							return yield* Effect.fail(
+								subjectForgotten(forgottenStream, subject),
+							);
+						}
+
+						if ("eventId" in correctOptions) {
+							const eventRow = db.get(
+								`SELECT aggregate_type FROM ${statements.eventsTable} WHERE event_id = ?`,
+								correctOptions.eventId,
+							) as { readonly aggregate_type: string } | null | undefined;
+
+							if (eventRow !== undefined && eventRow !== null) {
+								const source = sourceOf.get(eventRow.aggregate_type);
+
+								if (
+									source !== undefined &&
+									!isKeptApartProtection(source.protect)
+								) {
+									return yield* Effect.fail(
+										storageError(
+											`Event ${correctOptions.eventId} belongs to encrypted source ${source.aggregateType}: encrypted sources cannot be corrected in place`,
+											undefined,
+										),
+									);
+								}
+							}
+						} else {
+							const encryptedTypes = [...encryptedCategoriesByType]
+								.filter(([, categories]) =>
+									categories.has(correctOptions.category),
+								)
+								.map(([aggregateType]) => aggregateType);
+
+							if (encryptedTypes.length > 0) {
+								const placeholders = encryptedTypes.map(() => "?").join(", ");
+
+								const found = db.get(
+									`SELECT e.aggregate_type FROM ${statements.eventsTable} AS e JOIN ${statements.subjectsTable} AS x ON x.event_id = e.event_id WHERE x.subject = ? AND e.aggregate_type IN (${placeholders}) LIMIT 1`,
+									subject,
+									...encryptedTypes,
+								) as { readonly aggregate_type: string } | null | undefined;
+
+								if (found !== undefined && found !== null) {
+									return yield* Effect.fail(
+										storageError(
+											`Subject ${subject} has events in encrypted source ${found.aggregate_type} declaring category ${correctOptions.category}: encrypted sources cannot be corrected in place`,
+											undefined,
+										),
+									);
+								}
+							}
+						}
+
+						const candidateRows =
+							"category" in correctOptions
+								? (db.all(
+										statements.keptCandidateRows,
+										subject,
+									) as ReadonlyArray<KeptCandidateRow>)
+								: (db.all(
+										statements.keptCandidateRow,
+										subject,
+										correctOptions.eventId,
+									) as ReadonlyArray<KeptCandidateRow>);
+
+						let fieldsUpdated = 0;
+						let rowsUpdated = 0;
+
+						for (const row of candidateRows) {
+							const fields = JSON.parse(row.fields) as Record<
+								string,
+								KeptField
+							>;
+
+							const updated: Record<string, KeptField> = {};
+							let matchedInRow = 0;
+
+							for (const [slot, field] of Object.entries(fields)) {
+								const matches =
+									"category" in correctOptions
+										? field.category === correctOptions.category
+										: field.path === correctOptions.path;
+
+								if (matches) {
+									updated[slot] = { ...field, value: correctOptions.value };
+									matchedInRow += 1;
+								} else {
+									updated[slot] = field;
+								}
+							}
+
+							if (matchedInRow > 0) {
+								run(
+									statements.updateKeptRow(
+										row.owner,
+										subject,
+										JSON.stringify(updated),
+										at,
+									),
+								);
+								rowsUpdated += 1;
+								fieldsUpdated += matchedInRow;
+							}
+						}
+
+						let snapshotsDeleted = 0;
+
+						for (const statement of statements.deleteSnapshots(subject)) {
+							snapshotsDeleted += run(statement);
+						}
+
+						run(statements.deleteSnapshotKeptValues(subject));
+
+						const last = db.get(
+							statements.correctedVersion,
+							correctedStream,
+							subject,
+						) as { readonly version: number | bigint } | null | undefined;
+
+						const version = toSafeInteger(last?.version ?? 0, "version") + 1;
+						const eventId = crypto.randomUUID();
+						const payload = correctedMarker(subject, correctOptions);
+						const actor =
+							"actor" in correctOptions && correctOptions.actor !== undefined
+								? correctOptions.actor
+								: "system";
+
+						run(
+							statements.correctedMarker(
+								eventId,
+								subject,
+								version,
+								payload,
+								actor,
+								at,
+							),
+						);
+
+						const globalSeq = toSafeInteger(
+							(
+								db.get("SELECT last_insert_rowid() AS seq") as {
+									readonly seq: number | bigint;
+								}
+							).seq,
+							"global_seq",
+						);
+
+						const stored = correctedMarkerEvent(
+							eventId,
+							globalSeq,
+							subject,
+							version,
+							payload,
+							actor,
+							at,
+						);
+
+						for (const projection of inline) {
+							yield* inlineCorrectFailed(
+								projection.name,
+								subject,
+							)(applyProjection(projection, stored));
+						}
+
+						return {
+							subject,
+							target: correctionTarget(correctOptions),
+							correctedAt: at,
+							fieldsUpdated,
+							rowsUpdated,
+							snapshotsDeleted,
+						} satisfies Corrected;
+					});
+
+					return yield* Effect.fromResult(
+						runSqliteImmediateTransaction(db, () =>
+							runNow(
+								Effect.catchDefect(body, (defect) =>
+									Effect.fail(
+										storageError(`Failed to correct ${subject}`, defect),
+									),
+								),
+								context,
+							),
+						),
+					);
+				}),
 		});
 	});
 
@@ -1671,7 +2105,7 @@ export const makeSqliteAsyncErasure = <
 >(
 	options: SqliteErasureOptions<P>,
 ): Effect.Effect<
-	Erasure<SqliteInlineProjectionServices<P>>,
+	SqliteErasure<SqliteInlineProjectionServices<P>>,
 	DataError,
 	SqliteAsyncDatabase | SubjectKeys | SubjectKeyStore
 > =>
@@ -1686,6 +2120,38 @@ export const makeSqliteAsyncErasure = <
 		const inline = options.projections ?? [];
 		const reading = readingOf(options.sources);
 		const expected = coverageOf(options.sources);
+		const keptTable = statements.keptValuesTableName;
+
+		const needsValues = options.sources.some((source) =>
+			isKeptApartProtection(source.protect),
+		);
+
+		const sourceOf = new Map(
+			options.sources.map((source) => [source.aggregateType, source] as const),
+		);
+
+		const encryptedCategoriesByType = new Map<string, ReadonlySet<string>>();
+
+		for (const source of options.sources) {
+			if (
+				source.protect === undefined ||
+				isKeptApartProtection(source.protect)
+			) {
+				continue;
+			}
+
+			try {
+				const categories = new Set(
+					declaredPersonalFields(source.events, {
+						subject: source.subject,
+					}).map((field) => field.category),
+				);
+
+				encryptedCategoriesByType.set(source.aggregateType, categories);
+			} catch {
+				encryptedCategoriesByType.set(source.aggregateType, new Set());
+			}
+		}
 
 		const attempt = <A>(message: string, run: () => Promise<A>) =>
 			Effect.tryPromise({
@@ -1710,6 +2176,23 @@ export const makeSqliteAsyncErasure = <
 							personalTagsPresent = row != null;
 
 							return personalTagsPresent;
+						},
+					),
+		);
+
+		let keptValuesPresent = false;
+
+		const hasKeptValues = Effect.suspend(() =>
+			keptValuesPresent
+				? Effect.succeed(true)
+				: Effect.map(
+						attempt("Failed to look for the kept values", () =>
+							db.get(statements.keptValuesPresent),
+						),
+						(row) => {
+							keptValuesPresent = row != null;
+
+							return keptValuesPresent;
 						},
 					),
 		);
@@ -1808,6 +2291,10 @@ export const makeSqliteAsyncErasure = <
 
 				if (tagsAt !== undefined) {
 					batch.push(...statements.deletePersonalTags(subject));
+				}
+
+				if (yield* hasKeptValues) {
+					batch.push(statements.deleteKeptValues(subject));
 				}
 
 				if (append) {
@@ -1984,6 +2471,13 @@ export const makeSqliteAsyncErasure = <
 							),
 					);
 
+					const kept =
+						(yield* hasKeptValues) === false
+							? []
+							: yield* attempt(`Failed to verify ${subject}`, () =>
+									db.all<KeptRemainderRow>(statements.keptRowsOf, subject),
+								);
+
 					return verification(
 						subject,
 						reading,
@@ -1991,6 +2485,8 @@ export const makeSqliteAsyncErasure = <
 							indexed,
 							keys: evidence,
 							snapshots: snapshots.flat(),
+							kept,
+							keptTable,
 							request: yield* readRequest(subject),
 						},
 						now,
@@ -2183,6 +2679,237 @@ export const makeSqliteAsyncErasure = <
 
 					return restricted != null ? "restricted" : "active";
 				}),
+			correct: (subject, correctOptions) =>
+				Effect.gen(function* () {
+					if (!needsValues) {
+						return yield* Effect.fail(
+							storageError(
+								"correct replaces kept-apart values: encrypted sources cannot be corrected in place",
+								undefined,
+							),
+						);
+					}
+
+					if (hasKeptReference(correctOptions.value)) {
+						return yield* Effect.fail(
+							serializationError(
+								`A corrected value for ${subject} holds a string that reads as a kept value's reference`,
+								undefined,
+							),
+						);
+					}
+
+					yield* requireCoverage;
+
+					const now = yield* Clock.currentTimeMillis;
+					const at = new Date(now).toISOString();
+					const stream = yield* readSubjectStream(subject);
+
+					if (stream.forgotten || (yield* isKeyForgotten(subject, now))) {
+						return yield* Effect.fail(
+							subjectForgotten(forgottenStream, subject),
+						);
+					}
+
+					if ((yield* hasKeptValues) === false) {
+						return yield* Effect.fail(
+							storageError(
+								`The kept values table ${keptTable} is missing: create it with installSqliteAsyncKeptValues()`,
+								undefined,
+							),
+						);
+					}
+
+					if ("eventId" in correctOptions) {
+						const eventRow = yield* attempt(
+							`Failed to read event ${correctOptions.eventId}`,
+							() =>
+								db.get<{ readonly aggregate_type: string }>(
+									`SELECT aggregate_type FROM ${statements.eventsTable} WHERE event_id = ?`,
+									correctOptions.eventId,
+								),
+						);
+
+						if (eventRow !== undefined) {
+							const source = sourceOf.get(eventRow.aggregate_type);
+
+							if (
+								source !== undefined &&
+								!isKeptApartProtection(source.protect)
+							) {
+								return yield* Effect.fail(
+									storageError(
+										`Event ${correctOptions.eventId} belongs to encrypted source ${source.aggregateType}: encrypted sources cannot be corrected in place`,
+										undefined,
+									),
+								);
+							}
+						}
+					} else {
+						const encryptedTypes = [...encryptedCategoriesByType]
+							.filter(([, categories]) =>
+								categories.has(correctOptions.category),
+							)
+							.map(([aggregateType]) => aggregateType);
+
+						if (encryptedTypes.length > 0) {
+							const placeholders = encryptedTypes.map(() => "?").join(", ");
+
+							const found = yield* attempt(
+								`Failed to check encrypted sources for ${subject}`,
+								() =>
+									db.get<{ readonly aggregate_type: string }>(
+										`SELECT e.aggregate_type FROM ${statements.eventsTable} AS e JOIN ${statements.subjectsTable} AS x ON x.event_id = e.event_id WHERE x.subject = ? AND e.aggregate_type IN (${placeholders}) LIMIT 1`,
+										subject,
+										...encryptedTypes,
+									),
+							);
+
+							if (found !== undefined) {
+								return yield* Effect.fail(
+									storageError(
+										`Subject ${subject} has events in encrypted source ${found.aggregate_type} declaring category ${correctOptions.category}: encrypted sources cannot be corrected in place`,
+										undefined,
+									),
+								);
+							}
+						}
+					}
+
+					const candidateRows = yield* attempt(
+						`Failed to read the kept values of ${subject}`,
+						() =>
+							"category" in correctOptions
+								? db.all<KeptCandidateRow>(
+										statements.keptCandidateRows,
+										subject,
+									)
+								: db.all<KeptCandidateRow>(
+										statements.keptCandidateRow,
+										subject,
+										correctOptions.eventId,
+									),
+					);
+
+					let fieldsUpdated = 0;
+					let rowsUpdated = 0;
+
+					const updates: Array<BatchStatement> = [];
+
+					for (const row of candidateRows) {
+						const fields = JSON.parse(row.fields) as Record<string, KeptField>;
+
+						const updated: Record<string, KeptField> = {};
+						let matchedInRow = 0;
+
+						for (const [slot, field] of Object.entries(fields)) {
+							const matches =
+								"category" in correctOptions
+									? field.category === correctOptions.category
+									: field.path === correctOptions.path;
+
+							if (matches) {
+								updated[slot] = { ...field, value: correctOptions.value };
+								matchedInRow += 1;
+							} else {
+								updated[slot] = field;
+							}
+						}
+
+						if (matchedInRow > 0) {
+							updates.push(
+								statements.updateKeptRow(
+									row.owner,
+									subject,
+									JSON.stringify(updated),
+									at,
+								),
+							);
+							rowsUpdated += 1;
+							fieldsUpdated += matchedInRow;
+						}
+					}
+
+					const batch: Array<BatchStatement> = [...updates];
+					const snapshotsFrom = batch.length;
+
+					batch.push(...statements.deleteSnapshots(subject));
+					batch.push(statements.deleteSnapshotKeptValues(subject));
+
+					const last = yield* attempt(
+						`Failed to read the correction stream of ${subject}`,
+						() =>
+							db.get<{ readonly version: number | bigint }>(
+								statements.correctedVersion,
+								correctedStream,
+								subject,
+							),
+					);
+
+					const version = toSafeInteger(last?.version ?? 0, "version") + 1;
+					const eventId = crypto.randomUUID();
+					const payload = correctedMarker(subject, correctOptions);
+					const actor =
+						"actor" in correctOptions && correctOptions.actor !== undefined
+							? correctOptions.actor
+							: "system";
+
+					batch.push(
+						statements.correctedMarker(
+							eventId,
+							subject,
+							version,
+							payload,
+							actor,
+							at,
+						),
+					);
+
+					const stored = correctedMarkerEvent(
+						eventId,
+						0,
+						subject,
+						version,
+						payload,
+						actor,
+						at,
+					);
+
+					for (const projection of inline) {
+						yield* Effect.provideService(
+							inlineCorrectFailed(
+								projection.name,
+								subject,
+							)(applyProjection(projection, stored)),
+							SqliteDatabase,
+							recorder(batch),
+						);
+					}
+
+					const results = yield* Effect.tryPromise({
+						try: () => db.batch(batch),
+						catch: (error): DataError => {
+							const constraint = uniqueConstraintOf(error);
+
+							return constraint === undefined
+								? storageError(`Failed to correct ${subject}`, error)
+								: constraintViolation(constraint, error);
+						},
+					});
+
+					const snapshotsDeleted = results
+						.slice(snapshotsFrom, snapshotsFrom + statements.snapshots.length)
+						.reduce((sum, result) => sum + Number(result.affectedRows), 0);
+
+					return {
+						subject,
+						target: correctionTarget(correctOptions),
+						correctedAt: at,
+						fieldsUpdated,
+						rowsUpdated,
+						snapshotsDeleted,
+					} satisfies Corrected;
+				}),
 		});
 	});
 
@@ -2207,7 +2934,7 @@ const recorder = (statements: Array<BatchStatement>): SqliteDatabase => ({
 	transaction: (fn) => fn,
 });
 
-/** The service around one store's `forgetOnce` and ledger reads. */
+/** The service around one store's `forgetOnce`, `correct` and ledger reads. */
 const makeErasure = <R>(parts: {
 	readonly forgetOnce: (
 		subject: string,
@@ -2251,7 +2978,11 @@ const makeErasure = <R>(parts: {
 	readonly sources: ReadonlyArray<ErasureSource>;
 	readonly retention: CategoryRetentionRules | undefined;
 	readonly retentionStore: Omit<RetentionStore<never>, "forget">;
-}): Erasure<R> => {
+	readonly correct: (
+		subject: string,
+		options: CorrectOptions,
+	) => Effect.Effect<Corrected, DataError, R>;
+}): SqliteErasure<R> => {
 	const forgetWith = (
 		subject: string,
 		forgetOptions: ForgetOptions,
@@ -2329,6 +3060,7 @@ const makeErasure = <R>(parts: {
 		restrict: parts.restrict,
 		liftRestriction: parts.liftRestriction,
 		subjectStatus: parts.subjectStatus,
+		correct: parts.correct,
 		reapplyErasures: (entries, reapplyOptions) =>
 			Effect.gen(function* () {
 				let appended = 0;
