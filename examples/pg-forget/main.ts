@@ -501,12 +501,14 @@ const makeAppLayer = (wrap: Layer.Layer<KeyWrap>) =>
 		),
 	);
 
+// A whole JSON string, or an address with its @: random base64url
+// ciphertext or reference can hold "Bob" by chance, never a quote or @.
 const holdsPlaintext = (rows: ReadonlyArray<{ readonly payload: string }>) =>
 	rows.some(
 		(row) =>
-			row.payload.includes("Alice") ||
-			row.payload.includes("Bob") ||
-			row.payload.includes("example.com"),
+			row.payload.includes('"Alice"') ||
+			row.payload.includes('"Bob"') ||
+			row.payload.includes("@example.com"),
 	);
 
 const holdsAlice = (rows: ReadonlyArray<Row>) =>

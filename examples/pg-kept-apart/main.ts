@@ -404,11 +404,13 @@ const program = Effect.gen(function* () {
 		SELECT count(*)::text AS count FROM personal_values
 	`;
 
+	// A whole JSON string, or an address with its @: random base64url
+	// ciphertext or reference can hold "Bob" by chance, never a quote or @.
 	const eventsHoldPersonal = rawEvents.some(
 		(row) =>
-			row.payload.includes("Alice") ||
-			row.payload.includes("Bob") ||
-			row.payload.includes("example.com"),
+			row.payload.includes('"Alice"') ||
+			row.payload.includes('"Bob"') ||
+			row.payload.includes("@example.com"),
 	);
 
 	yield* say(`    the first event as stored: ${rawEvents[0]?.payload}`);
