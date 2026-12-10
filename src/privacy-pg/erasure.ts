@@ -762,24 +762,18 @@ export const makePgErasure = <
 		);
 
 		// The values table: a kept-apart source needs it, and a queue's values
-		// are only there if it is. A positive answer is cached.
-		let keptValuesPresentCached = false;
+		// are only there if it is. Check on each operation because the table
+		// may have been dropped or its installation rolled back.
 
 		const keptValuesPresent: Effect.Effect<boolean, DataError> = Effect.gen(
 			function* () {
 				if (!readsValues) return false;
 
-				if (keptValuesPresentCached) return true;
-
 				const [found] = yield* sql<{ readonly present: boolean }>`
 					SELECT to_regclass(${literal(keptValuesTableName)}) IS NOT NULL AS present
 				`.pipe(asDataError("Failed to look for the kept values"));
 
-				if (found?.present === true) {
-					keptValuesPresentCached = true;
-
-					return true;
-				}
+				if (found?.present === true) return true;
 
 				if (needsValues) {
 					return yield* Effect.fail(

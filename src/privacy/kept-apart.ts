@@ -60,7 +60,7 @@ export interface KeptField {
 
 /**
  * One row of the values table: a subject's declared values in one event,
- * or in one aggregate's snapshot, keyed by their place in the payload.
+ * aggregate snapshot, or queued message, keyed by their place in the payload.
  */
 export interface KeptRow {
 	/**

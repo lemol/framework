@@ -156,6 +156,92 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 			expect(out.verified.remaining).toEqual([]);
 		});
 
+		it("rechecks a table installed in a rolled-back transaction", async () => {
+			const node = await pg.node(Layer.empty);
+
+			const out = await node.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+
+					yield* sql`DROP TABLE personal_values`;
+
+					const erasure = yield* makePgErasure({ sources: [], queues: {} });
+
+					yield* erasure.verifyForgotten("cus-1");
+					yield* sql
+						.withTransaction(
+							Effect.gen(function* () {
+								yield* installPgKeptValues();
+								yield* erasure.verifyForgotten("cus-1");
+
+								return yield* Effect.fail("rollback");
+							}),
+						)
+						.pipe(
+							Effect.catch((error) =>
+								error === "rollback" ? Effect.void : Effect.fail(error),
+							),
+						);
+
+					return yield* erasure.verifyForgotten("cus-1");
+				}),
+			);
+
+			await node.dispose();
+
+			expect(out.remaining).toEqual([]);
+		});
+
+		it("rechecks a dropped table before forgetting on the same instance", async () => {
+			const node = await pg.node(Layer.empty);
+
+			const out = await node.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+					const erasure = yield* makePgErasure({ sources: [], queues: {} });
+
+					yield* erasure.verifyForgotten("cus-1");
+					yield* sql`DROP TABLE personal_values`;
+
+					return yield* erasure.forget("cus-1", forgetOptions);
+				}),
+			);
+
+			await node.dispose();
+
+			expect(out.appended).toBe(true);
+		});
+
+		it("still requires the values table for a kept-apart source", async () => {
+			const node = await pg.node(layerPgKeptValues());
+
+			const out = await node.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+					const erasure = yield* makePgErasure({ sources: [customerConfig] });
+
+					yield* erasure.verifyForgotten("cus-1");
+					yield* sql`DROP TABLE personal_values`;
+
+					const verify = yield* Effect.flip(erasure.verifyForgotten("cus-1"));
+					const forget = yield* Effect.flip(
+						erasure.forget("cus-1", forgetOptions),
+					);
+
+					return { verify, forget };
+				}),
+			);
+
+			await node.dispose();
+
+			expect(out.verify.message).toContain(
+				"is missing: create it with installPgKeptValues()",
+			);
+			expect(out.forget.message).toContain(
+				"is missing: create it with installPgKeptValues()",
+			);
+		});
+
 		it("verifyForgotten reports a message row left for a forgotten subject as a message, beside kept-apart events", async () => {
 			const node = await pg.node(layerPgKeptValues());
 
