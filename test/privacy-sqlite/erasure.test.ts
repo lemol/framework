@@ -620,6 +620,37 @@ describe("forget on asynchronous SQLite", () => {
 			}
 		});
 
+		it(`appends one marker when two forgets race on ${name}`, async () => {
+			const { handle, run, node } = await setup();
+
+			try {
+				await run(seed);
+
+				const forgetOn = (each: ReturnType<typeof node>) =>
+					run(
+						Effect.flatMap(
+							makeSqliteAsyncErasure({
+								sources: [protectedCustomer],
+								snapshots,
+							}),
+							(erasure) => erasure.forget("cus-1", forgetOptions),
+						),
+						each,
+					);
+
+				const results = await Promise.all([forgetOn(node()), forgetOn(node())]);
+				const count = await run(markers);
+
+				expect(count).toBe(1);
+				expect(results.map((result) => result.appended).toSorted()).toEqual([
+					false,
+					true,
+				]);
+			} finally {
+				handle.close();
+			}
+		});
+
 		it(`refuses an append on every node, whatever key each holds in memory, on ${name}`, async () => {
 			const { handle, run, node } = await setup();
 

@@ -46,3 +46,9 @@ Extend `examples/pg-distributed/main.ts`: a command with a declared field waits 
 **Done when.** Nothing waiting in a queue holds a declared value in the clear or outlives its subject, and `bun run check` passes.
 
 **Out of scope.** What a message's receiver does with it once delivered; queues of a store other than Postgres, which has the only one.
+
+## Comments
+
+### @agent at 2026-12-10 01:20:23 +00:00
+
+From task 32: `verifyForgotten` (in `makePgErasure`, `makeSqliteErasure`, `makeSqliteAsyncErasure`) reports events and snapshots only. Once messages are indexed by subject here, add the subject's waiting or failed commands and outbox messages to its `remaining` (`kind: "command"`), and remove them in `forget`'s transaction.

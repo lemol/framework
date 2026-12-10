@@ -427,10 +427,12 @@ yield* keys.destroy(customerId);
 declared fields encrypted under their keys from `SubjectKeys` with one line,
 `protect: encrypted()`, and checks that the events and snapshots tables never
 hold a name or an email. It rotates the master key halfway through with
-`rewrapSubjectKeys`, destroys one customer's key, checks that the customer
-still loads with its fields' erased values (and that the erasure fence refuses
-new writes with `SubjectForgotten`), and rebuilds the directory read model,
-skipping events with erased fields, while the other customer reads intact.
+`rewrapSubjectKeys`, then forgets one customer with `forget` (see
+[Forgetting a subject](#forgetting-a-subject)): an inline read model loses
+the customer's row in the forgetting transaction, one behind a checkpoint
+paused across the `forget` loses it at the marker, the snapshot is gone, the
+load reads the erased values, a new write is refused with `SubjectForgotten`,
+and the other customer is whole.
 
 ### Per-subject keys
 
@@ -711,6 +713,113 @@ reads its reader off the fiber that calls it, so call it inside the effect
 `withAccess` wraps — `Effect.suspend(() => Effect.fromResult(repo.load(id)))`
 — not while building it. Out of scope: deciding who may read, alerting on
 unusual access, and reads made with SQL outside the framework.
+
+### Forgetting a subject
+
+Destroying a subject's key protects the log and nothing else: a snapshot
+holds decoded state, a read model holds rows, and other systems hold what
+was sent to them. And done beside the log, an erasure races with its
+consumers — a projector that decoded an event a moment before the key went
+writes the name back after the rows were deleted. So forgetting is an event
+in the log: `forget` appends `SubjectForgotten` to the subject's stream of the
+framework's own aggregate type, `$subject`, and every consumer reaches it in
+log order. Everything before the marker is handled before it, and everything
+read after it decodes as erased.
+
+```ts
+import { defineProjection, on } from "@lemol/framework/core";
+import { installPgErasure, makePgErasure } from "@lemol/framework/privacy-pg";
+
+const customers = defineProjection({
+	name: "customers",
+	on: [on(customerSource, { CustomerRegistered: insertCustomer })],
+	// Reached in log order, like any event; the id finds the rows, no key needed.
+	forget: (subject) =>
+		Effect.flatMap(
+			Effect.service(SqlClient),
+			(sql) => sql`DELETE FROM customers WHERE id = ${subject}`,
+		),
+	reset,
+});
+
+yield* installPgErasure();
+
+const erasure = yield* makePgErasure({
+	sources: [customerSource],
+	// The projections the bus runs inline: they forget in the same transaction.
+	projections: [customers],
+	// Kept where a restore of this database does not reach.
+	onForgotten: (request) => keepOutsideTheDatabase(request),
+});
+
+yield* erasure.requestErasure("cus-1", { receivedAt });
+yield* erasure.forget("cus-1", { reason: "erasure request 118", actor: "dpo-2" });
+
+yield* erasure.erasureRequests({ status: "open" }); // []
+yield* erasure.verifyForgotten("cus-1");
+// { subject: "cus-1", remaining: [], request: { requestedAt, forgottenAt, age } }
+```
+
+`forget` is one transaction on Postgres and SQLite, and one batch on D1,
+Durable Objects and libSQL (`makePgErasure`, `makeSqliteErasure`,
+`makeSqliteAsyncErasure`). In it, it destroys the subject's keys, appends the
+marker, runs the inline projections' `forget`, deletes the snapshot of every
+aggregate the subject index names, and closes the request in the ledger. On
+Postgres it takes the subject's key row before it writes anything: an append
+of a protected source reads that row in its own transaction, so it either
+commits before the marker or fails with `SubjectForgotten`, on every instance,
+whatever key an instance still holds in memory. On SQLite the transaction
+holds the write lock, and on D1 an append's batch checks the key row. Run
+again, `forget` appends no second marker and changes nothing. A subject never
+seen is recorded all the same: the marker is appended and a fence keeps a key
+from ever being made for them, so an erasure asked before any data arrives
+keeps it from arriving.
+
+- **Read models follow the marker.** `defineProjection({ forget })` runs when
+  the projection reaches the marker: in the forgetting transaction when it is
+  inline, at the marker when it is behind a checkpoint, and at the same place
+  in a rebuild. A projection over a source with declared fields that has
+  neither `forget` nor `forget: "nothing to do"` is refused where it is
+  defined.
+- **Everyone else follows it too.** `forgottenSource` is the marker's stream as
+  a source, so a process manager answers it with commands — which is how a
+  system the subject's data was sent to is told (GDPR Art. 19):
+  `react(forgottenSource, { SubjectForgotten: (event) => [notifyPartner(event.subject)] })`.
+- **The ledger.** `requestErasure` records when a request came in; `forget`
+  records when it was met. `erasureRequests({ status: "open" })` lists what is
+  open with its `age`, so a deadline of a month can be watched. The ledger holds
+  a subject's id and dates, nothing else.
+- **The evidence.** `verifyForgotten` answers with what of the subject the
+  framework's own tables still hold, by the subject index: an event still
+  readable — one of a source with no protection, or one whose key is not
+  destroyed — and a snapshot still holding a value sealed under the subject's
+  keys. Its answer, with the ledger's entry, shows the erasure was done.
+- **The id stays.** The marker, the index and the ledger hold the subject's id
+  in the clear for good, and the marker its `reason`: an id is opaque, and a
+  reason names the request, never the person.
+
+What `forget` cannot reach:
+
+- **Events of a source with no protection.** Their fields stay readable; only
+  `protect: encrypted()` makes a destroyed key erase them, and
+  `verifyForgotten` names every such event.
+- **Backups, replicas, WAL and D1 Time Travel** hold the key until they age
+  out (see [Backups, replicas, WAL and D1 Time
+  Travel](#backups-replicas-wal-and-d1-time-travel)).
+- **Logs the application wrote, and anything exported or sent** — mail,
+  webhooks, the outbox's deliveries, analytics. A process manager on the
+  marker tells the systems it can; the rest is the application's.
+- **Queued commands** are not indexed by subject yet, and are not cleared or
+  reported here.
+
+**After a restore** from a backup older than a `forget`, the subject's key is
+back, and so is the database's ledger as it was: nothing in the restored
+database knows what came since. `onForgotten` is told each met request once
+`forget` returns; keep those entries where the restore does not reach — a
+separate store, an append-only file — and after the restore run
+`erasure.reapplyErasures(entries)`, which forgets each subject again. Then
+`verifyForgotten` for each is the evidence that the restore did not bring
+them back.
 
 ## Archiving and tombstoning an aggregate
 

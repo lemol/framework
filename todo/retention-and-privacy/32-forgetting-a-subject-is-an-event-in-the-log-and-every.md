@@ -33,7 +33,7 @@ Record the choices in this task before building.
 - `forget` of a subject with no key and no event is recorded, not an error: the marker is appended, a fence key row keeps any later key from being minted, and the ledger is closed. An erasure can be asked before any data arrives, and then no data can arrive.
 - After a restore from a backup older than a `forget`, the database's own ledger is restored with it, so it cannot say what to redo. `onForgotten` is called with the ledger's entry once `forget` returns, for the application to keep where the restore does not reach; `reapplyErasures(entries)` forgets each again. It takes the entries, not a date: nothing left in the restored database knows what came after.
 - `verifyForgotten` reports an indexed event as still readable when its source is not protected, or when the subject's key is not destroyed; and a snapshot of one of the subject's aggregates when its source is not protected or its payload still holds a value sealed under one of the subject's keys. A snapshot a load writes after the `forget` holds only erased values, and is not reported. Queued commands have no subject index until their own task, and are not reported here.
-- `scrub: true` waits for the rewrite of stored payloads; until that lands `forget` has no `scrub` option, and a follow-up task carries it.
+- `scrub: true` waits for the rewrite of stored payloads; until that lands `forget` has no `scrub` option, and task 48 carries it.
 
 **Tests first.**
 - After `forget`: `load` gives the erased values, the snapshot row is gone, an append for the subject fails with `SubjectForgotten`, and another subject is untouched.

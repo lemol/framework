@@ -50,7 +50,13 @@ export const aggregateSubject: AggregateSubject = Object.freeze({
 	_tag: "Aggregate",
 });
 
-/** Either the name of a field on the same event holding the subject's id, or the aggregate itself. */
+/**
+ * Either the name of a field on the same event holding the subject's id, or
+ * the aggregate itself. The id it resolves to is stored in the clear for
+ * good — in the subject index, the `SubjectForgotten` marker's stream and the
+ * erasure ledger — so it must be opaque: a generated id, never an email
+ * address or a name.
+ */
 export type PersonalSubject = string | AggregateSubject;
 
 export interface PersonalOptions<A> {
