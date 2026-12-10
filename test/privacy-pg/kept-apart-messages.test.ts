@@ -331,6 +331,53 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 			);
 		});
 
+		it("verifies kept values with column-level read grants", async () => {
+			const node = await pg.node(layerPgKeptValues());
+			const out = await node.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+					const role = sql(`reader_${pg.schema}`);
+
+					yield* insertMessageRow("orders", "o-1", "cus-1");
+					const erasure = yield* makePgErasure({ sources: [customerConfig] });
+					let remaining: unknown;
+
+					yield* sql
+						.withTransaction(
+							Effect.gen(function* () {
+								yield* sql`CREATE ROLE ${role}`;
+								yield* sql`GRANT USAGE ON SCHEMA ${sql(pg.schema)} TO ${role}`;
+								yield* sql`GRANT SELECT ON ALL TABLES IN SCHEMA ${sql(pg.schema)} TO ${role}`;
+								yield* sql`REVOKE SELECT ON personal_values FROM ${role}`;
+								yield* sql`GRANT SELECT (owner, subject, aggregate_type, aggregate_id) ON personal_values TO ${role}`;
+								yield* sql`SET LOCAL ROLE ${role}`;
+								remaining = (yield* erasure.verifyForgotten("cus-1")).remaining;
+
+								return yield* Effect.fail("rollback");
+							}),
+						)
+						.pipe(
+							Effect.catch((error) =>
+								error === "rollback" ? Effect.void : Effect.fail(error),
+							),
+						);
+
+					return remaining;
+				}),
+			);
+
+			await node.dispose();
+			expect(out).toEqual([
+				{
+					kind: "message",
+					queue: "orders",
+					id: "o-1",
+					state: "kept",
+					reason: "readable",
+				},
+			]);
+		});
+
 		it("still requires the values table for a kept-apart source", async () => {
 			const node = await pg.node(layerPgKeptValues());
 

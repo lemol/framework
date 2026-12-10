@@ -1424,18 +1424,44 @@ export const makePgErasure = <
 					// A kept-apart event whose subject still has rows, and a values
 					// row left for a forgotten subject: each row is a remainder,
 					// by owner — an event's, a snapshot's, or a message's.
-					if (yield* keptValuesPresent) {
-						const valueRows = yield* sql<{
-							readonly owner: string;
-							readonly aggregate_type: string;
-							readonly aggregate_id: string;
-						}>`
-						SELECT owner, aggregate_type, aggregate_id FROM ${keptValues}
-						WHERE subject = ${subject}
-						ORDER BY owner
-					`.pipe(asDataError(`Failed to read the kept values of ${subject}`));
+					if (readsValues) {
+						const valueRows = yield* sql
+							.withTransaction(
+								sql<{
+									readonly owner: string;
+									readonly aggregate_type: string;
+									readonly aggregate_id: string;
+								}>`
+							SELECT owner, aggregate_type, aggregate_id FROM ${keptValues}
+							WHERE subject = ${subject}
+							ORDER BY owner
+						`,
+							)
+							.pipe(
+								Effect.catch((error) => {
+									const cause = error.reason.cause as
+										| { code?: string; errno?: string }
+										| undefined;
 
-						for (const row of valueRows) {
+									if (cause?.code === "42P01" || cause?.errno === "42P01") {
+										return Effect.succeed(undefined);
+									}
+
+									return Effect.fail(error);
+								}),
+								asDataError(`Failed to read the kept values of ${subject}`),
+							);
+
+						if (valueRows === undefined && needsValues) {
+							return yield* Effect.fail(
+								storageError(
+									`The kept values table ${keptValuesTableName} is missing: create it with installPgKeptValues()`,
+									undefined,
+								),
+							);
+						}
+
+						for (const row of valueRows ?? []) {
 							const message = parseMessageOwner(row.owner);
 
 							if (message !== undefined) {
