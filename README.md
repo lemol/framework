@@ -703,7 +703,8 @@ Postgres, `TRUNCATE` by trigger, and nothing prunes it; HIPAA asks six
 years, PCI DSS twelve months, and only the application knows which it is
 under. The record holds ids and codes, and `forget` leaves it: it is
 evidence, and it names the subject only by an id that no longer leads
-anywhere. It is not sealed by the tamper-evident log yet.
+anywhere. Records are sealed by the tamper-evident log; see
+[A tamper-evident log](#a-tamper-evident-log).
 
 On SQLite, `layerSqliteAccessLog()` writes synchronously inside a
 synchronous load's transaction, and `layerSqliteAsyncAccessLog()` writes a
