@@ -10,6 +10,7 @@ export * from "./observability";
 export * from "./boundary";
 
 export * from "./personal";
+export * from "./retention";
 export * from "./subjects";
 export * from "./access";
 export * from "./forget";

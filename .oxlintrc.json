@@ -39,6 +39,7 @@
 		"curly": ["error", "multi-line"],
 		"no-underscore-dangle": "off",
 		"unicorn/consistent-function-scoping": "off",
+		"unicorn/no-thenable": "off",
 		"no-shadow": "off"
 	},
 	"plugins": ["eslint", "typescript", "unicorn", "oxc", "import"]

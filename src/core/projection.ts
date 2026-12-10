@@ -27,6 +27,7 @@ import type {
 	SyncProtectionServices,
 } from "./protection";
 import { refuseProtectWithPayload } from "./protection";
+import type { SourceRetention } from "./retention";
 import { type StoredEvent, decodeStoredEvent } from "./stored";
 import { subjectsOfEvent } from "./subjects";
 import type { DataError, UpcasterRegistry } from "./types";
@@ -63,6 +64,8 @@ export interface EventSource<
 	readonly protect?: Protection<any> | undefined;
 	/** The subject the source states once, as `personalFields` reads it. */
 	readonly subject?: PersonalSubject | undefined;
+	/** Retention rule(s) governing how long this source's data is kept and how it ends. */
+	readonly retention?: SourceRetention | undefined;
 }
 
 /** How one projection source treats what it reads. */

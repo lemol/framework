@@ -1,6 +1,14 @@
-import { Result, Schema, SchemaAST } from "effect";
+import { Effect, Result, Schema, SchemaAST } from "effect";
 import type { Tagged } from "./event";
 import type { EventSource } from "./projection";
+import {
+	type CategoryRetentionRules,
+	type RetentionRule,
+	isScopedSourceRetention,
+	resolveRetentionRule,
+	validateCategoryRetentionRules,
+	validateSourceRetention,
+} from "./retention";
 
 export const personalAnnotationKey = "@lemol/framework/core/personal" as const;
 
@@ -707,6 +715,12 @@ export interface PersonalDataEntry {
 	readonly category: string;
 	readonly special: boolean;
 	readonly subject: PersonalSubject;
+	readonly retention?: RetentionRule | undefined;
+}
+
+/** Optional system-wide retention rules keyed by personal data category. */
+export interface DescribePersonalDataOptions {
+	readonly retention?: CategoryRetentionRules | undefined;
 }
 
 const eventFieldsByTag = (
@@ -751,10 +765,15 @@ const eventFieldsByTag = (
  */
 export const describePersonalData = (
 	sources: ReadonlyArray<PersonalDataSource<any>>,
+	options?: DescribePersonalDataOptions | undefined,
 ): ReadonlyArray<PersonalDataEntry> => {
+	validateCategoryRetentionRules(options?.retention);
+
 	const entries: Array<PersonalDataEntry> = [];
 
 	for (const source of sources) {
+		validateSourceRetention(source.retention);
+
 		const fields = personalFields(source.events, { subject: source.subject });
 
 		if (typeof source.subject === "string") {
@@ -777,6 +796,12 @@ export const describePersonalData = (
 		}
 
 		for (const field of fields) {
+			const retention = resolveRetentionRule(
+				source.retention,
+				field.category,
+				options?.retention,
+			);
+
 			entries.push({
 				source: source.aggregateType,
 				event: field.event,
@@ -784,9 +809,77 @@ export const describePersonalData = (
 				category: field.category,
 				special: field.special,
 				subject: field.subject,
+				...(retention !== undefined ? { retention } : {}),
 			});
 		}
 	}
 
 	return entries;
 };
+
+/**
+ * Logs one warning at start for each source that declares personal fields
+ * without a retention rule covering them. Sources with no declared personal
+ * fields are ignored.
+ */
+export const warnUnretainedSources = Effect.fnUntraced(function* (
+	sources: ReadonlyArray<PersonalDataSource<any>>,
+	options?: DescribePersonalDataOptions | undefined,
+): Effect.fn.Return<void> {
+	for (const source of sources) {
+		const outcome = (() => {
+			try {
+				return {
+					ok: true as const,
+					fields: declaredPersonalFields(source.events, {
+						subject: source.subject,
+					}),
+				};
+			} catch {
+				return { ok: false as const };
+			}
+		})();
+
+		if (!outcome.ok) {
+			const hasSourceDefault =
+				source.retention !== undefined &&
+				(!isScopedSourceRetention(source.retention) ||
+					source.retention.default !== undefined);
+
+			if (!hasSourceDefault) {
+				yield* Effect.logWarning(
+					`${source.aggregateType} declares personal fields and has no retention rule`,
+				);
+			}
+
+			continue;
+		}
+
+		if (outcome.fields.length === 0) continue;
+
+		const uncovered = new Set<string>();
+
+		for (const field of outcome.fields) {
+			const rule = resolveRetentionRule(
+				source.retention,
+				field.category,
+				options?.retention,
+			);
+
+			if (rule === undefined) uncovered.add(field.category);
+		}
+
+		if (uncovered.size === 0) continue;
+
+		const categories = [...uncovered].toSorted();
+
+		const detail =
+			source.retention === undefined && options?.retention === undefined
+				? "has no retention rule"
+				: `has no retention rule for categories: ${categories.join(", ")}`;
+
+		yield* Effect.logWarning(
+			`${source.aggregateType} declares personal fields and ${detail}`,
+		);
+	}
+});

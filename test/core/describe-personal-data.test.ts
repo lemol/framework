@@ -249,4 +249,76 @@ describe("describePersonalData", () => {
 			]),
 		).toThrow(/BadField/);
 	});
+
+	test("includes each field's source-level and category-level retention rule and survives JSON", () => {
+		const sourceRule = {
+			keepAtLeast: "7 years",
+			after: "7 years",
+			from: { event: "AccountClosed" },
+			then: "forget-subject",
+		} as const;
+
+		const contactRule = {
+			after: "1 year",
+			from: "last-event",
+			then: "forget-subject",
+		} as const;
+
+		const freeTextRule = {
+			after: "30 days",
+			from: "event",
+			then: "archive",
+		} as const;
+
+		const entries = describePersonalData(
+			[
+				{
+					...customerSource,
+					retention: {
+						default: sourceRule,
+						byCategory: {
+							"free-text": freeTextRule,
+						},
+					},
+				},
+			],
+			{
+				retention: {
+					contact: contactRule,
+				},
+			},
+		);
+
+		expect(entries).toEqual([
+			{
+				source: "Customer",
+				event: "CustomerRegistered",
+				path: "name",
+				category: "name",
+				special: false,
+				subject: "id",
+				retention: sourceRule,
+			},
+			{
+				source: "Customer",
+				event: "CustomerRegistered",
+				path: "email",
+				category: "contact",
+				special: false,
+				subject: "id",
+				retention: contactRule,
+			},
+			{
+				source: "Customer",
+				event: "CustomerRegistered",
+				path: "referrerNote",
+				category: "free-text",
+				special: false,
+				subject: "referredBy",
+				retention: freeTextRule,
+			},
+		]);
+
+		expect(JSON.parse(JSON.stringify(entries))).toEqual(entries);
+	});
 });
