@@ -63,6 +63,15 @@ describe("definePolicy", () => {
 	for (const [name, minimum] of [
 		["a boxed string", new String("30 days")],
 		["a trim object", { trim: () => "30 days" }],
+		["a null-prototype object", Object.create(null)],
+		[
+			"an object with throwing conversion",
+			{
+				[Symbol.toPrimitive]: () => {
+					throw new Error("boom");
+				},
+			},
+		],
 	] as const) {
 		test(`retention minimum refuses ${name}`, () => {
 			expect(() =>
@@ -625,8 +634,36 @@ describe("checkPolicy: completeness in strict mode", () => {
 
 		expect(
 			policyFindings(policy, { sources: [sourceOf(Mixed)] }).map((f) => f.path),
-		).toEqual(["\\.note", "note"]);
+		).toEqual(['\\"".note', "note"]);
 	});
+
+	for (const [schema, expected] of [
+		[
+			Schema.Struct({
+				"": Schema.Struct({ note: Schema.String }),
+				".note": Schema.String,
+			}),
+			['\\"".note', "\\.note"],
+		],
+		[
+			Schema.Struct({ "": Schema.Array(Schema.String), "[]": Schema.String }),
+			['\\""[]', "\\[]"],
+		],
+		[
+			Schema.StructWithRest(Schema.Struct({ "": Schema.String }), [
+				Schema.Record(Schema.String, Schema.Number),
+			]),
+			["", '\\""'],
+		],
+	] as const) {
+		test(`empty segment stays distinct from ${expected[1]}`, () => {
+			expect(
+				policyFindings(policy, { sources: [sourceOf(schema)] }).map(
+					(f) => f.path,
+				),
+			).toEqual([...expected]);
+		});
+	}
 
 	test("a literal key that reads like an array step is a field of its own", () => {
 		const Added = Schema.TaggedStruct("Added", {

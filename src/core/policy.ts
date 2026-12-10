@@ -109,7 +109,8 @@ export interface PolicyFinding {
 	readonly event: string;
 	/**
 	 * The field's path, as `personalFields` writes it — except that an
-	 * `undeclared-field` path escapes a literal `[` in a property name, so
+	 * `undeclared-field` path writes an empty name as `\""` and escapes a literal
+	 * `[` in a property name, so
 	 * it cannot read as an array step.
 	 */
 	readonly path: string;
@@ -266,9 +267,12 @@ const normalizeCategory = (name: string, input: unknown): CategoryPolicy => {
 
 				parseRetentionDuration(retention.minimum as RetentionDuration);
 			} catch {
-				refuse(
-					`${at} retention minimum "${String(retention.minimum)}" is not a duration`,
-				);
+				const value =
+					typeof retention.minimum === "string"
+						? `"${retention.minimum}"`
+						: "a non-string value";
+
+				refuse(`${at} retention minimum ${value} is not a duration`);
 			}
 		}
 

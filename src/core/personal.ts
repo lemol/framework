@@ -777,13 +777,12 @@ const eventStateOf = (
 /**
  * A segment of an undeclared field's path: escaped as `joinPath` escapes it,
  * and an opening bracket escaped as well, so a property named `tags[]` is
- * `tags\[]` and never the elements of `tags`. An empty name is `\`.
- * Ordinary names read the same
- * as in `personalFields`.
+ * `tags\[]` and never the elements of `tags`. An empty name is `\""`.
+ * Ordinary names read the same as in `personalFields`.
  */
 const joinUndeclaredPath = (path: string, name: string): string => {
 	const segment =
-		name === "" ? "\\" : escapeSegment(name).replace(/\[/g, "\\[");
+		name === "" ? '\\""' : escapeSegment(name).replace(/\[/g, "\\[");
 
 	return path === "" ? segment : `${path}.${segment}`;
 };
@@ -904,7 +903,7 @@ const walkUndeclared = (
  * passes through and names paths as it does, except that a literal `[` in a
  * property name is escaped so it cannot read as an array step (`"tags[]"`
  * is `tags\[]`, the elements of `tags` are `tags[]`), and an empty name
- * is `\` instead of the root `""`; a field is reported
+ * is `\""` instead of the root `""`; a field is reported
  * once, at the first path that reaches it, and a recursive schema is not
  * followed back into itself.
  */
