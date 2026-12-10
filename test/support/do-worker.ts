@@ -128,10 +128,11 @@ export class TestSqlDO extends DurableObject {
 
 	async fetch(request: Request): Promise<Response> {
 		const { pathname } = new URL(request.url);
-		const db = makeDurableObjectDatabase(this.storage);
-		const asyncDb = makeDurableObjectAsyncDatabase(this.storage);
 
 		try {
+			const db = makeDurableObjectDatabase(this.storage);
+			const asyncDb = makeDurableObjectAsyncDatabase(this.storage);
+
 			if (pathname === "/all") {
 				const body = (await request.json()) as RpcBody;
 
