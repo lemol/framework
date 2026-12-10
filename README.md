@@ -197,11 +197,13 @@ yield* keys.destroy("acc-1"); // the subject's fields now read erased
 Every subject's key is the same 32 bytes (`{ key }` gives others), and its
 id is made from the subject, whatever its characters, so another instance
 opens what one sealed. As the stored service does, it fails a destroyed or
-expired subject with `SubjectForgotten`, destroys a key past its
-`expiresAt` on use or in `sweepExpired`, and refuses a key id it never gave
-or a version past the one it holds; an instance that has not seen the
-subject opens any version of its id. The bytes are known: it is for tests
-only.
+expired subject with `SubjectForgotten`, hands back a key minted already
+past its `expiresAt` and destroys it on the next use or in
+`sweepExpired`, and refuses with a `StorageError` a key id it never gave
+or a version past the last it gave, before a destroy or after it. Where it
+differs: an instance that has not seen the subject opens any version of its
+id, which is how one instance opens what another sealed. The bytes are
+known: it is for tests only.
 
 ### A subject is gone: looking for their values in every table
 
@@ -229,19 +231,30 @@ expect(found).toEqual([]);
 
 It reads every relation the database's catalog lists — for Postgres the
 tables, partitions and materialized views of the schema the client is on,
-each partition or inheriting table once, as itself; for SQLite the main
-database, all but SQLite's own tables and D1's `_cf_KV` and `_cf_METADATA` —
-so the framework's tables are covered whatever their names, and so are the
-application's read models, with no list to keep. `{ tables }` narrows it to
-some (a partitioned table's name selects its partitions), `{ except }` leaves
-some out, and a name in either that is no table fails the scan rather than
-read as clean. Every column is read, generated ones too: as text, a number
-as the database writes it, and bytes (`bytea` or a domain over it, `BLOB`) as
-UTF-8, so a value written in bytes in the clear is found and ciphertext is
-not. A match is the value as given, case and all, also behind a JSON
-string's escapes: `\"`, a value split across `\u` sequences, and JSON held in
-a JSON string, at any depth. A row is named by its primary key's own
-columns, or by `ctid` (Postgres) or `rowid` (SQLite) when it has none.
+each partition or inheriting table once, as itself, and the partitions and
+children of those tables in any other schema, named `schema.table`; for
+SQLite the main database's tables and the shadow tables a virtual table
+keeps its rows in, all but SQLite's own and, on D1 only, D1's `_cf_KV` and
+`_cf_METADATA` — so the framework's tables are covered whatever their names,
+and so are the application's read models, with no list to keep. `{ tables }`
+narrows it to some (a partitioned or parent table's name selects its
+partitions and children, a virtual table's its shadow tables), `{ except }`
+leaves some out, and a name in either that is no table fails the scan rather
+than read as clean. A virtual table that keeps its rows outside the database
+has no shadow table, and is not read. Every column is read, generated ones
+too: as text, a number as the database writes it, and bytes (`bytea` or a
+domain over it, `BLOB`) as UTF-8, so a value written in bytes in the clear is
+found and ciphertext is not; SQLite text is read from its bytes, so a NUL or
+a byte-order mark in it hides nothing. A match is the value as given, case
+and all, also behind a JSON string's escapes: `\"`, a value split across `\u`
+sequences, and JSON held in a JSON string, at any depth JSON can reach. A
+cell whose escapes are still unfolding after 64 rounds of decoding — deeper
+than JSON nested in JSON could be, so written to be — fails the scan, naming
+it, rather than cost a pass over the cell per level. A row is named by its
+primary key's own columns, a binary one in hex (`\x80` on Postgres, `x'80'`
+on SQLite); by `ctid` (Postgres) when it has none; and on SQLite by its rowid,
+under whichever of `rowid`, `_rowid_` or `oid` no column hides, when it has
+no key or a NULL in it.
 
 Run before an erasure, the same scan over the events table shows that no
 declared field was in the log in the clear at that moment:
@@ -261,7 +274,12 @@ read-only `REPEATABLE READ` transaction, through a cursor per table, 1000
 rows a fetch: every table as of one moment, so a value a writer moves from
 one table to another mid-scan is not missed — and that transaction holds
 back vacuum for as long as it runs. Inside a transaction of the caller's it
-reads in that one. SQLite reads a table a query with no transaction around
+reads in that one, as that one sees: under `READ COMMITTED` each table is
+read as of its own moment, so there too an absence holds only for a database
+nothing writes to while it runs. It reads as the role the client is: a table
+whose rows row-level security filters for that role fails the scan, since
+the rows it cannot see would read as clean — run it as the owner, or a role
+with `BYPASSRLS`. SQLite reads a table a query with no transaction around
 them: there an absence holds only for a database nothing writes to while it
 runs. It is never run over a sample: the row a sample skips is the one that
 still holds the subject.
@@ -277,7 +295,10 @@ a checkpoint up to the marker (`settle`), scanning the log after each of
 those too, and scans everything. It holds that no declared value was in the
 log at any of those moments, and that no table still holds one. A scan sees
 the database between two operations: a value written and removed within one
-step is not seen. A log table that does not exist fails the check.
+step is not seen. A log table that does not exist fails the check, and so,
+before any step runs, does a scenario with no log table to scan
+(`eventsTable: []`) or no value to look for (no `values`, or an empty one):
+each would read as clean whatever the steps wrote.
 
 A clean scan after the forget proves something only of what the steps did.
 Each step should fail when it did not do its part — no event, no snapshot

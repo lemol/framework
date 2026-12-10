@@ -334,7 +334,18 @@ describe("examples", () => {
 				expect(result.output).toContain("cus-3 asks: OnHold (claim 2026-114)");
 				expect(result.output).toContain("ledger: cus-2 deferred, cus-3 held");
 				expect(result.output).toContain(
-					"2028-01-01 sweep: forget-subject cus-1; cus-3 still reads Cy",
+					"2028-01-01 sweep: forget-subject cus-1; cus-3 still reads Cy Coleridge",
+				);
+
+				// No name or email is ever in the clear; the hold reason is.
+				for (const at of ["registered", "held", "released"]) {
+					expect(result.output).toMatch(
+						new RegExp(`scan ${at}: claim 2026-114 in [^\\n]*\\n`),
+					);
+				}
+
+				expect(result.output).not.toMatch(
+					/scan [a-z]+: [^\n]*(Achterberg|Brannigan|Coleridge|@example\.org)/,
 				);
 				expect(result.output).toContain("after release: forget-deferred cus-3");
 				expect(result.output).toContain(

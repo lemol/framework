@@ -19,6 +19,10 @@
  *   his minimum and past his rule, until the hold is released; the next
  *   sweep erases him.
  *
+ * At each step `findPgValues` scans every table for each customer's name
+ * and email: the source seals them, so none is ever in the clear, while the
+ * hold's reason, which is, is found each time — the scan reads those tables.
+ *
  * How long to keep anything is the application's decision: the periods here
  * are the example's, not advice.
  */
@@ -31,6 +35,7 @@ import {
 import { encrypted, layerLocalKeyWrap } from "@lemol/framework/privacy";
 import {
 	installPgErasure,
+	findPgValues,
 	installPgSubjectKeys,
 	layerPgSubjectKeys,
 	makePgErasure,
@@ -95,6 +100,12 @@ const metadata = {
 	actor: null,
 };
 
+const people = [
+	["cus-1", "Ada Achterberg", "ada.achterberg@example.org"],
+	["cus-2", "Bob Brannigan", "bob.brannigan@example.org"],
+	["cus-3", "Cy Coleridge", "cy.coleridge@example.org"],
+] as const;
+
 const request = { reason: "erasure request", actor: "dpo-1" };
 const claim = { reason: "claim 2026-114", actor: "legal-1" };
 
@@ -117,11 +128,39 @@ const program = Effect.gen(function* () {
 	const customers = yield* makeCustomers;
 	const erasure = yield* makePgErasure({ sources });
 
-	for (const [id, name] of [
-		["cus-1", "Ada"],
-		["cus-2", "Bob"],
-		["cus-3", "Cy"],
-	] as const) {
+	const scans: Array<{
+		readonly at: string;
+		readonly subjects: ReadonlyArray<string>;
+		readonly claim: ReadonlyArray<string>;
+	}> = [];
+
+	// Every name and email, and the hold's reason: where each is in the clear.
+	const scan = (at: string) =>
+		Effect.gen(function* () {
+			const found = yield* findPgValues([
+				...people.flatMap(([, name, email]) => [name, email]),
+				claim.reason,
+			]);
+
+			const where = (each: (typeof found)[number]) =>
+				`${each.value} in ${each.table}.${each.column}`;
+
+			scans.push({
+				at,
+				subjects: found
+					.filter((each) => each.value !== claim.reason)
+					.map(where),
+				claim: found
+					.filter((each) => each.value === claim.reason)
+					.map((each) => each.table),
+			});
+
+			yield* say(
+				`scan ${at}: ${found.length === 0 ? "nothing" : found.map(where).join(", ")}`,
+			);
+		});
+
+	for (const [id, name, email] of people) {
 		yield* customers.save(
 			id,
 			0,
@@ -130,7 +169,7 @@ const program = Effect.gen(function* () {
 					_tag: "CustomerRegistered",
 					id,
 					name,
-					email: `${name.toLowerCase()}@example.org`,
+					email,
 				},
 				{ _tag: "AccountClosed", id },
 			],
@@ -143,6 +182,7 @@ const program = Effect.gen(function* () {
 	const hold = yield* erasure.placeHold({ subject: "cus-3" }, claim);
 
 	yield* say(`hold on cus-3: ${hold.reason} by ${hold.actor}`);
+	yield* scan("registered");
 
 	yield* TestClock.setTime(Date.parse("2026-03-01T00:00:00.000Z"));
 
@@ -181,6 +221,7 @@ const program = Effect.gen(function* () {
 	yield* say(
 		`2028-01-01 sweep: ${second.map((action) => `${action.then} ${"subject" in action ? action.subject : ""}`).join(", ")}; cus-3 still reads ${cyWhileHeld}`,
 	);
+	yield* scan("held");
 
 	yield* erasure.releaseHold({ subject: "cus-3" }, claim);
 
@@ -189,6 +230,7 @@ const program = Effect.gen(function* () {
 	yield* say(
 		`after release: ${third.map((action) => `${action.then} ${"subject" in action ? action.subject : ""}`).join(", ")}`,
 	);
+	yield* scan("released");
 
 	const statuses = [
 		yield* erasure.subjectStatus("cus-1"),
@@ -219,6 +261,7 @@ const program = Effect.gen(function* () {
 		),
 		statuses,
 		done,
+		scans,
 		names: [
 			(yield* customers.load("cus-1")).state.name,
 			(yield* customers.load("cus-2")).state.name,
@@ -242,10 +285,14 @@ if (
 	result.first.join() !== "forget-deferred:cus-2" ||
 	result.due !== 1 ||
 	result.second.join() !== "forget-subject:cus-1" ||
-	result.cyWhileHeld !== "Cy" ||
+	result.cyWhileHeld !== "Cy Coleridge" ||
 	result.third.join() !== "forget-deferred:cus-3" ||
 	result.statuses.some((status) => status !== "forgotten") ||
-	result.names.some((name) => name !== "")
+	result.names.some((name) => name !== "") ||
+	result.scans.map((each) => each.at).join() !== "registered,held,released" ||
+	result.scans.some(
+		(each) => each.subjects.length > 0 || each.claim.length === 0,
+	)
 ) {
 	throw new Error(`Unexpected outcome: ${JSON.stringify(result)}`);
 }

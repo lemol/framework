@@ -93,6 +93,60 @@ Record the choices in this task before building.
 - **The D1 example scans from the test, not through a Worker route:** a
   scan of every table is for a test or an operator, never a request.
 
+## Decisions revised after review#2 (2026-12-10)
+
+- **Postgres reads a table's partitions and children wherever they are.**
+  The catalog takes the relations of `current_schema()` and every
+  descendant of one of them, in any schema; one elsewhere is named
+  `schema.table`. Ancestors are matched by identity, so only ancestors in
+  the schema select (a same-named parent elsewhere selects nothing here).
+- **Postgres refuses a table row-level security filters.** A selected
+  table for which `row_security_active` is true for the client's role
+  fails the scan, naming it: those rows would read as clean. Observed on
+  PostgreSQL 16.16 with `SET LOCAL ROLE pg_read_all_data` over a table
+  with RLS enabled and no policy.
+- **Inside a caller's transaction the scan sees what that transaction
+  sees**: the README and the doc comment say that under `READ COMMITTED`
+  each table is read as of its own moment.
+- **SQLite reads its catalog from `pragma_table_list`**, which
+  `pragma_table_xinfo` joins: tables and the shadow tables a virtual table
+  keeps its rows in. A virtual table's name selects its shadow tables
+  (`<name>_*` of type `shadow`). `pragma_table_list` was run on bun:sqlite,
+  node:sqlite, D1 (Miniflare) and libSQL and lists an FTS5 table as
+  `virtual` and its five tables as `shadow` on each.
+- **Tables a platform reserves are the driver's to name.**
+  `SqliteAsyncDatabase.reservedTables`, optional, is set by
+  `makeD1Database` to `_cf_KV` and `_cf_METADATA`; on any other driver an
+  application table of that name is read.
+- **SQLite text and blobs come over as `hex()`, with `typeof()`,** and are
+  decoded to bytes then read as UTF-8: libSQL's client cut text at a NUL,
+  and a byte-order mark was decoded away. The decoder keeps a BOM
+  (`ignoreBOM: true`) in `privacy` too.
+- **Row keys are lossless.** A binary key is hex: `\x80` on Postgres,
+  `x'80'` on SQLite. SQLite's rowid is read as `CAST(... AS TEXT)`, through
+  the first of `rowid`, `_rowid_`, `oid` no column hides, compared without
+  case, and the key is labelled with that name. A row whose primary key has
+  a NULL in it is named by its rowid.
+- **Escape decoding is bounded at 64 rounds.** JSON nested in JSON at least
+  doubles its backslashes a level, so no real cell reaches it; a cell still
+  unfolding after 64 rounds fails the scan with `EscapesTooDeep`, naming
+  table, column and key, instead of costing a pass a level.
+- **No spread over hits.** `findInRow` appends into the caller's array, and
+  `appendAll` replaces every `push(...)` on the scan's and the suite's
+  paths; 750,000 hits in one table are returned on both Postgres drivers.
+- **The suite refuses a scenario that proves nothing** before any step
+  runs: `eventsTable: []`, no `values`, or an empty value, with
+  `InvalidForgetScenario`.
+- **Memory keys match the stored service on the two cases found**: a key
+  minted past its `expiresAt` is handed back and destroyed on next use, and
+  after a destroy a version past the last one given is a `StorageError`,
+  not `SubjectForgotten`. A test runs the same calls on the stored SQLite
+  service and on the memory keys and compares.
+- **pg-retention scans** every customer's whole name and email after
+  registration, while the hold stands and after release. The source is
+  `encrypted()`, so none is ever in the clear; the hold's reason, which is,
+  is found each time as the positive control.
+
 **Tests first.**
 - A value planted in each table in turn is found there, by name.
 - A value stored only as ciphertext or as a reference is not found.
