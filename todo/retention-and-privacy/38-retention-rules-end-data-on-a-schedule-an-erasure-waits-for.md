@@ -21,6 +21,32 @@ depends_on: [9, 32, 37]
 
 Record the choices in this task before building.
 
+## Decisions (recorded 2026-12-10, before building)
+
+- **Period expiry is out of scope.** The key store keys by `(keyId, version)`
+  (`src/privacy/keys.ts`: `cacheKeyOf` is `` `${keyId}:v${version}` ``), and
+  `src/privacy/index.ts` already documents one key per subject in versions,
+  with period scoping as a later extension. So `then: "forget-subject"`
+  destroys the subject's key (all periods unreadable at once); there is no
+  `then` that destroys one period's keys.
+- **An aggregate with no closing event ends at its last event.** The
+  alternative — the rule never fires — would keep data forever whenever the
+  source names no closing event, against the Art. 5(1)(e) purpose in Why.
+  A `from: { event: "AccountClosed" }` rule with no such event yet falls back
+  to the aggregate's last event.
+- **A rule never deletes events, only makes them unreadable.** `forget-subject`
+  destroys keys; events stay in place so a consumer behind them still sees
+  them at the same position. `archive` (a flag, same guarantee per task 9's
+  Postgres slice) is allowed as a `then`; `tombstone` stays manual — task 9
+  records that a tombstoned consumer still behind never sees what it missed,
+  so the sweeper must not tombstone on its own. The domain says goodbye first,
+  then a person tombstones.
+- **A source with declared fields and no rule warns once at start.**
+  Refusing would break every existing declared source (the
+  `refuseUnprotectedSources` precedent refuses only *unprotected* sources, not
+  unretained ones); silence would miss COPPA's written-schedule duty.
+  `Effect.logWarning` precedent: `src/eventstore-pg/notifications.ts`.
+
 **Tests first.**
 - With `TestClock`: data past its rule is erased by one of three nodes sweeping, once; data a day short of it is not.
 - `forget` inside a minimum restricts and defers; at the date the sweeper completes it and the ledger says done.
