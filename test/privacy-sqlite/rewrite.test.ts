@@ -704,7 +704,7 @@ for (const [name, open] of fixtures) {
 
 				const after = await events(fx);
 
-				expect(after[0]!.payload).not.toContain("Ada");
+				expect(holdsClear([after[0]!], "Ada")).toBe(false);
 				expect(after[0]!.schema_version).toBe(first!.schema_version);
 				expect(after[1]).toEqual(second!);
 			}),

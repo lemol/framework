@@ -971,8 +971,10 @@ What it asks of the application, and refuses otherwise:
 What `forget` cannot reach:
 
 - **Events written in the clear** before their source was protected stay
-  readable; `verifyForgotten` names every one the index holds, which is
-  every one once the install has run since they were written.
+  readable until protection is adopted on them (see [Rewriting stored
+  payloads](#rewriting-stored-payloads)); `verifyForgotten` names every one
+  the index holds, which is every one once the install has run since they were
+  written.
 - **Backups, replicas, WAL and D1 Time Travel** hold the key until they age
   out (see [Backups, replicas, WAL and D1 Time
   Travel](#backups-replicas-wal-and-d1-time-travel)).
@@ -1251,8 +1253,8 @@ and asynchronous SQLite and D1: `rewriteSqliteEvents` /
   ids, metadata, or `occurred_at`. Each batch commits in its own transaction
   (or guarded batch on SQLite and D1) while dispatches keep running, and
   records its place in `event_rewrites_runs`: stopped halfway and started again
-  under the same `run` (or `reason`), it resumes where it left off and rewrites
-  no event twice.
+  under the same `run`, or the same selection and `reason`, it resumes where it
+  left off and rewrites no event twice.
 - **On the record.** Every changed event writes a row to `event_rewrites` with
   `event_id`, `rewritten_at`, `reason`, `actor`, `payload_hash_before`, and
   `payload_hash_after` — never the payload. In a [tamper-evident

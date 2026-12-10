@@ -650,7 +650,7 @@ describe.skipIf(!pgAvailable).each(cases)(
 
 			expect(out.adopted.rewritten).toBe(1);
 			expect(out.adopted.left).toEqual([second!.event_id]);
-			expect(out.after[0]!.payload).not.toContain("Ada");
+			expect(holdsClear([out.after[0]!], "Ada", protection.prefix)).toBe(false);
 			expect(out.after[0]!.schema_version).toBe(first!.schema_version);
 			expect(out.after[1]).toEqual(second!);
 		});
