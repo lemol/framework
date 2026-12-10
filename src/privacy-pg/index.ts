@@ -32,6 +32,7 @@ export * from "./store";
 export * from "./notifications";
 export * from "./subjects";
 export * from "./access";
+export * from "./kept-apart";
 
 export interface PgSubjectKeysOptions
 	extends

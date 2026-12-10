@@ -46,6 +46,7 @@ export * from "./keys";
 export * from "./cipher";
 export * from "./protected-value";
 export * from "./encrypted";
+export * from "./kept-apart";
 export * from "./subjects";
 export * from "./access";
 export * from "./erasure";
