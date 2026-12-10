@@ -432,13 +432,21 @@ const makeBatchTransform = (
 
 			if (rows.length === 0) return { payload: out };
 
+			// Each row holds one subject, and `insert` guards the ones the
+			// shared set has not seen: only those carry a recheck, so a
+			// refused batch reads the marker once per fresh subject, not
+			// once per event.
+			const unguarded = new Set(guarded);
 			const statements = yield* batchValues.insert(rows, guarded);
+			const fresh = rows.filter((row) => !unguarded.has(row.subject));
 
-			return {
-				payload: out,
-				statements,
-				recheck: () => batchValues.recheck(rows),
-			};
+			return fresh.length === 0
+				? { payload: out, statements }
+				: {
+						payload: out,
+						statements,
+						recheck: () => batchValues.recheck(fresh),
+					};
 		});
 
 	return {

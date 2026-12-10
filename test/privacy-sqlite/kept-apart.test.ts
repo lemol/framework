@@ -1303,6 +1303,63 @@ describe.each(asyncSqliteDrivers)(
 			expect(out.guards).toBe(1);
 		});
 
+		it("runs one marker read on a refused five-hundred-event batch of one subject", async () => {
+			const out = await run(
+				Effect.gen(function* () {
+					yield* seed;
+
+					const db = yield* SqliteAsyncDatabase;
+					const rawGet = db.get.bind(db);
+					let markerReads = 0;
+
+					(db as unknown as Record<string, unknown>).get = (
+						sql: unknown,
+						...params: Array<unknown>
+					) => {
+						if (typeof sql === "string" && sql.includes("SubjectForgotten")) {
+							markerReads += 1;
+						}
+
+						return (rawGet as (...args: Array<unknown>) => unknown)(
+							sql,
+							...params,
+						);
+					};
+
+					try {
+						const customers = yield* repository(100);
+						const changes: Array<CustomerEvent> = Array.from(
+							{ length: 500 },
+							(_, index) => ({
+								_tag: "EmailChanged",
+								id: "cus-1",
+								email: `alice+${index}@example.com`,
+							}),
+						);
+
+						const stale = yield* Effect.result(
+							customers.save("cus-1", 0, changes, metadata),
+						);
+
+						return {
+							stale: Result.isFailure(stale)
+								? (stale.failure as { readonly _tag: string })._tag
+								: "success",
+							markerReads,
+						};
+					} finally {
+						(db as unknown as Record<string, unknown>).get = rawGet;
+					}
+				}),
+			);
+
+			// The version guard refuses the stale batch; the recheck that
+			// explains a refusal runs once for the subject, not once per
+			// event — on D1 each read is a network round trip.
+			expect(out.stale).toBe("ConcurrencyConflict");
+			expect(out.markerReads).toBe(1);
+		});
+
 		it("runs upcasters on the payload with its values put back", async () => {
 			const out = await run(
 				Effect.gen(function* () {

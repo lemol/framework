@@ -6,12 +6,17 @@ import {
 	onSync,
 } from "@lemol/framework/core";
 import {
+	AsyncSQLiteRepository,
 	SqliteAsyncDatabase,
 	SqliteDatabase,
 	makeAsyncSQLiteRepository,
 	makeSQLiteRepository,
 	makeSnapshotsTableSql,
 } from "@lemol/framework/eventstore-sqlite";
+import {
+	CommandBus,
+	makeBatchCommandBusLayer,
+} from "@lemol/framework/monolith-sqlite";
 import { keptApart } from "@lemol/framework/privacy";
 import {
 	installSqliteAsyncErasure,
@@ -32,8 +37,11 @@ import {
 	makeSqliteEventStoreSchemaSql,
 	makeSqliteProjector,
 } from "@lemol/framework/utils-sqlite";
-import { Effect, Layer, Result } from "effect";
+import { Context, Effect, Layer, Result, Schema } from "effect";
 import {
+	type Customer,
+	type CustomerEvent,
+	CustomerEventCodec,
 	CustomerState,
 	customerSource,
 	evolveCustomer,
@@ -1614,6 +1622,96 @@ describe.each(asyncSqliteDrivers)(
 			expect(out.values).toEqual([]);
 			expect(out.verified).toEqual([]);
 			expect(out.bob.name).toBe("Bob");
+		});
+
+		it("fails a batch-bus dispatch for a forgotten subject with SubjectForgotten", async () => {
+			const ChangeEmail = Schema.TaggedStruct("ChangeEmail", {
+				id: Schema.String,
+				email: Schema.String,
+			});
+
+			type ChangeEmail = Schema.Schema.Type<typeof ChangeEmail>;
+
+			const out = await run(
+				Effect.gen(function* () {
+					const customers = yield* seed;
+					const db = yield* SqliteAsyncDatabase;
+					const erasure = yield* makeSqliteAsyncErasure({
+						sources: [customerConfig],
+						snapshots,
+					});
+
+					yield* erasure.forget("cus-1", forgetOptions);
+
+					const RepoTag =
+						Context.Service<
+							AsyncSQLiteRepository<string, Customer, CustomerEvent>
+						>("KeptApartCustomers");
+
+					const busLayer = makeBatchCommandBusLayer<
+						ChangeEmail,
+						never,
+						AsyncSQLiteRepository<string, Customer, CustomerEvent>
+					>({
+						db,
+						workflows: {
+							ChangeEmail: {
+								model: {
+									commands: ChangeEmail,
+									events: CustomerEventCodec,
+									evolve: evolveCustomer,
+									decide: (_state, command) =>
+										Result.succeed([
+											{
+												_tag: "EmailChanged",
+												id: command.id,
+												email: command.email,
+											},
+										]),
+									repositoryService: RepoTag,
+								},
+								runner: (command) =>
+									Effect.succeed({
+										aggregate: {
+											id: command.id,
+											version: 2,
+											state: initialCustomer(command.id),
+										},
+										events: [
+											{
+												_tag: "EmailChanged",
+												id: command.id,
+												email: command.email,
+											},
+										],
+									}),
+							},
+						},
+					}).pipe(Layer.provide(Layer.succeed(RepoTag, customers)));
+
+					const bus = yield* Effect.service(CommandBus<ChangeEmail>()).pipe(
+						Effect.provide(busLayer),
+					);
+
+					const dispatched = yield* Effect.result(
+						bus.dispatch({
+							_tag: "ChangeEmail",
+							id: "cus-1",
+							email: "cus@new.example",
+						}),
+					);
+
+					return {
+						dispatched: Result.isFailure(dispatched)
+							? (dispatched.failure as { readonly _tag: string })._tag
+							: "success",
+					};
+				}),
+			);
+
+			// The guard fails the batch, and the bus runs the transform's
+			// recheck to say why instead of failing with a bare StorageError.
+			expect(out.dispatched).toBe("SubjectForgotten");
 		});
 
 		it("reports a values row put back for a forgotten subject", async () => {

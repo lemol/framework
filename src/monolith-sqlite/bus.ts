@@ -189,6 +189,7 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 					// transform's, a handler's or the checkpoint's, which may
 					// change nothing.
 					const inserts: number[] = [];
+					const rechecks: Array<() => Effect.Effect<void, DataError>> = [];
 					const postCommit: Array<Effect.Effect<void, never, R>> = [];
 					const appended = new Map<string, number>();
 					let rootId = "";
@@ -267,6 +268,7 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 									inserts.push(
 										...saved.inserts.map((index) => statements.length + index),
 									);
+									rechecks.push(...saved.rechecks);
 									statements.push(...saved.statements);
 									allEvents.push(...output.events);
 									tally(appended, repo.aggregateType, output.events.length);
@@ -336,6 +338,28 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 									[SpanAttributes.statementCount]: statements.length,
 								},
 							}),
+							// A transform's guard — kept-apart values carry one
+							// per subject — fails the batch when a change that
+							// landed first explains it. Each recheck says
+							// whether it does, and the first answer stands.
+							Effect.catch((failure) =>
+								Effect.gen(function* () {
+									for (const recheck of rechecks) {
+										const translated = yield* recheck().pipe(
+											Effect.match({
+												onFailure: (error) => error,
+												onSuccess: () => undefined,
+											}),
+										);
+
+										if (translated !== undefined) {
+											return yield* Effect.fail(translated);
+										}
+									}
+
+									return yield* Effect.fail(failure);
+								}),
+							),
 						);
 
 						if (inserts.some((index) => results[index]?.affectedRows === 0)) {
