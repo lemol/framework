@@ -2,6 +2,9 @@
 title: A policy says what each category of data requires, and a model that breaks it
   is refused at start
 depends_on: [33, 34, 38, 43, 39]
+group: Retention and privacy
+completed_at: 2026-12-10T18:10:25Z
+outcome: completed
 ---
 **Why.** The parts are options, and options can be left off: a new event adds an `email` field and nobody declares it; a health field is declared and its source is wired without encryption; a card's security code is stored, which PCI DSS forbids even encrypted (3.3.1). What a team needs is to say once what each kind of data requires and have the wiring checked against it at start. The presets filed after this — `gdpr()`, `hipaa()`, `pciDss()` — are built on it: each sets what a regime asks for and hands this check the policy to hold the result to. No library makes an application compliant, and the documentation has to say what remains.
 
@@ -72,3 +75,14 @@ Run `checkPolicy` in every example that declares a field, with a policy written 
 
 **Out of scope.** Presets per regime, which the next task builds on this; legal advice; certifying anything; detecting personal data in values at run time.
 
+## Comments
+
+### @agent at 2026-12-10 18:10:25 +00:00
+
+Done in 4 slices (split by the splitter, split#2):
+- completeness-findings  Close review#4's completeness findings: empty keys, tagged-class variants, record rests, boxed retention minimums  landed 122621f
+- protection             Check sources and snapshots against required protections, named transforms and custom rules                        landed 84ef6c5
+- consumers              Check projections, queues and read models against erasure, failure text, reads and retention                       landed 5956d59
+- guide                  Run the check in examples and write the obligations guide                                                          this change
+
+run 01M9G1ANZ3PJM5XZ4W3NCS3N74
