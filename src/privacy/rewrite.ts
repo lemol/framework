@@ -14,7 +14,6 @@ import {
 	fieldsFor,
 	locate,
 	planOf,
-	prefixedStrings,
 	setAt,
 	stepsOf,
 } from "./plan";
@@ -100,15 +99,6 @@ export const declaresEventFields = (
 		subject: declarations.subject,
 	}).some((field) => field.event === eventType);
 
-/**
- * Whether a protection already holds a value of this payload: a sealed value
- * (`encrypted()`) or a reference to one kept apart (`keptApart()`). Such a
- * payload was written protected, or adopted protection already.
- */
-export const holdsProtectedValues = (payload: Schema.Json): boolean =>
-	prefixedStrings(payload, protectedValuePrefix).length > 0 ||
-	prefixedStrings(payload, keptValuePrefix).length > 0;
-
 const valueAt = (
 	payload: Schema.Json,
 	at: Location,
@@ -139,9 +129,50 @@ export const eraseLocations = (
 };
 
 /**
+ * The locations of a payload split by what a protection already holds. A
+ * protected value is sealed (`encrypted()`) or kept apart (`keptApart()`)
+ * already, and is to be left as it is; its location comes back with
+ * `erased` holding that value, for `setLocationsAside` to put back. A key
+ * holds its locations together (an array's elements are set aside as one),
+ * so a key that holds any protected value is left whole, and `mixed` says
+ * whether such a key held a value in the clear as well.
+ */
+export const splitProtected = (
+	payload: Schema.Json,
+	locations: ReadonlyArray<DeclaredLocation>,
+): {
+	readonly kept: ReadonlyArray<DeclaredLocation>;
+	readonly clear: ReadonlyArray<DeclaredLocation>;
+	readonly mixed: boolean;
+} => {
+	const keyOf = (location: DeclaredLocation) => JSON.stringify(location.keyAt);
+	const held = (location: DeclaredLocation) => {
+		const value = valueAt(payload, location.at);
+
+		return (
+			typeof value === "string" &&
+			(value.startsWith(protectedValuePrefix) ||
+				value.startsWith(keptValuePrefix))
+		);
+	};
+
+	const keptKeys = new Set(locations.filter(held).map(keyOf));
+	const kept = locations.filter((location) => keptKeys.has(keyOf(location)));
+
+	return {
+		kept: kept.map((location) => ({
+			...location,
+			erased: valueAt(payload, location.at) ?? null,
+		})),
+		clear: locations.filter((location) => !keptKeys.has(keyOf(location))),
+		mixed: kept.some((location) => !held(location)),
+	};
+};
+
+/**
  * The payload without the keys that hold these locations, so a protection
- * finds nothing of them to seal, and the function that puts them back,
- * erased, into what the protection answered.
+ * finds nothing of them to seal, and the function that puts them back into
+ * what the protection answered, each location holding its `erased` value.
  */
 export const setLocationsAside = (
 	payload: Schema.Json,

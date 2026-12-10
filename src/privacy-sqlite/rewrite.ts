@@ -36,9 +36,9 @@ import {
 	SubjectKeys,
 	declaredLocations,
 	declaresEventFields,
-	holdsProtectedValues,
 	redactPayload,
 	setLocationsAside,
+	splitProtected,
 } from "@lemol/framework/privacy";
 import { Clock, Effect, Option, type Schema } from "effect";
 
@@ -148,8 +148,6 @@ const adoptOne =
 		R | SubjectKeys
 	> =>
 		Effect.gen(function* () {
-			if (holdsProtectedValues(event.payload)) return undefined;
-
 			const locations = declaredLocations(
 				source,
 				event.payload,
@@ -167,14 +165,19 @@ const adoptOne =
 				return undefined;
 			}
 
+			// A value a protection holds already stays as it is; only what is
+			// in the clear is sealed.
+			const { kept, clear, mixed } = splitProtected(event.payload, locations);
+
+			if (mixed) left.add(event.eventId);
+
 			const gone = yield* goneSubjects(
-				locations.map((location) => location.subject!),
+				clear.map((location) => location.subject!),
 			);
 
-			const aside = setLocationsAside(
-				event.payload,
-				locations.filter((location) => gone.has(location.subject!)),
-			);
+			const erased = clear.filter((location) => gone.has(location.subject!));
+
+			const aside = setLocationsAside(event.payload, [...erased, ...kept]);
 
 			const sealed = yield* seal(aside.payload, event);
 
@@ -249,8 +252,11 @@ const adoptRunOptions = (
  * Each event keeps its schema version and is never upcast: a declared field
  * is looked for where the current declarations name it, in the payload as it
  * was stored. An event holding none there is left and reported in `left`.
- * An event that already holds a protected value was written protected, or
- * adopted it already, and is not sealed again. A restricted subject's fields
+ * A value a protection already holds was written protected, or adopted it
+ * already, and is not sealed again; the event's fields still in the clear,
+ * declared after protection was on, are sealed beside it. A key holding
+ * both, such as an array partly sealed, is left whole and its event
+ * reported in `left`. A restricted subject's fields
  * are sealed too: sealing is how they are kept, not a use of them.
  *
  * Started again under the same `reason` (or `run`), it resumes where it

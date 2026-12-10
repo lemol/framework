@@ -193,6 +193,11 @@ interface Fixture {
 		sql: string,
 		...params: ReadonlyArray<unknown>
 	) => Promise<ReadonlyArray<T>>;
+	/** Writes past every API, as a hand-made change to the table does. */
+	readonly run: (
+		sql: string,
+		...params: ReadonlyArray<unknown>
+	) => Promise<void>;
 	/** Appends in the clear, as the app did before it declared anything. */
 	readonly writeClear: (
 		id: string,
@@ -216,6 +221,8 @@ interface Fixture {
 	) => Promise<Exit.Exit<RewriteResult, DataError>>;
 	readonly destroy: (subject: string) => Promise<void>;
 	readonly forget: (subject: string) => Promise<void>;
+	/** Restricts processing of `subject`, and answers its status after. */
+	readonly restrict: (subject: string) => Promise<string>;
 	readonly close: () => void;
 }
 
@@ -264,6 +271,7 @@ const syncFixture =
 
 		return {
 			all: async (sql, ...params) => handle.db.all(sql, ...params) as never,
+			run: async (sql, ...params) => handle.db.run(sql, ...params),
 			writeClear: async (id, version, events, schemaVersion = 1) => {
 				const repository =
 					schemaVersion === 1
@@ -311,6 +319,24 @@ const syncFixture =
 						});
 					}),
 				),
+			restrict: (subject) =>
+				run(
+					Effect.gen(function* () {
+						yield* installSqliteErasure({ sources: [protectedConfig] });
+
+						const erasure = yield* makeSqliteErasure({
+							sources: [protectedConfig],
+							projections: [syncCustomers],
+						});
+
+						yield* erasure.restrict(subject, {
+							reason: "accuracy contested",
+							actor: "dpo-2",
+						});
+
+						return yield* erasure.subjectStatus(subject);
+					}),
+				),
 			close: handle.close,
 		};
 	};
@@ -348,6 +374,9 @@ const asyncFixture =
 
 		return {
 			all: (sql, ...params) => handle.db.all(sql, ...params),
+			run: async (sql, ...params) => {
+				await handle.db.batch([{ sql, params }]);
+			},
 			writeClear: async (id, version, events, schemaVersion = 1) => {
 				const repository =
 					schemaVersion === 1
@@ -395,6 +424,24 @@ const asyncFixture =
 							reason: "erasure request 17",
 							actor: "dpo-2",
 						});
+					}),
+				),
+			restrict: (subject) =>
+				run(
+					Effect.gen(function* () {
+						yield* installSqliteAsyncErasure({ sources: [protectedConfig] });
+
+						const erasure = yield* makeSqliteAsyncErasure({
+							sources: [protectedConfig],
+							projections: [asyncCustomers],
+						});
+
+						yield* erasure.restrict(subject, {
+							reason: "accuracy contested",
+							actor: "dpo-2",
+						});
+
+						return yield* erasure.subjectStatus(subject);
 					}),
 				),
 			close: handle.close,
@@ -654,6 +701,14 @@ for (const [name, open] of fixtures) {
 
 				const after = await events(fx);
 
+				// A run of its own finds the erased fields erased, and the rest sealed.
+				expect(
+					succeeded(
+						await fx.adopt({ ...adoptOptions, run: "a second adoption" }),
+					),
+				).toMatchObject({ rewritten: 0, left: [] });
+				expect(await events(fx)).toEqual(after);
+
 				for (const value of declaredValues) {
 					expect(after.some((row) => row.payload.includes(value))).toBe(false);
 				}
@@ -685,6 +740,76 @@ for (const [name, open] of fixtures) {
 						)
 					).map((row) => row.subject),
 				).toEqual(["cus-1"]);
+			}),
+		);
+
+		it(
+			"seals a field declared after protection was on, and leaves the values already sealed as they were",
+			withFixture(async (fx) => {
+				await seed(fx);
+
+				succeeded(await fx.adopt(adoptOptions));
+
+				const [first] = await events(fx);
+				const sealed = JSON.parse(first!.payload);
+
+				expect(sealed.name).toStartWith("pd1.");
+				expect(sealed.email).toStartWith("pd1.");
+
+				// As if `email` was declared only after the log was protected: the
+				// event holds a sealed name beside an email in the clear.
+				await fx.run(
+					"UPDATE events SET payload = ? WHERE event_id = ?",
+					JSON.stringify({ ...sealed, email: "late@example.org" }),
+					first!.event_id,
+				);
+
+				const adopted = succeeded(
+					await fx.adopt({ ...adoptOptions, run: "a second adoption" }),
+				);
+
+				expect(adopted).toMatchObject({ rewritten: 1, left: [] });
+
+				const [after] = await events(fx);
+				const resealed = JSON.parse(after!.payload);
+
+				expect(after!.payload).not.toContain("late@example.org");
+				expect(resealed.email).toStartWith("pd1.");
+				// The name was sealed already, and is not sealed again.
+				expect(resealed.name).toBe(sealed.name);
+				expect(await fx.load("cus-1")).toMatchObject({
+					name: "Ada",
+					email: "ada+2@example.org",
+				});
+				expect(await records(fx)).toHaveLength(5);
+			}),
+		);
+
+		it(
+			"seals a restricted subject's fields, and the restriction stands",
+			withFixture(async (fx) => {
+				await seed(fx);
+
+				expect(await fx.restrict("cus-2")).toBe("restricted");
+
+				const adopted = succeeded(await fx.adopt(adoptOptions));
+
+				expect(adopted).toMatchObject({ rewritten: 4, left: [] });
+
+				const after = await events(fx);
+
+				for (const value of declaredValues) {
+					expect(after.some((row) => row.payload.includes(value))).toBe(false);
+				}
+
+				expect(await fx.restrict("cus-2")).toBe("restricted");
+				expect(
+					(
+						await fx.all<{ readonly subject: string }>(
+							"SELECT DISTINCT subject FROM events_subjects ORDER BY subject",
+						)
+					).map((row) => row.subject),
+				).toEqual(["cus-1", "cus-2"]);
 			}),
 		);
 
