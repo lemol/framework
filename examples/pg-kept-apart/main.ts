@@ -341,11 +341,17 @@ const AppLayer = makePgCommandBusLayer<
 	Layer.provideMerge(KeptValuesLive),
 );
 
-// What each customer gave, as they gave it. A value as short as "Bob" can
-// turn up in a random reference by chance; a whole address cannot.
-const aliceGave = ["Alice", "alice@example.com", "alice+2@example.com"];
+// What each customer gave, as they gave it: whole names and addresses, long
+// enough that a random reference does not hold one by chance, as it might
+// "Bob".
+const aliceGave = ["Alice Liddell", "alice@example.com", "alice+2@example.com"];
 
-const bobGave = ["bob@example.com", "bob+2@example.com", "bob+3@example.com"];
+const bobGave = [
+	"Bob Marley",
+	"bob@example.com",
+	"bob+2@example.com",
+	"bob+3@example.com",
+];
 
 const program = Effect.gen(function* () {
 	const sql = yield* SqlClient;
@@ -362,7 +368,7 @@ const program = Effect.gen(function* () {
 	yield* bus.dispatch({
 		_tag: "RegisterCustomer",
 		id: "cust-1",
-		name: "Alice",
+		name: "Alice Liddell",
 		email: "alice@example.com",
 	});
 	yield* bus.dispatch({
@@ -373,7 +379,7 @@ const program = Effect.gen(function* () {
 	yield* bus.dispatch({
 		_tag: "RegisterCustomer",
 		id: "cust-2",
-		name: "Bob",
+		name: "Bob Marley",
 		email: "bob@example.com",
 	});
 	yield* bus.dispatch({
@@ -502,7 +508,7 @@ const program = Effect.gen(function* () {
 
 	const rebuilt = yield* readMailingList;
 	// Every table of the schema, the read models among them.
-	const oldNameAnywhere = (yield* findPgValues(["Alice"])).length > 0;
+	const oldNameAnywhere = (yield* findPgValues(["Alice Liddell"])).length > 0;
 	const bobAnywhere = (yield* findPgValues(bobGave)).length > 0;
 
 	const newNameInLog =
@@ -569,8 +575,8 @@ if (
 	result.valueRows !== 6 ||
 	result.fieldsUpdated < 1 ||
 	result.directoryAfterCorrect !==
-		"cust-1 (Ada King, alice+2@example.com), cust-2 (Bob, bob+2@example.com)" ||
-	result.mailingAfterCorrect !== "cust-1 (Ada King), cust-2 (Bob)" ||
+		"cust-1 (Ada King, alice+2@example.com), cust-2 (Bob Marley, bob+2@example.com)" ||
+	result.mailingAfterCorrect !== "cust-1 (Ada King), cust-2 (Bob Marley)" ||
 	result.markerHoldsValue ||
 	!result.appended ||
 	result.rowsOfBob !== 0 ||

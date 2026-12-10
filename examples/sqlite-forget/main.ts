@@ -139,7 +139,7 @@ const program = Effect.gen(function* () {
 			repository.save(
 				"a",
 				0,
-				[{ _tag: "Registered", id: "a", name: "Alice" }],
+				[{ _tag: "Registered", id: "a", name: "Alice Liddell" }],
 				emptyMetadata,
 			),
 		);
@@ -147,7 +147,7 @@ const program = Effect.gen(function* () {
 			repository.save(
 				"b",
 				0,
-				[{ _tag: "Registered", id: "b", name: "Bob" }],
+				[{ _tag: "Registered", id: "b", name: "Bob Marley" }],
 				emptyMetadata,
 			),
 		);
@@ -162,7 +162,7 @@ const program = Effect.gen(function* () {
 						_tag: "Referral",
 						id: "b",
 						friendId: "a",
-						friendName: "Alice",
+						friendName: "Alice Liddell",
 						note: "met at the conference",
 					},
 				],
@@ -178,8 +178,8 @@ const program = Effect.gen(function* () {
 
 		if (
 			before.length !== 2 ||
-			before[0]?.name !== "Alice" ||
-			before[1]?.name !== "Bob"
+			before[0]?.name !== "Alice Liddell" ||
+			before[1]?.name !== "Bob Marley"
 		) {
 			throw new Error("Expected both customers in directory before destroy");
 		}
@@ -196,8 +196,8 @@ const program = Effect.gen(function* () {
 
 		const syncKeys = yield* SyncSubjectKeys;
 		const expected = new Map([
-			["a", "Alice"],
-			["b", "Bob"],
+			["a", "Alice Liddell"],
+			["b", "Bob Marley"],
 		]);
 
 		const eventRows = database.all(
@@ -315,7 +315,7 @@ const program = Effect.gen(function* () {
 							{
 								field: "friendName",
 								value: payload["friendName"],
-								cleartext: "Alice",
+								cleartext: "Alice Liddell",
 							},
 							{
 								field: "note",
@@ -371,7 +371,7 @@ const program = Effect.gen(function* () {
 
 		yield* tagged.appendIf([
 			{
-				event: { _tag: "Registered", id: "a", name: "Alice" },
+				event: { _tag: "Registered", id: "a", name: "Alice Liddell" },
 				tags: ["customer"],
 			},
 		]);
@@ -391,15 +391,17 @@ const program = Effect.gen(function* () {
 			registeredTagged === undefined ||
 			registeredA.type !== "Registered" ||
 			registeredA.aggregate[1] !== "a" ||
-			(registeredA.data as { readonly name?: unknown }).name !== "Alice" ||
+			(registeredA.data as { readonly name?: unknown }).name !==
+				"Alice Liddell" ||
 			Object.keys(registeredA.data ?? {}).join() !== "name" ||
 			referral.type !== "Referral" ||
 			referral.aggregate[1] !== "b" ||
 			JSON.stringify(referral.data) !==
-				JSON.stringify({ friendName: "Alice" }) ||
+				JSON.stringify({ friendName: "Alice Liddell" }) ||
 			registeredTagged.type !== "Registered" ||
 			registeredTagged.aggregate[0] !== "TaggedCustomer" ||
-			(registeredTagged.data as { readonly name?: unknown }).name !== "Alice" ||
+			(registeredTagged.data as { readonly name?: unknown }).name !==
+				"Alice Liddell" ||
 			exported.readModels.directory === undefined ||
 			exported.notCovered.length !== 0
 		) {
@@ -444,19 +446,26 @@ const program = Effect.gen(function* () {
 
 		if (
 			alice.state.name !== "" ||
-			bob.state.name !== "Bob" ||
+			bob.state.name !== "Bob Marley" ||
 			rows.length !== 1 ||
-			rows[0]?.name !== "Bob"
+			rows[0]?.name !== "Bob Marley"
 		) {
 			throw new Error("Unexpected erasure or directory");
 		}
 
 		// No table holds a's name any more, the rebuilt read model among
 		// them, and b's note, sealed, was never in one in the clear.
-		const aliceFound = yield* findSqliteValues(["Alice"]);
+		const aliceFound = yield* findSqliteValues(["Alice Liddell"]);
 		const noteFound = yield* findSqliteValues(["met at the conference"]);
+		// b is not forgotten: the directory still holds his name, so the scan
+		// reads where a name would be.
+		const bobFound = yield* findSqliteValues(["Bob Marley"]);
 
-		if (aliceFound.length > 0 || noteFound.length > 0) {
+		if (
+			aliceFound.length > 0 ||
+			noteFound.length > 0 ||
+			bobFound.length === 0
+		) {
 			throw new Error(
 				`Expected nothing in the clear: ${JSON.stringify([...aliceFound, ...noteFound])}`,
 			);
@@ -480,7 +489,7 @@ const program = Effect.gen(function* () {
 			!names.every((name) => name === "") ||
 			JSON.stringify(bobReferral?.data) !==
 				JSON.stringify({ note: "met at the conference" }) ||
-			JSON.stringify(after).includes("Alice")
+			JSON.stringify(after).includes("Alice Liddell")
 		) {
 			throw new Error(
 				`Unexpected export after the forget: ${JSON.stringify(after)}`,

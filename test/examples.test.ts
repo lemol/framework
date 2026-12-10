@@ -243,7 +243,7 @@ describe("examples", () => {
 				);
 				expect(result.output).toContain("plaintext in store: false");
 				expect(result.output).toContain(
-					"directory, in the same transaction: cust-2 (Bob, bob+2@example.com)",
+					"directory, in the same transaction: cust-2 (Bob Marley, bob+2@example.com)",
 				);
 				expect(result.output).toContain(
 					"mailing list, at the marker: cust-2 (bob+2@example.com)",
@@ -252,7 +252,7 @@ describe("examples", () => {
 					"a second claim, spelt another way, is refused: EmailTaken; address stored: false",
 				);
 				expect(result.output).toContain(
-					"cust-4 forgotten, tags deleted: 1; claimed again by cust-5: true",
+					"cust-4 forgotten, tags deleted: 1, address in any table: false; claimed again by cust-5: true",
 				);
 				expect(result.output).toContain(
 					"cust-1 loads erased: (, erased@invalid.example) at v3",
@@ -278,10 +278,10 @@ describe("examples", () => {
 					"names or emails in the events table: none",
 				);
 				expect(result.output).toContain(
-					"directory, in the same transaction: cust-1 (Ada King, alice+2@example.com), cust-2 (Bob, bob+2@example.com)",
+					"directory, in the same transaction: cust-1 (Ada King, alice+2@example.com), cust-2 (Bob Marley, bob+2@example.com)",
 				);
 				expect(result.output).toContain(
-					"mailing list, at the marker: cust-1 (Ada King), cust-2 (Bob)",
+					"mailing list, at the marker: cust-1 (Ada King), cust-2 (Bob Marley)",
 				);
 				expect(result.output).toContain(
 					"cust-1 loads corrected: Ada King (alice+2@example.com)",
@@ -392,7 +392,7 @@ describe("examples", () => {
 					"cust-1 loads erased: (, erased@invalid.example) at v2; remaining: 0",
 				);
 				expect(result.output).toContain(
-					"cust-2 intact: Bob (bob+2@example.com) at v3",
+					"cust-2 intact: Bob Bramley (bob+2@example.com) at v3",
 				);
 				expect(result.exitCode).toBe(0);
 			}, 60_000);

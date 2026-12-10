@@ -503,16 +503,17 @@ const makeAppLayer = (wrap: Layer.Layer<KeyWrap>) =>
 		),
 	);
 
-// Everything Alice gave, as she gave it. A value as short as "Bob" can turn
-// up in random ciphertext by chance; a whole address cannot.
+// Everything each customer gave, as they gave it: whole names and addresses,
+// long enough that random ciphertext does not hold one by chance, as it
+// might "Bob".
 const aliceGave = [
-	"Alice",
+	"Alice Liddell",
 	"alice@example.com",
 	"alice+2@example.com",
 	"alice+3@example.com",
 ];
 
-const bobGave = ["bob@example.com", "bob+2@example.com"];
+const bobGave = ["Bob Marley", "bob@example.com", "bob+2@example.com"];
 
 const holdsAlice = (rows: ReadonlyArray<Row>) =>
 	rows.some((row) => row.id === "cust-1");
@@ -529,7 +530,7 @@ const phaseBeforeRotation = Effect.gen(function* () {
 	yield* bus.dispatch({
 		_tag: "RegisterCustomer",
 		id: "cust-1",
-		name: "Alice",
+		name: "Alice Liddell",
 		email: "alice@example.com",
 	});
 	yield* bus.dispatch({
@@ -540,7 +541,7 @@ const phaseBeforeRotation = Effect.gen(function* () {
 	yield* bus.dispatch({
 		_tag: "RegisterCustomer",
 		id: "cust-2",
-		name: "Bob",
+		name: "Bob Marley",
 		email: "bob@example.com",
 	});
 	yield* bus.dispatch({
@@ -805,12 +806,18 @@ const phaseAfterRotation = Effect.gen(function* () {
 		SELECT count(*)::text AS count FROM events_tags WHERE tag = ${daveTag}
 	`;
 
+	// Forgotten, and before anyone claims the address again: in no table.
+	const daveFound = yield* findPgValues([
+		"dave@example.org",
+		"Dave@Example.ORG",
+	]);
+
 	const reclaimed = yield* Effect.result(
 		claimEmail("cust-5", "  Dave@Example.ORG "),
 	);
 
 	yield* say(
-		`    cust-4 forgotten, tags deleted: ${daveForgotten.tagsDeleted}; claimed again by cust-5: ${Result.isSuccess(reclaimed)}`,
+		`    cust-4 forgotten, tags deleted: ${daveForgotten.tagsDeleted}, address in any table: ${daveFound.length > 0}; claimed again by cust-5: ${Result.isSuccess(reclaimed)}`,
 	);
 
 	const erased = (customer: Customer) =>
@@ -829,7 +836,7 @@ const phaseAfterRotation = Effect.gen(function* () {
 		eventsErased: erased(fromEvents.state) && fromEvents.version === 3,
 		writeForgotten: writeError === "SubjectForgotten",
 		bobWhole:
-			bob.state.name === "Bob" &&
+			bob.state.name === "Bob Marley" &&
 			bob.state.email === "bob+2@example.com" &&
 			bob.version === 2,
 		requestMet:
@@ -851,6 +858,7 @@ const phaseAfterRotation = Effect.gen(function* () {
 		daveTagsDeleted: daveForgotten.tagsDeleted,
 		daveTagsLeft: Number(tagsLeft[0]?.count ?? -1),
 		reclaimed: Result.isSuccess(reclaimed),
+		daveFound,
 	};
 });
 
@@ -892,7 +900,7 @@ if (
 	result.snapshotsDeleted !== 1 ||
 	result.snapshotsOfAlice !== 0 ||
 	result.directoryHoldsAlice ||
-	result.directoryAfter !== "cust-2 (Bob, bob+2@example.com)" ||
+	result.directoryAfter !== "cust-2 (Bob Marley, bob+2@example.com)" ||
 	result.mailingHoldsAlice ||
 	result.mailingAfter !== "cust-2 (bob+2@example.com)" ||
 	!result.loadErased ||
@@ -915,7 +923,8 @@ if (
 	result.addressStored ||
 	result.daveTagsDeleted !== 1 ||
 	result.daveTagsLeft !== 0 ||
-	!result.reclaimed
+	!result.reclaimed ||
+	result.daveFound.length !== 0
 ) {
 	throw new Error(`Unexpected outcome: ${JSON.stringify(result)}`);
 }

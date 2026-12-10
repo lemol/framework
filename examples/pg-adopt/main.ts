@@ -368,8 +368,21 @@ const AppLayer = makePgCommandBusLayer<
 	),
 );
 
-// Every address the customers gave, whole. A name as short as "Bob" can
-// turn up in random ciphertext by chance; a whole address cannot.
+// Every name and address the customers gave, whole: long enough that random
+// ciphertext does not hold one by chance, as it might "Bob".
+const names = [
+	"Alice Ashworth",
+	"Bob Bramley",
+	"Carol Carmody",
+	"Dave Davenport",
+	"Erin Ellery",
+	"Frank Fairbanks",
+	"Grace Greenaway",
+	"Heidi Hargreaves",
+	"Ivan Ivanovich",
+	"Judy Jameson",
+];
+
 const addresses = [
 	"alice@example.com",
 	"alice+2@example.com",
@@ -386,6 +399,8 @@ const addresses = [
 	"ivan@example.com",
 	"judy@example.com",
 ];
+
+const given = [...names, ...addresses];
 
 const card = "4111 1111 1111 1111";
 
@@ -414,12 +429,12 @@ const program = Effect.gen(function* () {
 	yield* say("1. A customer log written in the clear, before protection");
 
 	const initialCustomers = [
-		{ id: "cust-1", name: "Alice", email: "alice@example.com" },
-		{ id: "cust-2", name: "Bob", email: "bob@example.com" },
-		{ id: "cust-3", name: "Carol", email: "carol@example.com" },
-		{ id: "cust-4", name: "Dave", email: "dave@example.com" },
-		{ id: "cust-5", name: "Erin", email: "erin@example.com" },
-		{ id: "cust-6", name: "Frank", email: "frank@example.com" },
+		{ id: "cust-1", name: "Alice Ashworth", email: "alice@example.com" },
+		{ id: "cust-2", name: "Bob Bramley", email: "bob@example.com" },
+		{ id: "cust-3", name: "Carol Carmody", email: "carol@example.com" },
+		{ id: "cust-4", name: "Dave Davenport", email: "dave@example.com" },
+		{ id: "cust-5", name: "Erin Ellery", email: "erin@example.com" },
+		{ id: "cust-6", name: "Frank Fairbanks", email: "frank@example.com" },
 	];
 
 	for (const entry of initialCustomers) {
@@ -471,7 +486,7 @@ const program = Effect.gen(function* () {
 		SELECT payload::text AS text FROM snapshots
 	`;
 
-	const namesInEventsBefore = yield* heldIn(addresses, ["events"]);
+	const namesInEventsBefore = yield* heldIn(given, ["events"]);
 
 	yield* say(
 		`    ${eventsBefore.length} events, ${snapshotsBefore.length} snapshots, names in events before: ${namesInEventsBefore}`,
@@ -485,13 +500,13 @@ const program = Effect.gen(function* () {
 		{
 			_tag: "RegisterCustomer",
 			id: "cust-7",
-			name: "Grace",
+			name: "Grace Greenaway",
 			email: "grace@example.com",
 		},
 		{
 			_tag: "RegisterCustomer",
 			id: "cust-8",
-			name: "Heidi",
+			name: "Heidi Hargreaves",
 			email: "heidi@example.com",
 		},
 		{
@@ -502,7 +517,7 @@ const program = Effect.gen(function* () {
 		{
 			_tag: "RegisterCustomer",
 			id: "cust-9",
-			name: "Ivan",
+			name: "Ivan Ivanovich",
 			email: "ivan@example.com",
 		},
 		{
@@ -513,7 +528,7 @@ const program = Effect.gen(function* () {
 		{
 			_tag: "RegisterCustomer",
 			id: "cust-10",
-			name: "Judy",
+			name: "Judy Jameson",
 			email: "judy@example.com",
 		},
 	];
@@ -557,9 +572,9 @@ const program = Effect.gen(function* () {
 		SELECT event_id::text AS event_id FROM event_rewrites
 	`;
 
-	const namesInEventsAfter = yield* heldIn(addresses, ["events"]);
+	const namesInEventsAfter = yield* heldIn(given, ["events"]);
 	const rewritesHoldPlaintext = yield* heldIn(
-		[...addresses, card],
+		[...given, card],
 		["event_rewrites", "event_rewrites_runs"],
 	);
 
@@ -650,6 +665,7 @@ const program = Effect.gen(function* () {
 	const afterForget = yield* readCustomers;
 	// Every table of the schema, the read model among them.
 	const aliceFound = yield* findPgValues([
+		"Alice Ashworth",
 		"alice@example.com",
 		"alice+2@example.com",
 	]);
@@ -688,7 +704,7 @@ const program = Effect.gen(function* () {
 			alice.state.email === "erased@invalid.example" &&
 			alice.version === 2,
 		bobIntact:
-			bob.state.name === "Bob" &&
+			bob.state.name === "Bob Bramley" &&
 			bob.state.email === "bob+2@example.com" &&
 			bob.version === 3,
 		remaining: verified.remaining.length,

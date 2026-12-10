@@ -33,7 +33,6 @@ import {
 	layerLocalKeyWrap,
 } from "@lemol/framework/privacy";
 import {
-	findSqliteAsyncValues,
 	installSqliteAsyncSubjectKeys,
 	layerSqliteAsyncSubjectKeys,
 } from "@lemol/framework/privacy-sqlite";
@@ -299,16 +298,20 @@ const handle = Effect.fnUntraced(function* (request: Request) {
 		return json({ ok: true, id }, 201);
 	}
 
-	// Where these values are still held: every table, or the ones named.
-	if (request.method === "POST" && pathname === "/find") {
-		const body = (yield* Effect.promise(() => request.json())) as {
-			readonly values: ReadonlyArray<string>;
-			readonly tables?: ReadonlyArray<string>;
-		};
-
-		return json(
-			yield* findSqliteAsyncValues(body.values, { tables: body.tables }),
+	if (request.method === "GET" && pathname === "/customers-stored") {
+		const events = yield* Effect.promise(() =>
+			db.all<{ aggregate_id: string; payload: string }>(
+				"SELECT aggregate_id, payload FROM events WHERE aggregate_type = 'Customer' ORDER BY aggregate_id",
+			),
 		);
+
+		const snapshots = yield* Effect.promise(() =>
+			db.all<{ aggregate_id: string; payload: string }>(
+				"SELECT aggregate_id, payload FROM customer_snapshots ORDER BY aggregate_id",
+			),
+		);
+
+		return json({ events, snapshots });
 	}
 
 	if (request.method === "GET" && pathname.startsWith("/customers/")) {

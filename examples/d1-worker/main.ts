@@ -11,6 +11,14 @@
  */
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
+import {
+	type D1DatabaseLike,
+	makeD1Database,
+} from "@lemol/framework/eventstore-d1";
+import { SqliteAsyncDatabase } from "@lemol/framework/eventstore-sqlite";
+import { parseProtectedValue } from "@lemol/framework/privacy";
+import { findSqliteAsyncValues } from "@lemol/framework/privacy-sqlite";
+import { Effect } from "effect";
 import { Miniflare } from "miniflare";
 
 // Whole names: a value as short as "Bob" can turn up in ciphertext by
@@ -44,6 +52,26 @@ const call = async (method: string, path: string, body?: unknown) => {
 	});
 
 	return { status: response.status, body: (await response.json()) as any };
+};
+
+/**
+ * Where these values are still held in the worker's D1, read from here, not
+ * through a route of the worker: a scan reads every table it is pointed at,
+ * which is for a test or an operator, never for a request.
+ */
+const find = async (
+	values: ReadonlyArray<string>,
+	tables?: ReadonlyArray<string>,
+) => {
+	const d1 = (await miniflare.getD1Database("DB")) as unknown as D1DatabaseLike;
+
+	return Effect.runPromise(
+		Effect.provideService(
+			findSqliteAsyncValues(values, { tables }),
+			SqliteAsyncDatabase,
+			makeD1Database(d1),
+		),
+	);
 };
 
 const balancesOf = (rows: ReadonlyArray<{ owner: string; balance: number }>) =>
@@ -158,15 +186,40 @@ try {
 		);
 	}
 
-	// Neither name is in the events or the snapshots: sealed, as declared.
-	const atRest = await call("POST", "/find", {
-		values: [ALICE, BOB],
-		tables: ["events", "customer_snapshots"],
-	});
+	const stored = await call("GET", "/customers-stored");
+	const storedEvents = stored.body.events as ReadonlyArray<{
+		aggregate_id: string;
+		payload: string;
+	}>;
 
-	if (atRest.status !== 200 || atRest.body.length !== 0) {
+	const storedSnapshots = stored.body.snapshots as ReadonlyArray<{
+		aggregate_id: string;
+		payload: string;
+	}>;
+
+	// Both customers were written, and a snapshot of each: what the scan reads.
+	if (storedEvents.length !== 2 || storedSnapshots.length !== 2) {
+		throw new Error("Expected two customer events and two snapshots");
+	}
+
+	// Each holds its name as a sealed value, not as text.
+	for (const row of [...storedEvents, ...storedSnapshots]) {
+		const sealed = (JSON.parse(row.payload) as Record<string, unknown>)["name"];
+
+		if (
+			typeof sealed !== "string" ||
+			typeof parseProtectedValue(sealed) === "string"
+		) {
+			throw new Error("Expected encrypted customer name at rest");
+		}
+	}
+
+	// Neither name is in the events or the snapshots in the clear.
+	const atRest = await find([ALICE, BOB], ["events", "customer_snapshots"]);
+
+	if (atRest.length !== 0) {
 		throw new Error(
-			`Expected no customer name at rest, got ${JSON.stringify(atRest.body)}`,
+			`Expected no customer name at rest, got ${JSON.stringify(atRest)}`,
 		);
 	}
 
@@ -176,8 +229,8 @@ try {
 	const bob = await call("GET", "/customers/b");
 	const directoryAfter = await call("POST", "/directory/rebuild");
 	// In no table of the database, the rebuilt directory among them.
-	const aliceLeft = await call("POST", "/find", { values: [ALICE] });
-	const bobLeft = await call("POST", "/find", { values: [BOB] });
+	const aliceLeft = await find([ALICE]);
+	const bobLeft = await find([BOB]);
 
 	console.log("    forgotten customer erased; other customer intact");
 
@@ -186,9 +239,8 @@ try {
 		bob.body.name !== BOB ||
 		directoryAfter.body.length !== 1 ||
 		directoryAfter.body[0]?.name !== BOB ||
-		aliceLeft.status !== 200 ||
-		aliceLeft.body.length !== 0 ||
-		bobLeft.body.length !== 1
+		aliceLeft.length !== 0 ||
+		bobLeft.length !== 1
 	) {
 		throw new Error("Unexpected erasure or directory outcome");
 	}
