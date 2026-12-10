@@ -21,6 +21,12 @@ depends_on: [30, 31]
 
 Record the choices in this task before building.
 
+**Decisions (recorded do#1, visit 1).**
+- Old event's shape: `adoptProtection` seals in place and never upcasts. It locates each declared field in the stored payload as-is and stores the sealed payload under the event's existing schema version; neither `schema_version`, stream version, position, type, ids nor instants change. Ground: reads already prove this works — the payload transform decodes before the upcasters run (`src/eventstore-sqlite/index.ts`, load path decodes then calls `decodeStoredEvent`, which upcasts), and the encrypted reader opens protected values wherever they sit with no schema ("a field an upcaster since moved reads the same", `src/privacy/encrypted.ts`). An event whose stored shape holds no locatable declared field is left untouched and reported, not rewritten. Per-version declarations stay possible later; they are not required now.
+- No row flag: a rewritten event is not flagged in its own row. The `event_rewrites` side table is the record, and the tamper-evident verifier already joins it (`recordedRewrites` in `src/integrity-pg/store.ts` and `src/integrity-sqlite/store.ts`, `rewritesOf` in `src/integrity/log.ts`). A flag would change the row beyond the payload and duplicate the side table behind a column migration on every store.
+- Tamper-evident log: no sealer change. A rewrite inserts its record with both payload hashes; the next seal commits to the entry, and `verifyLog` reports the event as rewritten (sealed or not) when `verifyRewriteChain` (`src/integrity/types.ts`) connects the sealed hash to the current payload, and as `altered` otherwise. A recorded change is distinguishable from an unrecorded one by that chain, not by silence.
+- No refusal while a subscription is behind: a rewrite is never refused for lag. Positions are untouched by construction so no checkpoint can move, and the staleness a lagging consumer sees is the named consequence, not a refusal: the answer lists the projections reading the touched event types as stale until rebuilt. Refusal would deadlock production, where something is always behind.
+
 **Tests first.**
 - After `adoptProtection`, no declared value is readable in the events table, `load` and a rebuild give what they gave before, and `forget` then works on events written before protection.
 - Interrupted halfway and started again, it finishes and rewrites no event twice.
