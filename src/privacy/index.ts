@@ -54,3 +54,4 @@ export * from "./erasure";
 export * from "./retention";
 export * from "./rewrite";
 export * from "./find-values";
+export * from "./forget-check";
