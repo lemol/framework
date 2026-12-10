@@ -9,9 +9,16 @@ import {
 	installPgEventStore,
 	makePgRepository,
 } from "@lemol/framework/eventstore-pg";
-import { KeptValues, keptApart } from "@lemol/framework/privacy";
+import {
+	KeptValues,
+	accesses,
+	keptApart,
+	withAccess,
+} from "@lemol/framework/privacy";
 import {
 	installPgKeptValues,
+	installPgSubjectAccess,
+	layerPgAccessLog,
 	layerPgKeptValues,
 } from "@lemol/framework/privacy-pg";
 import {
@@ -20,6 +27,7 @@ import {
 } from "@lemol/framework/utils-pg";
 import { Effect, Layer, Result } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
+import { withoutIdAndAt } from "../support/access";
 import {
 	type Customer,
 	type CustomerEvent,
@@ -472,6 +480,158 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 			);
 
 			expect(out).toBe("alice+2@example.com");
+		});
+
+		it("records the subjects whose values a load resolved, and not one read as erased", async () => {
+			const node = await pg.node(
+				layerPgKeptValues().pipe(
+					Layer.provideMerge(layerPgAccessLog({ instance: "node-a" })),
+				),
+			);
+
+			await pg.run(installPgSubjectAccess());
+
+			const records = await node.run(
+				Effect.gen(function* () {
+					const customers = yield* makePgRepository({
+						...keptSource,
+						evolve: evolveCustomer,
+						initial: initialCustomer,
+					});
+
+					yield* customers.save(
+						"cus-1",
+						0,
+						[registered("cus-1", "Alice", "alice@example.com")],
+						metadata,
+					);
+					yield* customers.save(
+						"cus-2",
+						0,
+						[
+							registered("cus-2", "Bob", "bob@example.com"),
+							{
+								_tag: "CustomerReferred",
+								id: "cus-2",
+								referrerId: "cus-1",
+								note: "met at the fair",
+								referrerName: "Alice",
+								comment: "plain",
+							},
+						],
+						metadata,
+					);
+
+					const sql = yield* SqlClient;
+
+					yield* withAccess(
+						{ actor: "clerk-2", purpose: "payment" },
+						customers.load("cus-2"),
+					);
+					yield* sql`DELETE FROM personal_values WHERE subject = 'cus-1'`;
+					yield* withAccess(
+						{ actor: "clerk-3", purpose: "payment" },
+						customers.load("cus-2"),
+					);
+
+					return yield* accesses({});
+				}),
+			);
+
+			const seen = withoutIdAndAt(records).map((record) => [
+				record.actor,
+				record.subject,
+			]);
+
+			expect(seen.toSorted()).toEqual([
+				["clerk-2", "cus-1"],
+				["clerk-2", "cus-2"],
+				["clerk-3", "cus-2"],
+			]);
+			expect(records[0]!.what).toEqual({ aggregate: ["Customer", "cus-2"] });
+		});
+
+		it("replaces a snapshot's rows, dropping a subject it no longer names", async () => {
+			const node = await valuesNode();
+
+			const row = (subject: string, value: string) => ({
+				owner: "snapshot:Customer:cus-2",
+				subject,
+				aggregateType: "Customer",
+				aggregateId: "cus-2",
+				fields: {
+					"[0]": { value, category: "name", path: "name", label: "name" },
+				},
+			});
+
+			const out = await node.run(
+				Effect.gen(function* () {
+					const values = yield* KeptValues;
+
+					yield* values.replace("snapshot:Customer:cus-2", [
+						row("cus-1", "Alice"),
+						row("cus-2", "Bob"),
+					]);
+					yield* values.replace("snapshot:Customer:cus-2", [
+						row("cus-2", "Robert"),
+					]);
+
+					return yield* valueRows;
+				}),
+			);
+
+			expect(out.map((each) => each.subject)).toEqual(["cus-2"]);
+			expect(out[0]!.fields).toContain("Robert");
+		});
+
+		it("lets two loads write an aggregate's snapshot at once", async () => {
+			// Each snapshot's rows are held a while before its row is written,
+			// so the second load replaces them while the first has not committed.
+			const slow = Layer.effect(
+				KeptValues,
+				Effect.map(Effect.service(KeptValues), (values) =>
+					KeptValues.of({
+						...values,
+						replace: (owner, rows) =>
+							Effect.andThen(
+								values.replace(owner, rows),
+								Effect.sleep("150 millis"),
+							),
+					}),
+				),
+			).pipe(Layer.provide(layerPgKeptValues()));
+
+			const node = await pg.node(slow);
+
+			const out = await node.run(
+				Effect.gen(function* () {
+					const customers = yield* repository(1);
+
+					yield* customers.save(
+						"cus-1",
+						0,
+						[registered("cus-1", "Alice", "alice@example.com")],
+						metadata,
+					);
+
+					const loads = yield* Effect.all(
+						[customers.load("cus-1"), customers.load("cus-1")],
+						{ concurrency: "unbounded" },
+					);
+
+					return {
+						names: loads.map((loaded) => loaded.state.name),
+						values: yield* valueRows,
+						again: (yield* customers.load("cus-1")).state.name,
+					};
+				}),
+			);
+
+			expect(out.names).toEqual(["Alice", "Alice"]);
+			expect(
+				out.values.filter((row) => row.owner.startsWith("snapshot:")),
+			).toHaveLength(1);
+			expect(out.again).toBe("Alice");
 		});
 
 		it("reads a reference moved to a place no value was written at as erased, and refuses one written in", async () => {

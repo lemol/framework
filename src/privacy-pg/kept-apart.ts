@@ -101,11 +101,35 @@ export const layerPgKeptValues = (
 						Effect.asVoid,
 						asDataError("Failed to write the kept values"),
 					),
+				// An upsert, not a delete and an insert: two loads may write one
+				// aggregate's snapshot at once, and the later one waits on the
+				// earlier's rows instead of colliding with them.
 				replace: (owner, rows) =>
 					Effect.gen(function* () {
-						yield* sql`DELETE FROM ${table} WHERE owner = ${owner}`;
+						const records = recordsOf(rows);
 
-						if (rows.length > 0) yield* insertRows(rows);
+						yield* sql`
+							DELETE FROM ${table}
+							WHERE owner = ${owner}
+								AND subject NOT IN (
+									SELECT r.subject
+									FROM jsonb_to_recordset(${records}::text::jsonb) AS r(subject text)
+								)
+						`;
+
+						if (rows.length > 0) {
+							yield* sql`
+								INSERT INTO ${table} (owner, subject, aggregate_type, aggregate_id, fields)
+								SELECT r.owner, r.subject, r.aggregate_type, r.aggregate_id, r.fields
+								FROM jsonb_to_recordset(${records}::text::jsonb)
+									AS r(owner text, subject text, aggregate_type text, aggregate_id text, fields jsonb)
+								ON CONFLICT (owner, subject) DO UPDATE
+								SET aggregate_type = excluded.aggregate_type,
+									aggregate_id = excluded.aggregate_id,
+									fields = excluded.fields,
+									written_at = now()
+							`;
+						}
 					}).pipe(asDataError(`Failed to replace the kept values of ${owner}`)),
 				read: (owners) =>
 					sql<ValueRow>`
