@@ -87,10 +87,11 @@ const CONNECTION_RESET_PATTERN =
 	/ECONNRESET|socket hang up|fetch failed|connection reset|connection refused|broken pipe|terminated|other side closed|network connection lost/i;
 
 /**
- * Whether a dispatch failure is a dropped connection to the local workerd
- * rather than an answer from it. A reset carries a transport code or message
- * somewhere down its cause chain; an assertion or a 400 from the object
- * carries neither, so it never retries.
+ * Whether a failure of the dispatch itself is a dropped connection to the
+ * local workerd. A reset carries a transport code or message somewhere down
+ * its cause chain. It never sees an answer from the object: callers classify
+ * only dispatch and body-read failures with it, so an assertion or a 400
+ * payload can never be mistaken for a reset no matter what its message says.
  */
 export const isConnectionResetError = (error: unknown): boolean => {
 	let current: unknown = error;
@@ -122,57 +123,102 @@ export const isConnectionResetError = (error: unknown): boolean => {
 	return false;
 };
 
-const readCallPayload = async <T>(
-	response: DurableObjectDispatchResponse,
-): Promise<T> => {
-	const data = (await response.json()) as {
-		readonly error?: {
-			readonly name?: string;
-			readonly message?: string;
-			readonly code?: string;
-		};
-	};
+const postToObject = (
+	dispatch: DurableObjectDispatcher,
+	id: string,
+	path: string,
+	body: unknown,
+): Promise<DurableObjectDispatchResponse> =>
+	dispatch(`http://do.test${path}?do=${encodeURIComponent(id)}`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(body ?? {}),
+	});
 
-	if (!response.ok && data.error !== undefined) {
-		throw reviveError(data.error);
+const readCallPayload = <T>(
+	response: DurableObjectDispatchResponse,
+	data: unknown,
+): T => {
+	const error = (
+		data as {
+			readonly error?: {
+				readonly name?: string;
+				readonly message?: string;
+				readonly code?: string;
+			};
+		}
+	).error;
+
+	if (!response.ok && error !== undefined) {
+		throw reviveError(error);
 	}
 
 	return data as T;
 };
 
 /**
- * A caller that survives one dropped connection to the local workerd. When
- * the first dispatch never gets an HTTP answer, the call goes again on a
- * fresh object: the attempts are single self-contained checks, so a clean
- * object cannot replay a write whose answer was lost. Any answer from the
- * object, including a 400, is thrown as-is and never retried.
+ * A caller that survives one dropped connection to the local workerd, for the
+ * self-contained `/check/*` calls of `handle.call`: each check builds its own
+ * tables on whichever object answers it, so a fresh object is a clean retry
+ * with nothing to replay. Only a failure of the dispatch itself (no HTTP
+ * answer, or a body that cannot be read) is classified with
+ * `isConnectionResetError` and retried. The revived answer payload is
+ * checked outside that `try`, so an answer from the object, including a 400
+ * whose message happens to match the reset pattern, is thrown as-is and
+ * never retried.
  */
 export const makeDurableObjectCaller = (
 	dispatch: DurableObjectDispatcher,
 	objectId: string,
 	mintFreshId: () => string,
 ): DurableObjectTestHandle["call"] => {
-	const send = (
+	const attempt = (
 		id: string,
 		path: string,
 		body: unknown,
-	): Promise<DurableObjectDispatchResponse> =>
-		dispatch(`http://do.test${path}?do=${encodeURIComponent(id)}`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify(body ?? {}),
-		});
+	): Promise<{
+		readonly response: DurableObjectDispatchResponse;
+		readonly data: unknown;
+	}> =>
+		postToObject(dispatch, id, path, body).then(async (response) => ({
+			response,
+			data: await response.json(),
+		}));
 
 	return async <T = unknown>(path: string, body?: unknown): Promise<T> => {
+		let first: Awaited<ReturnType<typeof attempt>>;
+
 		try {
-			return await readCallPayload<T>(await send(objectId, path, body));
+			first = await attempt(objectId, path, body);
 		} catch (error) {
 			if (!isConnectionResetError(error)) {
 				throw error;
 			}
 
-			return readCallPayload<T>(await send(mintFreshId(), path, body));
+			const second = await attempt(mintFreshId(), path, body);
+
+			return readCallPayload<T>(second.response, second.data);
 		}
+
+		return readCallPayload<T>(first.response, first.data);
+	};
+};
+
+/**
+ * One shot at the object, with no retry. The `asyncDb` calls form a stateful
+ * sequence on a single object (create, then write, then read), so replaying
+ * one statement on a fresh object would swap the transport reset for a
+ * misleading SQL failure on empty storage. A dropped connection surfaces
+ * as-is; `isConnectionResetError` tells it apart from a failed assertion.
+ */
+export const makeDurableObjectSingleCall = (
+	dispatch: DurableObjectDispatcher,
+	objectId: string,
+): DurableObjectTestHandle["call"] => {
+	return async <T = unknown>(path: string, body?: unknown): Promise<T> => {
+		const response = await postToObject(dispatch, objectId, path, body);
+
+		return readCallPayload<T>(response, await response.json());
 	};
 };
 
@@ -184,18 +230,21 @@ export const openDurableObject = async (): Promise<DurableObjectTestHandle> => {
 	const mf = await start();
 	const id = `do-${++nextId}`;
 
-	const call = makeDurableObjectCaller(
-		(url, init) => mf.dispatchFetch(url, init),
-		id,
-		() => `do-${++nextId}`,
-	);
+	const dispatch: DurableObjectDispatcher = (url, init) =>
+		mf.dispatchFetch(url, init);
+
+	const call = makeDurableObjectCaller(dispatch, id, () => `do-${++nextId}`);
+
+	// Stateful, unlike the self-contained checks above: one statement going
+	// again on a fresh object would read empty storage, so no retry here.
+	const single = makeDurableObjectSingleCall(dispatch, id);
 
 	const asyncDb: SqliteAsyncDatabase = {
 		all: async <T = unknown>(
 			sql: string,
 			...params: ReadonlyArray<unknown>
 		) => {
-			const data = await call<{ readonly result: ReadonlyArray<T> }>("/all", {
+			const data = await single<{ readonly result: ReadonlyArray<T> }>("/all", {
 				sql,
 				params,
 			});
@@ -206,7 +255,7 @@ export const openDurableObject = async (): Promise<DurableObjectTestHandle> => {
 			sql: string,
 			...params: ReadonlyArray<unknown>
 		) => {
-			const data = await call<{
+			const data = await single<{
 				readonly found: boolean;
 				readonly result: T | null;
 			}>("/get", { sql, params });
@@ -214,12 +263,12 @@ export const openDurableObject = async (): Promise<DurableObjectTestHandle> => {
 			return data.found ? (data.result as T) : undefined;
 		},
 		exec: async (sql: string) => {
-			await call("/exec", { sql });
+			await single("/exec", { sql });
 		},
 		batch: async (
 			statements: ReadonlyArray<BatchStatement>,
 		): Promise<ReadonlyArray<BatchStatementResult>> => {
-			const data = await call<{
+			const data = await single<{
 				readonly result: ReadonlyArray<BatchStatementResult>;
 			}>("/batch", { statements });
 
