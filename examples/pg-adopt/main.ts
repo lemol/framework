@@ -45,6 +45,7 @@ import {
 	type SubjectKeys,
 	encrypted,
 	layerLocalKeyWrap,
+	protectedValuePrefix,
 } from "@lemol/framework/privacy";
 import {
 	installPgErasure,
@@ -384,6 +385,16 @@ const names = [
 const holdsAnyName = (rows: ReadonlyArray<{ readonly text: string }>) =>
 	rows.some((row) => names.some((value) => row.text.includes(value)));
 
+const holdsClearName = (rows: ReadonlyArray<{ readonly text: string }>) =>
+	rows.some((row) =>
+		Object.values(JSON.parse(row.text) as Record<string, unknown>).some(
+			(field) =>
+				typeof field === "string" &&
+				!field.startsWith(protectedValuePrefix) &&
+				names.some((value) => field.includes(value)),
+		),
+	);
+
 const metadata = {
 	correlationId: "legacy-import",
 	causationId: "seed",
@@ -462,7 +473,7 @@ const program = Effect.gen(function* () {
 		SELECT payload::text AS text FROM snapshots
 	`;
 
-	const namesInEventsBefore = holdsAnyName(eventsBefore);
+	const namesInEventsBefore = holdsClearName(eventsBefore);
 
 	yield* say(
 		`    ${eventsBefore.length} events, ${snapshotsBefore.length} snapshots, names in events before: ${namesInEventsBefore}`,
@@ -553,7 +564,7 @@ const program = Effect.gen(function* () {
 		FROM event_rewrites
 	`;
 
-	const namesInEventsAfter = holdsAnyName(eventsAfter);
+	const namesInEventsAfter = holdsClearName(eventsAfter);
 	const rewritesHoldPlaintext = holdsAnyName(rewriteRows);
 
 	yield* say(
@@ -622,7 +633,7 @@ const program = Effect.gen(function* () {
 	`;
 
 	const cardInEvents = allEventsAfterRedact.some((row) =>
-		row.text.includes("4111"),
+		row.text.includes("card 4111"),
 	);
 
 	const positionAndVersionKept =

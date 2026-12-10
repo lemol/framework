@@ -23,7 +23,11 @@ import {
 	installSqliteAsyncEventRewrites,
 	installSqliteEventRewrites,
 } from "@lemol/framework/eventstore-sqlite/rewrite";
-import { SubjectKeys, encrypted } from "@lemol/framework/privacy";
+import {
+	SubjectKeys,
+	encrypted,
+	protectedValuePrefix,
+} from "@lemol/framework/privacy";
 import {
 	installSqliteAsyncErasure,
 	installSqliteAsyncSubjectKeys,
@@ -476,6 +480,21 @@ const declaredValues = [
 	"met at the Lisbon fair",
 ];
 
+/**
+ * Whether any unsealed string field in `rows` holds `value`: raw substring
+ * checks on serialized payloads false-positive when a 3-letter name ("Ada",
+ * "Bob") appears by chance inside a random base64url nonce or ciphertext.
+ */
+const holdsClear = (rows: ReadonlyArray<EventRow>, value: string): boolean =>
+	rows.some((row) =>
+		Object.values(JSON.parse(row.payload) as Record<string, unknown>).some(
+			(field) =>
+				typeof field === "string" &&
+				!field.startsWith(protectedValuePrefix) &&
+				field.includes(value),
+		),
+	);
+
 for (const [name, open] of fixtures) {
 	describe(`adoptProtection and redact on ${name}`, () => {
 		const withFixture = (body: (fx: Fixture) => Promise<void>) => async () => {
@@ -541,7 +560,7 @@ for (const [name, open] of fixtures) {
 				const after = await events(fx);
 
 				for (const value of declaredValues) {
-					expect(after.some((row) => row.payload.includes(value))).toBe(false);
+					expect(holdsClear(after, value)).toBe(false);
 				}
 
 				// The payload changed and nothing else did.
@@ -710,7 +729,7 @@ for (const [name, open] of fixtures) {
 				expect(await events(fx)).toEqual(after);
 
 				for (const value of declaredValues) {
-					expect(after.some((row) => row.payload.includes(value))).toBe(false);
+					expect(holdsClear(after, value)).toBe(false);
 				}
 
 				const bob = JSON.parse(after[2]!.payload);
@@ -799,7 +818,7 @@ for (const [name, open] of fixtures) {
 				const after = await events(fx);
 
 				for (const value of declaredValues) {
-					expect(after.some((row) => row.payload.includes(value))).toBe(false);
+					expect(holdsClear(after, value)).toBe(false);
 				}
 
 				expect(await fx.restrict("cus-2")).toBe("restricted");
@@ -855,7 +874,7 @@ for (const [name, open] of fixtures) {
 					reason: "card number in free text",
 					actor: "dpo-2",
 				});
-				expect(JSON.stringify(recorded[0])).not.toContain("4111");
+				expect(JSON.stringify(recorded[0])).not.toContain("card 4111");
 				expect(recorded[0]!.payload_hash_before).not.toBe(
 					recorded[0]!.payload_hash_after,
 				);
