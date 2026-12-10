@@ -1,5 +1,6 @@
-/** Declared customer fields encrypted in SQLite, and erased by destroying one key. */
 import { randomBytes } from "node:crypto";
+/** Declared customer fields encrypted in SQLite, and erased by destroying one key. */
+import { checkPolicy, definePolicy } from "@lemol/framework/core";
 import {
 	defineProjection,
 	emptyMetadata,
@@ -111,6 +112,15 @@ const wrap = layerLocalKeyWrap(
 ).pipe(Layer.orDie);
 
 const program = Effect.gen(function* () {
+	const policy = definePolicy({
+		categories: {
+			name: { protection: "encrypted" },
+			"free-text": { protection: "encrypted" },
+		},
+	});
+
+	yield* checkPolicy(policy, { sources: [source] });
+
 	yield* installSqliteSubjectKeys();
 	const keysLayer = layerSqliteSubjectKeys().pipe(Layer.provide(wrap));
 

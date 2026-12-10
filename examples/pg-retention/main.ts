@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 /**
  * Retention on Postgres, on a test clock: data ends by rule without anyone
  * asking, an erasure waits for a duty to keep, and a hold stops both.
@@ -26,7 +27,7 @@
  * How long to keep anything is the application's decision: the periods here
  * are the example's, not advice.
  */
-import { randomBytes } from "node:crypto";
+import { checkPolicy, definePolicy } from "@lemol/framework/core";
 import { personal } from "@lemol/framework/core";
 import {
 	installPgEventStore,
@@ -119,6 +120,15 @@ const SubjectKeysLive = layerPgSubjectKeys({ cacheFor: "30 seconds" }).pipe(
 );
 
 const program = Effect.gen(function* () {
+	const policy = definePolicy({
+		categories: {
+			name: { protection: "encrypted" },
+			contact: { protection: "encrypted" },
+		},
+	});
+
+	yield* checkPolicy(policy, { sources: [customerSource] });
+
 	yield* installPgEventStore();
 	yield* installPgSubjectKeys();
 	yield* installPgErasure({ sources });

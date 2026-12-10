@@ -25,6 +25,7 @@
  * read models drop them, and a rebuild of the mailing list keeps the
  * correction and leaves the forgotten customer out.
  */
+import { checkPolicy, definePolicy } from "@lemol/framework/core";
 import {
 	type AggregateModel,
 	type SubjectCorrectedEvent,
@@ -354,6 +355,15 @@ const bobGave = [
 ];
 
 const program = Effect.gen(function* () {
+	const policy = definePolicy({
+		categories: {
+			name: { protection: "kept-apart" },
+			contact: { protection: "kept-apart" },
+		},
+	});
+
+	yield* checkPolicy(policy, { sources: [customerWithSnapshots] });
+
 	const sql = yield* SqlClient;
 	const bus = yield* Effect.service(Bus);
 	const customers = yield* CustomerRepository;

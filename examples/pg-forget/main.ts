@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 /**
  * Forgetting a customer on Postgres: one `forget` appends a marker to the
  * log, destroys the customer's key, deletes their snapshots and closes the
@@ -38,7 +39,7 @@
  * by the conditional append; no table holds the address; forgetting the
  * first claimant deletes their tag, and the address is claimed again.
  */
-import { randomBytes } from "node:crypto";
+import { checkPolicy, definePolicy } from "@lemol/framework/core";
 import {
 	type AggregateModel,
 	decide,
@@ -863,6 +864,15 @@ const phaseAfterRotation = Effect.gen(function* () {
 });
 
 const program = Effect.gen(function* () {
+	const policy = definePolicy({
+		categories: {
+			name: { protection: "encrypted" },
+			contact: { protection: "encrypted" },
+		},
+	});
+
+	yield* checkPolicy(policy, { sources: [customerWithSnapshots] });
+
 	yield* installPgEventStore();
 	yield* installPgCommandBus();
 	yield* installPgSubscriptions();

@@ -6,6 +6,8 @@ import {
 	type AggregateModel,
 	type AnyRepository,
 	type WorkflowRegistry,
+	checkPolicy,
+	definePolicy,
 	decideWorkflow,
 	personal,
 } from "@lemol/framework/core";
@@ -164,6 +166,13 @@ export const accountSource = {
 	// Whose a declared field is, unless the field says otherwise.
 	subject: "id",
 } as const;
+
+// This shared, unprotected teaching model deliberately asks for no protection.
+const bankPolicy = definePolicy({
+	categories: { name: { protection: "none" } },
+});
+
+Effect.runSync(checkPolicy(bankPolicy, { sources: [accountSource] }));
 
 /** What a repository needs to know, whichever store it is on. */
 export const accountRepositoryConfig = {

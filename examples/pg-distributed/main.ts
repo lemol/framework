@@ -20,7 +20,12 @@
  * before it is due: it never runs, and nothing of it is left.
  */
 import { randomBytes } from "node:crypto";
-import { eventMetadata, personal } from "@lemol/framework/core";
+import {
+	checkPolicy,
+	definePolicy,
+	eventMetadata,
+	personal,
+} from "@lemol/framework/core";
 import {
 	layerCommandWorkers,
 	layerPartitionedProjector,
@@ -434,6 +439,23 @@ const signupRows = Effect.gen(function* () {
 const dispatchCount = () =>
 	[...handled.values()].reduce((sum, count) => sum + count, 0);
 
+// Queue command schemas are checked as a source with the queue's protection.
+const signupPolicy = definePolicy({
+	categories: { name: { protection: "encrypted" } },
+});
+
+await Effect.runPromise(
+	checkPolicy(signupPolicy, {
+		sources: [
+			{
+				aggregateType: "signups",
+				events: Schema.toCodecJson(RegisterCustomer),
+				schemaVersion: 1,
+				protect: signupOptions.protect,
+			},
+		],
+	}),
+);
 await Effect.runPromise(resetSchema(SCHEMA));
 
 // Idempotent, safe on every start and from every node at once. It comes

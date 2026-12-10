@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 /**
  * Adopting field encryption on a Postgres log written in the clear, redacting
  * a stray value in free text, and forgetting a customer whose events predated
@@ -21,7 +22,7 @@
  * `forget` erases a customer whose events were written before protection, and
  * `verifyForgotten` finds nothing left.
  */
-import { randomBytes } from "node:crypto";
+import { checkPolicy, definePolicy } from "@lemol/framework/core";
 import {
 	type AggregateModel,
 	decideWorkflow,
@@ -415,6 +416,15 @@ const metadata = {
 };
 
 const program = Effect.gen(function* () {
+	const policy = definePolicy({
+		categories: {
+			name: { protection: "encrypted" },
+			contact: { protection: "encrypted" },
+		},
+	});
+
+	yield* checkPolicy(policy, { sources: [customerWithSnapshots] });
+
 	const sql = yield* SqlClient;
 	const clear = yield* makeClearRepository;
 	const bus = yield* Effect.service(Bus);

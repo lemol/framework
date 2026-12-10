@@ -17,7 +17,7 @@
  * the emergency reads, for review.
  */
 import { randomBytes } from "node:crypto";
-import { personal } from "@lemol/framework/core";
+import { checkPolicy, definePolicy, personal } from "@lemol/framework/core";
 import {
 	installPgEventStore,
 	installSchema,
@@ -65,12 +65,16 @@ interface Chart {
 	readonly notes: ReadonlyArray<string>;
 }
 
-const patients = makePgRepository({
+const patientSource = {
 	aggregateType: "Patient",
 	events: Schema.toCodecJson(PatientEvent),
 	schemaVersion: 1,
 	subject: "id",
 	protect: encrypted(),
+} as const;
+
+const patients = makePgRepository({
+	...patientSource,
 	initial: (): Chart => ({ name: "", diagnosis: "", notes: [] }),
 	evolve: (chart, event: PatientEvent): Chart =>
 		event._tag === "Admitted"
@@ -117,6 +121,15 @@ const describeRead = (record: AccessRecord): string => {
 };
 
 const program = Effect.gen(function* () {
+	const policy = definePolicy({
+		categories: {
+			name: { protection: "encrypted" },
+			health: { protection: "encrypted", reads: "recorded" },
+		},
+	});
+
+	yield* checkPolicy(policy, { sources: [patientSource], access: {} });
+
 	yield* installPgEventStore();
 	yield* installPgSubjectKeys();
 	yield* installPgSubjectAccess();

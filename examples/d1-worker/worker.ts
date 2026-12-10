@@ -9,6 +9,8 @@
  */
 import {
 	CommandBus,
+	checkPolicy,
+	definePolicy,
 	defineProjection,
 	emptyMetadata,
 	on,
@@ -147,6 +149,16 @@ const BusLive = makeBatchCommandBusLayer<
 });
 
 const app = (env: Env) => {
+	const policy = definePolicy({
+		categories: { name: { protection: "encrypted" } },
+	});
+
+	Effect.runSync(
+		checkPolicy(policy, {
+			sources: [{ ...customerSource, snapshots: { codec: CustomerState } }],
+		}),
+	);
+
 	const wrap = layerLocalKeyWrap(
 		Config.succeed(Redacted.make(env.MASTER_KEY)),
 		"master",
