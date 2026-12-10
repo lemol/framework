@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { defineProjection, on } from "@lemol/framework/core";
 import {
+	layerPgQueues,
+	makeCommandQueue,
+	makeProcessManager,
+	react,
+} from "@lemol/framework/distributed-pg";
+import {
 	type PgRepository,
 	installPgEventStore,
 	installSchema,
@@ -34,6 +40,7 @@ import {
 import { Context, Effect, Layer, Result } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import {
+	ChangeEmail,
 	type CustomerCommand,
 	customerWorkflows,
 	withoutIdAndAt,
@@ -110,6 +117,7 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 					),
 					Layer.provideMerge(layerPgSubjectKeys()),
 					Layer.provideMerge(wrapLayer),
+					Layer.provideMerge(Layer.orDie(layerPgQueues())),
 				),
 			);
 
@@ -325,6 +333,43 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 			).toEqual([
 				["dispatch", "dr-7", { aggregate: ["Customer", "cus-1"] }],
 				["projector", null, { aggregate: ["Customer", "cus-1"] }],
+			]);
+		});
+
+		it("records nothing for a process manager by default, and its reads when turned on", async () => {
+			// Each run follows the log from its start, under a name of its own.
+			const exercise = (name: string) =>
+				Effect.gen(function* () {
+					const queue = yield* makeCommandQueue({ commands: ChangeEmail });
+					const manager = yield* makeProcessManager({
+						name,
+						queue,
+						on: [
+							react<CustomerEvent, CustomerCommand>(source, {
+								CustomerRegistered: () => [],
+							}),
+						],
+					});
+
+					yield* manager.catchUp;
+
+					return yield* accesses({});
+				});
+
+			const quiet = await node();
+
+			await quiet.run(seed);
+
+			expect(await quiet.run(exercise("quiet"))).toEqual([]);
+
+			const recording = await node({ record: { processManagers: true } });
+			const records = await recording.run(exercise("recording"));
+
+			expect(
+				records.map((record) => [record.kind, record.subject, record.what]),
+			).toEqual([
+				["process-manager", "cus-1", { aggregate: ["Customer", "cus-1"] }],
+				["process-manager", "cus-2", { aggregate: ["Customer", "cus-2"] }],
 			]);
 		});
 
