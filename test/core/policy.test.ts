@@ -1,0 +1,460 @@
+import { describe, expect, test } from "bun:test";
+import { Cause, Effect, Exit, Schema } from "effect";
+import {
+	checkPolicy,
+	definePolicy,
+	notPersonal,
+	PersonalDeclarationError,
+	type PolicyFinding,
+	PolicyViolation,
+	personal,
+	policyFindings,
+} from "../../src/core";
+
+const policy = definePolicy({
+	strict: true,
+	categories: {
+		name: { protection: "either", failureText: "safe" },
+		contact: { protection: "either", failureText: "safe" },
+		health: { protection: "encrypted", reads: "recorded", special: true },
+		"card-verification": { forbidden: true },
+	},
+});
+
+const sourceOf = (events: Schema.Top, extra: object = {}) => ({
+	aggregateType: "Patient",
+	events: events as Schema.Codec<any, Schema.Json>,
+	schemaVersion: 1,
+	subject: "id",
+	...extra,
+});
+
+const declaredId = notPersonal(Schema.String);
+
+const failureOf = (
+	effect: Effect.Effect<void, unknown>,
+): PolicyViolation | PersonalDeclarationError | undefined => {
+	const exit = Effect.runSyncExit(effect);
+
+	if (Exit.isSuccess(exit)) return undefined;
+
+	return Cause.squash(exit.cause) as PolicyViolation | PersonalDeclarationError;
+};
+
+describe("definePolicy", () => {
+	test("keeps the categories it is given, including ones of the application's own", () => {
+		const own = definePolicy({
+			categories: {
+				"loyalty-tier": { protection: "none" },
+				"card-verification": { forbidden: true },
+			},
+		});
+
+		expect(own.strict).toBe(false);
+		expect(Object.keys(own.categories)).toEqual([
+			"loyalty-tier",
+			"card-verification",
+		]);
+		expect(own.categories["card-verification"]?.forbidden).toBe(true);
+	});
+
+	test("takes the whole per-category shape", () => {
+		const full = definePolicy({
+			erasure: "allowed",
+			categories: {
+				health: {
+					protection: "encrypted",
+					failureText: "safe",
+					reads: "recorded",
+					retention: { required: true, minimum: "6 years" },
+					erasure: "deferred",
+					special: true,
+				},
+				ledger: { protection: "redacted-by-us", erasure: "never" },
+			},
+		});
+
+		expect(full.erasure).toBe("allowed");
+		expect(full.categories.health).toEqual({
+			protection: "encrypted",
+			failureText: "safe",
+			reads: "recorded",
+			retention: { required: true, minimum: "6 years" },
+			erasure: "deferred",
+			special: true,
+		});
+		expect(full.categories.ledger?.protection).toBe("redacted-by-us");
+	});
+
+	test("refuses a forbidden category that also states requirements", () => {
+		expect(() =>
+			definePolicy({
+				categories: {
+					"card-verification": { forbidden: true, protection: "encrypted" },
+				},
+			}),
+		).toThrow(/card-verification.*forbidden/);
+	});
+
+	test("refuses a setting it does not know", () => {
+		expect(() =>
+			definePolicy({
+				categories: { name: { failureText: "brief" as "safe" } },
+			}),
+		).toThrow(/name.*failureText/);
+
+		expect(() =>
+			definePolicy({
+				categories: { name: { reads: "sometimes" as "recorded" } },
+			}),
+		).toThrow(/name.*reads/);
+
+		expect(() =>
+			definePolicy({
+				categories: { name: { erasure: "maybe" as "allowed" } },
+			}),
+		).toThrow(/name.*erasure/);
+
+		expect(() =>
+			definePolicy({ erasure: "maybe" as "allowed", categories: {} }),
+		).toThrow(/erasure/);
+
+		expect(() =>
+			definePolicy({ categories: { name: { protection: "" } } }),
+		).toThrow(/name.*protection/);
+
+		expect(() =>
+			definePolicy({
+				categories: {
+					name: { retention: { minimum: "soon" as "1 days" } },
+				},
+			}),
+		).toThrow(/name.*retention/);
+
+		expect(() => definePolicy({ categories: { "": {} } })).toThrow(
+			/category name/,
+		);
+	});
+});
+
+describe("checkPolicy: completeness in strict mode", () => {
+	const cases = [
+		["string", Schema.String, "hello"],
+		["record", Schema.Record(Schema.String, Schema.Number), {}],
+		["unknown JSON", Schema.Json, null],
+		["unknown", Schema.Unknown, null],
+	] as const;
+
+	for (const [kind, field, erased] of cases) {
+		test(`an undeclared ${kind} field fails, naming source, event, path and rule`, () => {
+			const Admitted = Schema.TaggedStruct("PatientAdmitted", {
+				id: declaredId,
+				note: field,
+			});
+
+			const findings = policyFindings(policy, {
+				sources: [sourceOf(Admitted)],
+			});
+
+			expect(findings).toEqual([
+				expect.objectContaining({
+					rule: "undeclared-field",
+					source: "Patient",
+					schema: "events",
+					event: "PatientAdmitted",
+					path: "note",
+				}),
+			]);
+
+			const error = failureOf(
+				checkPolicy(policy, { sources: [sourceOf(Admitted)] }),
+			);
+
+			expect(error).toBeInstanceOf(PolicyViolation);
+			expect((error as PolicyViolation).findings).toEqual(findings);
+			expect(error?.message).toContain('Patient.PatientAdmitted "note"');
+		});
+
+		test(`an undeclared ${kind} field passes once declared personal`, () => {
+			const Admitted = Schema.TaggedStruct("PatientAdmitted", {
+				id: declaredId,
+				note: personal(field as Schema.Top, { category: "health", erased }),
+			});
+
+			expect(policyFindings(policy, { sources: [sourceOf(Admitted)] })).toEqual(
+				[],
+			);
+		});
+
+		test(`an undeclared ${kind} field passes once declared not personal`, () => {
+			const Admitted = Schema.TaggedStruct("PatientAdmitted", {
+				id: declaredId,
+				note: notPersonal(field as Schema.Top),
+			});
+
+			expect(
+				Exit.isSuccess(
+					Effect.runSyncExit(
+						checkPolicy(policy, { sources: [sourceOf(Admitted)] }),
+					),
+				),
+			).toBe(true);
+		});
+	}
+
+	test("outside strict mode an undeclared field is not a finding", () => {
+		const lenient = definePolicy({ categories: policy.categories });
+
+		const Admitted = Schema.TaggedStruct("PatientAdmitted", {
+			id: Schema.String,
+			note: Schema.String,
+		});
+
+		expect(policyFindings(lenient, { sources: [sourceOf(Admitted)] })).toEqual(
+			[],
+		);
+	});
+
+	test("fields that hold no free text need no declaration", () => {
+		const Measured = Schema.TaggedStruct("PatientMeasured", {
+			id: declaredId,
+			kind: Schema.Literals(["weight", "height"]),
+			value: Schema.Number,
+			fasting: Schema.Boolean,
+			at: Schema.Date,
+		});
+
+		expect(
+			policyFindings(policy, {
+				sources: [sourceOf(Schema.toCodecJson(Measured))],
+			}),
+		).toEqual([]);
+	});
+
+	test("walks nested structs, arrays, optional fields, unions and transformations", () => {
+		const Admitted = Schema.TaggedStruct("PatientAdmitted", {
+			id: declaredId,
+			ward: Schema.Struct({ name: Schema.String, bed: Schema.Number }),
+			tags: Schema.Array(Schema.String),
+			pair: Schema.Tuple([Schema.Number, Schema.String]),
+			nickname: Schema.optional(Schema.String),
+			"a.b": Schema.String,
+			packed: Schema.fromJsonString(Schema.Struct({ inner: Schema.String })),
+			declaredWhole: notPersonal(Schema.Struct({ inner: Schema.String })),
+		});
+
+		const Discharged = Schema.TaggedStruct("PatientDischarged", {
+			id: declaredId,
+			reason: Schema.String,
+		});
+
+		const findings = policyFindings(policy, {
+			sources: [sourceOf(Schema.Union([Admitted, Discharged]))],
+		});
+
+		expect(
+			findings.map((finding) => `${finding.event} ${finding.path}`),
+		).toEqual([
+			"PatientAdmitted ward.name",
+			"PatientAdmitted tags[]",
+			"PatientAdmitted pair.1",
+			"PatientAdmitted nickname",
+			"PatientAdmitted a\\.b",
+			"PatientAdmitted packed.inner",
+			"PatientDischarged reason",
+		]);
+	});
+
+	test("a field declared optional and not personal is declared", () => {
+		const Admitted = Schema.TaggedStruct("PatientAdmitted", {
+			id: declaredId,
+			nickname: Schema.optional(notPersonal(Schema.String)),
+			alias: notPersonal(Schema.optional(Schema.String)),
+			code: notPersonal(Schema.String.check(Schema.isMinLength(1))),
+		});
+
+		expect(policyFindings(policy, { sources: [sourceOf(Admitted)] })).toEqual(
+			[],
+		);
+	});
+
+	test("a recursive schema reports a field once", () => {
+		interface Note {
+			readonly text: string;
+			readonly replies: ReadonlyArray<Note>;
+		}
+
+		const Note: Schema.Codec<Note> = Schema.Struct({
+			text: Schema.String,
+			replies: Schema.Array(Schema.suspend((): Schema.Codec<Note> => Note)),
+		});
+
+		const Annotated = Schema.TaggedStruct("PatientAnnotated", {
+			id: declaredId,
+			note: Note,
+		});
+
+		expect(
+			policyFindings(policy, { sources: [sourceOf(Annotated)] }).map(
+				(finding) => finding.path,
+			),
+		).toEqual(["note.text"]);
+	});
+
+	test("checks the snapshot codec as well, naming it", () => {
+		const Admitted = Schema.TaggedStruct("PatientAdmitted", {
+			id: declaredId,
+		});
+
+		const State = Schema.Struct({ id: declaredId, summary: Schema.String });
+
+		const findings = policyFindings(policy, {
+			sources: [sourceOf(Admitted, { snapshots: { codec: State } })],
+		});
+
+		expect(findings).toEqual([
+			expect.objectContaining({
+				rule: "undeclared-field",
+				source: "Patient",
+				schema: "snapshot",
+				event: "",
+				path: "summary",
+			}),
+		]);
+		expect(findings[0]?.message).toContain('Patient snapshot "summary"');
+	});
+});
+
+describe("checkPolicy: categories", () => {
+	test("a declared category with no entry in the policy fails", () => {
+		const Admitted = Schema.TaggedStruct("PatientAdmitted", {
+			id: declaredId,
+			ward: personal(Schema.String, { category: "location", erased: "" }),
+			tier: personal(Schema.String, {
+				category: { name: "loyalty-tier", special: false },
+				erased: "",
+			}),
+		});
+
+		const findings = policyFindings(policy, { sources: [sourceOf(Admitted)] });
+
+		expect(findings).toEqual([
+			expect.objectContaining({
+				rule: "unknown-category",
+				source: "Patient",
+				schema: "events",
+				event: "PatientAdmitted",
+				path: "ward",
+				category: "location",
+			}),
+			expect.objectContaining({
+				rule: "unknown-category",
+				path: "tier",
+				category: "loyalty-tier",
+			}),
+		]);
+		expect(findings[0]?.message).toContain("location");
+	});
+
+	test("a category of the application's own with an entry passes", () => {
+		const own = definePolicy({
+			strict: true,
+			categories: { "loyalty-tier": { protection: "none" } },
+		});
+
+		const Joined = Schema.TaggedStruct("MemberJoined", {
+			id: declaredId,
+			tier: personal(Schema.String, {
+				category: { name: "loyalty-tier", special: false },
+				erased: "",
+			}),
+		});
+
+		expect(policyFindings(own, { sources: [sourceOf(Joined)] })).toEqual([]);
+	});
+
+	test("a forbidden category fails whatever the wiring", () => {
+		const cvc = personal(Schema.String, {
+			category: { name: "card-verification", special: false },
+			erased: "",
+		});
+
+		const Paid = Schema.TaggedStruct("PaymentTaken", {
+			id: declaredId,
+			cvc,
+		});
+
+		const State = Schema.Struct({ id: declaredId, lastCvc: cvc });
+
+		const protect = { _tag: "Protection", bind: () => ({}) } as never;
+
+		for (const extra of [
+			{},
+			{ protect },
+			{ snapshots: { codec: State }, protect },
+		]) {
+			const findings = policyFindings(policy, {
+				sources: [sourceOf(Paid, extra)],
+			});
+
+			expect(findings).toContainEqual(
+				expect.objectContaining({
+					rule: "forbidden-category",
+					source: "Patient",
+					schema: "events",
+					event: "PaymentTaken",
+					path: "cvc",
+					category: "card-verification",
+				}),
+			);
+		}
+
+		const withSnapshot = policyFindings(policy, {
+			sources: [sourceOf(Paid, { snapshots: { codec: State }, protect })],
+		});
+
+		expect(withSnapshot).toContainEqual(
+			expect.objectContaining({
+				rule: "forbidden-category",
+				schema: "snapshot",
+				path: "lastCvc",
+			}),
+		);
+		expect(
+			withSnapshot.every((finding) => finding.rule === "forbidden-category"),
+		).toBe(true);
+	});
+
+	test("every finding is reported at once, in one failure", () => {
+		const Admitted = Schema.TaggedStruct("PatientAdmitted", {
+			id: declaredId,
+			note: Schema.String,
+			ward: personal(Schema.String, { category: "location", erased: "" }),
+		});
+
+		const error = failureOf(
+			checkPolicy(policy, { sources: [sourceOf(Admitted)] }),
+		) as PolicyViolation;
+
+		expect(error._tag).toBe("PolicyViolation");
+		expect(
+			error.findings.map((finding: PolicyFinding) => finding.rule),
+		).toEqual(["undeclared-field", "unknown-category"]);
+		expect(error.message).toContain("undeclared-field");
+		expect(error.message).toContain("unknown-category");
+	});
+
+	test("a declaration the walk refuses fails as it does elsewhere", () => {
+		const Admitted = Schema.TaggedStruct("PatientAdmitted", {
+			ward: personal(Schema.String, { category: "name", erased: "" }),
+		});
+
+		const error = failureOf(
+			checkPolicy(policy, {
+				sources: [sourceOf(Admitted, { subject: undefined })],
+			}),
+		);
+
+		expect(error).toBeInstanceOf(PersonalDeclarationError);
+	});
+});

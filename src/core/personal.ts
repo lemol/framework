@@ -254,40 +254,45 @@ interface WalkState {
 
 const checkAnnotationsOf = (
 	check: unknown,
-): Record<string, PersonalOptions<unknown> | undefined> | undefined =>
+): Record<string, unknown> | undefined =>
 	(check as { annotations?: unknown } | undefined)?.annotations as
-		| Record<string, PersonalOptions<unknown> | undefined>
+		| Record<string, unknown>
 		| undefined;
 
-const readDeclaration = (
-	ast: SchemaAST.AST,
-): PersonalOptions<unknown> | undefined => {
-	const fromCheck = SchemaAST.resolveAt<PersonalOptions<unknown>>(
-		personalAnnotationKey,
-	)(ast);
+/**
+ * Read an annotation wherever effect puts it: on the node, on the last check,
+ * buried in an earlier check, and on the key.
+ */
+const readAnnotation = <A>(ast: SchemaAST.AST, key: string): A | undefined => {
+	const fromCheck = SchemaAST.resolveAt<A>(key)(ast);
 
 	if (fromCheck !== undefined) return fromCheck;
 
 	if (ast.checks !== undefined) {
 		for (let index = ast.checks.length - 1; index >= 0; index--) {
-			const buried = checkAnnotationsOf(ast.checks[index])?.[
-				personalAnnotationKey
-			];
+			const buried = checkAnnotationsOf(ast.checks[index])?.[key];
 
-			if (buried !== undefined) return buried;
+			if (buried !== undefined) return buried as A;
 		}
 	}
 
-	const direct = ast.annotations?.[personalAnnotationKey];
+	const direct = (ast.annotations as Record<string, unknown> | undefined)?.[
+		key
+	];
 
-	if (direct !== undefined) return direct;
+	if (direct !== undefined) return direct as A;
 
 	const keyed = ast.context?.annotations as unknown as
-		| Record<string, PersonalOptions<unknown> | undefined>
+		| Record<string, unknown>
 		| undefined;
 
-	return keyed?.[personalAnnotationKey];
+	return keyed?.[key] as A | undefined;
 };
+
+const readDeclaration = (
+	ast: SchemaAST.AST,
+): PersonalOptions<unknown> | undefined =>
+	readAnnotation<PersonalOptions<unknown>>(ast, personalAnnotationKey);
 
 const literalTagOf = (ast: SchemaAST.AST): string | undefined => {
 	if (ast._tag !== "Objects") return undefined;
@@ -705,6 +710,187 @@ export const declaredPersonalFields = (
 	walkNode(root, "", "", state, fields);
 
 	return fields;
+};
+
+/** A field that could hold free text or an identifier and states no decision. */
+export interface UndeclaredField {
+	readonly event: string;
+	readonly path: string;
+}
+
+const jsonRepresentations: ReadonlySet<string> = new Set([
+	"effect/schema/Json",
+	"effect/schema/MutableJson",
+]);
+
+const isUnknownJson = (ast: SchemaAST.AST): boolean => {
+	if (ast._tag !== "Declaration") return false;
+
+	const representation = (
+		ast.annotations as { representation?: { id?: unknown } } | undefined
+	)?.representation;
+
+	return (
+		typeof representation?.id === "string" &&
+		jsonRepresentations.has(representation.id)
+	);
+};
+
+interface UndeclaredState {
+	readonly event: string;
+	readonly hasEvent: boolean;
+	readonly ancestors: Set<SchemaAST.AST>;
+}
+
+const eventStateOf = (
+	ast: SchemaAST.AST,
+	state: UndeclaredState,
+): UndeclaredState => {
+	if (state.hasEvent) return state;
+
+	const tag = literalTagOf(peekSuspend(ast));
+
+	return tag === undefined ? state : { ...state, event: tag, hasEvent: true };
+};
+
+const walkUndeclared = (
+	ast: SchemaAST.AST,
+	path: string,
+	state: UndeclaredState,
+	found: Array<UndeclaredField>,
+): void => {
+	if (
+		readDeclaration(ast) !== undefined ||
+		readAnnotation<true>(ast, notPersonalAnnotationKey) !== undefined ||
+		state.ancestors.has(ast)
+	) {
+		return;
+	}
+
+	const report = (): void => {
+		found.push({ event: state.event, path });
+	};
+
+	state.ancestors.add(ast);
+
+	try {
+		switch (ast._tag) {
+			case "String":
+			case "TemplateLiteral":
+			case "Unknown":
+			case "Any":
+			case "ObjectKeyword": {
+				report();
+
+				return;
+			}
+
+			case "Declaration": {
+				if (isUnknownJson(ast)) {
+					report();
+
+					return;
+				}
+
+				for (const parameter of ast.typeParameters) {
+					walkUndeclared(parameter, path, state, found);
+				}
+
+				return;
+			}
+
+			case "Objects": {
+				if (ast.indexSignatures.length > 0) {
+					report();
+
+					return;
+				}
+
+				for (const signature of ast.propertySignatures) {
+					walkUndeclared(
+						signature.type,
+						joinPath(path, String(signature.name)),
+						eventStateOf(signature.type, state),
+						found,
+					);
+				}
+
+				return;
+			}
+
+			case "Arrays": {
+				ast.elements.forEach((element, index) => {
+					walkUndeclared(element, joinPath(path, String(index)), state, found);
+				});
+
+				for (const rest of ast.rest) {
+					walkUndeclared(rest, arrayElementPath(path), state, found);
+				}
+
+				return;
+			}
+
+			case "Union": {
+				for (const member of ast.types) {
+					walkUndeclared(member, path, eventStateOf(member, state), found);
+				}
+
+				return;
+			}
+
+			case "Suspend": {
+				walkUndeclared(ast.thunk(), path, state, found);
+
+				return;
+			}
+
+			default: {
+				return;
+			}
+		}
+	} finally {
+		state.ancestors.delete(ast);
+	}
+};
+
+/**
+ * Walk a codec and answer every field that could hold free text or an
+ * identifier — a string, a record, unknown JSON — and is declared neither
+ * `personal(…)` nor `notPersonal(…)`. A declaration on a node covers
+ * everything beneath it. The walk passes through what `personalFields`
+ * passes through and names paths as it does; a field is reported once, at
+ * the first path that reaches it, and a recursive schema is not followed
+ * back into itself.
+ */
+export const undeclaredFields = (
+	codec: Schema.Top,
+): ReadonlyArray<UndeclaredField> => {
+	const found: Array<UndeclaredField> = [];
+	const resolved = peekSuspend(codec.ast);
+	const tag = literalTagOf(resolved);
+
+	walkUndeclared(
+		codec.ast,
+		"",
+		{
+			event: tag ?? identifierOf(resolved),
+			hasEvent: tag !== undefined,
+			ancestors: new Set<SchemaAST.AST>(),
+		},
+		found,
+	);
+
+	const seen = new Set<string>();
+
+	return found.filter((field) => {
+		const key = `${field.event}\u0000${field.path}`;
+
+		if (seen.has(key)) return false;
+
+		seen.add(key);
+
+		return true;
+	});
 };
 
 /** A source whose personal data is described: an event source plus the subject it states once. */

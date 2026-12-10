@@ -23,6 +23,13 @@ depends_on: [33, 34, 38, 43, 39]
 
 Record the choices in this task before building.
 
+**Decisions.**
+- A failed check stops the start: `checkPolicy` fails with `PolicyViolation`, which carries every finding at once, not the first. It does not differ by environment; the framework reads no environment. An application that wants a warning somewhere catches `PolicyViolation` there and logs its findings; that is its decision, written in its own code. `policyFindings` answers the same findings as a value, for a test or a report.
+- A finding is one shape for every check, built-in or the application's own: `rule` (a name, e.g. `undeclared-field`, `unknown-category`, `forbidden-category`; later checks add their own), `source` (the aggregate type, or the projection, queue or read model's name), `schema` (`events` or `snapshot`, and later `projection`, `queue`, `read-model`), `event` (the event's tag; empty for a snapshot), `path` (as `personalFields` writes it), `category` when there is one, and `message`, a sentence naming all of them.
+- A forbidden category is refused wherever it is declared, whatever the source's wiring, and a forbidden entry states nothing else.
+- Strict mode asks for a decision on every string, record, and unknown JSON (`Schema.Json`, `Unknown`, `Any`, `object`) reached through structs, arrays, tuples, unions, optional fields, suspensions and transformations; a declaration — `personal` or `notPersonal` — on a node covers everything beneath it. Literals, numbers, booleans and opaque types such as `Date` hold no free text and need none.
+- The words: the guide says "helps implement" and names clauses; it never says "compliant", "validated" or "anonymised".
+
 **Tests first.**
 - Under a policy that requires health data encrypted, a source with a health field and no encryption fails, naming the path; the same source wired with it passes.
 - A schema with a field in a forbidden category fails whatever its wiring.
