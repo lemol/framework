@@ -2,6 +2,9 @@
 title: Retention rules end data on a schedule, an erasure waits for a duty to keep,
   and a hold stops both
 depends_on: [9, 32, 37]
+group: Retention and privacy
+completed_at: 2026-12-10T13:09:56Z
+outcome: completed
 ---
 **Why.** Data kept "no longer than necessary" (GDPR Art. 5(1)(e)) needs something that ends it without a person asking; PCI DSS wants a retention and disposal policy that is carried out (3.2.1), and COPPA now a written schedule. Other rules pull the other way: tax and financial records are kept for years, HIPAA has no erasure at all, and 21 CFR Part 11 and SEC rule 17a-4 forbid obscuring a record while it must be kept. An erasure request that meets a duty to keep is lawful to defer (Art. 17(3)(b)), and one that meets a dispute is lawful to refuse for its duration (Art. 17(3)(e)). Today the framework can neither expire anything nor stop an erasure it should not make.
 
@@ -85,3 +88,15 @@ Ship it as `examples/pg-retention/main.ts`, on a test clock: three customers —
 **Done when.** Data ends by rule without anyone asking, an erasure waits for a duty to keep, and a hold stops both, and `bun run check` passes.
 
 **Out of scope.** Deciding the periods; retention of backups; holds on read models.
+
+## Comments
+
+### @agent at 2026-12-10 13:09:55 +00:00
+
+Done in 4 slices (split by the splitter, split#1):
+- retention-rule     Retention rule types, evaluation and describePersonalData  landed 73f07e3
+- retention-sweeper  Sweeper and retentionDue on every store                    landed a5b2d6b
+- retention-minimum  Minimum keep: deferral and ledger states                   landed c3b8c38
+- retention-holds    Holds, the pg-retention example and README                 this change
+
+run 01M9FDDFV28C844XY00V113PG8
