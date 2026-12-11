@@ -1007,12 +1007,136 @@ describe("consumerUnderPrivacy", () => {
 			["failure-text", "health", "full"],
 		]);
 
-		// Started again, at the same place, with nothing given.
-		const quiet = consumerUnder(settings, [examined]);
-		const answer = Effect.runSync(quiet.resolve());
+		// Started again with nothing given.
+		const answer = Effect.runSync(loud.resolve());
 
 		expect(answer.failureText).toBe("safe");
 		expect(overridesOf(settings)).toEqual([]);
+	});
+
+	test("two consumers at one place each keep what they set, in either order, until each closes", () => {
+		const reason = "approved incident sink";
+
+		/** The failure-text overrides at `visits`, as `[value, reason]`. */
+		const listed = (settings: ReturnType<typeof settingsOf>) =>
+			overridesOf(settings)
+				.filter((entry) => entry.setting === "failure-text")
+				.map((entry) => [entry.value, entry.reason]);
+
+		const build = (settings: ReturnType<typeof settingsOf>) =>
+			consumerUnderPrivacy({
+				place: "visits",
+				kind: "subscription",
+				sources: [examined],
+				aggregateIds: makeAggregateIdFormatter(),
+			}).pipe(Effect.provideService(PrivacySettings, settings));
+
+		// The loud one first, then a quiet one at the same place.
+		const first = settingsOf(gdpr());
+
+		Effect.runSync(
+			Effect.scoped(
+				Effect.gen(function* () {
+					const loud = yield* build(first);
+
+					yield* loud.resolve({
+						failureText: "full",
+						failureTextReason: reason,
+					});
+
+					yield* Effect.scoped(
+						Effect.gen(function* () {
+							const quiet = yield* build(first);
+
+							expect((yield* quiet.resolve()).failureText).toBe("safe");
+							expect(listed(first)).toEqual([["full", reason]]);
+							expect(first.consumers()).toHaveLength(2);
+						}),
+					);
+
+					// The quiet one closed: the loud one's is still on record.
+					expect(listed(first)).toEqual([["full", reason]]);
+					expect(first.consumers()).toHaveLength(1);
+				}),
+			),
+		);
+
+		expect(listed(first)).toEqual([]);
+		expect(first.consumers()).toEqual([]);
+
+		// The quiet one first, then the loud one; the loud one closes first.
+		const second = settingsOf(gdpr());
+
+		Effect.runSync(
+			Effect.scoped(
+				Effect.gen(function* () {
+					const quiet = yield* build(second);
+
+					yield* quiet.resolve();
+
+					yield* Effect.scoped(
+						Effect.gen(function* () {
+							const loud = yield* build(second);
+
+							yield* loud.resolve({
+								failureText: "full",
+								failureTextReason: reason,
+							});
+
+							// The quiet one runs again: the loud one's stays.
+							yield* quiet.resolve({ failureText: "safe" });
+
+							expect(listed(second)).toEqual(
+								expect.arrayContaining([
+									["full", reason],
+									["safe", undefined],
+								]),
+							);
+							expect(listed(second)).toHaveLength(2);
+						}),
+					);
+
+					expect(listed(second)).toEqual([["safe", undefined]]);
+					expect(second.consumers()).toHaveLength(1);
+				}),
+			),
+		);
+
+		expect(listed(second)).toEqual([]);
+	});
+
+	test("answers again once a source it reads by name alone is built with a declared field, the same options and all", () => {
+		const settings = settingsOf(gdpr());
+		const consumer = consumerUnder(settings, [{ aggregateType: "Visit" }]);
+
+		// Visit, as built first, declares nothing.
+		expect(Exit.isSuccess(placed(source("Visit", Counted), settings))).toBe(
+			true,
+		);
+
+		const before = Effect.runSync(consumer.resolve());
+
+		expect([before.failureText, before.aggregateIds.mode]).toEqual([
+			"full",
+			"plain",
+		]);
+
+		// A later version of Visit declares an email.
+		expect(
+			Exit.isSuccess(
+				placed(
+					source("Visit", Registered, { protect: encryptedStandIn }),
+					settings,
+				),
+			),
+		).toBe(true);
+
+		const after = Effect.runSync(consumer.resolve());
+
+		expect([after.failureText, after.aggregateIds.mode]).toEqual([
+			"safe",
+			"hashed",
+		]);
 	});
 
 	test("holds a source it knows by name alone, and no sources at all, as declared", () => {
@@ -1047,14 +1171,31 @@ describe("consumerUnderPrivacy", () => {
 
 		// Stated stricter, kept and listed.
 		const omitted = Effect.runSync(
-			consumerUnder(
-				settings,
-				[examined],
-				makeAggregateIdFormatter({ aggregateId: "omit" }),
-			).resolve(),
+			Effect.scoped(
+				Effect.flatMap(
+					consumerUnderPrivacy({
+						place: "visits",
+						kind: "subscription",
+						sources: [examined],
+						aggregateIds: makeAggregateIdFormatter({ aggregateId: "omit" }),
+					}),
+					(consumer) => consumer.resolve(),
+				),
+			).pipe(Effect.provideService(PrivacySettings, settings)),
 		);
 
 		expect(omitted.aggregateIds.mode).toBe("omit");
+		// Listed while it was in force; its scope closed, it is gone.
+		expect(overridesOf(settings)).toEqual([]);
+
+		const kept = consumerUnder(
+			settings,
+			[examined],
+			makeAggregateIdFormatter({ aggregateId: "omit" }),
+		);
+
+		Effect.runSync(kept.resolve());
+
 		expect(overridesOf(settings)).toMatchObject([
 			{ setting: "spans.aggregate-id", value: "omit", place: "visits" },
 		]);
@@ -1086,13 +1227,12 @@ describe("consumerUnderPrivacy", () => {
 		);
 
 		expect(plain.aggregateIds.mode).toBe("plain");
-		expect(overridesOf(settings)).toMatchObject([
-			{
-				setting: "spans.aggregate-id",
-				value: "plain",
-				place: "visits",
-				reason,
-			},
+		// Beside the one still in force that omits them.
+		expect(
+			overridesOf(settings).map((entry) => [entry.value, entry.reason]),
+		).toEqual([
+			["omit", undefined],
+			["plain", reason],
 		]);
 	});
 
@@ -1182,17 +1322,32 @@ describe("the protection a consumer reads a source through", () => {
 	const keptStandIn = named("kept-apart");
 	const reader = named("reader");
 
-	const reading = (opens: ReadonlyArray<string>) =>
+	/** What the reader was last told it cannot open. */
+	let deferred: ReadonlyMap<string, string> | undefined;
+
+	const reading = (
+		opens: ReadonlyArray<string>,
+		lacks?: PrivacyProtections["lacks"],
+	) =>
 		settingsOf(gdpr(), {
 			apply: (name) => (name === "encrypted" ? encryptedStandIn : undefined),
-			read: (names) => {
+			read: (names, unavailable) => {
+				deferred = unavailable;
+
 				const known = names.filter((name) => opens.includes(name));
 
 				return known.length === 0
 					? undefined
 					: { protect: reader, opens: known };
 			},
+			lacks,
 		});
+
+	/** No synchronous keys: `encrypted` cannot be opened on SQLite's synchronous face. */
+	const noSyncKeys: PrivacyProtections["lacks"] = (name, face) =>
+		name === "encrypted" && face === "syncTransform"
+			? "SyncSubjectKeys"
+			: undefined;
 
 	const registered = {
 		aggregateType: "Customer",
@@ -1239,5 +1394,55 @@ describe("the protection a consumer reads a source through", () => {
 		expect(violation(readThrough(settings)).message).toContain(
 			"states kept-apart, which the consumer cannot open",
 		);
+	});
+
+	test("leaves a form it cannot open on the consumer's face to the read, and refuses only where it can open none, or the one the repository writes", () => {
+		const sync = (settings: ReturnType<typeof settingsOf>) =>
+			Effect.runSyncExit(
+				settings.readerProtection(registered, "syncTransform"),
+			);
+
+		// Kept apart can still be read: the reader, told encrypted cannot.
+		const both = reading(["encrypted", "kept-apart"], noSyncKeys);
+
+		expect(sync(both)).toEqual(Exit.succeed(reader));
+		expect([...(deferred ?? new Map())]).toEqual([
+			["encrypted", "SyncSubjectKeys"],
+		]);
+
+		// The effectful face lacks nothing.
+		expect(readThrough(both)).toEqual(Exit.succeed(reader));
+		expect(deferred?.size).toBe(0);
+
+		// Nothing it could read: refused at build, naming what to provide.
+		const sealedOnly = reading(["encrypted"], noSyncKeys);
+
+		expect(violation(sync(sealedOnly)).message).toContain("SyncSubjectKeys");
+
+		// The repository took encrypted from the preset: the consumer has to open it.
+		const taken = reading(["encrypted", "kept-apart"], noSyncKeys);
+
+		expect(Exit.isSuccess(placed(source("Customer", Registered), taken))).toBe(
+			true,
+		);
+		expect(rulesOf(violation(sync(taken)).findings)).toEqual([
+			["protection", "Customer", "", "GDPR Art. 32(1)(a)"],
+		]);
+		expect(violation(sync(taken)).message).toContain(
+			"through encrypted from gdpr, which layerPrivacy was not given SyncSubjectKeys",
+		);
+
+		// One that keeps its values apart asks nothing the layer lacks.
+		const kept = reading(["encrypted", "kept-apart"], noSyncKeys);
+
+		expect(
+			Exit.isSuccess(
+				placed(
+					source("Customer", Registered, { protect: named("kept-apart") }),
+					kept,
+				),
+			),
+		).toBe(true);
+		expect(sync(kept)).toEqual(Exit.succeed(reader));
 	});
 });

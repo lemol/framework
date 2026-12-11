@@ -1,4 +1,5 @@
 /** How the Postgres examples connect, and get a clean schema to work in. */
+import type { ObservabilityOptions } from "@lemol/framework/core";
 import { layerPg as layerBunSql } from "@lemol/framework/eventstore-pg/bun-sql";
 import { layerPg as layerEffectPg } from "@lemol/framework/eventstore-pg/effect-pg";
 import { Effect, Layer } from "effect";
@@ -38,9 +39,16 @@ export const resetSchema = (name: string): Effect.Effect<void, unknown> =>
 		),
 	);
 
-/** A connection pool on that schema, with LISTEN/NOTIFY wake-ups. */
-export const layerSchema = (name: string): Layer.Layer<SqlClient, unknown> =>
+/**
+ * A connection pool on that schema, with LISTEN/NOTIFY wake-ups, and how
+ * its spans name an aggregate.
+ */
+export const layerSchema = (
+	name: string,
+	observability: ObservabilityOptions = {},
+): Layer.Layer<SqlClient, unknown> =>
 	layerPg({
+		...observability,
 		url: databaseUrl,
 		schema: exampleSchema(name),
 		maxConnections: 10,
@@ -49,5 +57,8 @@ export const layerSchema = (name: string): Layer.Layer<SqlClient, unknown> =>
 /** Both: a pool on a schema that starts empty. */
 export const layerExampleDatabase = (
 	schema: string,
+	observability: ObservabilityOptions = {},
 ): Layer.Layer<SqlClient, unknown> =>
-	Layer.unwrap(Effect.as(resetSchema(schema), layerSchema(schema)));
+	Layer.unwrap(
+		Effect.as(resetSchema(schema), layerSchema(schema, observability)),
+	);

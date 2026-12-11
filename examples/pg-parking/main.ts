@@ -10,7 +10,13 @@
  * every other account stays up to date. Once the handler is fixed,
  * `retryParked` applies what waited, in one transaction, and the account
  * follows the log again.
+ *
+ * It runs under `layerPrivacy(gdpr())`, since an account's owner is
+ * declared. The preset would keep failure text safe and hash account ids
+ * in spans; this application weakens both where it is wired, each with
+ * the reason it is allowed to, and `describePrivacy` lists them.
  */
+import { randomBytes } from "node:crypto";
 import { defineProjection, on } from "@lemol/framework/core";
 import {
 	type PgRepository,
@@ -24,10 +30,28 @@ import {
 	makePgCommandBusLayer,
 } from "@lemol/framework/monolith-pg";
 import {
+	describePrivacy,
+	gdpr,
+	layerLocalKeyWrap,
+	layerPrivacy,
+} from "@lemol/framework/privacy";
+import {
+	installPgSubjectKeys,
+	layerPgSubjectKeys,
+} from "@lemol/framework/privacy-pg";
+import {
 	installPgSubscriptions,
 	makePgProjector,
 } from "@lemol/framework/utils-pg";
-import { Context, Effect, Layer, References, Schedule } from "effect";
+import {
+	Config,
+	Context,
+	Effect,
+	Layer,
+	Redacted,
+	References,
+	Schedule,
+} from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import {
 	type Account,
@@ -107,6 +131,23 @@ const format = (rows: ReadonlyArray<{ id: string; balance: string }>) =>
 
 const Bus = PgCommandBus<AccountCommand, AccountError>();
 
+// The operators read a parked balance's error to fix its table: it is
+// Postgres's own message, which names no owner.
+const failureTextReason =
+	"a balance's error is Postgres's own message, which names no owner";
+
+// An account id is the number the bank issues; the owner is the person.
+const aggregateIdReason = "an account id is the bank's number for it";
+
+const Keys = layerPgSubjectKeys().pipe(
+	Layer.provideMerge(
+		layerLocalKeyWrap(
+			Config.succeed(Redacted.make(randomBytes(32).toString("base64"))),
+			"master-1",
+		).pipe(Layer.orDie),
+	),
+);
+
 const App = makePgCommandBusLayer<
 	AccountCommand,
 	AccountError,
@@ -121,13 +162,21 @@ const App = makePgCommandBusLayer<
 			makePgRepository<string, Account, AccountEvent>(accountRepositoryConfig),
 		),
 	),
-	Layer.provideMerge(layerExampleDatabase("example_pg_parking")),
+	// Everything above takes its settings from the preset.
+	Layer.provideMerge(layerPrivacy(gdpr()).pipe(Layer.provideMerge(Keys))),
+	Layer.provideMerge(
+		layerExampleDatabase("example_pg_parking", {
+			aggregateId: "plain",
+			aggregateIdReason,
+		}),
+	),
 );
 
 const program = Effect.gen(function* () {
 	yield* installPgEventStore();
 	yield* installPgCommandBus();
 	yield* installPgSubscriptions();
+	yield* installPgSubjectKeys();
 	yield* installSchema([BALANCES_TABLE_SQL]);
 
 	const bus = yield* Effect.service(Bus);
@@ -157,6 +206,9 @@ const program = Effect.gen(function* () {
 			park: "aggregate",
 			pollInterval: "50 millis",
 			retrySchedule: Schedule.spaced("10 millis"),
+			// Weaker than gdpr()'s safe text: refused at start without it.
+			failureText: "full",
+			failureTextReason,
 		}),
 	);
 	yield* projector.catchUp;
@@ -217,6 +269,23 @@ const program = Effect.gen(function* () {
 
 	yield* say(`    ${format(final)}`);
 
+	yield* say("6. What the preset lets this application weaken, and why");
+
+	const overrides = (yield* describePrivacy()).filter(
+		(entry) => entry.from === "override",
+	);
+
+	for (const entry of overrides) {
+		yield* say(
+			`    ${entry.setting} at ${entry.place}: ${JSON.stringify(entry.value)}, because ${entry.reason}`,
+		);
+	}
+
+	const reasonsAt = (setting: string, place: string) =>
+		overrides
+			.filter((entry) => entry.setting === setting && entry.place === place)
+			.map((entry) => entry.reason);
+
 	const balanceOf = (rows: typeof final, id: string) =>
 		rows.find((row) => row.id === id);
 
@@ -234,6 +303,15 @@ const program = Effect.gen(function* () {
 			balanceOf(after, "carol")?.last_deposit === "25",
 		parkedAfter: (yield* projector.parked).length,
 		final: format(final),
+		failureTextReasoned: reasonsAt("failure-text", "parked_balances").every(
+			(reason) => reason === failureTextReason,
+		),
+		spansReasoned:
+			reasonsAt("spans.aggregate-id", "Account").length > 0 &&
+			reasonsAt("spans.aggregate-id", "Account").every(
+				(reason) => reason === aggregateIdReason,
+			),
+		failureTextListed: reasonsAt("failure-text", "parked_balances").length,
 	};
 });
 
@@ -253,7 +331,10 @@ if (
 	!result.retried ||
 	!result.carolRetried ||
 	result.parkedAfter !== 0 ||
-	result.final !== "alice 110, bob 220, carol 100080"
+	result.final !== "alice 110, bob 220, carol 100080" ||
+	result.failureTextListed === 0 ||
+	!result.failureTextReasoned ||
+	!result.spansReasoned
 ) {
 	throw new Error(`Unexpected outcome: ${JSON.stringify(result)}`);
 }

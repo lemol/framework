@@ -302,6 +302,12 @@ describe("examples", () => {
 
 				expect(result.output).toContain("carol waits with 2 events");
 				expect(result.output).toContain("alice 110, bob 220, carol 100080");
+				expect(result.output).toContain(
+					'failure-text at parked_balances: "full", because',
+				);
+				expect(result.output).toContain(
+					'spans.aggregate-id at Account: "plain", because',
+				);
 				expect(result.exitCode).toBe(0);
 			}, 60_000);
 

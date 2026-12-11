@@ -1,4 +1,5 @@
 import {
+	type ConsumerUnderPrivacy,
 	type DataError,
 	MetricAttributes,
 	Metrics,
@@ -69,6 +70,18 @@ export interface PgProjectorOptions {
 	 * `catchUp` and `rebuild` alike.
 	 */
 	readonly includeArchived?: boolean | undefined;
+	/**
+	 * The projection as a consumer already built over it holds it under the
+	 * preset in force, from `projectionUnderPrivacy`: given, the projector
+	 * registers nothing of its own and runs as that consumer. Every lane of
+	 * a partitioned projector is one consumer, at one place.
+	 */
+	readonly privacy?:
+		| {
+				readonly projection: Projection<any, any>;
+				readonly privacy: ConsumerUnderPrivacy;
+		  }
+		| undefined;
 }
 
 export interface PgProjector<E = never, R = never> extends PgSubscription<
@@ -153,11 +166,15 @@ export const makePgProjector = Effect.fnUntraced(function* <E, R>(
 
 	// Held to the preset in force, if any, before anything else is made: a
 	// source the preset protects is read through its protection.
-	const { projection, privacy } = yield* projectionUnderPrivacy(defined, {
-		place: name,
-		face: "effect",
-		aggregateIds: aggregateIdFormatterOf(client),
-	});
+	const { projection, privacy } = (options.privacy ??
+		(yield* projectionUnderPrivacy(defined, {
+			place: name,
+			face: "effect",
+			aggregateIds: aggregateIdFormatterOf(client),
+		}))) as {
+		readonly projection: Projection<E, R>;
+		readonly privacy: ConsumerUnderPrivacy;
+	};
 
 	// The version's state is the projection's, whatever the checkpoint is
 	// called: the bus knows the projection, not this projector's options.

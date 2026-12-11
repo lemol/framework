@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
+	checkConsumerPrivacy,
 	defineProjection,
 	on,
 	personal,
@@ -466,6 +467,52 @@ describe.skipIf(!pgAvailable)(
 					schema: "projection",
 					path: "failureText",
 				},
+			]);
+		});
+
+		it("under gdpr(), every lane of a partitioned projector is one consumer: registered once, its override listed once", async () => {
+			const node = await under();
+			const reason = "the error tracker is inside the processing agreement";
+
+			const projection = defineProjection({
+				name: `lanes_${crypto.randomUUID().replaceAll("-", "")}`,
+				on: [on(memberSource, { MemberJoined: () => Effect.void })],
+				forget: "nothing to do",
+			});
+
+			const { registered, listed } = await node.run(
+				Effect.scoped(
+					Effect.gen(function* () {
+						const projector = yield* makePartitionedProjector(projection, {
+							partitions: 3,
+						});
+
+						// Each lane's run holds its options to the preset.
+						for (const lane of projector.partitions) {
+							yield* checkConsumerPrivacy(lane, {
+								failureText: "full",
+								failureTextReason: reason,
+							});
+						}
+
+						const settings = yield* PrivacySettings;
+
+						return {
+							registered: settings
+								.consumers()
+								.filter((each) => each.place === projection.name).length,
+							listed: (yield* inForce).filter(
+								(entry) =>
+									entry.from === "override" && entry.place === projection.name,
+							),
+						};
+					}),
+				),
+			);
+
+			expect(registered).toBe(1);
+			expect(listed).toMatchObject([
+				{ setting: "failure-text", value: "full", reason },
 			]);
 		});
 	},

@@ -1,7 +1,9 @@
 import {
 	type DataError,
 	type Projection,
+	aggregateIdFormatterOf,
 	checkConsumerPrivacy,
+	projectionUnderPrivacy,
 	projectionVersionName,
 } from "@lemol/framework/core";
 import {
@@ -26,7 +28,7 @@ import { SqlClient } from "effect/sql/SqlClient";
 
 export interface PartitionedProjectorOptions extends Omit<
 	PgProjectorOptions,
-	"partition"
+	"partition" | "privacy"
 > {
 	/**
 	 * How many independent lanes the log is split into, by aggregate id. This
@@ -132,6 +134,14 @@ export const makePartitionedProjector = Effect.fnUntraced(function* <E, R>(
 	const name = options.name ?? projection.name;
 	const version = projection.version ?? 1;
 
+	// Every lane is one consumer under the preset in force: registered once,
+	// at the version's place, its overrides recorded once.
+	const held = yield* projectionUnderPrivacy(projection, {
+		place: projectionVersionName(name, version),
+		face: "effect",
+		aggregateIds: aggregateIdFormatterOf(yield* SqlClient),
+	});
+
 	const partitions = yield* Effect.forEach(
 		Array.from({ length: count }, (_, index) => index),
 		(index) =>
@@ -140,6 +150,7 @@ export const makePartitionedProjector = Effect.fnUntraced(function* <E, R>(
 				...options,
 				name,
 				partition: { count, index },
+				privacy: held,
 			}),
 	);
 

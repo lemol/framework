@@ -281,6 +281,8 @@ export function projectionSource<
 		aggregateType: source.aggregateType,
 		events: source.events,
 		subject: source.subject,
+		schemaVersion: source.schemaVersion,
+		upcasters: source.upcasters,
 	});
 
 	const transform: Effect.Effect<PayloadDecoder | undefined, never, R> =
@@ -348,6 +350,8 @@ export function projectionSourceSync<
 		aggregateType: source.aggregateType,
 		events: source.events,
 		subject: source.subject,
+		schemaVersion: source.schemaVersion,
+		upcasters: source.upcasters,
 	});
 
 	type Services = R | SyncProtectionServices<Source>;

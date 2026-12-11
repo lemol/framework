@@ -5,6 +5,7 @@ import type {
 	SyncPayloadTransform,
 } from "./payload";
 import type { PersonalSubject } from "./personal";
+import type { UpcasterRegistry } from "./types";
 
 /**
  * What a protection is built over: a source's declarations. The events'
@@ -16,6 +17,14 @@ export interface ProtectionTarget {
 	readonly events: Schema.Top;
 	readonly subject?: PersonalSubject | undefined;
 	readonly snapshots?: Schema.Top | undefined;
+	/**
+	 * The version `events` is at, and the upcasters that bring an older
+	 * payload to it: what a projection gives, so a protection that reads
+	 * before the upcasters can find where a declared field was when an
+	 * event was written. A store gives neither.
+	 */
+	readonly schemaVersion?: number | undefined;
+	readonly upcasters?: UpcasterRegistry | undefined;
 }
 
 /** A protection bound to one source: its declarations walked once. */

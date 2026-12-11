@@ -194,15 +194,16 @@ export interface PrivacySettings {
 	 * Register a consumer built under the preset, for the start check: a
 	 * projection over a declared source with no `forget` hook, where the
 	 * preset requires one, is a finding naming the projection, the source
-	 * and the clause. The consumer is recorded only when it passes, one per
-	 * place: a consumer built again at a place takes the earlier one's.
+	 * and the clause. The consumer is recorded only when it passes, by
+	 * itself: two consumers at one place — a turnover, or two tables of one
+	 * name — are each in force until each is released.
 	 */
 	readonly consumer: (
 		consumer: PrivacyConsumer,
 	) => ReadonlyArray<PolicyFinding>;
 	/**
 	 * Take a consumer out of force — its scope closed — with the overrides
-	 * at its place, unless another has been registered there since.
+	 * it recorded. Another consumer at the same place keeps its own.
 	 */
 	readonly release: (consumer: PrivacyConsumer) => void;
 	/** The consumers registered under the preset and in force. */
@@ -218,19 +219,28 @@ export interface PrivacySettings {
 		sources: ReadonlyArray<PrivacyConsumerSource> | undefined,
 	) => ReadonlyArray<string>;
 	/**
+	 * How many times the sources built under the preset have changed: a
+	 * consumer that answered from them answers again once it moves, since a
+	 * source it knows by name alone may declare more than it did.
+	 */
+	readonly revision: () => number;
+	/**
 	 * Hold the settings given at one place, all at once, to the preset: each
 	 * is judged as `override` judges it, and only when every one passes do
 	 * they replace what was recorded at the place for `settings`. One that
 	 * fails records nothing, and the findings say why; an empty list clears
 	 * the place, so a consumer started again with the preset's defaults
 	 * lists none. Places are kept by kind: a consumer's never clears a
-	 * source's of the same name.
+	 * source's of the same name. Given an `owner`, the place's entries are
+	 * that owner's alone: a consumer replaces and clears only what it
+	 * recorded, and another at the same place keeps its own.
 	 */
 	readonly replace: (
 		place: string,
 		settings: ReadonlyArray<PresetSettingName>,
 		overrides: ReadonlyArray<PrivacyOverride>,
 		kind?: PrivacyPlaceKind | undefined,
+		owner?: object | undefined,
 	) => ReadonlyArray<PolicyFinding>;
 	/**
 	 * The protection a consumer reads `source` through when the source
@@ -239,10 +249,13 @@ export interface PrivacySettings {
 	 * for the source and the layer knows (`PrivacyProtections.read`), so a
 	 * consumer built before its repository, or on a node of its own, reads
 	 * what was written whichever form the repository chose. Nothing where
-	 * the source declares nothing the preset protects. Dies with
-	 * `PolicyViolation` where the layer lacks the key service the face
-	 * reads, or the source's repository under the preset, built first,
-	 * states a protection of its own the reader cannot open.
+	 * the source declares nothing the preset protects. A form the layer
+	 * cannot open on the consumer's face — `encrypted` on SQLite's
+	 * synchronous face with no `SyncSubjectKeys` — is left to the read: a
+	 * value stored in it fails there, naming what to provide. Dies with
+	 * `PolicyViolation` where the layer can open no form the preset accepts
+	 * on that face, or the source's repository under the preset, built
+	 * first, states or takes a form the reader cannot open.
 	 */
 	readonly readerProtection: (
 		source: PrivacyConsumerSource & { readonly events: Schema.Top },
@@ -347,10 +360,16 @@ export interface PrivacyProtections {
 	 * the stored forms apart by what each value says it is, so a consumer
 	 * reads what was written whichever of them the source's repository
 	 * chose, and whenever, or wherever, that repository is built. `opens`
-	 * names the ones it knows. Without it a consumer reads through `apply`'s.
+	 * names the ones it knows. A form in `unavailable` — by its name, what
+	 * the layer lacks to open it on the consumer's face — is not bound: a
+	 * value stored in it fails the read, naming that. Without it a consumer
+	 * reads through `apply`'s.
 	 */
 	readonly read?:
-		| ((names: ReadonlyArray<string>) =>
+		| ((
+				names: ReadonlyArray<string>,
+				unavailable?: ReadonlyMap<string, string> | undefined,
+		  ) =>
 				| {
 						readonly protect: Protection<never>;
 						readonly opens: ReadonlyArray<string>;
@@ -512,7 +531,10 @@ export const makePrivacySettings = (
 	const overrides = new Map<string, PresetSetting>();
 	const sources = new Map<string, PrivacySource>();
 	const checkedSources = new Map<string, PolicySource>();
-	const consumers = new Map<string, PrivacyConsumer>();
+	/** Each consumer in force, by itself: two may share a place. */
+	const consumers = new Set<PrivacyConsumer>();
+	/** Moves each time a source is built under the preset. */
+	let revision = 0;
 	/** The sources whose repository states a protection of its own, by its name. */
 	const ownProtected = new Map<string, string>();
 
@@ -756,13 +778,40 @@ export const makePrivacySettings = (
 		return typeof wired?.name === "string" ? wired.name : "unnamed";
 	};
 
+	/** A number for each owner of overrides: a consumer, by itself. */
+	const ownerIds = new WeakMap<object, number>();
+	let owned = 0;
+
+	const ownerOf = (owner: object | undefined): string => {
+		if (owner === undefined) return "";
+
+		let id = ownerIds.get(owner);
+
+		if (id === undefined) {
+			owned += 1;
+			id = owned;
+			ownerIds.set(owner, id);
+		}
+
+		return String(id);
+	};
+
 	// Each override is kept under the kind of its place, so a consumer
-	// named like an aggregate type clears only its own.
-	const record = (entry: PresetSetting, kind: PrivacyPlaceKind = "source") => {
-		overrides.set(
-			`${kind}\u0000${entry.setting}\u0000${entry.category ?? ""}\u0000${entry.place ?? ""}`,
-			Object.freeze(entry),
-		);
+	// named like an aggregate type clears only its own, and under its owner,
+	// so two consumers at one place each keep theirs.
+	const keyOf = (
+		entry: PresetSetting,
+		kind: PrivacyPlaceKind,
+		owner: object | undefined,
+	) =>
+		`${kind}\u0000${ownerOf(owner)}\u0000${entry.setting}\u0000${entry.category ?? ""}\u0000${entry.place ?? ""}`;
+
+	const record = (
+		entry: PresetSetting,
+		kind: PrivacyPlaceKind = "source",
+		owner?: object | undefined,
+	) => {
+		overrides.set(keyOf(entry, kind, owner), Object.freeze(entry));
 	};
 
 	const bindFace = (
@@ -869,15 +918,18 @@ export const makePrivacySettings = (
 		names: ReadonlyArray<PresetSettingName>,
 		given: ReadonlyArray<PrivacyOverride>,
 		kind: PrivacyPlaceKind = "source",
+		owner?: object | undefined,
 	): ReadonlyArray<PolicyFinding> => {
 		const judged = given.map(judge);
 		const findings = judged.flatMap((each) => each.findings);
 
 		if (findings.length > 0) return findings;
 
+		const prefix = `${kind}\u0000${ownerOf(owner)}\u0000`;
+
 		for (const [key, entry] of overrides) {
 			if (
-				key.startsWith(`${kind}\u0000`) &&
+				key.startsWith(prefix) &&
 				entry.place === place &&
 				names.includes(entry.setting)
 			) {
@@ -885,7 +937,7 @@ export const makePrivacySettings = (
 			}
 		}
 
-		for (const each of judged) record(each.recorded, kind);
+		for (const each of judged) record(each.recorded, kind, owner);
 
 		return [];
 	};
@@ -1007,6 +1059,7 @@ export const makePrivacySettings = (
 
 						sources.delete(source.aggregateType);
 						sources.set(source.aggregateType, source);
+						revision += 1;
 						checkedSources.delete(source.aggregateType);
 						checkedSources.set(source.aggregateType, checked);
 						replace(
@@ -1107,18 +1160,18 @@ export const makePrivacySettings = (
 				}
 			}
 
-			if (findings.length === 0) consumers.set(given.place, given);
+			if (findings.length === 0) consumers.add(given);
 
 			return findings;
 		},
 		release: (given) => {
-			if (consumers.get(given.place) !== given) return;
+			if (!consumers.delete(given)) return;
 
-			consumers.delete(given.place);
-			replace(given.place, consumerSettings, [], "consumer");
+			replace(given.place, consumerSettings, [], "consumer", given);
 		},
-		consumers: () => [...consumers.values()],
+		consumers: () => [...consumers],
 		categoriesOf: (given) => categoriesOf(given),
+		revision: () => revision,
 		replace,
 		readerProtection: (source, face) =>
 			Effect.suspend(() => {
@@ -1151,7 +1204,19 @@ export const makePrivacySettings = (
 						]),
 					);
 
-				const reader = protections.read?.(acceptedFor(fields) ?? []);
+				const accepted = acceptedFor(fields) ?? [];
+
+				// What the layer cannot open on this face, by form: left to
+				// the read, unless it is all the consumer could read.
+				const unavailable = new Map<string, string>();
+
+				for (const name of accepted) {
+					const lacking = protections.lacks?.(name, face);
+
+					if (lacking !== undefined) unavailable.set(name, lacking);
+				}
+
+				const reader = protections.read?.(accepted, unavailable);
 				const own = ownProtected.get(source.aggregateType);
 
 				// A protection the reader cannot open is one the consumer
@@ -1169,15 +1234,32 @@ export const makePrivacySettings = (
 
 				if (chosen === undefined) return Effect.succeed(undefined);
 
-				for (const name of reader?.opens ?? [chosen.name]) {
-					const lacking = protections.lacks?.(name, face);
+				const lackingFor = (name: string) =>
+					refuse(
+						`and reads it through ${name} from ${preset.name}, which layerPrivacy was not given ${unavailable.get(name)} for: provide it under layerPrivacy`,
+					);
 
-					if (lacking !== undefined) {
-						return refuse(
-							`and reads it through ${name} from ${preset.name}, which layerPrivacy was not given ${lacking} for: provide it under layerPrivacy`,
-						);
-					}
+				// The form its repository under the preset is known to write
+				// is one the consumer has to open.
+				const written =
+					own ?? checkedSources.get(source.aggregateType)?.protect?.name;
+
+				if (written !== undefined && unavailable.has(written)) {
+					return lackingFor(written);
 				}
+
+				const forms = reader?.opens ?? [chosen.name];
+
+				// Without a reader, or with none of its forms open here, the
+				// consumer could read nothing it is given.
+				const blocked =
+					reader === undefined
+						? forms.find((name) => unavailable.has(name))
+						: forms.every((name) => unavailable.has(name))
+							? forms[0]
+							: undefined;
+
+				if (blocked !== undefined) return lackingFor(blocked);
 
 				return Effect.succeed(chosen.protect);
 			}),
@@ -1458,11 +1540,14 @@ export interface ConsumerUnderPrivacy {
 	 * before anything is delivered: failure text left out is the preset's;
 	 * one given, and aggregate ids the store's options state, are judged as
 	 * overrides at the place, all of them at once, and replace what an
-	 * earlier run recorded there. One the preset refuses dies with
+	 * earlier run of this consumer recorded there; another consumer at the
+	 * same place keeps its own. One the preset refuses dies with
 	 * `PolicyViolation` naming the place, the path and the clause. With no
 	 * preset, or for a consumer of no declared source, what the place gives
 	 * (`"full"` by default) and its store's. The same options are judged
-	 * once.
+	 * once while the sources under the preset stay as they are; a source
+	 * built since is read again, so a run asks before each batch it
+	 * delivers and before it reports a failure.
 	 */
 	readonly resolve: (
 		options?: ConsumerRunPrivacy | undefined,
@@ -1522,6 +1607,7 @@ export const consumerUnderPrivacy = (
 			| {
 					readonly failureText: FailureText | undefined;
 					readonly reason: string | undefined;
+					readonly revision: number;
 					readonly answer: ConsumerPrivacy;
 			  }
 			| undefined;
@@ -1530,11 +1616,16 @@ export const consumerUnderPrivacy = (
 			Effect.suspend(() => {
 				const failureText = options?.failureText;
 				const reason = options?.failureTextReason;
+				// Read before the sources are: a source built meanwhile moves it.
+				const revision = settings.revision();
 
+				// The same options over the same sources answer alike; a source
+				// built since may declare what the consumer reads by name alone.
 				if (
 					last !== undefined &&
 					last.failureText === failureText &&
 					last.reason === reason &&
+					last.revision === revision &&
 					settings.consumers().includes(consumer)
 				) {
 					return Effect.succeed(last.answer);
@@ -1543,14 +1634,20 @@ export const consumerUnderPrivacy = (
 				const categories = settings.categoriesOf(consumer.sources);
 
 				if (categories.length === 0) {
-					settings.replace(consumer.place, consumerSettings, [], "consumer");
+					settings.replace(
+						consumer.place,
+						consumerSettings,
+						[],
+						"consumer",
+						consumer,
+					);
 
 					const answer = {
 						failureText: failureText ?? "full",
 						aggregateIds: consumer.aggregateIds,
 					};
 
-					last = { failureText, reason, answer };
+					last = { failureText, reason, revision, answer };
 
 					return Effect.succeed(answer);
 				}
@@ -1577,6 +1674,7 @@ export const consumerUnderPrivacy = (
 					consumerSettings,
 					[...failure.overrides, ...spans.overrides],
 					"consumer",
+					consumer,
 				);
 
 				if (refused.length > 0) {
@@ -1593,7 +1691,7 @@ export const consumerUnderPrivacy = (
 					aggregateIds: spans.aggregateIds,
 				};
 
-				last = { failureText, reason, answer };
+				last = { failureText, reason, revision, answer };
 
 				return Effect.succeed(answer);
 			});

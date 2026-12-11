@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
 	type AggregateModel,
+	checkConsumerPrivacy,
 	decideWorkflow,
 	defineProjection,
 	on,
@@ -81,6 +82,62 @@ const members = {
 };
 
 const email = "ada@example.org";
+
+/** Version 2 of the member's event: the email moved to `contactEmail`. */
+const MemberJoinedV2 = Schema.TaggedStruct("MemberJoined", {
+	id: Schema.String,
+	contactEmail: personal(Schema.String, { category: "contact", erased: "" }),
+});
+
+const memberSourceV2 = {
+	aggregateType: "Member",
+	events: Schema.toCodecJson(MemberJoinedV2),
+	schemaVersion: 2,
+	subject: "id",
+	upcasters: {
+		MemberJoined: {
+			1: (payload: Schema.Json) => {
+				const { email: moved, ...rest } = payload as Record<
+					string,
+					Schema.Json
+				>;
+
+				return { ...rest, contactEmail: moved ?? "" };
+			},
+		},
+	},
+} as const;
+
+/** A visit: version 1 declares nothing, version 2 an email. */
+const Visited = Schema.TaggedStruct("Visited", { id: Schema.String });
+
+const VisitedV2 = Schema.TaggedStruct("Visited", {
+	id: Schema.String,
+	email: personal(Schema.String, { category: "contact", erased: "" }),
+});
+
+const visitsV1 = {
+	aggregateType: "Visit",
+	events: Schema.toCodecJson(Visited),
+	schemaVersion: 1,
+	subject: "id",
+	evolve: (count: number) => count + 1,
+	initial: () => 0,
+} as const;
+
+const visitsV2 = {
+	...visitsV1,
+	events: Schema.toCodecJson(VisitedV2),
+	schemaVersion: 2,
+	upcasters: {
+		Visited: {
+			1: (payload: Schema.Json) => ({
+				...(payload as Record<string, Schema.Json>),
+				email: "",
+			}),
+		},
+	},
+} as const;
 
 const JoinMember = Schema.TaggedStruct("JoinMember", {
 	id: Schema.String,
@@ -519,6 +576,135 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 			);
 
 			expect(seen).toEqual([email]);
+		});
+
+		it("under gdpr(), a projector of a later version reads a value kept apart before its field moved, and an undeclared string that only looks like a reference as written", async () => {
+			const producer = await keeping();
+			const typist = await under(gdpr());
+			const consumer = await keeping();
+			const kept = `cus-${crypto.randomUUID()}`;
+			const typed = `pv1.KEPT.${crypto.randomUUID()}`;
+			const seen: Array<string> = [];
+
+			// Both written at version 1, where the email was `email`.
+			await producer.run(saveKept(kept));
+			await typist.run(save(typed));
+
+			const projection = defineProjection({
+				name: `moved_${crypto.randomUUID().replaceAll("-", "")}`,
+				on: [
+					on(memberSourceV2, {
+						MemberJoined: (event) =>
+							Effect.sync(() => {
+								seen.push(`${event.id} ${event.contactEmail}`);
+							}),
+					}),
+				],
+				forget: "nothing to do",
+			});
+
+			await consumer.run(
+				Effect.scoped(
+					Effect.flatMap(makePgProjector(projection), (p) => p.catchUp),
+				),
+			);
+
+			expect(seen.toSorted()).toEqual(
+				[`${kept} ${email}`, `${typed} ${email}`].toSorted(),
+			);
+		});
+
+		/** A subscription to Visit by name alone, which fails on every event with its id and an email. */
+		const visitSubscription = Effect.flatMap(makePgRepository(visitsV1), () =>
+			makePgSubscription({
+				name: `visits-${crypto.randomUUID()}`,
+				filter: { aggregateTypes: ["Visit"] },
+				handle: (event) =>
+					Effect.sync(() => {
+						throw new Error(`cannot handle ${event.aggregateId} ${email}`);
+					}),
+			}),
+		);
+
+		/** Version 2 of Visit, built, and one visit written with an email. */
+		const visitWithEmail = (id: string) =>
+			Effect.flatMap(makePgRepository(visitsV2), (repository) =>
+				repository.save(id, 0, [{ _tag: "Visited", id, email }], metadata),
+			);
+
+		const holdsNothing = (
+			telemetry: ReturnType<typeof makeTelemetry>,
+			id: string,
+		) => {
+			for (const log of telemetry.logs) {
+				expect(log.message).not.toContain(id);
+				expect(log.message).not.toContain(email);
+				expect(log.cause ?? "").not.toContain(email);
+			}
+		};
+
+		it("under gdpr(), a subscription started again with the same options, after a source it reads by name declares a field, keeps values out of its failure text", async () => {
+			const node = await under(gdpr());
+			const id = `vis-${crypto.randomUUID()}`;
+
+			const telemetry = makeTelemetry();
+
+			const parked = await node.run(
+				Effect.scoped(
+					Effect.gen(function* () {
+						const subscription = yield* visitSubscription;
+
+						// A first run, while Visit declares nothing, then stopped.
+						yield* checkConsumerPrivacy(subscription);
+						yield* Effect.scoped(
+							Effect.andThen(
+								Effect.forkScoped(subscription.run(runOptions)),
+								Effect.sleep("30 millis"),
+							),
+						);
+
+						yield* visitWithEmail(id);
+
+						// Started again, with the same options.
+						yield* Effect.forkScoped(subscription.run(runOptions));
+						yield* eventually(subscription.parked, (rows) => rows.length === 1);
+
+						return (yield* subscription.parked)[0]!;
+					}),
+				).pipe(Effect.provide(telemetry.layer)),
+			);
+
+			expect(parked.aggregateId).toBe(id);
+			expect(parked.error).toBe("Error");
+			holdsNothing(telemetry, id);
+		});
+
+		it("under gdpr(), a subscription running when a source it reads by name comes to declare a field keeps values out of its failure text", async () => {
+			const node = await under(gdpr());
+			const id = `vis-${crypto.randomUUID()}`;
+			const telemetry = makeTelemetry();
+
+			const parked = await node.run(
+				Effect.scoped(
+					Effect.gen(function* () {
+						const subscription = yield* visitSubscription;
+
+						// Running, and held to Visit as it declares nothing.
+						yield* checkConsumerPrivacy(subscription);
+						yield* Effect.forkScoped(subscription.run(runOptions));
+						yield* Effect.sleep("30 millis");
+						yield* visitWithEmail(id);
+
+						yield* eventually(subscription.parked, (rows) => rows.length === 1);
+
+						return (yield* subscription.parked)[0]!;
+					}),
+				).pipe(Effect.provide(telemetry.layer)),
+			);
+
+			expect(parked.aggregateId).toBe(id);
+			expect(parked.error).toBe("Error");
+			holdsNothing(telemetry, id);
 		});
 
 		it("under gdpr(), a command bus gives its inline projection the value as written, and its dispatch spans no raw id", async () => {

@@ -1255,9 +1255,16 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 			/** Whether its checkpoint was gone at the last look: then it waits. */
 			let removed = false;
 
-			// Held to the preset it was built under before anything is delivered.
-			const { failureText, aggregateIds: formatId } =
+			// Held to the preset it was built under before anything is
+			// delivered, and asked again before each batch and each failure it
+			// reports: a source it reads by name alone may since declare more.
+			let { failureText, aggregateIds: formatId } =
 				yield* privacy.resolve(options);
+
+			const refresh = Effect.map(privacy.resolve(options), (now) => {
+				failureText = now.failureText;
+				formatId = now.aggregateIds;
+			});
 
 			const describeAggregate = (
 				aggregateType: string,
@@ -1355,6 +1362,8 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 					yield* sample;
 				}
 
+				yield* refresh;
+
 				const seen = yield* notifications.count;
 				const size = isolating > 0 ? 1 : defaultBatchSize;
 
@@ -1416,6 +1425,8 @@ export const makePgSubscription = Effect.fnUntraced(function* <E, R>(
 					}
 
 					failures += 1;
+					// The batch may have met a source built while it ran.
+					yield* refresh;
 
 					const culprit = attempted;
 					const single = size === 1;

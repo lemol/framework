@@ -30,7 +30,15 @@ import {
 	makeBatchCommandBusLayer,
 	makeCommandBusLayer,
 } from "@lemol/framework/monolith-sqlite";
-import { gdpr, keptApart, layerPrivacy } from "@lemol/framework/privacy";
+import {
+	BatchSubjectKeys,
+	SubjectKeys,
+	SyncKeptValues,
+	SyncSubjectKeys,
+	gdpr,
+	keptApart,
+	layerPrivacy,
+} from "@lemol/framework/privacy";
 import {
 	installSqliteAsyncKeptValues,
 	installSqliteAsyncSubjectKeys,
@@ -343,6 +351,120 @@ describe.each([...sqliteDrivers])(
 				).map((row) => row.payload);
 
 				expect(payloads[0]).toContain("pv1.KEPT.");
+				expect(seen).toEqual([email]);
+			} finally {
+				handle.close();
+			}
+		});
+
+		/** Saves one member per id through a repository that keeps its values apart. */
+		const saveKeptApart = (ids: ReadonlyArray<string>) =>
+			Effect.flatMap(
+				makeSQLiteRepository({ ...members, protect: keptApart() }),
+				(repository) =>
+					Effect.forEach(ids, (each) =>
+						Effect.sync(() =>
+							Result.getOrThrow(
+								repository.save(
+									each,
+									0,
+									[{ _tag: "MemberJoined", id: each, email }],
+									metadata,
+								),
+							),
+						),
+					),
+			);
+
+		it("under gdpr(), a projector reads a page of values kept apart with one lookup of the values table", async () => {
+			const { handle, keys } = await setup();
+			const db = Layer.succeed(SqliteDatabase, handle.db);
+			const lookups: Array<number> = [];
+
+			try {
+				await Effect.runPromise(
+					installSqliteKeptValues().pipe(Effect.provide(db)),
+				);
+
+				// The values table, counting each lookup and how many it asks for.
+				const counted = Layer.effect(
+					SyncKeptValues,
+					Effect.map(Effect.service(SyncKeptValues), (values) => ({
+						...values,
+						read: (owners: ReadonlyArray<string>) => {
+							lookups.push(owners.length);
+
+							return values.read(owners);
+						},
+					})),
+				).pipe(Layer.provide(layerSqliteKeptValues().pipe(Layer.provide(db))));
+
+				const under = Layer.merge(
+					layerPrivacy(gdpr()).pipe(Layer.provideMerge(keys)),
+					counted,
+				);
+
+				const { seen, projection } = recording(onSync);
+				const ids = Array.from({ length: 40 }, (_, index) => `mem-${index}`);
+
+				await Effect.runPromise(
+					Effect.scoped(
+						Effect.gen(function* () {
+							const projector = yield* makeSqliteProjector(projection);
+
+							yield* saveKeptApart(ids);
+							lookups.length = 0;
+							yield* projector.catchUp;
+						}),
+					).pipe(Effect.provide(under)),
+				);
+
+				expect(seen).toEqual(ids.map(() => email));
+				expect(lookups).toEqual([ids.length]);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("under gdpr() given no SyncSubjectKeys, a projector is built, and reads a repository that keeps its values apart", async () => {
+			const { handle, keys } = await setup();
+			const db = Layer.succeed(SqliteDatabase, handle.db);
+
+			try {
+				await Effect.runPromise(
+					installSqliteKeptValues().pipe(Effect.provide(db)),
+				);
+
+				// SubjectKeys alone: the synchronous face cannot open encrypted.
+				const subjectKeysOnly = Layer.effectContext(
+					Effect.map(
+						Effect.context<SubjectKeys | SyncSubjectKeys | BatchSubjectKeys>(),
+						Context.omit(SyncSubjectKeys, BatchSubjectKeys),
+					),
+				).pipe(Layer.provide(keys));
+
+				const under = Layer.mergeAll(
+					layerPrivacy(gdpr()).pipe(Layer.provide(subjectKeysOnly)),
+					layerSqliteKeptValues().pipe(Layer.provide(db)),
+					db,
+				);
+
+				const { seen, projection } = recording(onSync);
+
+				await Effect.runPromise(
+					Effect.scoped(
+						Effect.gen(function* () {
+							// Built first: what the repository writes is not known yet.
+							const projector = yield* makeSqliteProjector(projection);
+
+							yield* saveKeptApart([id]);
+							yield* projector.catchUp;
+						}),
+						// The types ask for every key service a store might read;
+						// the layer under test is given SubjectKeys alone.
+					).pipe(Effect.provide(under)) as Effect.Effect<void, unknown>,
+				);
+
 				expect(seen).toEqual([email]);
 			} finally {
 				handle.close();

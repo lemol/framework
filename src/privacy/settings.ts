@@ -105,7 +105,8 @@ export const layerPrivacy = (
 				apply: (name) => (name === "encrypted" ? protection : undefined),
 				// A consumer opens every form the preset accepts: encrypted with
 				// these keys, kept apart with the values table where it runs.
-				read: (names) => makeReader(names, protection),
+				read: (names, unavailable) =>
+					makeReader(names, protection, unavailable),
 				lacks: (name, face) => {
 					if (name !== "encrypted") return undefined;
 

@@ -5,6 +5,13 @@
  * which form the source's repository chose — it may be built before that
  * repository, or on a node where none is built — so it opens each one.
  *
+ * A kept reference is told from a string that only looks like one by
+ * where it is: in a field the source declares, in the shape the event was
+ * written in. A protection reads before the upcasters, so an event
+ * written before a declared field moved holds its reference where the
+ * field was then; the reader brings a copy of the payload up to the
+ * current shape to find it.
+ *
  * @module privacy/reader
  */
 import {
@@ -19,13 +26,15 @@ import {
 	type ProtectionTarget,
 	type SyncPayloadDecoder,
 	type SyncPayloadTransform,
+	type UpcasterRegistry,
 	aggregateSubject,
 	erasedPayload,
 	readablePayload,
 	serializationError,
 	storageError,
+	upcast,
 } from "@lemol/framework/core";
-import { Effect, Option, type Schema } from "effect";
+import { Effect, Option, Result, type Schema } from "effect";
 import {
 	KeptValues,
 	SyncKeptValues,
@@ -48,25 +57,69 @@ export const readerForms: ReadonlyArray<string> = ["encrypted", "kept-apart"];
 const sealed = (payload: Schema.Json) =>
 	prefixedStrings(payload, protectedValuePrefix).length > 0;
 
+const keptIn = (plan: Plan, payload: Schema.Json): boolean =>
+	fieldsFor(plan, payload).some((field) =>
+		locate(payload, field.steps).some(
+			({ value }) =>
+				typeof value === "string" && value.startsWith(keptValuePrefix),
+		),
+	);
+
 /**
  * Whether a declared field of the payload holds a kept reference: only then
- * is it read as kept apart. A string that only looks like one, typed into
- * a field nothing declares, is read as a source that seals its values
- * reads it, and cannot stop a consumer.
+ * is it read as kept apart. Declared in the shape the event was written
+ * in: a payload of an older version is brought, as a copy, to the current
+ * one by the source's upcasters, and its declared fields looked at there.
+ * A string that only looks like a reference, typed into a field nothing
+ * declares, is read as a source that seals its values reads it, and cannot
+ * stop a consumer.
  */
 const keptAt =
-	(plan: Plan) =>
-	(payload: Schema.Json): boolean =>
-		fieldsFor(plan, payload).some((field) =>
-			locate(payload, field.steps).some(
-				({ value }) =>
-					typeof value === "string" && value.startsWith(keptValuePrefix),
-			),
-		);
+	(
+		plan: Plan,
+		history: {
+			readonly schemaVersion: number | undefined;
+			readonly upcasters: UpcasterRegistry | undefined;
+		},
+	) =>
+	(payload: Schema.Json, context: PayloadContext): boolean => {
+		if (prefixedStrings(payload, keptValuePrefix).length === 0) return false;
 
-const noValues = (context: PayloadContext, service: string): DataError =>
+		if (keptIn(plan, payload)) return true;
+
+		const current = history.schemaVersion;
+
+		if (
+			context.kind !== "event" ||
+			current === undefined ||
+			context.schemaVersion >= current
+		) {
+			return false;
+		}
+
+		try {
+			const upcasted = upcast(
+				history.upcasters ?? {},
+				context.eventType,
+				context.schemaVersion,
+				current,
+				structuredClone(payload),
+			);
+
+			// An event the upcasters cannot bring up fails where it is decoded.
+			return Result.isSuccess(upcasted) && keptIn(plan, upcasted.success);
+		} catch {
+			return false;
+		}
+	};
+
+const missing = (
+	context: PayloadContext,
+	form: string,
+	service: string,
+): DataError =>
 	storageError(
-		`${describe(context)} holds a kept-apart value, and the consumer reading it has no ${service}: provide it where the consumer runs`,
+		`${describe(context)} holds a ${form} value, and the consumer reading it has no ${service}: provide it where the consumer runs`,
 		undefined,
 	);
 
@@ -95,16 +148,73 @@ const then = (
 
 interface Decoders<F> {
 	readonly sealed: F | undefined;
+	/** Why a sealed value cannot be opened here, where encrypted is not bound for want of it. */
+	readonly sealedMissing: string | undefined;
 	readonly kept: F | undefined;
 	readonly keptService: string;
-	readonly keeps: (payload: Schema.Json) => boolean;
+	readonly keeps: (payload: Schema.Json, context: PayloadContext) => boolean;
 }
+
+/**
+ * Which decoder a payload goes to: `sealed` — the encrypted one, which a
+ * payload with neither form goes through too where there is one, as a
+ * source that takes it reads it — `kept`, or `both`, in turn; or the
+ * failure that names what the consumer lacks to read it.
+ */
+type Route = "sealed" | "kept" | "both" | DataError;
+
+const routeOf = <F>(
+	decoders: Decoders<F>,
+	payload: Schema.Json,
+	context: PayloadContext,
+): Route => {
+	const isSealed = sealed(payload);
+
+	if (isSealed && decoders.sealedMissing !== undefined) {
+		return missing(context, "sealed", decoders.sealedMissing);
+	}
+
+	if (!decoders.keeps(payload, context)) return "sealed";
+
+	if (decoders.kept === undefined) {
+		return missing(context, "kept-apart", decoders.keptService);
+	}
+
+	return decoders.sealed === undefined || !isSealed ? "kept" : "both";
+};
+
+/** The entries of a page by route, by their index, in their order. */
+const routed = <F>(
+	decoders: Decoders<F>,
+	entries: ReadonlyArray<PayloadEntry>,
+):
+	| {
+			readonly sealed: ReadonlyArray<number>;
+			readonly kept: ReadonlyArray<number>;
+			readonly both: ReadonlyArray<number>;
+	  }
+	| DataError => {
+	const groups = {
+		sealed: [] as Array<number>,
+		kept: [] as Array<number>,
+		both: [] as Array<number>,
+	};
+
+	for (const [index, entry] of entries.entries()) {
+		const route = routeOf(decoders, entry.payload, entry.context);
+
+		if (typeof route !== "string") return route;
+
+		groups[route].push(index);
+	}
+
+	return groups;
+};
 
 /**
  * Hands each payload to the decoder of the form it holds: kept references
  * to the kept-apart one, sealed values to the encrypted one, both to each in
- * turn. A payload with neither goes through the encrypted one where there
- * is one, as a source that takes it reads it.
+ * turn. A page goes to each decoder in one call.
  */
 const readerOf = (decoders: Decoders<PayloadDecoder>): PayloadTransform => {
 	const { sealed: sealedDecoder, kept } = decoders;
@@ -113,88 +223,75 @@ const readerOf = (decoders: Decoders<PayloadDecoder>): PayloadTransform => {
 		payload: Schema.Json,
 		context: PayloadContext,
 	): Effect.Effect<DecodedPayload, DataError> => {
-		if (!decoders.keeps(payload)) {
+		const route = routeOf(decoders, payload, context);
+
+		if (typeof route !== "string") return Effect.fail(route);
+
+		if (route === "sealed") {
 			return sealedDecoder === undefined
 				? Effect.succeed(payload)
 				: sealedDecoder.decode(payload, context);
 		}
 
-		if (kept === undefined) {
-			return Effect.fail(noValues(context, decoders.keptService));
-		}
+		if (route === "kept") return kept!.decode(payload, context);
 
-		if (sealedDecoder === undefined || !sealed(payload)) {
-			return kept.decode(payload, context);
-		}
-
-		return Effect.flatMap(sealedDecoder.decode(payload, context), (first) => {
+		return Effect.flatMap(sealedDecoder!.decode(payload, context), (first) => {
 			const opened = readablePayload(first);
 
 			if (opened === undefined) return Effect.succeed(first);
 
-			return Effect.map(kept.decode(opened.payload, context), (second) =>
+			return Effect.map(kept!.decode(opened.payload, context), (second) =>
 				then(first, () => second),
 			);
 		});
 	};
 
 	const many = (
-		decoder: PayloadDecoder,
+		decoder: PayloadDecoder | undefined,
 		entries: ReadonlyArray<PayloadEntry>,
-	): Effect.Effect<ReadonlyArray<DecodedPayload>, DataError> =>
-		decoder.decodeMany === undefined
+	): Effect.Effect<ReadonlyArray<DecodedPayload>, DataError> => {
+		if (decoder === undefined) {
+			return Effect.succeed(entries.map((entry) => entry.payload));
+		}
+
+		return decoder.decodeMany === undefined
 			? Effect.forEach(entries, (entry) =>
 					decoder.decode(entry.payload, entry.context),
 				)
 			: decoder.decodeMany(entries);
+	};
 
 	const decodeMany = (
 		entries: ReadonlyArray<PayloadEntry>,
 	): Effect.Effect<ReadonlyArray<DecodedPayload>, DataError> =>
 		Effect.gen(function* () {
+			const groups = routed(decoders, entries);
+
+			if (!("sealed" in groups)) return yield* Effect.fail(groups);
+
 			const out: Array<DecodedPayload> = Array.from({ length: entries.length });
-			const groups = { sealed: [] as number[], kept: [] as number[] };
-			const mixed: number[] = [];
 
-			entries.forEach((entry, index) => {
-				if (!decoders.keeps(entry.payload)) groups.sealed.push(index);
-				else if (sealedDecoder !== undefined && sealed(entry.payload)) {
-					mixed.push(index);
-				} else groups.kept.push(index);
-			});
-
-			if (groups.sealed.length > 0) {
-				const answered =
-					sealedDecoder === undefined
-						? groups.sealed.map((index) => entries[index]!.payload)
-						: yield* many(
-								sealedDecoder,
-								groups.sealed.map((index) => entries[index]!),
-							);
-
-				groups.sealed.forEach((index, at) => {
+			const fill = (
+				indices: ReadonlyArray<number>,
+				answered: ReadonlyArray<DecodedPayload>,
+			) => {
+				indices.forEach((index, at) => {
 					out[index] = answered[at]!;
 				});
+			};
+
+			const pick = (indices: ReadonlyArray<number>) =>
+				indices.map((index) => entries[index]!);
+
+			if (groups.sealed.length > 0) {
+				fill(groups.sealed, yield* many(sealedDecoder, pick(groups.sealed)));
 			}
 
 			if (groups.kept.length > 0) {
-				if (kept === undefined) {
-					return yield* Effect.fail(
-						noValues(entries[groups.kept[0]!]!.context, decoders.keptService),
-					);
-				}
-
-				const answered = yield* many(
-					kept,
-					groups.kept.map((index) => entries[index]!),
-				);
-
-				groups.kept.forEach((index, at) => {
-					out[index] = answered[at]!;
-				});
+				fill(groups.kept, yield* many(kept, pick(groups.kept)));
 			}
 
-			for (const index of mixed) {
+			for (const index of groups.both) {
 				const entry = entries[index]!;
 
 				out[index] = yield* decode(entry.payload, entry.context);
@@ -211,7 +308,11 @@ const readerOf = (decoders: Decoders<PayloadDecoder>): PayloadTransform => {
 	};
 };
 
-/** `readerOf`, for a synchronous SQLite consumer. */
+/**
+ * `readerOf`, for a synchronous SQLite consumer: a page goes to each
+ * decoder in one call, so a page of kept references is one lookup of the
+ * values table, as it is through `keptApart()` itself.
+ */
 const syncReaderOf = (
 	decoders: Decoders<SyncPayloadDecoder>,
 ): SyncPayloadTransform => {
@@ -221,21 +322,70 @@ const syncReaderOf = (
 		payload: Schema.Json,
 		context: PayloadContext,
 	): DecodedPayload => {
-		if (!decoders.keeps(payload)) {
+		const route = routeOf(decoders, payload, context);
+
+		if (typeof route !== "string") throw route;
+
+		if (route === "sealed") {
 			return sealedDecoder === undefined
 				? payload
 				: sealedDecoder.decode(payload, context);
 		}
 
-		if (kept === undefined) throw noValues(context, decoders.keptService);
+		if (route === "kept") return kept!.decode(payload, context);
 
-		if (sealedDecoder === undefined || !sealed(payload)) {
-			return kept.decode(payload, context);
+		return then(sealedDecoder!.decode(payload, context), (opened) =>
+			kept!.decode(opened, context),
+		);
+	};
+
+	const many = (
+		decoder: SyncPayloadDecoder | undefined,
+		entries: ReadonlyArray<PayloadEntry>,
+	): ReadonlyArray<DecodedPayload> => {
+		if (decoder === undefined) return entries.map((entry) => entry.payload);
+
+		return decoder.decodeMany === undefined
+			? entries.map((entry) => decoder.decode(entry.payload, entry.context))
+			: decoder.decodeMany(entries);
+	};
+
+	const decodeMany = (
+		entries: ReadonlyArray<PayloadEntry>,
+	): ReadonlyArray<DecodedPayload> => {
+		const groups = routed(decoders, entries);
+
+		if (!("sealed" in groups)) throw groups;
+
+		const out: Array<DecodedPayload> = Array.from({ length: entries.length });
+
+		const fill = (
+			indices: ReadonlyArray<number>,
+			answered: ReadonlyArray<DecodedPayload>,
+		) => {
+			indices.forEach((index, at) => {
+				out[index] = answered[at]!;
+			});
+		};
+
+		const pick = (indices: ReadonlyArray<number>) =>
+			indices.map((index) => entries[index]!);
+
+		if (groups.sealed.length > 0) {
+			fill(groups.sealed, many(sealedDecoder, pick(groups.sealed)));
 		}
 
-		return then(sealedDecoder.decode(payload, context), (opened) =>
-			kept.decode(opened, context),
-		);
+		if (groups.kept.length > 0) {
+			fill(groups.kept, many(kept, pick(groups.kept)));
+		}
+
+		for (const index of groups.both) {
+			const entry = entries[index]!;
+
+			out[index] = decode(entry.payload, entry.context);
+		}
+
+		return out;
 	};
 
 	return {
@@ -244,8 +394,7 @@ const syncReaderOf = (
 			throw writes(context);
 		},
 		decode,
-		decodeMany: (entries) =>
-			entries.map((entry) => decode(entry.payload, entry.context)),
+		decodeMany,
 	};
 };
 
@@ -255,11 +404,14 @@ const syncReaderOf = (
  * through `keptApart()` over the `KeptValues` — `SyncKeptValues` on the
  * synchronous face — of the fiber that reads. A kept reference read where
  * none is provided fails the read, naming what to provide; it is never
- * handed on as the value. Nothing when it knows none of `names`.
+ * handed on as the value. A form in `unavailable` is not bound: a value
+ * stored in it fails the read alike, naming what the layer lacks. Nothing
+ * when it knows none of `names`.
  */
 export const makeReader = (
 	names: ReadonlyArray<string>,
 	sealing: Protection<never>,
+	unavailable: ReadonlyMap<string, string> = new Map(),
 ):
 	| {
 			readonly protect: Protection<never>;
@@ -271,6 +423,7 @@ export const makeReader = (
 	if (opens.length === 0) return undefined;
 
 	const seals = opens.includes("encrypted");
+	const sealedMissing = seals ? unavailable.get("encrypted") : undefined;
 	const keeps = opens.includes("kept-apart");
 	const keeping = keptApart();
 
@@ -278,17 +431,21 @@ export const makeReader = (
 		_tag: "Protection",
 		name: opens[0],
 		bind: (target: ProtectionTarget): BoundProtection<never> => {
-			const sealedBound = seals
-				? (sealing.bind(target) as unknown as Record<
-						string,
-						Effect.Effect<unknown> | undefined
-					>)
-				: undefined;
+			const sealedBound =
+				seals && sealedMissing === undefined
+					? (sealing.bind(target) as unknown as Record<
+							string,
+							Effect.Effect<unknown> | undefined
+						>)
+					: undefined;
 
 			const keptBound = keeps ? keeping.bind(target) : undefined;
-			const keptHere = keptAt(
-				planOf(target.events, target.subject ?? aggregateSubject),
-			);
+			const keptHere = keeps
+				? keptAt(planOf(target.events, target.subject ?? aggregateSubject), {
+						schemaVersion: target.schemaVersion,
+						upcasters: target.upcasters,
+					})
+				: () => false;
 
 			const face = <A>(name: string) =>
 				sealedBound?.[name] === undefined
@@ -310,9 +467,10 @@ export const makeReader = (
 
 				return readerOf({
 					sealed: sealedDecoder,
+					sealedMissing,
 					kept,
 					keptService: "KeptValues",
-					keeps: keeps ? keptHere : () => false,
+					keeps: keptHere,
 				});
 			});
 
@@ -333,9 +491,10 @@ export const makeReader = (
 
 				return syncReaderOf({
 					sealed: sealedDecoder,
+					sealedMissing,
 					kept,
 					keptService: "SyncKeptValues",
-					keeps: keeps ? keptHere : () => false,
+					keeps: keptHere,
 				});
 			});
 
