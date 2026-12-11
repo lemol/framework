@@ -2,6 +2,9 @@
 title: "A preset turns on what a regime asks for in one line: gdpr(), hipaa(),
   pciDss()"
 depends_on: [44, 42, 36]
+group: Retention and privacy
+completed_at: 2026-12-11T23:10:29Z
+outcome: completed
 ---
 **Why.** Every part before this is opt-in, one setting at a time: a protection on each repository, safe failure text on each consumer, a hook on each projection, a retention rule on each source, recording of reads, sealing of the log. A team that has to meet a regime should not have to know that list, and should not be able to leave one item off by accident. It wants to say which regime and get the combination: one declaration that turns the settings on, and holds the application to them at start.
 
@@ -125,3 +128,15 @@ Ship one example per preset — `examples/pg-gdpr`, `examples/pg-hipaa`, `exampl
 
 **Out of scope.** Regimes beyond these three, which an application writes as a preset of its own from the same parts; legal advice; certifying anything.
 
+## Comments
+
+### @agent at 2026-12-11 23:10:29 +00:00
+
+Done in 5 slices (split by the splitter, split#1):
+- values          Record the preset decisions and ship definePreset, combine, gdpr, hipaa and pciDss as values                                                                           landed 0100265
+- layer-stores    layerPrivacy and describePrivacy; repositories, snapshots and tagged stores take their protection and retention from it, and the start check holds them to the preset  landed b2d6afd
+- consumers       Queues, subscriptions, projectors and process managers take failure text, span ids and the forget-hook requirement from the preset                                     landed 362478d
+- erasure-access  forget, the sweeper, reads, dispatch and sealing follow the preset                                                                                                     landed 2b9f8f4
+- examples-guide  Examples pg-gdpr, pg-hipaa, pg-pci and pg-own-preset, and a guide page per preset                                                                                      this change
+
+run 01M9GJH10DXN8F23AA761WTKG2
