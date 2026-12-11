@@ -1,4 +1,4 @@
-import type { DataError } from "@lemol/framework/core";
+import { type DataError, markLogSealed } from "@lemol/framework/core";
 import {
 	DEFAULT_CHECKPOINTS_TABLE,
 	DEFAULT_EVENTS_TABLE,
@@ -132,7 +132,11 @@ export const makePgLogSealer = Effect.fnUntraced(function* <
 >(
 	options: PgLogSealerOptions<E, R> = {},
 ): Effect.fn.Return<PgLogSealer<E, R>, DataError, SqlClient> {
-	const sql = (yield* SqlClient).withoutTransforms();
+	const client = yield* SqlClient;
+
+	markLogSealed(client);
+
+	const sql = client.withoutTransforms();
 	const every = options.every ?? 1000;
 
 	if (!Number.isInteger(every) || every < 1) {

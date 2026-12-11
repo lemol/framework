@@ -1,6 +1,7 @@
 import {
 	type AccessWhat,
 	type DataError,
+	markAccessLog,
 	type ReadKind,
 	storageError,
 } from "@lemol/framework/core";
@@ -198,6 +199,9 @@ export const makeSqliteAccessSink = Effect.fnUntraced(function* (
 	options: SqliteSubjectAccessOptions = {},
 ) {
 	const db = yield* SqliteDatabase;
+
+	markAccessLog(db);
+
 	const table = options.table ?? DEFAULT_TABLE;
 	const insert = insertSql(table);
 
@@ -232,6 +236,9 @@ export const makeSqliteAsyncAccessSink = Effect.fnUntraced(function* (
 	options: SqliteSubjectAccessOptions = {},
 ) {
 	const db = yield* SqliteAsyncDatabase;
+
+	markAccessLog(db);
+
 	const table = options.table ?? DEFAULT_TABLE;
 	const insert = insertSql(table);
 

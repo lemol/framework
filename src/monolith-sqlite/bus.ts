@@ -11,6 +11,7 @@ import {
 	type EventListener,
 	MetricAttributes,
 	Metrics,
+	PrivacySettings,
 	type Repository,
 	SpanAttributes,
 	Spans,
@@ -41,7 +42,7 @@ import {
 	runSqliteImmediateTransaction,
 	uniqueConstraintOf,
 } from "@lemol/framework/eventstore-sqlite";
-import { Context, Effect, Layer, Result, Tracer } from "effect";
+import { Context, Effect, Layer, Option, Result, Tracer } from "effect";
 
 // The bus contract lives in core so every bus shares it; it stays exported
 // from here because this is where its first consumers found it.
@@ -56,6 +57,32 @@ export {
 type AnyEventHandlerDef<R> = EventHandlerDef<any, R>;
 
 type AnyStatementEventHandlerDef<R> = StatementEventHandlerDef<any, R>;
+
+/**
+ * Refuses a dispatch without an actor where the preset in force requires
+ * one: every dispatch names its actor (HIPAA 45 CFR 164.312(b)).
+ */
+const checkDispatchActor = (options?: DispatchOptions) =>
+	Effect.flatMap(Effect.serviceOption(PrivacySettings), (preset) => {
+		if (
+			Option.isSome(preset) &&
+			preset.value.requiresActor() &&
+			(options?.actor === undefined || options.actor === "")
+		) {
+			const name = preset.value.preset.name;
+			const entry = preset.value.preset.settings.find(
+				(item) => item.setting === "dispatch.actor",
+			);
+
+			return Effect.fail(
+				new WorkflowInternalError(
+					`A dispatch without an actor is refused, where ${name} requires one${entry?.clause === undefined ? "" : `: ${entry.clause}`}: name who dispatches (dispatch.actor)`,
+				),
+			);
+		}
+
+		return Effect.void;
+	});
 
 export interface CommandBusConfig<Command extends Tagged, Error, R> {
 	readonly workflows: WorkflowRegistry<Command, Error, R>;
@@ -179,6 +206,8 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 				options?: DispatchOptions,
 			): Effect.Effect<string, BusError<Error>> =>
 				Effect.gen(function* () {
+					yield* checkDispatchActor(options);
+
 					const correlationId = options?.correlationId ?? crypto.randomUUID();
 					const actor = options?.actor ?? null;
 					// Read once: every event of the batch stores this one.
@@ -686,6 +715,8 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 				options?: DispatchOptions,
 			): Effect.Effect<string, BusError<Error>> =>
 				Effect.gen(function* () {
+					yield* checkDispatchActor(options);
+
 					const workflow = workflows[command._tag];
 
 					if (!workflow) return yield* Effect.fail(noWorkflow(command._tag));

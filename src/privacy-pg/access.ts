@@ -1,6 +1,7 @@
 import {
 	type AccessWhat,
 	type DataError,
+	markAccessLog,
 	type ReadKind,
 	storageError,
 } from "@lemol/framework/core";
@@ -198,7 +199,11 @@ const toRecord = (row: AccessRow): AccessRecord => ({
 export const makePgAccessSink = Effect.fnUntraced(function* (
 	options: PgSubjectAccessOptions = {},
 ) {
-	const sql = (yield* SqlClient).withoutTransforms();
+	const client = yield* SqlClient;
+	const sql = client.withoutTransforms();
+
+	markAccessLog(client);
+
 	const table = sql(options.table ?? DEFAULT_SUBJECT_ACCESS_TABLE);
 
 	// Every record of a read in one statement, as one JSON parameter: the

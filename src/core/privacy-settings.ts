@@ -36,6 +36,7 @@ import { isUnprotected, type Protection } from "./protection";
 import {
 	isScopedSourceRetention,
 	resolveRetentionRule,
+	type RetentionDuration,
 	type RetentionRule,
 	type SourceRetention,
 } from "./retention";
@@ -263,6 +264,49 @@ export interface PrivacySettings {
 	) => Effect.Effect<Protection<never> | undefined>;
 	/** The settings in force: the preset's, then each accepted override at its place. */
 	readonly describe: () => ReadonlyArray<PresetSetting>;
+	/**
+	 * Whether `forget` overwrites the subject's stored values when it is not
+	 * told: the preset's `forget.scrub`, `false` where it states none. With
+	 * no preset `forget` scrubs only when asked.
+	 */
+	readonly scrubDefault: () => boolean;
+	/** Whether a read of protected values needs a declared reader. */
+	readonly accessRequire: () => boolean;
+	/** Purposes that are emergency access, always recorded. */
+	readonly emergencyPurposes: () => ReadonlyArray<string>;
+	/** How long recorded reads are kept, where the preset says. */
+	readonly readsKeep: () => RetentionDuration | undefined;
+	/** Whether every dispatch must name its actor. */
+	readonly requiresActor: () => boolean;
+	/** Whether the log is sealed. */
+	readonly requiresSealed: () => boolean;
+	/** Whether a correction is a new event, never an overwrite. */
+	readonly correctionNewEvent: () => boolean;
+	/**
+	 * Whether any declared category must have its reads recorded: an access
+	 * log is then in force for the databases the preset claims.
+	 */
+	readonly requiresAccessLog: () => boolean;
+	/**
+	 * Marks the database handle as sealed, or as holding the access record:
+	 * a sealer, or an access log, calls it when it is built. The mark lasts
+	 * as long as the handle.
+	 */
+	readonly markSealed: (store: object) => void;
+	readonly markAccess: (store: object) => void;
+	/**
+	 * What the databases the preset claims still lack for its sealed log and
+	 * its recorded reads: one finding per unsealed database, and one where
+	 * no access log holds its records. Empty where nothing is required, or
+	 * all of it is there. The start check fails with them.
+	 */
+	readonly sealedFindings: () => ReadonlyArray<PolicyFinding>;
+	/**
+	 * Fails with `PolicyViolation` where `sealedFindings` is not empty, so
+	 * the layers that hold the application to the preset fail at start when
+	 * its sealed log, or its recorded reads, have nowhere to go.
+	 */
+	readonly checkSealed: () => Effect.Effect<void, PolicyViolation>;
 }
 
 /**
@@ -400,6 +444,42 @@ const ledgers = new WeakMap<object, Ledger>();
 
 /** The handles each settings claimed, so its layer can release them. */
 const claims = new WeakMap<PrivacySettings, Set<object>>();
+
+/**
+ * The database handles a sealer, or an access log, holds: a seal, or a
+ * record, for the log on that handle. A handle is sealed, or recorded, from
+ * when its sealer or log is built, for as long as the handle lives, whatever
+ * layer built first. The start check reads them for the handles a preset
+ * claims.
+ */
+const sealedHandles = new WeakSet<object>();
+
+const accessHandles = new WeakSet<object>();
+
+/**
+ * The handles a source was built on: the event stores a preset holds. The
+ * start check for a sealed log, and for recorded reads, reads only these
+ * among the handles a preset claims — `layerPrivacy` claims every service
+ * it is built with, and only a handle a source was built on holds a log.
+ */
+const eventStores = new WeakSet<object>();
+
+/**
+ * Marks the database handle as sealed: its sealer calls it when it is built,
+ * on the handle it seals. The mark lasts as long as the handle.
+ */
+export const markLogSealed = (store: object): void => {
+	sealedHandles.add(store);
+};
+
+/**
+ * Marks the database handle as holding the access record: its access log
+ * calls it when it is built, on the handle it writes. The mark lasts as long
+ * as the handle.
+ */
+export const markAccessLog = (store: object): void => {
+	accessHandles.add(store);
+};
 
 const ledgerOf = (store: object): Ledger => {
 	const known = ledgers.get(store);
@@ -946,6 +1026,8 @@ export const makePrivacySettings = (
 		preset,
 		place: (config, at) =>
 			Effect.suspend(() => {
+				eventStores.add(at.store);
+
 				const own = isUnprotected(config.protect)
 					? { ...config, protect: undefined }
 					: config;
@@ -1264,6 +1346,87 @@ export const makePrivacySettings = (
 				return Effect.succeed(chosen.protect);
 			}),
 		describe: () => [...preset.settings, ...overrides.values()],
+		scrubDefault: () => entryOf("forget.scrub")?.value === true,
+		accessRequire: () => entryOf("reads.reader")?.value === "required",
+		emergencyPurposes: () =>
+			(entryOf("reads.emergency")?.value as
+				| ReadonlyArray<string>
+				| undefined) ?? [],
+		readsKeep: () =>
+			entryOf("reads.keep")?.value as RetentionDuration | undefined,
+		requiresActor: () => entryOf("dispatch.actor")?.value === "required",
+		requiresSealed: () => entryOf("log")?.value === "sealed",
+		correctionNewEvent: () => entryOf("correction")?.value === "new-event",
+		requiresAccessLog: () =>
+			preset.settings.some(
+				(entry) => entry.setting === "reads" && entry.value === "recorded",
+			),
+		markSealed: (store) => {
+			sealedHandles.add(store);
+		},
+		markAccess: (store) => {
+			accessHandles.add(store);
+		},
+		sealedFindings: () => {
+			const findings: Array<PolicyFinding> = [];
+			const logEntry = entryOf("log");
+			const needsSealed = logEntry?.value === "sealed";
+			const needsAccess = preset.settings.some(
+				(entry) => entry.setting === "reads" && entry.value === "recorded",
+			);
+
+			if (!needsSealed && !needsAccess) return [];
+
+			for (const store of claims.get(settings) ?? []) {
+				if (!eventStores.has(store)) continue;
+
+				const names = [...sources.values()]
+					.filter(() => true)
+					.map((source) => source.aggregateType);
+
+				const source = names[0] ?? "log";
+
+				if (needsSealed && !sealedHandles.has(store)) {
+					findings.push({
+						rule: "log",
+						source,
+						schema: "events",
+						event: "",
+						path: "",
+						...(logEntry?.clause === undefined
+							? {}
+							: { clause: logEntry.clause }),
+						message: `${source} is held to a sealed log, and no sealer seals its database, under ${preset.name}${logEntry?.clause === undefined ? "" : `: ${logEntry.clause}`}: provide a log sealer (integrity-pg / integrity-sqlite)`,
+					});
+				}
+
+				if (needsAccess && !accessHandles.has(store)) {
+					const clause = clausesOf(["reads"], ["*"]);
+
+					findings.push({
+						rule: "reads",
+						source,
+						schema: "events",
+						event: "",
+						path: "",
+						...(clause === undefined ? {} : { clause }),
+						message: `${source} declares fields whose reads are recorded, and no access log holds its records, under ${preset.name}${clause === undefined ? "" : `: ${clause}`}: provide an access log (privacy-pg / privacy-sqlite)`,
+					});
+				}
+			}
+
+			return findings;
+		},
+		checkSealed: () =>
+			Effect.suspend(() => {
+				const findings = settings.sealedFindings();
+
+				if (findings.length > 0) {
+					return Effect.die(new PolicyViolation(findings));
+				}
+
+				return Effect.void;
+			}),
 	};
 
 	return settings;

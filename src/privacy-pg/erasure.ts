@@ -3,6 +3,7 @@ import {
 	type Hold,
 	type HoldReleased,
 	type HoldTarget,
+	PrivacySettings,
 	type Projection,
 	type StoredEvent,
 	type SubjectStatus,
@@ -1240,9 +1241,20 @@ export const makePgErasure = <
 			dates: LedgerDates,
 		) =>
 			Effect.gen(function* () {
+				const scrubDefault = yield* Effect.map(
+					Effect.serviceOption(PrivacySettings),
+					(option) =>
+						Option.isSome(option) ? option.value.scrubDefault() : false,
+				);
+
+				const withScrub = {
+					...forgetOptions,
+					scrub: forgetOptions.scrub ?? scrubDefault,
+				};
+
 				const { forgotten, request } = yield* forgetOnce(
 					subject,
-					forgetOptions,
+					withScrub,
 					dates,
 				);
 
@@ -1255,7 +1267,7 @@ export const makePgErasure = <
 
 				return {
 					...forgotten,
-					scrubbed: yield* scrub(subject, forgetOptions),
+					scrubbed: yield* scrub(subject, withScrub),
 				} satisfies Forgotten;
 			}) as Effect.Effect<Forgotten, DataError, InlineProjectionServices<P>>;
 
@@ -1813,6 +1825,25 @@ export const makePgErasure = <
 			correctOptions,
 		) =>
 			Effect.gen(function* () {
+				const preset = yield* Effect.serviceOption(PrivacySettings);
+
+				if (
+					Option.isSome(preset) &&
+					preset.value.correctionNewEvent() === true
+				) {
+					const name = preset.value.preset.name;
+					const entry = preset.value.preset.settings.find(
+						(item) => item.setting === "correction",
+					);
+
+					return yield* Effect.fail(
+						storageError(
+							`correct replaces kept-apart values in place, where ${name} requires a new event${entry?.clause === undefined ? "" : `: ${entry.clause}`}: dispatch a correcting event instead`,
+							undefined,
+						),
+					);
+				}
+
 				if (!needsValues) {
 					return yield* Effect.fail(
 						storageError(
@@ -2339,12 +2370,18 @@ export const makePgErasure = <
 
 					const nowMillis = yield* Clock.currentTimeMillis;
 					const now = new Date(nowMillis).toISOString();
+					const scrub = yield* Effect.map(
+						Effect.serviceOption(PrivacySettings),
+						(option) =>
+							forgetOptions.scrub ??
+							(Option.isSome(option) ? option.value.scrubDefault() : false),
+					);
 
 					// A request met already keeps its dates.
 					const rows = yield* sql<LedgerRow>`
 						INSERT INTO ${ledger} AS l (subject, requested_at, deferred_until, scrub)
 						VALUES (${subject}, ${now}::timestamptz, ${until.toISOString()}::timestamptz,
-							${forgetOptions.scrub === true})
+							${scrub})
 						ON CONFLICT (subject) DO UPDATE SET deferred_until = CASE
 							WHEN l.forgotten_at IS NULL THEN excluded.deferred_until
 							ELSE l.deferred_until
@@ -2379,12 +2416,18 @@ export const makePgErasure = <
 
 							const nowMillis = yield* Clock.currentTimeMillis;
 							const now = new Date(nowMillis).toISOString();
+							const scrub = yield* Effect.map(
+								Effect.serviceOption(PrivacySettings),
+								(option) =>
+									forgetOptions.scrub ??
+									(Option.isSome(option) ? option.value.scrubDefault() : false),
+							);
 
 							// A request met already keeps its dates.
 							const rows = yield* sql<LedgerRow>`
 								INSERT INTO ${ledger} AS l (subject, requested_at, deferred_until, scrub)
 								VALUES (${subject}, ${now}::timestamptz, ${until.toISOString()}::timestamptz,
-									${forgetOptions.scrub === true})
+									${scrub})
 								ON CONFLICT (subject) DO UPDATE
 								SET deferred_until = CASE WHEN l.forgotten_at IS NULL
 									THEN excluded.deferred_until ELSE l.deferred_until END,

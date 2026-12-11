@@ -4,6 +4,7 @@ import {
 	type AccessWhat,
 	AllowRestricted,
 	type DataError,
+	PrivacySettings,
 	type ReadKind,
 	ReadScope,
 	accessKey,
@@ -223,8 +224,9 @@ export const makeAccessLog = Effect.fnUntraced(function* (
 	options: AccessLogOptions = {},
 ) {
 	const sink = yield* AccessSink;
-	const emergencyPurposes = new Set(options.emergencyPurposes ?? []);
 	const instance = options.instance ?? defaultInstance();
+	const givenEmergency = new Set(options.emergencyPurposes ?? []);
+	const givenRequire = options.requireAccess;
 
 	const write = (
 		reader: Reader | undefined,
@@ -234,12 +236,26 @@ export const makeAccessLog = Effect.fnUntraced(function* (
 		Effect.gen(function* () {
 			if (opened.length === 0) return;
 
+			const preset = yield* Effect.serviceOption(PrivacySettings);
+
+			const presetEmergency = Option.isSome(preset)
+				? preset.value.emergencyPurposes()
+				: [];
+
+			const presetRequire = Option.isSome(preset)
+				? preset.value.accessRequire()
+				: false;
+
 			const emergency =
-				reader !== undefined && emergencyPurposes.has(reader.purpose);
+				reader !== undefined &&
+				(givenEmergency.has(reader.purpose) ||
+					presetEmergency.includes(reader.purpose));
 
 			if (!emergency && !recordedKind(kind, options.record)) return;
 
-			if (reader === undefined && options.requireAccess === true) {
+			const requireAccess = givenRequire ?? presetRequire;
+
+			if (reader === undefined && requireAccess === true) {
 				return yield* Effect.fail<AccessNotDeclared>(
 					accessNotDeclared([...new Set(opened.map((each) => each.subject))]),
 				);
@@ -432,13 +448,18 @@ export const provideCallerAccess = <A, E, R>(
 	if (caller === undefined) return effect;
 
 	const log = Context.getOption(caller.context, AccessLog);
+	const preset = Context.getOption(caller.context, PrivacySettings);
 
-	const scoped = effect.pipe(
+	let scoped = effect.pipe(
 		Effect.provideService(ReadScope, caller.getRef(ReadScope)),
 		Effect.provideService(AccessCall, caller.getRef(AccessCall)),
 		Effect.provideService(CurrentReader, caller.getRef(CurrentReader)),
 		Effect.provideService(AllowRestricted, caller.getRef(AllowRestricted)),
 	);
+
+	if (Option.isSome(preset)) {
+		scoped = scoped.pipe(Effect.provideService(PrivacySettings, preset.value));
+	}
 
 	return Option.isSome(log)
 		? Effect.provideService(scoped, AccessLog, log.value)

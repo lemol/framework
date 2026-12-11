@@ -7,6 +7,7 @@ import {
 	type HoldReleased,
 	type HoldTarget,
 	type Projection,
+	PrivacySettings,
 	type StoredEvent,
 	type SubjectStatus,
 	applyProjection,
@@ -3920,18 +3921,49 @@ const makeErasure = <R>(parts: {
 		options: CorrectOptions,
 	) => Effect.Effect<Corrected, DataError, R>;
 }): SqliteErasure<R> => {
+	const scrubAsked = (asked: boolean | undefined) =>
+		Effect.map(
+			Effect.serviceOption(PrivacySettings),
+			(option) =>
+				asked ?? (Option.isSome(option) ? option.value.scrubDefault() : false),
+		);
+
+	const refuseCorrection = Effect.flatMap(
+		Effect.serviceOption(PrivacySettings),
+		(option) => {
+			if (Option.isSome(option) && option.value.correctionNewEvent() === true) {
+				const preset = option.value.preset;
+				const entry = preset.settings.find(
+					(item) => item.setting === "correction",
+				);
+
+				return Effect.fail(
+					storageError(
+						`correct replaces kept-apart values in place, where ${preset.name} requires a new event${entry?.clause === undefined ? "" : `: ${entry.clause}`}: dispatch a correcting event instead`,
+						undefined,
+					),
+				);
+			}
+
+			return Effect.void;
+		},
+	);
+
 	const forgetWith = (
 		subject: string,
 		forgetOptions: ForgetOptions,
 		dates: LedgerDates,
 	) =>
 		Effect.gen(function* () {
+			const scrub = yield* scrubAsked(forgetOptions.scrub);
+			const withScrub = { ...forgetOptions, scrub };
+
 			const { forgotten, request } = yield* parts.forgetOnce(
 				subject,
-				forgetOptions,
+				withScrub,
 				{
 					...dates,
-					scrub: dates.scrub === true || forgetOptions.scrub === true,
+					scrub: dates.scrub === true || scrub === true,
 				},
 			);
 
@@ -3941,7 +3973,7 @@ const makeErasure = <R>(parts: {
 
 			return {
 				...forgotten,
-				scrubbed: yield* parts.scrub(subject, forgetOptions),
+				scrubbed: yield* parts.scrub(subject, withScrub),
 			} satisfies Forgotten;
 		});
 
@@ -3999,7 +4031,7 @@ const makeErasure = <R>(parts: {
 					subject,
 					new Date(now).toISOString(),
 					until,
-					forgetOptions.scrub === true,
+					yield* scrubAsked(forgetOptions.scrub),
 				);
 
 				return requestOf(row, now, yield* parts.heldReasonOf(subject));
@@ -4017,13 +4049,19 @@ const makeErasure = <R>(parts: {
 						subject,
 						new Date(now).toISOString(),
 						until,
-						forgetOptions.scrub === true,
+						yield* scrubAsked(forgetOptions.scrub),
 					),
 					now,
 				);
 			}),
 		forget: (subject, forgetOptions) => forgetWith(subject, forgetOptions, {}),
 	});
+
+	const correct = (
+		subject: string,
+		options: CorrectOptions,
+	): Effect.Effect<Corrected, DataError, R> =>
+		Effect.flatMap(refuseCorrection, () => parts.correct(subject, options));
 
 	return {
 		...sweeper,
@@ -4076,7 +4114,7 @@ const makeErasure = <R>(parts: {
 		restrict: parts.restrict,
 		liftRestriction: parts.liftRestriction,
 		subjectStatus: parts.subjectStatus,
-		correct: parts.correct,
+		correct,
 		placeHold: parts.placeHold,
 		releaseHold: parts.releaseHold,
 		reapplyErasures: (entries, reapplyOptions) =>

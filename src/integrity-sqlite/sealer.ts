@@ -1,6 +1,7 @@
 import {
 	type BatchStatement,
 	type DataError,
+	markLogSealed,
 	storageError,
 	toSafeInteger,
 } from "@lemol/framework/core";
@@ -375,6 +376,9 @@ export const makeSqliteLogSealer = Effect.fnUntraced(function* <
 	options: SqliteLogSealerOptions<E, R> = {},
 ): Effect.fn.Return<SqliteLogSealer<E, R>, DataError, SqliteDatabase> {
 	const db = yield* Effect.service(SqliteDatabase);
+
+	markLogSealed(db);
+
 	const every = yield* everyOf(options.every);
 	const name = options.name ?? DEFAULT_LOG_SEALER_NAME;
 	const eventsTable = options.eventsTable ?? "events";
@@ -490,6 +494,9 @@ export const makeSqliteBatchLogSealer = Effect.fnUntraced(function* <
 	options: SqliteLogSealerOptions<E, R> = {},
 ): Effect.fn.Return<SqliteLogSealer<E, R>, DataError, SqliteAsyncDatabase> {
 	const db = yield* Effect.service(SqliteAsyncDatabase);
+
+	markLogSealed(db);
+
 	const every = yield* everyOf(options.every);
 	const name = options.name ?? DEFAULT_LOG_SEALER_NAME;
 	const eventsTable = options.eventsTable ?? "events";
