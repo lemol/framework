@@ -238,6 +238,12 @@ describe.each([...sqliteDrivers])(
 				Layer.provide(db),
 			);
 
+			const seal = Layer.effectDiscard(
+				Effect.gen(function* () {
+					yield* makeSqliteLogSealer();
+				}),
+			).pipe(Layer.provide(db));
+
 			const repository = Layer.effect(
 				Customers,
 				makeSQLiteRepository(healthConfig as any),
@@ -250,6 +256,7 @@ describe.each([...sqliteDrivers])(
 			const full = bus.pipe(
 				Layer.provideMerge(repository),
 				Layer.provideMerge(access),
+				Layer.provideMerge(seal),
 				Layer.provideMerge(under),
 				Layer.provideMerge(keys),
 				Layer.provideMerge(db),
@@ -374,31 +381,374 @@ describe.each([...sqliteDrivers])(
 			}
 		});
 
-		it("reports a missing sealer at the start check, and passes once one seals", async () => {
-			const { handle, full } = await setup();
+		it("refuses the layer build without a sealer, and builds once one seals", async () => {
+			const handle = open();
+			const db = Layer.succeed(SqliteDatabase, handle.db);
+
+			handle.db.exec(makeEventsTableSql());
+			handle.db.exec(makeEventTagsTableSql());
+			handle.db.exec(makeSnapshotsTableSql("snapshots"));
+			handle.db.exec(makeSqliteTombstonesTableSql());
+			handle.db.exec(makeProjectionCheckpointsTableSql());
+
+			await Effect.runPromise(
+				Effect.gen(function* () {
+					yield* installSqliteSubjectKeys();
+					yield* installSqliteSubjectAccess();
+					yield* installSqliteErasure({
+						sources: [protectedHealthConfig as any],
+					});
+				}).pipe(Effect.provide(db)),
+			);
+
+			const keys = layerSqliteSubjectKeys().pipe(
+				Layer.provideMerge(Layer.merge(db, wrapLayer)),
+			);
+
+			const under = layerPrivacy(hipaa({ keepAtLeast: "6 years" })).pipe(
+				Layer.provideMerge(keys),
+			);
+
+			const access = layerSqliteAccessLog({ instance: "node-a" }).pipe(
+				Layer.provide(db),
+			);
+
+			const seal = Layer.effectDiscard(
+				Effect.gen(function* () {
+					yield* makeSqliteLogSealer();
+				}),
+			).pipe(Layer.provide(db));
+
+			const repository = Layer.effect(
+				Customers,
+				makeSQLiteRepository(healthConfig as any),
+			);
+
+			const bus = makeCommandBusLayer({
+				workflows: customerWorkflows(Customers as never),
+			}).pipe(Layer.provideMerge(repository));
+
+			const withoutSealer = bus.pipe(
+				Layer.provideMerge(repository),
+				Layer.provideMerge(access),
+				Layer.provideMerge(under),
+				Layer.provideMerge(keys),
+				Layer.provideMerge(db),
+			);
 
 			try {
 				const missing = await Effect.runPromiseExit(
-					Effect.flatMap(Effect.service(PrivacySettings), (settings) =>
-						settings.checkSealed(),
-					).pipe(Effect.provide(full)),
+					Effect.scoped(Layer.build(withoutSealer)),
 				);
 
 				expect(missing._tag).toBe("Failure");
 
+				const withSealer = bus.pipe(
+					Layer.provideMerge(repository),
+					Layer.provideMerge(access),
+					Layer.provideMerge(seal),
+					Layer.provideMerge(under),
+					Layer.provideMerge(keys),
+					Layer.provideMerge(db),
+				);
+
 				await Effect.runPromise(
+					Effect.scoped(Effect.asVoid(Layer.build(withSealer))),
+				);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("a caller cannot switch off the preset reader, its recording or its scrub", async () => {
+			const handle = open();
+			const db = Layer.succeed(SqliteDatabase, handle.db);
+
+			handle.db.exec(makeEventsTableSql());
+			handle.db.exec(makeEventTagsTableSql());
+			handle.db.exec(makeSnapshotsTableSql("snapshots"));
+			handle.db.exec(makeSqliteTombstonesTableSql());
+			handle.db.exec(makeProjectionCheckpointsTableSql());
+
+			await Effect.runPromise(
+				Effect.gen(function* () {
+					yield* installSqliteSubjectKeys();
+					yield* installSqliteSubjectAccess();
+					yield* installSqliteErasure({
+						sources: [protectedHealthConfig as any],
+					});
+				}).pipe(Effect.provide(db)),
+			);
+
+			const keys = layerSqliteSubjectKeys().pipe(
+				Layer.provideMerge(Layer.merge(db, wrapLayer)),
+			);
+
+			const under = layerPrivacy(hipaa({ keepAtLeast: "6 years" })).pipe(
+				Layer.provideMerge(keys),
+			);
+
+			// Built to weaken the preset: no required reader, no recorded
+			// queries. The preset holds anyway.
+			const weakened = layerSqliteAccessLog({
+				instance: "node-a",
+				requireAccess: false,
+				record: { queries: false },
+			}).pipe(Layer.provide(db));
+
+			const seal = Layer.effectDiscard(
+				Effect.gen(function* () {
+					yield* makeSqliteLogSealer();
+				}),
+			).pipe(Layer.provide(db));
+
+			const repository = Layer.effect(
+				Customers,
+				makeSQLiteRepository(healthConfig as any),
+			);
+
+			const bus = makeCommandBusLayer({
+				workflows: customerWorkflows(Customers as never),
+			}).pipe(Layer.provideMerge(repository));
+
+			const full = bus.pipe(
+				Layer.provideMerge(repository),
+				Layer.provideMerge(weakened),
+				Layer.provideMerge(seal),
+				Layer.provideMerge(under),
+				Layer.provideMerge(keys),
+				Layer.provideMerge(db),
+			);
+
+			try {
+				const out: any = await Effect.runPromise(
 					Effect.gen(function* () {
-						yield* makeSqliteLogSealer();
+						const patients = yield* Customers as any;
+
+						yield* savePatient(patients, "pat-2", "flu");
+
+						const refused = yield* Effect.flip(loadPatient(patients, "pat-2"));
+
+						const chart = yield* withAccess(
+							{ actor: "dr-7", purpose: "treatment" },
+							loadPatient(patients, "pat-2"),
+						);
+
+						const records = yield* accesses({ subject: "pat-2" });
+
+						return { refused, chart, records };
 					}).pipe(Effect.provide(full)),
 				);
 
-				const present = await Effect.runPromiseExit(
-					Effect.flatMap(Effect.service(PrivacySettings), (settings) =>
-						settings.checkSealed(),
-					).pipe(Effect.provide(full)),
+				expect(out.refused._tag).toBe("AccessNotDeclared");
+				expect(out.chart.state).toBe("flu");
+				expect(
+					out.records.map((record: any) => [record.actor, record.purpose]),
+				).toEqual([["dr-7", "treatment"]]);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("a per-call scrub false under gdpr() still scrubs", async () => {
+			const handle = open();
+			const db = Layer.succeed(SqliteDatabase, handle.db);
+
+			handle.db.exec(makeEventsTableSql());
+			handle.db.exec(makeEventTagsTableSql());
+			handle.db.exec(makeSnapshotsTableSql("snapshots"));
+			handle.db.exec(makeSqliteTombstonesTableSql());
+			handle.db.exec(makeProjectionCheckpointsTableSql());
+
+			await Effect.runPromise(
+				Effect.gen(function* () {
+					yield* installSqliteSubjectKeys();
+					yield* installSqliteErasure({ sources: [protectedConfig] });
+				}).pipe(Effect.provide(db)),
+			);
+
+			const keys = layerSqliteSubjectKeys().pipe(
+				Layer.provideMerge(Layer.merge(db, wrapLayer)),
+			);
+
+			const under = layerPrivacy(gdpr()).pipe(Layer.provideMerge(keys));
+			const full = Layer.mergeAll(under, keys, db);
+
+			try {
+				const after = await Effect.runPromise(
+					Effect.gen(function* () {
+						const customers = yield* makeSQLiteRepository(repositoryConfig);
+
+						Result.getOrThrow(
+							customers.save(
+								"cus-1",
+								0,
+								[registered("cus-1", "Ada Lovelace", "ada@example.org")],
+								metadata,
+							),
+						);
+
+						const erasure = yield* makeSqliteErasure({
+							sources: [protectedConfig],
+						});
+
+						yield* erasure.forget("cus-1", { ...forgetOptions, scrub: false });
+
+						return JSON.stringify(handle.db.all("SELECT payload FROM events"));
+					}).pipe(Effect.provide(full)),
 				);
 
-				expect(present._tag).toBe("Success");
+				expect(after).not.toContain("pd1.");
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("a preset emergency purpose is recorded even with queries off", async () => {
+			const handle = open();
+			const db = Layer.succeed(SqliteDatabase, handle.db);
+
+			handle.db.exec(makeEventsTableSql());
+			handle.db.exec(makeEventTagsTableSql());
+			handle.db.exec(makeSnapshotsTableSql("snapshots"));
+			handle.db.exec(makeSqliteTombstonesTableSql());
+			handle.db.exec(makeProjectionCheckpointsTableSql());
+
+			await Effect.runPromise(
+				Effect.gen(function* () {
+					yield* installSqliteSubjectKeys();
+					yield* installSqliteSubjectAccess();
+					yield* installSqliteErasure({
+						sources: [protectedHealthConfig as any],
+					});
+				}).pipe(Effect.provide(db)),
+			);
+
+			const keys = layerSqliteSubjectKeys().pipe(
+				Layer.provideMerge(Layer.merge(db, wrapLayer)),
+			);
+
+			const under = layerPrivacy(
+				hipaa({ keepAtLeast: "6 years", emergencyPurposes: ["break-glass"] }),
+			).pipe(Layer.provideMerge(keys));
+
+			const weakened = layerSqliteAccessLog({
+				instance: "node-a",
+				record: { queries: false },
+			}).pipe(Layer.provide(db));
+
+			const seal = Layer.effectDiscard(
+				Effect.gen(function* () {
+					yield* makeSqliteLogSealer();
+				}),
+			).pipe(Layer.provide(db));
+
+			const repository = Layer.effect(
+				Customers,
+				makeSQLiteRepository(healthConfig as any),
+			);
+
+			const full = repository.pipe(
+				Layer.provideMerge(weakened),
+				Layer.provideMerge(seal),
+				Layer.provideMerge(under),
+				Layer.provideMerge(keys),
+				Layer.provideMerge(db),
+			);
+
+			try {
+				const out: any = await Effect.runPromise(
+					Effect.gen(function* () {
+						const patients = yield* Customers as any;
+
+						yield* savePatient(patients, "pat-3", "flu");
+
+						yield* withAccess(
+							{ actor: "dr-7", purpose: "break-glass" },
+							loadPatient(patients, "pat-3"),
+						);
+
+						return yield* accesses({ subject: "pat-3", emergency: true });
+					}).pipe(Effect.provide(full)),
+				);
+
+				expect(out.map((record: any) => record.purpose)).toEqual([
+					"break-glass",
+				]);
+				expect(out[0].emergency).toBe(true);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("reads.keep exposes the preset minimum", async () => {
+			const { pciDss } = await import("@lemol/framework/privacy");
+
+			const handle = open();
+			const db = Layer.succeed(SqliteDatabase, handle.db);
+
+			const keys = layerSqliteSubjectKeys().pipe(
+				Layer.provideMerge(Layer.merge(db, wrapLayer)),
+			);
+
+			const under = layerPrivacy(pciDss()).pipe(Layer.provideMerge(keys));
+			const full = Layer.mergeAll(under, keys, db);
+
+			const kept = await Effect.runPromise(
+				Effect.flatMap(Effect.service(PrivacySettings), (settings) =>
+					Effect.succeed(settings.readsKeep()),
+				).pipe(Effect.provide(full)),
+			);
+
+			expect(kept).toBe("12 months");
+
+			handle.close();
+		});
+
+		it("a dispatch with an actor passes, and without one fails with its clause", async () => {
+			const { handle, full } = await setup();
+
+			try {
+				const refused = await Effect.runPromiseExit(
+					Effect.gen(function* () {
+						const bus = yield* Bus;
+
+						return yield* bus.dispatch({
+							_tag: "ChangeEmail",
+							id: "cus-1",
+							email: "a@example.org",
+						} as any);
+					}).pipe(Effect.provide(full)),
+				);
+
+				expect(refused._tag).toBe("Failure");
+
+				const cause = String((refused as any).cause ?? refused);
+
+				expect(cause).toContain("WorkflowInternalError");
+				expect(cause).toContain("actor");
+				expect(cause).toContain("HIPAA 45 CFR 164.312(b)");
+
+				const passed = await Effect.runPromiseExit(
+					Effect.gen(function* () {
+						const bus = yield* Bus;
+
+						return yield* bus.dispatch(
+							{
+								_tag: "ChangeEmail",
+								id: "cus-1",
+								email: "a@example.org",
+							} as any,
+							{ actor: "agent-7" },
+						);
+					}).pipe(Effect.provide(full)),
+				);
+
+				// The patient store cannot save a customer event, but it gets
+				// past the actor gate: nothing about an actor refuses it.
+				expect(String((passed as any).cause ?? passed)).not.toContain(
+					"A dispatch without an actor",
+				);
 			} finally {
 				handle.close();
 			}

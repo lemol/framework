@@ -306,7 +306,7 @@ export interface PrivacySettings {
 	 * the layers that hold the application to the preset fail at start when
 	 * its sealed log, or its recorded reads, have nowhere to go.
 	 */
-	readonly checkSealed: () => Effect.Effect<void, PolicyViolation>;
+	readonly checkSealed: () => Effect.Effect<void>;
 }
 
 /**
@@ -464,6 +464,9 @@ const accessHandles = new WeakSet<object>();
  */
 const eventStores = new WeakSet<object>();
 
+/** The aggregate types built on each handle, for findings that name them. */
+const eventSourceNames = new WeakMap<object, Set<string>>();
+
 /**
  * Marks the database handle as sealed: its sealer calls it when it is built,
  * on the handle it seals. The mark lasts as long as the handle.
@@ -480,6 +483,42 @@ export const markLogSealed = (store: object): void => {
 export const markAccessLog = (store: object): void => {
 	accessHandles.add(store);
 };
+
+/**
+ * The error a dispatch without an actor fails with where the preset in
+ * force requires one: every dispatch names its actor (HIPAA 45 CFR
+ * 164.312(b)). One copy, so the synchronous, batch and Postgres buses and
+ * the queue's enqueue refuse alike.
+ */
+export const dispatchWithoutActorMessage = (preset: Preset): string => {
+	const entry = preset.settings.find(
+		(item) => item.setting === "dispatch.actor",
+	);
+
+	return `A dispatch without an actor is refused, where ${preset.name} requires one${entry?.clause === undefined ? "" : `: ${entry.clause}`}: name who dispatches (dispatch.actor)`;
+};
+
+/**
+ * The message a `correct` fails with where the preset in force requires a
+ * new event instead: `correct` replaces kept-apart values in place. One
+ * copy, so the SQLite and Postgres erasures refuse alike.
+ */
+export const correctionNewEventMessage = (preset: Preset): string => {
+	const entry = preset.settings.find((item) => item.setting === "correction");
+
+	return `correct replaces kept-apart values in place, where ${preset.name} requires a new event${entry?.clause === undefined ? "" : `: ${entry.clause}`}: dispatch a correcting event instead`;
+};
+
+/**
+ * Whether `forget` overwrites the subject's stored values for `asked`: the
+ * preset's `forget.scrub` when `asked` says nothing, forced on where the
+ * preset scrubs. A per-call `scrub: false` under a scrubbing preset is not
+ * a quiet opt-out: the preset holds, so the scrub still runs.
+ */
+export const scrubWanted = (
+	asked: boolean | undefined,
+	scrubDefault: boolean,
+): boolean => (scrubDefault ? true : (asked ?? false));
 
 const ledgerOf = (store: object): Ledger => {
 	const known = ledgers.get(store);
@@ -1028,6 +1067,15 @@ export const makePrivacySettings = (
 			Effect.suspend(() => {
 				eventStores.add(at.store);
 
+				let claimed = eventSourceNames.get(at.store);
+
+				if (claimed === undefined) {
+					claimed = new Set();
+					eventSourceNames.set(at.store, claimed);
+				}
+
+				claimed.add(config.aggregateType);
+
 				const own = isUnprotected(config.protect)
 					? { ...config, protect: undefined }
 					: config;
@@ -1362,10 +1410,10 @@ export const makePrivacySettings = (
 				(entry) => entry.setting === "reads" && entry.value === "recorded",
 			),
 		markSealed: (store) => {
-			sealedHandles.add(store);
+			markLogSealed(store);
 		},
 		markAccess: (store) => {
-			accessHandles.add(store);
+			markAccessLog(store);
 		},
 		sealedFindings: () => {
 			const findings: Array<PolicyFinding> = [];
@@ -1380,9 +1428,8 @@ export const makePrivacySettings = (
 			for (const store of claims.get(settings) ?? []) {
 				if (!eventStores.has(store)) continue;
 
-				const names = [...sources.values()]
-					.filter(() => true)
-					.map((source) => source.aggregateType);
+				const names = [...(eventSourceNames.get(store) ?? [])];
+				const listed = names.length === 0 ? "the log" : names.join(", ");
 
 				const source = names[0] ?? "log";
 
@@ -1396,7 +1443,7 @@ export const makePrivacySettings = (
 						...(logEntry?.clause === undefined
 							? {}
 							: { clause: logEntry.clause }),
-						message: `${source} is held to a sealed log, and no sealer seals its database, under ${preset.name}${logEntry?.clause === undefined ? "" : `: ${logEntry.clause}`}: provide a log sealer (integrity-pg / integrity-sqlite)`,
+						message: `${listed} is held to a sealed log, and no sealer seals its database, under ${preset.name}${logEntry?.clause === undefined ? "" : `: ${logEntry.clause}`}: provide a log sealer (integrity-pg / integrity-sqlite)`,
 					});
 				}
 
@@ -1410,7 +1457,7 @@ export const makePrivacySettings = (
 						event: "",
 						path: "",
 						...(clause === undefined ? {} : { clause }),
-						message: `${source} declares fields whose reads are recorded, and no access log holds its records, under ${preset.name}${clause === undefined ? "" : `: ${clause}`}: provide an access log (privacy-pg / privacy-sqlite)`,
+						message: `${listed} declares fields whose reads are recorded, and no access log holds its records, under ${preset.name}${clause === undefined ? "" : `: ${clause}`}: provide an access log (privacy-pg / privacy-sqlite)`,
 					});
 				}
 			}

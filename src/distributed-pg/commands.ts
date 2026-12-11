@@ -4,11 +4,14 @@ import {
 	type DataError,
 	type DispatchContext,
 	type DispatchOptions,
+	dispatchWithoutActorMessage,
 	type FailureText,
 	type Protection,
+	PrivacySettings,
 	bindConsumerPrivacy,
 	checkConsumerPrivacy,
 	consumerPrivacyOf,
+	storageError,
 	storedContext,
 } from "@lemol/framework/core";
 import type { PgCommandBus } from "@lemol/framework/monolith-pg";
@@ -232,16 +235,31 @@ export const makeCommandQueue = Effect.fnUntraced(function* <
 		command: Command,
 		enqueueOptions?: EnqueueOptions,
 	): Effect.Effect<string, DataError> =>
-		outbox.publish(
-			{
-				command,
-				actor: enqueueOptions?.actor,
-				correlationId: enqueueOptions?.correlationId,
-				causationId: enqueueOptions?.causationId,
-				context: storedContext(enqueueOptions?.context),
-			},
-			{ id: enqueueOptions?.id, deliverAt: enqueueOptions?.deliverAt },
-		);
+		Effect.flatMap(Effect.serviceOption(PrivacySettings), (preset) => {
+			if (
+				Option.isSome(preset) &&
+				preset.value.requiresActor() &&
+				(enqueueOptions?.actor === undefined || enqueueOptions.actor === "")
+			) {
+				return Effect.fail(
+					storageError(
+						dispatchWithoutActorMessage(preset.value.preset),
+						undefined,
+					),
+				);
+			}
+
+			return outbox.publish(
+				{
+					command,
+					actor: enqueueOptions?.actor,
+					correlationId: enqueueOptions?.correlationId,
+					causationId: enqueueOptions?.causationId,
+					context: storedContext(enqueueOptions?.context),
+				},
+				{ id: enqueueOptions?.id, deliverAt: enqueueOptions?.deliverAt },
+			);
+		});
 
 	const work = <Error>(
 		bus: PgCommandBus<Command, Error>,

@@ -5,7 +5,10 @@ import {
 	installPgEventStore,
 	makePgRepository,
 } from "@lemol/framework/eventstore-pg";
-import { makePgLogSealer } from "@lemol/framework/integrity-pg";
+import {
+	layerPgLogSealer,
+	makePgLogSealer,
+} from "@lemol/framework/integrity-pg";
 import { makePgCommandBusLayer } from "@lemol/framework/monolith-pg";
 import {
 	accesses,
@@ -279,6 +282,8 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 			const node = await pg.node(
 				bus.pipe(
 					Layer.provideMerge(repository),
+					Layer.provideMerge(layerPgAccessLog({ instance: "node-a" })),
+					Layer.provideMerge(layerPgLogSealer()),
 					Layer.provideMerge(
 						layerPrivacy(hipaa({ keepAtLeast: "6 years" })).pipe(
 							Layer.provideMerge(keys),

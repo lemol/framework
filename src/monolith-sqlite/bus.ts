@@ -6,6 +6,7 @@ import {
 	CommandBus,
 	type DataError,
 	type DispatchOptions,
+	dispatchWithoutActorMessage,
 	type EventContext,
 	type EventHandlerDef,
 	type EventListener,
@@ -69,20 +70,27 @@ const checkDispatchActor = (options?: DispatchOptions) =>
 			preset.value.requiresActor() &&
 			(options?.actor === undefined || options.actor === "")
 		) {
-			const name = preset.value.preset.name;
-			const entry = preset.value.preset.settings.find(
-				(item) => item.setting === "dispatch.actor",
-			);
-
 			return Effect.fail(
 				new WorkflowInternalError(
-					`A dispatch without an actor is refused, where ${name} requires one${entry?.clause === undefined ? "" : `: ${entry.clause}`}: name who dispatches (dispatch.actor)`,
+					dispatchWithoutActorMessage(preset.value.preset),
 				),
 			);
 		}
 
 		return Effect.void;
 	});
+
+/**
+ * Fails the layer build where the preset's sealed log, or its recorded
+ * reads, have nowhere to go: the sources are built, so the handles a preset
+ * claims are known, and a sealer or an access log built under the same
+ * layer has marked them by now.
+ */
+const checkSealedLog = Effect.flatMap(
+	Effect.serviceOption(PrivacySettings),
+	(preset) =>
+		Option.isSome(preset) ? preset.value.checkSealed() : Effect.void,
+);
 
 export interface CommandBusConfig<Command extends Tagged, Error, R> {
 	readonly workflows: WorkflowRegistry<Command, Error, R>;
@@ -172,6 +180,8 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 				(yield* Effect.service(SqliteAsyncDatabase).pipe(
 					Effect.provide(context),
 				));
+
+			yield* checkSealedLog.pipe(Effect.provide(context));
 
 			const workflows = config.workflows as unknown as Record<
 				string,
@@ -443,6 +453,8 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 			const context = Context.omit(Tracer.ParentSpan)(
 				yield* Effect.context<R>(),
 			) as Context.Context<R>;
+
+			yield* checkSealedLog.pipe(Effect.provide(context));
 
 			const workflows = config.workflows as unknown as Record<
 				string,

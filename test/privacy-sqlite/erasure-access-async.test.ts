@@ -300,5 +300,82 @@ describe.each([...asyncSqliteDrivers])(
 				handle.close();
 			}
 		});
+
+		it("the batch bus refuses a dispatch without an actor under hipaa", async () => {
+			const { makeBatchCommandBusLayer } =
+				await import("@lemol/framework/monolith-sqlite");
+
+			const { CommandBus } = await import("@lemol/framework/core");
+
+			const handle = await open();
+
+			try {
+				await handle.db.batch(
+					[
+						makeEventsTableSql(),
+						makeEventTagsTableSql(),
+						makeSnapshotsTableSql("snapshots"),
+						makeSqliteTombstonesTableSql(),
+						makeProjectionCheckpointsTableSql(),
+					].map((sql) => ({ sql })),
+				);
+
+				const db = Layer.succeed(SqliteAsyncDatabase, handle.db);
+
+				await Effect.runPromise(
+					Effect.gen(function* () {
+						yield* installSqliteAsyncSubjectKeys();
+						yield* installSqliteAsyncErasure({ sources: [protectedConfig] });
+					}).pipe(Effect.provide(db)),
+				);
+
+				const keys = layerSqliteAsyncSubjectKeys().pipe(
+					Layer.provideMerge(Layer.merge(db, wrapLayer)),
+				);
+
+				const under = layerPrivacy(hipaa({ keepAtLeast: "6 years" })).pipe(
+					Layer.provideMerge(keys),
+				);
+
+				const bus = makeBatchCommandBusLayer({ workflows: {} });
+				const full = bus.pipe(
+					Layer.provideMerge(under),
+					Layer.provideMerge(keys),
+					Layer.provideMerge(db),
+				);
+
+				const refused = await Effect.runPromiseExit(
+					Effect.gen(function* () {
+						const dispatcher = (yield* CommandBus<any, never>()) as any;
+
+						return yield* dispatcher.dispatch({ _tag: "Nope" } as any);
+					}).pipe(Effect.provide(full)) as Effect.Effect<any, any, never>,
+				);
+
+				expect(refused._tag).toBe("Failure");
+
+				const cause = String((refused as any).cause ?? refused);
+
+				expect(cause).toContain("WorkflowInternalError");
+				expect(cause).toContain("actor");
+				expect(cause).toContain("HIPAA 45 CFR 164.312(b)");
+
+				const passed = await Effect.runPromiseExit(
+					Effect.gen(function* () {
+						const dispatcher = (yield* CommandBus<any, never>()) as any;
+
+						return yield* dispatcher.dispatch({ _tag: "Nope" } as any, {
+							actor: "agent-7",
+						});
+					}).pipe(Effect.provide(full)) as Effect.Effect<any, any, never>,
+				);
+
+				expect(String((passed as any).cause ?? passed)).not.toContain(
+					"A dispatch without an actor",
+				);
+			} finally {
+				handle.close();
+			}
+		});
 	},
 );

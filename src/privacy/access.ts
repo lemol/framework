@@ -246,14 +246,26 @@ export const makeAccessLog = Effect.fnUntraced(function* (
 				? preset.value.accessRequire()
 				: false;
 
+			const presetReads = Option.isSome(preset)
+				? preset.value.requiresAccessLog()
+				: false;
+
 			const emergency =
 				reader !== undefined &&
 				(givenEmergency.has(reader.purpose) ||
 					presetEmergency.includes(reader.purpose));
 
-			if (!emergency && !recordedKind(kind, options.record)) return;
+			// A caller never weakens the preset: where it requires a declared
+			// reader, `requireAccess: false` does not turn it off, and where
+			// it records reads, `record: { queries: false }` does not stop a
+			// query from being recorded. Emergency purposes are always
+			// recorded, whatever `record` turns off.
+			const recorded =
+				recordedKind(kind, options.record) || (presetReads && kind === "query");
 
-			const requireAccess = givenRequire ?? presetRequire;
+			if (!emergency && !recorded) return;
+
+			const requireAccess = givenRequire === true || presetRequire;
 
 			if (reader === undefined && requireAccess === true) {
 				return yield* Effect.fail<AccessNotDeclared>(

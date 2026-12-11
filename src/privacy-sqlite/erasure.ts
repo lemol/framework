@@ -1,6 +1,7 @@
 import {
 	type BatchStatement,
 	type CategoryRetentionRules,
+	correctionNewEventMessage,
 	type DataError,
 	type Hold,
 	type HoldOptions,
@@ -8,6 +9,7 @@ import {
 	type HoldTarget,
 	type Projection,
 	PrivacySettings,
+	scrubWanted,
 	type StoredEvent,
 	type SubjectStatus,
 	applyProjection,
@@ -3922,24 +3924,20 @@ const makeErasure = <R>(parts: {
 	) => Effect.Effect<Corrected, DataError, R>;
 }): SqliteErasure<R> => {
 	const scrubAsked = (asked: boolean | undefined) =>
-		Effect.map(
-			Effect.serviceOption(PrivacySettings),
-			(option) =>
-				asked ?? (Option.isSome(option) ? option.value.scrubDefault() : false),
+		Effect.map(Effect.serviceOption(PrivacySettings), (option) =>
+			scrubWanted(
+				asked,
+				Option.isSome(option) ? option.value.scrubDefault() : false,
+			),
 		);
 
 	const refuseCorrection = Effect.flatMap(
 		Effect.serviceOption(PrivacySettings),
 		(option) => {
 			if (Option.isSome(option) && option.value.correctionNewEvent() === true) {
-				const preset = option.value.preset;
-				const entry = preset.settings.find(
-					(item) => item.setting === "correction",
-				);
-
 				return Effect.fail(
 					storageError(
-						`correct replaces kept-apart values in place, where ${preset.name} requires a new event${entry?.clause === undefined ? "" : `: ${entry.clause}`}: dispatch a correcting event instead`,
+						correctionNewEventMessage(option.value.preset),
 						undefined,
 					),
 				);

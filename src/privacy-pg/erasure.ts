@@ -1,10 +1,12 @@
 import {
 	type DataError,
+	correctionNewEventMessage,
 	type Hold,
 	type HoldReleased,
 	type HoldTarget,
 	PrivacySettings,
 	type Projection,
+	scrubWanted,
 	type StoredEvent,
 	type SubjectStatus,
 	applyProjection,
@@ -1249,7 +1251,7 @@ export const makePgErasure = <
 
 				const withScrub = {
 					...forgetOptions,
-					scrub: forgetOptions.scrub ?? scrubDefault,
+					scrub: scrubWanted(forgetOptions.scrub, scrubDefault),
 				};
 
 				const { forgotten, request } = yield* forgetOnce(
@@ -1831,14 +1833,9 @@ export const makePgErasure = <
 					Option.isSome(preset) &&
 					preset.value.correctionNewEvent() === true
 				) {
-					const name = preset.value.preset.name;
-					const entry = preset.value.preset.settings.find(
-						(item) => item.setting === "correction",
-					);
-
 					return yield* Effect.fail(
 						storageError(
-							`correct replaces kept-apart values in place, where ${name} requires a new event${entry?.clause === undefined ? "" : `: ${entry.clause}`}: dispatch a correcting event instead`,
+							correctionNewEventMessage(preset.value.preset),
 							undefined,
 						),
 					);

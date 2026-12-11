@@ -5,6 +5,7 @@ import {
 	type CommandBus,
 	type DataError,
 	type DispatchOptions,
+	dispatchWithoutActorMessage,
 	type EventContext,
 	type EventHandlerDef,
 	type EventListener,
@@ -60,20 +61,25 @@ const checkDispatchActor = (options?: DispatchOptions) =>
 			preset.value.requiresActor() &&
 			(options?.actor === undefined || options.actor === "")
 		) {
-			const name = preset.value.preset.name;
-			const entry = preset.value.preset.settings.find(
-				(item) => item.setting === "dispatch.actor",
-			);
-
 			return Effect.fail(
 				new WorkflowInternalError(
-					`A dispatch without an actor is refused, where ${name} requires one${entry?.clause === undefined ? "" : `: ${entry.clause}`}: name who dispatches (dispatch.actor)`,
+					dispatchWithoutActorMessage(preset.value.preset),
 				),
 			);
 		}
 
 		return Effect.void;
 	});
+
+/**
+ * Fails the layer build where the preset's sealed log, or its recorded
+ * reads, have nowhere to go.
+ */
+const checkSealedLog = Effect.flatMap(
+	Effect.serviceOption(PrivacySettings),
+	(preset) =>
+		Option.isSome(preset) ? preset.value.checkSealed() : Effect.void,
+);
 
 /** A string as a SQL literal, for DDL that takes no parameters. */
 const quoteLiteral = (value: string): string =>
@@ -254,6 +260,8 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 			const context = Context.omit(Tracer.ParentSpan)(
 				yield* Effect.context<R>(),
 			) as Context.Context<R>;
+
+			yield* checkSealedLog.pipe(Effect.provide(context));
 
 			const client = yield* SqlClient;
 			const sql = client.withoutTransforms();
