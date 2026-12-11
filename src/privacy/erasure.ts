@@ -9,6 +9,8 @@ import {
 	type HoldReleased,
 	type HoldTarget,
 	type PersonalSubject,
+	type PrivacyFace,
+	PrivacySettings,
 	type SubjectCorrectedEvent,
 	type SubjectForgottenEvent,
 	type SubjectRestrictedEvent,
@@ -23,7 +25,7 @@ import {
 	upcast,
 	valuesAtSubjectPath,
 } from "@lemol/framework/core";
-import { Duration, Effect, Predicate, Result, Schema } from "effect";
+import { Duration, Effect, Option, Predicate, Result, Schema } from "effect";
 import { prefixedStrings, setAt } from "./plan";
 import { parseProtectedValue, protectedValuePrefix } from "./protected-value";
 import type { RetentionSweeper } from "./retention";
@@ -373,6 +375,34 @@ export interface ErasureLedgerEntry {
 export interface ErasureSource extends EventSource<any, any> {
 	readonly snapshots?: { readonly codec: Schema.Top } | undefined;
 }
+
+/** Resolve the same protection as a repository built under the preset. */
+export const erasureSourcesUnderPrivacy = (
+	sources: ReadonlyArray<ErasureSource>,
+	face: PrivacyFace,
+): Effect.Effect<ReadonlyArray<ErasureSource>> =>
+	Effect.gen(function* () {
+		const preset = yield* Effect.serviceOption(PrivacySettings);
+
+		if (Option.isNone(preset)) return sources;
+
+		return yield* Effect.forEach(sources, (source) => {
+			if (source.protect !== undefined) return Effect.succeed(source);
+
+			const known = preset.value
+				.sources()
+				.find((item) => item.aggregateType === source.aggregateType);
+
+			if (known?.protect !== undefined) {
+				return Effect.succeed({ ...source, protect: known.protect });
+			}
+
+			return Effect.map(
+				preset.value.readerProtection(source, face),
+				(protect) => (protect === undefined ? source : { ...source, protect }),
+			);
+		});
+	});
 
 /** What every store's erasure is made with. */
 export interface ErasureOptions<P> {

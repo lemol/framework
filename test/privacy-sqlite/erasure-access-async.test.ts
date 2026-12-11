@@ -124,6 +124,10 @@ describe.each([...asyncSqliteDrivers])(
 
 					const out = await Effect.runPromise(
 						Effect.gen(function* () {
+							const erasure = yield* makeSqliteAsyncErasure({
+								sources: [repositoryConfig],
+							});
+
 							const customers =
 								yield* makeAsyncSQLiteRepository(repositoryConfig);
 
@@ -137,10 +141,6 @@ describe.each([...asyncSqliteDrivers])(
 							const before = (yield* Effect.tryPromise(() =>
 								handle.db.all("SELECT payload FROM events"),
 							)) as ReadonlyArray<{ readonly payload: string }>;
-
-							const erasure = yield* makeSqliteAsyncErasure({
-								sources: [protectedConfig],
-							});
 
 							const outcome = yield* erasure.forget("cus-1", forgetOptions);
 

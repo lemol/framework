@@ -11,10 +11,9 @@
  * own clauses, and a rule of its own that the framework has no setting for —
  * health data stays in the chart. `combine` with `gdpr()` refuses to choose
  * where the two disagree on erasure, until the application decides for
- * `health`. The privacy wiring is `layerPrivacy` of what it combined (the
- * erasure does not yet take a source's protection from the preset, so it is
- * still told it, and the retention, where it is made: a second place, until
- * it does): the chart's diagnosis is stored encrypted, the health card number is kept
+ * `health`. The privacy wiring is `layerPrivacy` of what it combined: the
+ * erasure takes the chart's protection from the preset, the chart's diagnosis
+ * is stored encrypted, the health card number is kept
  * out of the log, a billing source that holds a diagnosis is refused at
  * start by the preset's own rule, a request to erase is deferred as decided,
  * and `describePrivacy` lists each setting under the preset it came from.
@@ -40,7 +39,6 @@ import {
 import {
 	accesses,
 	describePrivacy,
-	encrypted,
 	gdpr,
 	keptApart,
 	layerLocalKeyWrap,
@@ -228,10 +226,8 @@ const program = Effect.gen(function* () {
 	yield* installPgSubjectKeys();
 	yield* installPgKeptValues();
 	yield* installPgSubjectAccess();
-	// The erasure is not yet given a source's protection by the preset, so
-	// it is told the one the chart took.
 	yield* installPgErasure({
-		sources: [{ ...chartSource, protect: encrypted(), retention }],
+		sources: [{ ...chartSource, retention }],
 	});
 
 	const sql = yield* SqlClient;
@@ -326,7 +322,7 @@ const program = Effect.gen(function* () {
 
 	// Told the protection, as at install: the preset does not reach it yet.
 	const erasure = yield* makePgErasure({
-		sources: [{ ...chartSource, protect: encrypted(), retention }],
+		sources: [{ ...chartSource, retention }],
 	});
 
 	const asked = yield* erasure.forget("pat-1", {

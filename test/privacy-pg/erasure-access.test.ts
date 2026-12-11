@@ -141,7 +141,7 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 						}>`SELECT payload::text AS payload FROM events WHERE aggregate_id = ${id}`;
 
 						const erasure = yield* makePgErasure({
-							sources: [protectedConfig as any],
+							sources: [repositoryConfig as any],
 						});
 
 						const outcome = yield* erasure.forget(id, forgetOptions);

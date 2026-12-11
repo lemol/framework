@@ -110,7 +110,7 @@ describe.each([...sqliteDrivers])("gdpr forget scrubs on %s", (_name, open) => {
 					const before = yield* Effect.sync(raw);
 
 					const erasure = yield* makeSqliteErasure({
-						sources: [protectedConfig],
+						sources: [repositoryConfig],
 					});
 
 					const outcome = yield* erasure.forget("cus-1", forgetOptions);

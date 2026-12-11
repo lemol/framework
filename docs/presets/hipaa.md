@@ -17,9 +17,7 @@ const Privacy = layerPrivacy(hipaa({ keepAtLeast: "6 years" })).pipe(
 
 [`examples/pg-hipaa`](../../examples/pg-hipaa/main.ts) is a small domain with
 this one call, checks of what it turned on, and one refusal at start. The
-call reaches every part but the erasure, which does not yet take a source's
-protection from the preset: the example installs and makes its erasure with
-the protection.
+call also supplies the erasure source’s protection from the preset.
 
 ## Settings
 
@@ -90,7 +88,3 @@ done outside it:
 - The minimum necessary standard (164.502(b)) beyond error text: who may see
   what is the application's access control.
 - The retention period itself, which the caller supplies.
-
-`makePgErasure` and `makeSqliteErasure` are given each source with the
-protection its repository took: they do not yet take it from the preset, and
-refuse a declared source that states none.

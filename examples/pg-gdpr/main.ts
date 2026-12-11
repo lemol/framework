@@ -7,10 +7,9 @@
  * Shows: a club's members, whose name and email are declared, and a roster
  * read model. The privacy wiring is `layerPrivacy(gdpr({ retention }))`,
  * given the subject keys: the repository states no protection and no
- * retention, and takes both from the preset. The erasure does not yet take
- * a source's protection from the preset: it is installed with the retention
- * and made with the protection and the retention, a second place, until it
- * does. The events table holds no name or email; a second repository that turns protection off is refused at
+ * retention, and takes both from the preset. The erasure takes its source's
+ * protection from the preset. The events table holds no name or email; a
+ * second repository that turns protection off is refused at
  * start, naming the source and the clause it falls short of (a roster with
  * no `forget` hook never gets that far: `defineProjection` refuses it where
  * it is written); `forget` erases a member, the roster drops them
@@ -37,7 +36,6 @@ import {
 } from "@lemol/framework/eventstore-pg";
 import {
 	describePrivacy,
-	encrypted,
 	gdpr,
 	layerLocalKeyWrap,
 	layerPrivacy,
@@ -206,10 +204,8 @@ const program = Effect.gen(function* () {
 
 	yield* say("4. mem-1 is forgotten: erased, and scrubbed");
 
-	// The erasure is not yet given a source's protection by the preset, so
-	// it is told the one the repository took: the first gdpr() allows.
 	const erasure = yield* makePgErasure({
-		sources: [{ ...memberSource, protect: encrypted(), retention }],
+		sources: [{ ...memberSource, retention }],
 	});
 
 	const outcome = yield* erasure.forget("mem-1", {

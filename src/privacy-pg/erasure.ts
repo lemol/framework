@@ -73,6 +73,7 @@ import {
 	correctionTarget,
 	coverageOf,
 	erasureRequestOf,
+	erasureSourcesUnderPrivacy,
 	forgottenMarker,
 	hasKeptReference,
 	holdPlacedMarker,
@@ -449,13 +450,18 @@ interface LedgerDates {
 export const makePgErasure = <
 	P extends Projection<any, any, any> = Projection<never, never>,
 >(
-	options: PgErasureOptions<P>,
+	given: PgErasureOptions<P>,
 ): Effect.Effect<
 	PgErasure<InlineProjectionServices<P>>,
 	DataError,
 	SqlClient
 > =>
 	Effect.gen(function* () {
+		const options = {
+			...given,
+			sources: yield* erasureSourcesUnderPrivacy(given.sources, "transform"),
+		};
+
 		yield* Effect.try({
 			try: () => refuseUnprotectedSources(options.sources),
 			catch: (error) =>

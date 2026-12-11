@@ -70,6 +70,7 @@ import {
 	correctedMarker,
 	correctionTarget,
 	erasureRequestOf,
+	erasureSourcesUnderPrivacy,
 	forgetOrDefer,
 	forgottenMarker,
 	hasKeptReference,
@@ -1436,13 +1437,21 @@ const keyEvidence = (
 export const makeSqliteErasure = <
 	P extends Projection<any, any, any> = Projection<never, never>,
 >(
-	options: SqliteErasureOptions<P>,
+	given: SqliteErasureOptions<P>,
 ): Effect.Effect<
 	SqliteErasure<SqliteInlineProjectionServices<P>>,
 	DataError,
 	SqliteDatabase | SubjectKeys | SubjectKeyStore
 > =>
 	Effect.gen(function* () {
+		const options = {
+			...given,
+			sources: yield* erasureSourcesUnderPrivacy(
+				given.sources,
+				"syncTransform",
+			),
+		};
+
 		yield* refuseUnprotected(options.sources);
 		yield* warnUnretained(options.sources, options.retention);
 
@@ -2627,13 +2636,21 @@ export const makeSqliteErasure = <
 export const makeSqliteAsyncErasure = <
 	P extends Projection<any, any, any> = Projection<never, never>,
 >(
-	options: SqliteErasureOptions<P>,
+	given: SqliteErasureOptions<P>,
 ): Effect.Effect<
 	SqliteErasure<SqliteInlineProjectionServices<P>>,
 	DataError,
 	SqliteAsyncDatabase | SubjectKeys | SubjectKeyStore
 > =>
 	Effect.gen(function* () {
+		const options = {
+			...given,
+			sources: yield* erasureSourcesUnderPrivacy(
+				given.sources,
+				"batchTransform",
+			),
+		};
+
 		yield* refuseUnprotected(options.sources);
 		yield* warnUnretained(options.sources, options.retention);
 

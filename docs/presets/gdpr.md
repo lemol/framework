@@ -16,9 +16,7 @@ const Privacy = layerPrivacy(
 
 [`examples/pg-gdpr`](../../examples/pg-gdpr/main.ts) is a small domain with
 this one call, checks of what it turned on, and one refusal at start. The
-call reaches every part but the erasure, which does not yet take a source's
-protection from the preset: the example installs its erasure with the
-retention, and makes it with the protection and the retention.
+call also supplies the erasure source’s protection from the preset.
 
 ## Settings
 
@@ -78,7 +76,3 @@ done outside it:
   encrypts with the keys it is given.
 - Impact assessments (Art. 35), breach detection and notification (Art. 33,
   34), transfers (Chapter V) and a data protection officer (Art. 37).
-
-`makePgErasure` and `makeSqliteErasure` are given each source with the
-protection its repository took: they do not yet take it from the preset, and
-refuse a declared source that states none.
