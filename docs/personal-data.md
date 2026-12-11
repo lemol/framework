@@ -169,10 +169,22 @@ when it is built and keeps it for every run, wherever the run is called
 from. It registers there, and a projection over a declared source with no
 `forget` hook, where the preset requires one, fails with a `forget.hook`
 finding. A projection's source that states no protection of its own reads
-through the one the preset gives its repository, on the consumer's face (the
-synchronous one on SQLite), so a handler is given the values as they were
-written; a source whose repository states its own, `keptApart()` say, states
-it in the projection too, or the consumer is refused when it is built.
+through a reader of every form the preset accepts for it, on the
+consumer's face (the synchronous one on SQLite), so a handler is given the
+values as they were written. Under `gdpr()` that is `encrypted()` and
+`keptApart()`: each stored value says which it is (`pd1.A256GCM.`,
+`pv1.KEPT.`), so a consumer reads what its repository wrote whichever of
+the two it chose, whether the consumer is built before that repository or
+on a node where none is built. A kept value is read through the
+`KeptValues` where the consumer runs (`SyncKeptValues` on synchronous
+SQLite); a consumer with none fails the read, naming it, and never hands the
+reference on. A reference counts only in a declared field: a string typed
+into a field nothing declares is read as an encrypted source reads it. A
+repository built first whose own protection the reader cannot open — one of
+the application's own — refuses the consumer when it is built, and the
+consumer states that `protect` in its source; a consumer built before such a
+repository, or apart from it, cannot know it, and the guide does not pretend
+it can.
 
 Failure text stays an option of `run`, `relay` and `work`, and is checked
 when the consumer starts, before anything is delivered: a consumer of a
