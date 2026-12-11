@@ -493,6 +493,32 @@ for (const driver of pgDrivers) {
 			expect(found.map((each) => each.table)).toEqual(["shadowed"]);
 		});
 
+		test("a scan in a transaction of the caller's leaves its jit setting as it was", async () => {
+			const settings = await fixture.run(
+				Effect.gen(function* () {
+					const sql = yield* SqlClient;
+					const jit = Effect.map(
+						sql.unsafe<{ readonly jit: string }>("SHOW jit"),
+						(rows) => rows[0]?.jit,
+					);
+
+					const within = (setting: "on" | "off") =>
+						sql.withTransaction(
+							Effect.gen(function* () {
+								yield* sql.unsafe(`SET LOCAL jit = ${setting}`);
+								yield* findPgValues(["nobody"]);
+
+								return yield* jit;
+							}),
+						);
+
+					return [yield* within("on"), yield* within("off")];
+				}).pipe(Effect.orDie),
+			);
+
+			expect(settings).toEqual(["on", "off"]);
+		});
+
 		test("names with dots and quotes are read as they are", async () => {
 			await fixture.run(
 				Effect.gen(function* () {

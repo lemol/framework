@@ -245,6 +245,29 @@ const scanTable = (
 	});
 
 /**
+ * The catalog, read with `jit` off. The query reads a few small tables
+ * through recursive CTEs the planner cannot count: once any table of the
+ * database inherits, it prices the query in the millions, and a server built
+ * with LLVM compiles it before running it, most of a second for a few
+ * milliseconds' work, on every scan. The transaction is handed back as it
+ * was, so a caller's own setting holds for whatever it runs next.
+ */
+const readCatalog = (sql: SqlClient) =>
+	Effect.gen(function* () {
+		const before = yield* sql.unsafe<{ readonly jit: string }>("SHOW jit");
+
+		yield* sql.unsafe("SET LOCAL jit = off");
+
+		const catalog = yield* sql.unsafe<CatalogRow>(CATALOG);
+
+		yield* sql.unsafe(
+			`SET LOCAL jit = ${before[0]?.jit === "off" ? "off" : "on"}`,
+		);
+
+		return catalog;
+	});
+
+/**
  * Where each of `needles` is still held, in every table of the schema the
  * client is on — the framework's, whatever their names, and the
  * application's read models, materialized views among them — found through
@@ -281,7 +304,7 @@ export const findPgValues = (
 				);
 			}
 
-			const catalog = yield* sql.unsafe<CatalogRow>(CATALOG);
+			const catalog = yield* readCatalog(sql);
 			const { known, scannable } = tablesOf(catalog);
 			const { selected, unknown } = selectTables(scannable, known, options);
 
