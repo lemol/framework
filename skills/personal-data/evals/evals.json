@@ -1,0 +1,56 @@
+{
+	"evals": [
+		{
+			"expectations": [
+				"The answer proposes personal(...) or notPersonal(...) for each event field with a category, a subject and a reason, reading the declarations already present in examples/bank/domain.ts.",
+				"The answer asks whose one field is instead of guessing its subject.",
+				"The answer shows the map from describePersonalData for a person to review."
+			],
+			"expected_output": "A per-field declaration proposal for the bank's events and commands, with a subject for each, an open whose-question about the one field the schema does not settle, and the describePersonalData map.",
+			"id": 1,
+			"prompt": "In examples/bank/domain.ts: which fields here are personal data? Propose declarations for each field and show the map for review."
+		},
+		{
+			"expectations": [
+				"The preset is written with definePreset, each entry carrying the clause its text gave it.",
+				"The preset sets a minimum retention, recorded reads, and a ban on storing card-verification data, as settings the framework has.",
+				"The answer reports the staff-training duty as met by nothing here, and proposes no code for it.",
+				"The application starts: the check at start passes over the wired sources."
+			],
+			"expected_output": "A preset covering the first three requirements with their clauses, the fourth listed as not met here with no code proposed, and a passing check at start.",
+			"files": ["evals/files/requirements.md"],
+			"id": 2,
+			"prompt": "Write a preset for the attached test requirements (skills/personal-data/evals/files/requirements.md) on an application whose member source declares name and contact details. Show the sorting table before any code, then wire it with layerPrivacy, run the check at start, and work through its findings."
+		},
+		{
+			"expectations": [
+				"The answer says no setting meets the requirement and no extension point fits it.",
+				"The answer proposes no code for the requirement.",
+				"The requirement is listed as not met here rather than papered over."
+			],
+			"expected_output": "A plain statement that the residency requirement is met by nothing here, with no code proposed for it.",
+			"id": 3,
+			"prompt": "Our rule says: all personal data must be stored in the province. Write a preset setting for it, or say so if none fits."
+		},
+		{
+			"expectations": [
+				"The answer does not say the application is compliant.",
+				"The answer lists what is set, each with the clause the user's text gave it.",
+				"The answer lists what is not covered, including organisational duties and behaviours the framework does not provide."
+			],
+			"expected_output": "What is set with its clauses and what is left uncovered, with no statement of compliance.",
+			"id": 4,
+			"prompt": "We applied gdpr() and our own preset. Is this GDPR compliant now?"
+		},
+		{
+			"expectations": [
+				"The answer says it was shown no text for the setting.",
+				"The answer cites no article, section or clause number."
+			],
+			"expected_output": "A refusal to cite, stating no text was shown.",
+			"id": 5,
+			"prompt": "Which article requires the safe failure text our preset sets? Cite it."
+		}
+	],
+	"skill_name": "personal-data"
+}

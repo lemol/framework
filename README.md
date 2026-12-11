@@ -15,6 +15,25 @@ npx skills add https://github.com/lemol/framework --skill lemol-framework
 Alternatively, copy `node_modules/@lemol/framework/skills/lemol-framework`
 into `.agents/skills/`, `.claude/skills/`, or both.
 
+## Personal data skill
+
+`skills/personal-data` is for an agent working in an application that uses
+the framework: from undeclared event schemas and a rule's text to a preset
+of its own. It declares fields (`personal`/`notPersonal` with whose each
+field is), sorts the rule into settings the framework has, code the
+application adds, and what is met by nothing here, then writes the preset
+with `definePreset`, applies it with `layerPrivacy`, and works through the
+check at start. Add it to an agent the same way:
+
+```sh
+npx skills add https://github.com/lemol/framework --skill personal-data
+```
+
+Alternatively, copy `node_modules/@lemol/framework/skills/personal-data`
+into `.agents/skills/`, `.claude/skills/`, or both. Copy it from the
+repository at the tag the application installed, so the skill matches the
+API it describes.
+
 ## Public subpaths
 
 | Subpath | What it holds |
