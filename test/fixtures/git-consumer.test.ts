@@ -14,24 +14,26 @@ import { dirname, join } from "node:path";
 
 const root = mkdtempSync(join(tmpdir(), "framework-git-consumer-"));
 
-const subpaths = [
-	"core",
-	"eventstore-sqlite",
-	"eventstore-sqlite/bun-sqlite",
-	"eventstore-sqlite/node-sqlite",
-	"eventstore-sqlite/rewrite",
-	"eventstore-d1",
-	"eventstore-do",
-	"monolith-sqlite",
-	"utils-sqlite",
-	"eventstore-pg",
-	"eventstore-pg/bun-sql",
-	"eventstore-pg/effect-pg",
-	"eventstore-pg/rewrite",
-	"monolith-pg",
-	"utils-pg",
-	"distributed-pg",
-];
+const manifest = JSON.parse(readFileSync("package.json", "utf8")) as {
+	readonly exports: Record<string, string>;
+	readonly peerDependencies: Record<string, string>;
+};
+
+// Every subpath the package exports: one added there is installed here too.
+const subpaths = Object.keys(manifest.exports).map((key) => key.slice(2));
+
+// A driver's own file, and the optional peer it is the only one to import.
+const drivers: Record<string, string> = {
+	"eventstore-pg/effect-pg": "@effect/sql-pg",
+	"eventstore-sqlite/sql-js": "sql.js",
+	"eventstore-libsql": "@libsql/client",
+};
+
+// Each at the version the package asks for as a peer.
+const peers = (...names: ReadonlyArray<string>) =>
+	Object.fromEntries(
+		names.map((name) => [name, manifest.peerDependencies[name]]),
+	);
 
 const git = (cwd: string, ...args: string[]) =>
 	execFileSync("git", args, { cwd, stdio: "pipe" });
@@ -93,8 +95,7 @@ test("installs and imports every public framework subpath from Git", () => {
 			type: "module",
 			dependencies: {
 				"@lemol/framework": `git+file://${remote}#framework@0.1.0`,
-				"@effect/sql-pg": "4.0.0",
-				effect: "4.0.0",
+				...peers("effect", ...Object.values(drivers)),
 			},
 			scripts: { contract: "bun contract.ts" },
 		}),
@@ -122,7 +123,7 @@ test("installs and imports every public framework subpath from Git", () => {
 	);
 });
 
-test("the SQLite subpaths import without the Postgres driver installed", () => {
+test("every subpath but a driver's own imports with no optional peer installed", () => {
 	const consumer = join(root, "sqlite-consumer");
 	const remote = join(root, "remote.git");
 
@@ -135,14 +136,14 @@ test("the SQLite subpaths import without the Postgres driver installed", () => {
 			type: "module",
 			dependencies: {
 				"@lemol/framework": `git+file://${remote}#framework@0.1.0`,
-				effect: "4.0.0",
+				...peers("effect"),
 			},
 		}),
 	);
 	writeFileSync(
 		join(consumer, "contract.ts"),
 		`${subpaths
-			.filter((subpath) => subpath !== "eventstore-pg/effect-pg")
+			.filter((subpath) => !(subpath in drivers))
 			.map((subpath) => `import "@lemol/framework/${subpath}"`)
 			.join("\n")}\nconsole.log("ok")\n`,
 	);
@@ -150,7 +151,10 @@ test("the SQLite subpaths import without the Postgres driver installed", () => {
 	expect(
 		spawnSync("bun", ["install"], { cwd: consumer, encoding: "utf8" }).status,
 	).toBe(0);
-	expect(existsSync(join(consumer, "node_modules/@effect/sql-pg"))).toBe(false);
+
+	for (const name of Object.values(drivers)) {
+		expect(existsSync(join(consumer, "node_modules", name))).toBe(false);
+	}
 
 	const run = spawnSync("bun", ["contract.ts"], {
 		cwd: consumer,
