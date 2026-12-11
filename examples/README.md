@@ -99,6 +99,9 @@ declares the `Bank` SQLite Durable Object migration for `wrangler deploy`.
 - `bank/balances-sqlite.ts` — a read model for SQLite and D1.
 - `bank/balances-pg.ts` — the same read model for Postgres.
 - `bank/pg.ts` — how the Postgres examples connect.
+- `bank/playground-sqlite.ts` — the bank to play with: its actions behind
+  `inspectHandler`, and its fork, over whichever SQLite driver opens the
+  stores.
 - `campus/domain.ts` — usernames and course seats as decisions over tagged
   events, with no store in it.
 - `campus/playground.ts` — those rules as actions behind `inspectHandler`,

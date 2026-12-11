@@ -27,19 +27,13 @@ import {
 } from "@lemol/framework/inspect";
 import { Effect } from "effect";
 import { say } from "../bank/domain";
-import {
-	campusSchemaStatements,
-	makeCampusPlayground,
-} from "../campus/playground";
+import { makeCampusPlayground } from "../campus/playground";
 
 const layerSqlite =
 	process.env.SQLITE_DRIVER === "node" ? layerNodeSqlite : layerBunSqlite;
 
-const playground = await makeCampusPlayground(
-	layerSqlite({
-		dbPath: ":memory:",
-		schemaStatements: campusSchemaStatements(),
-	}),
+const playground = await makeCampusPlayground((schemaStatements) =>
+	layerSqlite({ dbPath: ":memory:", schemaStatements }),
 );
 
 const tell = (line: string) => Effect.runPromise(say(line));

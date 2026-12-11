@@ -26,8 +26,13 @@ import {
 } from "./domain";
 import { describeCampus } from "./inspect";
 
-/** The tables the campus needs: pass them to the driver that opens the store. */
-export const campusSchemaStatements = makeSqliteEventStoreSchemaSql;
+/**
+ * Opens a store in memory with the tables it is given: the driver is whoever
+ * serves the playground's to choose.
+ */
+export type OpenDatabase<E = never> = (
+	schemaStatements: ReadonlyArray<string>,
+) => Layer.Layer<SqliteDatabase, E>;
 
 /** What a playground is to whoever serves it. */
 export interface CampusPlayground {
@@ -37,15 +42,15 @@ export interface CampusPlayground {
 }
 
 /**
- * A campus of its own over the database it is given: the store, the rules as
- * actions, and the handler that reads the one and offers the others.
+ * A campus of its own over the store the given driver opens: the rules as
+ * actions, and the handler that reads the store and offers them.
  */
 export const makeCampusPlayground = async <E>(
-	database: Layer.Layer<SqliteDatabase, E>,
+	open: OpenDatabase<E>,
 	options: { readonly name?: string | undefined } = {},
 ): Promise<CampusPlayground> => {
 	const name = options.name ?? "campus";
-	const app = ManagedRuntime.make(database);
+	const app = ManagedRuntime.make(open(makeSqliteEventStoreSchemaSql()));
 
 	// Built once, as an application would: the store its own rules decide over.
 	const store = await app.runPromise(makeSqliteTaggedEventStore(campusSource));
