@@ -91,6 +91,33 @@ test("policy checks run before database setup and both worker entry points", () 
 	expect(worker.match(/checkExamplePolicy\(\)/g)?.length).toBe(2);
 });
 
+/**
+ * The examples whose policy is a preset's, checked by `layerPrivacy` where
+ * each place is built rather than by a `checkPolicy` of their own.
+ */
+const presetExamples = [
+	"examples/pg-gdpr/main.ts",
+	"examples/pg-hipaa/main.ts",
+	"examples/pg-pci/main.ts",
+	"examples/pg-own-preset/main.ts",
+];
+
+test("each preset example is run, and its refusal at start asserted", () => {
+	const runner = readFileSync("test/examples.test.ts", "utf8");
+
+	for (const file of presetExamples) {
+		const at = runner.indexOf(`"${file}"`);
+
+		expect(at, file).toBeGreaterThan(-1);
+
+		const next = runner.indexOf("it(", at);
+		const body = runner.slice(at, next === -1 ? undefined : next);
+
+		expect(body, file).toContain('"refused: ');
+		expect(readFileSync(file, "utf8"), file).toMatch(/\blayerPrivacy\s*\(/);
+	}
+});
+
 test("every example with declarations has an executable policy check", () => {
 	const files = new Bun.Glob("examples/**/*.ts").scanSync(".");
 
@@ -102,8 +129,9 @@ test("every example with declarations has an executable policy check", () => {
 
 		if (!/\b(?:personal|notPersonal)\s*\(/.test(source)) continue;
 
-		// A preset's policy is checked by layerPrivacy where each place is built.
-		if (/\blayerPrivacy\s*\(/.test(source)) continue;
+		// A preset example's check is its run: it prints a refusal at start,
+		// which the runner asserts (below).
+		if (presetExamples.includes(file)) continue;
 
 		expect(source, file).toMatch(/\bdefinePolicy\s*\(/);
 		expect(source, file).toMatch(/\bcheckPolicy\s*\(/);
@@ -164,12 +192,33 @@ test("an invalid Postgres policy fails before connecting to the database", async
 	}
 });
 
-/** The rows of a page's settings table, as its cells. */
-const settingRows = (page: string) =>
-	(page.split("<!-- settings -->")[1] ?? "")
+/**
+ * The rows of a page's settings table, as its cells. The section between
+ * the two markers is one Markdown table and nothing else: a header, its
+ * separator, and a row per setting, so a fence or a stray line fails.
+ */
+const settingRows = (page: string) => {
+	const sections = page.split("<!-- settings -->");
+
+	expect(sections.length, "two settings markers").toBe(3);
+
+	const lines = (sections[1] ?? "")
 		.split("\n")
-		.filter((line) => line.startsWith("| `"))
-		.map((line) => line.split("|").map((cell) => cell.trim()));
+		.filter((line) => line.trim() !== "");
+
+	expect(lines[0]).toBe(
+		"| Setting | Applies to | Value | Clause | What the framework does with it |",
+	);
+	expect(lines[1]).toBe("| --- | --- | --- | --- | --- |");
+
+	const rows = lines.slice(2);
+
+	for (const line of rows) {
+		expect(line, "a settings row").toMatch(/^\| `[^`]+` \|.*\|$/);
+	}
+
+	return rows.map((line) => line.split("|").map((cell) => cell.trim()));
+};
 
 const presetPages = [
 	["docs/presets/gdpr.md", privacy.gdpr(), ["scrub", "retention"]],

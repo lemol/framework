@@ -15,7 +15,10 @@ const Privacy = layerPrivacy(
 ```
 
 [`examples/pg-gdpr`](../../examples/pg-gdpr/main.ts) is a small domain with
-this one line of wiring, checks of what it turned on, and one refusal at start.
+this one call, checks of what it turned on, and one refusal at start. The
+call reaches every part but the erasure, which does not yet take a source's
+protection from the preset: the example installs its erasure with the
+retention, and makes it with the protection and the retention.
 
 ## Settings
 
@@ -32,7 +35,7 @@ category holds.
 | `spans.aggregate-id` | all | `"hashed"` | GDPR Art. 25(1) | Repositories and consumers of declared sources hash aggregate ids in spans and log lines; `"plain"` needs `aggregateIdReason`. |
 | `forget.hook` | all | `"required"` | GDPR Art. 17(1) | A projection over a declared source with no `forget` hook is refused when its projector or bus is built. |
 | `forget.scrub` | all | `true` | GDPR Art. 17(1) | `forget` also overwrites the subject's stored values, after its transaction, in batches, so no ciphertext of theirs stays in the events table. |
-| `export` | all | `true` | GDPR Art. 15(3), 20(1) | Export of one subject's events is on; it may be turned off at a place only with a reason. |
+| `export` | all | `true` | GDPR Art. 15(3), 20(1) | Declared on, and listed by `describePrivacy`; an override that turns it off at a place is accepted only with a reason on record. No part reads it yet: `exportSubject` exports a subject whether it is on or off, so the application wires export and decides who may call it. |
 <!-- settings -->
 
 ## Options

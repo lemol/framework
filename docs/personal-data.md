@@ -88,7 +88,11 @@ serves, its options, what it refuses at start, and what the regime asks that
 no setting can provide: [`gdpr()`](presets/gdpr.md),
 [`hipaa({ keepAtLeast })`](presets/hipaa.md) and
 [`pciDss()`](presets/pci-dss.md). `examples/pg-gdpr`, `examples/pg-hipaa`
-and `examples/pg-pci` wire each in one line and check what it turned on.
+and `examples/pg-pci` wire each with one `layerPrivacy` call and check what
+it turned on. That call reaches every part but the erasure, which does not
+yet take a source's protection from the preset: `pg-gdpr` installs its
+erasure with the retention and makes it with the protection and the
+retention, and `pg-hipaa` installs and makes it with the protection.
 
 `combine` takes the stricter of two settings. Where two presets ask for
 opposite things, such as erasure on request against erasure deferred, it
@@ -274,7 +278,10 @@ What such a preset cannot do, beyond a new behaviour:
   setting names, and only at start, over the sources and fields it is given.
 - Apply a protection by itself other than `encrypted()`. A preset that accepts
   `kept-apart`, or a name of the application's own, accepts it where a
-  source states it; a source with no `protect` of its own takes `encrypted()`.
+  source states it. A source with no `protect` of its own takes `encrypted()`
+  only where the preset accepts `encrypted` for every field it declares;
+  where it does not, as for a category that accepts only `kept-apart`, the
+  source is refused when it is built, naming each field.
 - Give one source two protections. A source is protected one way, so
   categories that ask for different ones, such as `encrypted` for health data
   and `kept-apart` for a card number, are held in different sources.

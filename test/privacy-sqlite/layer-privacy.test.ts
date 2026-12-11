@@ -182,6 +182,14 @@ const provincialHealth = definePreset({
 	rules: [noLegacy],
 });
 
+/** Accepts a card number only kept apart, a form the layer never applies. */
+const keptApartOnly = definePreset({
+	name: "kept-apart-only",
+	categories: {
+		"card-number": { protection: "kept-apart", clause: "s. 3" },
+	},
+});
+
 describe.each([...sqliteDrivers])(
 	"layerPrivacy on synchronous SQLite through %s",
 	(_name, open) => {
@@ -301,6 +309,32 @@ describe.each([...sqliteDrivers])(
 				);
 
 				expect(raw()).toContain("secret@example.com");
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("refuses a source that states no protection where the preset accepts none the layer applies", async () => {
+			const { handle, under } = await setup();
+
+			try {
+				const refused = await Effect.runPromiseExit(
+					makeSQLiteRepository(paymentConfig).pipe(
+						Effect.provide(under(keptApartOnly)),
+					),
+				);
+
+				const error = defectOf(refused);
+
+				expect(error).toBeInstanceOf(PolicyViolation);
+				expect((error as PolicyViolation).findings).toMatchObject([
+					{
+						rule: "protection",
+						source: "Payment",
+						path: "pan",
+						clause: "s. 3",
+					},
+				]);
 			} finally {
 				handle.close();
 			}

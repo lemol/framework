@@ -16,7 +16,10 @@ const Privacy = layerPrivacy(hipaa({ keepAtLeast: "6 years" })).pipe(
 ```
 
 [`examples/pg-hipaa`](../../examples/pg-hipaa/main.ts) is a small domain with
-this one line of wiring, checks of what it turned on, and one refusal at start.
+this one call, checks of what it turned on, and one refusal at start. The
+call reaches every part but the erasure, which does not yet take a source's
+protection from the preset: the example installs and makes its erasure with
+the protection.
 
 ## Settings
 
@@ -33,7 +36,7 @@ category holds.
 | `log` | all | `"sealed"` | HIPAA 45 CFR 164.312(c)(1) | A dispatch through a command bus is refused until a log sealer runs on the database (`makePgLogSealer`, `layerPgLogSealer`). |
 | `protection` | health | `["encrypted"]` | HIPAA 45 CFR 164.312(a)(2)(iv) | A source holding health data is built with `encrypted()`; `keptApart()` or `unprotected()` is refused at start. |
 | `failure-text` | health | `"safe"` | HIPAA 45 CFR 164.502(b) | A consumer of a source holding health data records errors that hold no value; `"full"` needs `failureTextReason`. |
-| `reads` | health | `"recorded"` | HIPAA 45 CFR 164.312(b) | Each `withAccess` call that opens health data writes one access record. |
+| `reads` | health | `"recorded"` | HIPAA 45 CFR 164.312(b) | A read of health data inside `withAccess` is recorded: one access record per subject and scope it opens in that call, so a call that opens two subjects writes two. |
 | `retention.required` | health | `true` | none: the period is the caller's | A source holding health data carries a retention rule; the preset supplies none. |
 | `retention.minimum` | health | `"6 years"` | none: the period is the caller's | The `keepAtLeast` given; a source's rule that keeps health data for less is refused at start. |
 | `erasure` | health | `"deferred"` | none: a framework choice | `forget` within the minimum answers `deferred`, and the sweeper carries it out once the minimum has passed. |

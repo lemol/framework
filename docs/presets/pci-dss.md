@@ -28,7 +28,7 @@ category holds.
 | `log` | all | `"sealed"` | PCI DSS 10.3.4 | A dispatch through a command bus is refused until a log sealer runs on the database. |
 | `protection` | card-number | `["encrypted","kept-apart","keyed-hash"]` | PCI DSS 3.5.1 | A source holding a card number is built with `encrypted()`; one that states `keptApart()` or a protection named `keyed-hash` keeps it; `unprotected()` is refused at start. |
 | `failure-text` | card-number | `"safe"` | PCI DSS 3.4.1 | A consumer of a source holding a card number records errors that hold no value; `"full"` needs `failureTextReason`. |
-| `reads` | card-number | `"recorded"` | PCI DSS 10.2.1.1 | Each `withAccess` call that opens a card number writes one access record. |
+| `reads` | card-number | `"recorded"` | PCI DSS 10.2.1.1 | A read of a card number inside `withAccess` is recorded: one access record per subject and scope it opens in that call, so a call that opens two subjects writes two. |
 | `forbidden` | card-verification | `true` | PCI DSS 3.3.1.2 | A schema with a field declared `card-verification` is refused at start, in any source. |
 | `forbidden` | track-data | `true` | PCI DSS 3.3.1.1 | A schema with a field declared `track-data` is refused at start, in any source. |
 <!-- settings -->
@@ -74,5 +74,9 @@ done outside it:
 - Network security, secure configuration, transmission (Requirements 1, 2,
   4), anti-malware (5), secure development (6), access control and
   authentication (7, 8), and physical security (9).
+- Keeping the latest three months of audit log immediately available for
+  analysis (10.5.1). `reads.keep` declares the twelve-month minimum, and
+  nothing deletes an access record; how quickly older records can be
+  searched, and where they are archived, is the application's.
 - Reviewing audit logs (10.4), time synchronisation (10.6), testing (11),
   and policies and scope (12).

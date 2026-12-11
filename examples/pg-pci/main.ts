@@ -10,8 +10,9 @@
  * payment schema that also holds the card's security code is refused at
  * start, naming requirement 3.3.1.2. The card number is readable in no row
  * of the events table; a read of it inside `withAccess` is recorded; and
- * `describePrivacy` lists what is in force, recorded reads kept twelve
- * months among it.
+ * `describePrivacy` lists what is in force, among it the twelve-month
+ * minimum the preset declares for recorded reads (no part deletes an access
+ * record, and none reads that period).
  *
  * Encryption, keeping apart and a keyed hash are the forms the preset
  * accepts for a card number, the first being the one it applies. It serves

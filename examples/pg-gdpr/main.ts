@@ -8,9 +8,9 @@
  * read model. The privacy wiring is `layerPrivacy(gdpr({ retention }))`,
  * given the subject keys: the repository states no protection and no
  * retention, and takes both from the preset. The erasure does not yet take
- * a source's protection from the preset, so it is still told it, and the
- * retention, where it is made: a second place, until it does. The events table holds no name
- * or email; a second repository that turns protection off is refused at
+ * a source's protection from the preset: it is installed with the retention
+ * and made with the protection and the retention, a second place, until it
+ * does. The events table holds no name or email; a second repository that turns protection off is refused at
  * start, naming the source and the clause it falls short of (a roster with
  * no `forget` hook never gets that far: `defineProjection` refuses it where
  * it is written); `forget` erases a member, the roster drops them
