@@ -2,6 +2,7 @@ import {
 	type DataError,
 	type StoredEvent,
 	storageError,
+	subjectStream,
 	toSafeInteger,
 } from "@lemol/framework/core";
 import { SqliteDatabase } from "@lemol/framework/eventstore-sqlite";
@@ -13,9 +14,13 @@ import {
 	type RecordedIntegrity,
 	type RecordedLifecycle,
 	type RecordedPrivacy,
+	type RecordedStream,
 	type Recording,
 	type RecordingInput,
+	type RecordingScope,
 	buildRecording,
+	checkedScope,
+	recordedScope,
 } from "@lemol/framework/inspect";
 import { AccessLog, type Reader, withAccess } from "@lemol/framework/privacy";
 import { Effect, Option, type Schema } from "effect";
@@ -52,6 +57,13 @@ export interface SqliteRecordingOptions extends Pick<
 	 * recording holds gets a row in it.
 	 */
 	readonly clear?: Reader | undefined;
+	/**
+	 * The part of the log to hold, for a store too large to tell whole: the
+	 * streams named, the latest events, or both. A stream the latest events
+	 * join midway is read from its start, so its state is right, and only the
+	 * events in scope are told.
+	 */
+	readonly scope?: RecordingScope | undefined;
 }
 
 interface EventRow {
@@ -93,6 +105,28 @@ const identifier = (name: string): string => {
 	return name;
 };
 
+/** A scope's streams as a condition on the events table, and what it binds. */
+const within = (
+	streams: ReadonlyArray<RecordedStream> | undefined,
+): { readonly sql: string; readonly params: ReadonlyArray<string> } => {
+	if (streams === undefined) return { sql: "1 = 1", params: [] };
+
+	return {
+		sql: streams
+			.map((each) =>
+				each.aggregateId === undefined
+					? "aggregate_type = ?"
+					: "(aggregate_type = ? AND aggregate_id = ?)",
+			)
+			.join(" OR "),
+		params: streams.flatMap((each) =>
+			each.aggregateId === undefined
+				? [each.aggregateType]
+				: [each.aggregateType, each.aggregateId],
+		),
+	};
+};
+
 /** Everything a SQLite store holds of a run, read in one go. */
 const read = (db: SqliteDatabase, options: SqliteRecordingOptions) => {
 	const tables = options.tables ?? {};
@@ -111,14 +145,76 @@ const read = (db: SqliteDatabase, options: SqliteRecordingOptions) => {
 		db.all(`PRAGMA table_info(${events})`) as ReadonlyArray<{ name: string }>
 	).some((column) => column.name === "archived");
 
-	const stored = (
-		db.all(
-			`SELECT CAST(global_seq AS TEXT) AS global_seq, event_id, aggregate_type, aggregate_id,
-			 CAST(version AS TEXT) AS version, event_type, CAST(schema_version AS TEXT) AS schema_version,
-			 payload, metadata, occurred_at, ${hasArchived ? "archived" : "0 AS archived"}
-			 FROM ${events} ORDER BY ${events}.global_seq ASC`,
-		) as ReadonlyArray<EventRow>
-	).map(toRecordable);
+	const columns = `CAST(global_seq AS TEXT) AS global_seq, event_id, aggregate_type, aggregate_id,
+		CAST(version AS TEXT) AS version, event_type, CAST(schema_version AS TEXT) AS schema_version,
+		payload, metadata, occurred_at, ${hasArchived ? "archived" : "0 AS archived"}`;
+
+	// Ordered by the table's own column: the selected one is text.
+	const select = (
+		where: string,
+		order: "ASC" | "DESC",
+		params: ReadonlyArray<unknown>,
+		limit?: number,
+	): ReadonlyArray<RecordableEvent> =>
+		(
+			db.all(
+				`SELECT ${columns} FROM ${events} WHERE ${where}
+				 ORDER BY ${events}.global_seq ${order}${limit === undefined ? "" : " LIMIT ?"}`,
+				...params,
+				...(limit === undefined ? [] : [limit]),
+			) as ReadonlyArray<EventRow>
+		).map(toRecordable);
+
+	const scope = checkedScope(options.scope);
+	const streams = within(scope?.streams);
+
+	const stored =
+		scope?.last === undefined
+			? select(streams.sql, "ASC", streams.params)
+			: select(streams.sql, "DESC", streams.params, scope.last).toReversed();
+
+	const first = stored[0]?.globalSeq;
+
+	// The latest events may join a stream midway: what came before on it.
+	const earlier =
+		scope?.last === undefined ||
+		stored.length < scope.last ||
+		first === undefined
+			? []
+			: select(
+					`${events}.global_seq < ? AND (${streams.sql}) AND (aggregate_type, aggregate_id) IN (
+					   SELECT aggregate_type, aggregate_id FROM ${events}
+					   WHERE ${events}.global_seq >= ? AND (${streams.sql}))`,
+					"ASC",
+					[first, ...streams.params, first, ...streams.params],
+				);
+
+	const held = new Set(stored.map((each) => each.eventId));
+
+	// A value is erased by a marker in another stream, which a scope may leave out.
+	const markers =
+		scope === undefined
+			? []
+			: select(
+					"aggregate_type = ? AND event_type = 'SubjectForgotten'",
+					"ASC",
+					[subjectStream],
+				).filter((each) => !held.has(each.eventId));
+
+	const recorded =
+		scope === undefined
+			? undefined
+			: recordedScope(
+					scope,
+					toSafeInteger(
+						(
+							db.get(
+								`SELECT CAST(COALESCE(MAX(global_seq), 0) AS TEXT) AS tip FROM ${events}`,
+							) as { readonly tip: string }
+						).tip,
+						"global_seq",
+					),
+				);
 
 	const checkpoints = identifier(
 		tables.checkpoints ?? "projection_checkpoints",
@@ -261,6 +357,8 @@ const read = (db: SqliteDatabase, options: SqliteRecordingOptions) => {
 
 	return {
 		events: stored,
+		before: [...earlier, ...markers],
+		scope: recorded,
 		consumers,
 		requests,
 		accesses,
@@ -275,6 +373,7 @@ const read = (db: SqliteDatabase, options: SqliteRecordingOptions) => {
  * archived events included, with the privacy markers, the erasure ledger,
  * the access record, destroyed keys, tombstones, rewrites, seals and each
  * consumer's position. A table that is not installed contributes nothing.
+ * With a `scope` it is part of that log, and says so.
  *
  * Declared values are masked unless `clear` names a reader. A sealed value
  * stays as the store holds it either way: this reads rows, it opens no key.
@@ -298,6 +397,8 @@ export const exportRecording = Effect.fn("inspect.exportRecording")(function* (
 		sources: options.sources,
 		models: options.models,
 		events: held.events,
+		before: held.before,
+		scope: held.scope,
 		dispatches: options.dispatches,
 		spans: options.spans,
 		consumers: held.consumers,

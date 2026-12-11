@@ -2,6 +2,7 @@ import {
 	type DataError,
 	type StoredEvent,
 	storageError,
+	subjectStream,
 	toSafeInteger,
 } from "@lemol/framework/core";
 import {
@@ -20,9 +21,13 @@ import {
 	type RecordedLifecycle,
 	type RecordedMessage,
 	type RecordedPrivacy,
+	type RecordedStream,
 	type Recording,
 	type RecordingInput,
+	type RecordingScope,
 	buildRecording,
+	checkedScope,
+	recordedScope,
 } from "@lemol/framework/inspect";
 import { AccessLog, type Reader, withAccess } from "@lemol/framework/privacy";
 import { Effect, Option, type Schema } from "effect";
@@ -70,6 +75,13 @@ export interface PgRecordingOptions extends Pick<
 	 * recording holds gets a row in it.
 	 */
 	readonly clear?: Reader | undefined;
+	/**
+	 * The part of the log to hold, for a store too large to tell whole: the
+	 * streams named, the latest events, or both. A stream the latest events
+	 * join midway is read from its start, so its state is right, and only the
+	 * events in scope are told.
+	 */
+	readonly scope?: RecordingScope | undefined;
 }
 
 interface EventRow {
@@ -116,6 +128,34 @@ const iso = (column: string): string =>
 /** The name of a table that lives beside `table`, in its schema. */
 const beside = (table: string, suffix: string): string => `${table}${suffix}`;
 
+/**
+ * A scope's streams as a condition on the events table, and what it binds:
+ * the first parameters of the statement, whatever follows them.
+ */
+const within = (
+	streams: ReadonlyArray<RecordedStream> | undefined,
+): { readonly sql: string; readonly params: ReadonlyArray<string> } => {
+	if (streams === undefined) return { sql: "TRUE", params: [] };
+
+	const params: Array<string> = [];
+
+	const bound = (value: string): string => {
+		params.push(value);
+
+		return `$${params.length}`;
+	};
+
+	const sql = streams
+		.map((each) =>
+			each.aggregateId === undefined
+				? `aggregate_type = ${bound(each.aggregateType)}`
+				: `(aggregate_type = ${bound(each.aggregateType)} AND aggregate_id = ${bound(each.aggregateId)})`,
+		)
+		.join(" OR ");
+
+	return { sql, params };
+};
+
 /** Everything a Postgres store holds of a run. */
 const read = Effect.fn("inspect.readPg")(function* (
 	options: PgRecordingOptions,
@@ -129,6 +169,7 @@ const read = Effect.fn("inspect.readPg")(function* (
 	const rows = <Row extends object>(
 		table: string,
 		select: (quoted: string) => string,
+		params: ReadonlyArray<unknown> = [],
 	) =>
 		Effect.gen(function* () {
 			const quoted = quoteIdentifier(table);
@@ -139,18 +180,81 @@ const read = Effect.fn("inspect.readPg")(function* (
 
 			if (found[0]?.present == null) return [] as ReadonlyArray<Row>;
 
-			return yield* sql.unsafe<Row>(select(quoted));
+			return yield* params.length === 0
+				? sql.unsafe<Row>(select(quoted))
+				: sql.unsafe<Row>(select(quoted), params);
 		});
 
-	const stored = (yield* rows<EventRow>(
-		events,
-		(table) =>
-			`SELECT global_seq::text AS global_seq, event_id::text AS event_id, aggregate_type, aggregate_id,
-			 version::text AS version, event_type, schema_version::text AS schema_version,
-			 payload::text AS payload, metadata::text AS metadata, ${iso("occurred_at")},
-			 archived::int::text AS archived
-			 FROM ${table} ORDER BY ${table}.global_seq ASC`,
-	)).map(toRecordable);
+	const columns = `global_seq::text AS global_seq, event_id::text AS event_id, aggregate_type, aggregate_id,
+		version::text AS version, event_type, schema_version::text AS schema_version,
+		payload::text AS payload, metadata::text AS metadata, ${iso("occurred_at")},
+		archived::int::text AS archived`;
+
+	// Ordered by the table's own column: the selected one is text.
+	const select = (
+		where: (table: string) => string,
+		order: "ASC" | "DESC",
+		params: ReadonlyArray<unknown>,
+		limit = "",
+	) =>
+		rows<EventRow>(
+			events,
+			(table) =>
+				`SELECT ${columns} FROM ${table} WHERE ${where(table)} ORDER BY ${table}.global_seq ${order}${limit}`,
+			params,
+		).pipe(Effect.map((found) => found.map(toRecordable)));
+
+	const scope = checkedScope(options.scope);
+	const streams = within(scope?.streams);
+	const next = `$${streams.params.length + 1}`;
+
+	const stored =
+		scope?.last === undefined
+			? yield* select(() => streams.sql, "ASC", streams.params)
+			: (yield* select(
+					() => streams.sql,
+					"DESC",
+					[...streams.params, scope.last],
+					` LIMIT ${next}`,
+				)).toReversed();
+
+	const first = stored[0]?.globalSeq;
+
+	// The latest events may join a stream midway: what came before on it.
+	const earlier =
+		scope?.last === undefined ||
+		stored.length < scope.last ||
+		first === undefined
+			? []
+			: yield* select(
+					(table) =>
+						`${table}.global_seq < ${next} AND (${streams.sql}) AND (aggregate_type, aggregate_id) IN (
+						   SELECT aggregate_type, aggregate_id FROM ${table}
+						   WHERE ${table}.global_seq >= ${next} AND (${streams.sql}))`,
+					"ASC",
+					[...streams.params, first],
+				);
+
+	const held = new Set(stored.map((each) => each.eventId));
+
+	// A value is erased by a marker in another stream, which a scope may leave out.
+	const markers =
+		scope === undefined
+			? []
+			: (yield* select(
+					() => "aggregate_type = $1 AND event_type = 'SubjectForgotten'",
+					"ASC",
+					[subjectStream],
+				)).filter((each) => !held.has(each.eventId));
+
+	const tip =
+		scope === undefined
+			? []
+			: yield* rows<{ readonly tip: string }>(
+					events,
+					(table) =>
+						`SELECT COALESCE(max(global_seq), 0)::text AS tip FROM ${table}`,
+				);
 
 	const dead = yield* rows<{ subscription: string; letters: string }>(
 		tables.deadLetters ?? "subscription_dead_letters",
@@ -397,6 +501,11 @@ const read = Effect.fn("inspect.readPg")(function* (
 
 	return {
 		events: stored,
+		before: [...earlier, ...markers],
+		scope:
+			scope === undefined
+				? undefined
+				: recordedScope(scope, toSafeInteger(tip[0]?.tip ?? "0", "global_seq")),
 		consumers,
 		requests,
 		accesses,
@@ -413,6 +522,7 @@ const read = Effect.fn("inspect.readPg")(function* (
  * the access record, destroyed keys, tombstones, rewrites, seals, each
  * consumer's position with what it parked and dead-lettered, and every queued
  * and scheduled message. A table that is not installed contributes nothing.
+ * With a `scope` it is part of that log, and says so.
  *
  * It reads in one transaction, so the journal is the store at one moment.
  *
@@ -441,6 +551,8 @@ export const exportRecording = Effect.fn("inspect.exportRecording")(function* (
 		sources: options.sources,
 		models: options.models,
 		events: held.events,
+		before: held.before,
+		scope: held.scope,
 		dispatches: options.dispatches,
 		spans: options.spans,
 		consumers: held.consumers,

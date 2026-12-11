@@ -185,6 +185,28 @@ unless the export names a reader, which leaves a row in the access record.
 An event of a source the export was not given is told with all of its
 payload withheld.
 
+A store too large to tell whole is told in part. `scope` names the streams
+to hold, how many of the latest events, or both, and the recording says
+which part it is and where the whole log stood:
+
+```ts
+exportRecording({
+	system: "bank",
+	sources: [accountSource],
+	models: { Account: accountModel },
+	scope: { streams: [{ aggregateType: "Account", aggregateId: "ana" }] },
+});
+// or the 200 latest events: scope: { last: 200 }
+```
+
+A stream the latest events join midway is read from its start, so the
+state and phase of each event told are right. A marker that forgot a
+subject is read wherever it is, so an erased value reads as erased. Beside
+part of a log, a subject's requests, accesses and destroyed key are told
+when a told event holds a value of theirs, and a tombstone or rewrite when
+the scope's streams name its stream; consumers, seals and queued messages
+are the store's own and are told whole.
+
 Both are plain JSON, with a schema (`decodeBundle`). `apps/inspector` draws
 them: the model, a catalog, a privacy map, each aggregate's decisions by
 phase, the log beside a core of its strata, conversations, streams version

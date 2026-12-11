@@ -19,7 +19,9 @@ import {
 	type RecordedLifecycle,
 	type RecordedMessage,
 	type RecordedPrivacy,
+	type RecordedScope,
 	type RecordedSpan,
+	type RecordedStream,
 	type RecordedValues,
 	type Recording,
 	type RecordingEntry,
@@ -60,6 +62,72 @@ export interface RecordableAccess {
 	readonly emergency?: boolean | undefined;
 }
 
+/**
+ * The part of a log a recording is asked to hold: the streams named, the
+ * latest events, or the latest events of the streams named. With neither it
+ * is the whole log.
+ */
+export interface RecordingScope {
+	/** Every stream of a type, or one of them by its id. */
+	readonly streams?: ReadonlyArray<RecordedStream> | undefined;
+	/** The most events to hold: the latest ones. */
+	readonly last?: number | undefined;
+}
+
+/**
+ * A scope as a store reads it: `undefined` when it narrows nothing.
+ *
+ * @throws RangeError when it names no stream, or `last` is not a count.
+ */
+export const checkedScope = (
+	scope: RecordingScope | undefined,
+): RecordingScope | undefined => {
+	if (scope === undefined) return undefined;
+
+	if (scope.streams !== undefined && scope.streams.length === 0) {
+		throw new RangeError("A scope's streams name at least one");
+	}
+
+	if (
+		scope.last !== undefined &&
+		!(Number.isSafeInteger(scope.last) && scope.last > 0)
+	) {
+		throw new RangeError(
+			"A scope's last is a count: a whole number, 1 or more",
+		);
+	}
+
+	if (scope.streams === undefined && scope.last === undefined) return undefined;
+
+	return {
+		...(scope.streams !== undefined ? { streams: scope.streams } : {}),
+		...(scope.last !== undefined ? { last: scope.last } : {}),
+	};
+};
+
+/** A scope as a recording states it, beside where the whole log stood. */
+export const recordedScope = (
+	scope: RecordingScope,
+	tip: number,
+): RecordedScope => ({
+	...(scope.streams !== undefined ? { streams: scope.streams } : {}),
+	...(scope.last !== undefined ? { last: scope.last } : {}),
+	tip,
+});
+
+/** Whether a scope's streams name this one; a scope that names none takes all. */
+const names = (
+	streams: ReadonlyArray<RecordedStream> | undefined,
+	aggregateType: string,
+	aggregateId: string,
+): boolean =>
+	streams === undefined ||
+	streams.some(
+		(each) =>
+			each.aggregateType === aggregateType &&
+			(each.aggregateId === undefined || each.aggregateId === aggregateId),
+	);
+
 /** Everything a recording is built from: the log, and what the tables add. */
 export interface RecordingInput {
 	readonly system: string;
@@ -70,6 +138,14 @@ export interface RecordingInput {
 	readonly sources: ReadonlyArray<DescribedSource>;
 	readonly models?: Readonly<Record<string, RecordedModel>> | undefined;
 	readonly events: ReadonlyArray<RecordableEvent>;
+	/**
+	 * Events read to understand the others, and not told: what came earlier
+	 * on a stream the recording joins midway, so its state folds from the
+	 * start, and the markers that say whose values were erased.
+	 */
+	readonly before?: ReadonlyArray<RecordableEvent> | undefined;
+	/** Says the recording is part of the log, and which: see `buildRecording`. */
+	readonly scope?: RecordedScope | undefined;
 	readonly dispatches?: ReadonlyArray<RecordedDispatch> | undefined;
 	readonly consumers?:
 		| ReadonlyArray<Omit<RecordedConsumer, "kind" | "at">>
@@ -331,6 +407,12 @@ const positionOf = (entry: RecordingEntry): number =>
  * folded only for a source whose payloads read without a key, and under
  * `masked` only when the source declares no personal field, so no value
  * leaves through a state that would not leave through its event.
+ *
+ * With a `scope` the events are part of the log, and what is told beside
+ * them is what concerns them: a subject's requests, accesses and destroyed
+ * key when a told event holds a value of theirs, a stream's tombstone or
+ * rewrite when the scope's streams name it. Consumers, seals and messages
+ * are the store's own and are told whole.
  */
 export const buildRecording = (input: RecordingInput): Recording => {
 	const values = input.values ?? "masked";
@@ -342,7 +424,7 @@ export const buildRecording = (input: RecordingInput): Recording => {
 
 	const forgottenAt = new Map<string, number>();
 
-	for (const stored of input.events) {
+	for (const stored of [...(input.before ?? []), ...input.events]) {
 		if (stored.eventType !== "SubjectForgotten") continue;
 
 		const subject = privacyOf(stored)?.subject;
@@ -361,6 +443,47 @@ export const buildRecording = (input: RecordingInput): Recording => {
 
 	const states = new Map<string, unknown>();
 	const entries: Array<RecordingEntry> = [];
+	const told = new Set<string>();
+
+	/** Folds one event into its aggregate's state, where a model may read it. */
+	const advance = (
+		stored: RecordableEvent,
+	): { readonly after: unknown } | undefined => {
+		const source = sources.get(stored.aggregateType);
+		const model = input.models?.[stored.aggregateType];
+
+		const readable =
+			source !== undefined &&
+			source.protect === undefined &&
+			source.payload === undefined;
+
+		if (model === undefined || source === undefined || !readable) {
+			return undefined;
+		}
+
+		const decoded = decodeStoredEvent(
+			source.events,
+			source.schemaVersion,
+			source.upcasters ?? {},
+			stored,
+		);
+
+		if (Result.isFailure(decoded)) return undefined;
+
+		const key = `${stored.aggregateType}\u0000${stored.aggregateId}`;
+
+		const before = states.has(key)
+			? states.get(key)
+			: model.initial(stored.aggregateId);
+
+		const after = model.evolve(before, decoded.success);
+
+		states.set(key, after);
+
+		return { after };
+	};
+
+	for (const stored of input.before ?? []) advance(stored);
 
 	for (const stored of input.events) {
 		const metadata = eventMetadata(stored);
@@ -408,39 +531,20 @@ export const buildRecording = (input: RecordingInput): Recording => {
 									: stateOfProtection(source),
 							);
 
-		const readable =
-			source !== undefined &&
-			source.protect === undefined &&
-			source.payload === undefined;
+		for (const each of subjects) told.add(each.subject);
 
+		const advanced = advance(stored);
 		let folded: { state?: Schema.Json; phase?: string } = {};
 
-		if (model !== undefined && source !== undefined && readable) {
-			const decoded = decodeStoredEvent(
-				source.events,
-				source.schemaVersion,
-				source.upcasters ?? {},
-				stored,
-			);
+		if (advanced !== undefined && model !== undefined && source !== undefined) {
+			const state = stateOf(model, source, advanced.after, values);
 
-			if (Result.isSuccess(decoded)) {
-				const key = `${stored.aggregateType}\u0000${stored.aggregateId}`;
-
-				const before = states.has(key)
-					? states.get(key)
-					: model.initial(stored.aggregateId);
-
-				const after = model.evolve(before, decoded.success);
-
-				states.set(key, after);
-
-				const state = stateOf(model, source, after, values);
-
-				folded = {
-					...(state !== undefined ? { state } : {}),
-					...(model.phase !== undefined ? { phase: model.phase(after) } : {}),
-				};
-			}
+			folded = {
+				...(state !== undefined ? { state } : {}),
+				...(model.phase !== undefined
+					? { phase: model.phase(advanced.after) }
+					: {}),
+			};
 		}
 
 		const event: RecordedEvent = {
@@ -475,7 +579,14 @@ export const buildRecording = (input: RecordingInput): Recording => {
 		}
 	}
 
+	// Beside part of a log, a subject's own entries are told when a told
+	// event holds a value of theirs, and a stream's when the scope names it.
+	const concerns = (subject: string): boolean =>
+		input.scope === undefined || told.has(subject);
+
 	for (const request of input.requests ?? []) {
+		if (!concerns(request.subject)) continue;
+
 		entries.push({
 			kind: "privacy",
 			at: request.requestedAt,
@@ -495,6 +606,8 @@ export const buildRecording = (input: RecordingInput): Recording => {
 	}
 
 	for (const access of input.accesses ?? []) {
+		if (!concerns(access.subject)) continue;
+
 		entries.push({
 			kind: "privacy",
 			at: access.at,
@@ -519,9 +632,11 @@ export const buildRecording = (input: RecordingInput): Recording => {
 			linkDispatch(dispatch, stored),
 		),
 		...(input.spans ?? []),
-		...(input.privacy ?? []),
+		...(input.privacy ?? []).filter((each) => concerns(each.subject)),
 		...(input.messages ?? []),
-		...(input.lifecycle ?? []),
+		...(input.lifecycle ?? []).filter((each) =>
+			names(input.scope?.streams, each.aggregateType, each.aggregateId),
+		),
 		...(input.integrity ?? []),
 		...(input.consumers ?? []).map((consumer): RecordedConsumer => ({
 			kind: "consumer",
@@ -547,6 +662,7 @@ export const buildRecording = (input: RecordingInput): Recording => {
 		...(input.title !== undefined ? { title: input.title } : {}),
 		recordedAt,
 		values,
+		...(input.scope !== undefined ? { scope: input.scope } : {}),
 		entries: ordered,
 	};
 };

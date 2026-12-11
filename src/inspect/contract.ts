@@ -436,9 +436,28 @@ export const RecordingEntry = Schema.Union([
 ]);
 export type RecordingEntry = typeof RecordingEntry.Type;
 
+/** Every stream of an aggregate type, or the one stream `aggregateId` names. */
+export const RecordedStream = Schema.Struct({
+	aggregateType: Schema.String,
+	aggregateId: Schema.optionalKey(Schema.String),
+});
+export type RecordedStream = typeof RecordedStream.Type;
+
+/** The part of a log a recording holds, when it does not hold all of it. */
+export const RecordedScope = Schema.Struct({
+	/** The streams it was narrowed to. */
+	streams: Schema.optionalKey(Schema.Array(RecordedStream)),
+	/** The most events it was asked for: the latest ones. */
+	last: Schema.optionalKey(Schema.Number),
+	/** The last position of the whole log, when the recording was read. */
+	tip: Schema.Number,
+});
+export type RecordedScope = typeof RecordedScope.Type;
+
 /**
  * What a run left behind, as one journal in the order it happened. Values at
- * declared personal paths are masked unless `values` says `clear`.
+ * declared personal paths are masked unless `values` says `clear`. With a
+ * `scope` it is part of the log, and the scope says which.
  */
 export const Recording = Schema.Struct({
 	version: Schema.Literal(CONTRACT_VERSION),
@@ -446,6 +465,7 @@ export const Recording = Schema.Struct({
 	title: Schema.optionalKey(Schema.String),
 	recordedAt: Schema.String,
 	values: RecordedValues,
+	scope: Schema.optionalKey(RecordedScope),
 	entries: Schema.Array(RecordingEntry),
 });
 export type Recording = typeof Recording.Type;

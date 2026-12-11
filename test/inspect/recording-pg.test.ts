@@ -10,6 +10,8 @@ import {
 	makePgRepository,
 } from "@lemol/framework/eventstore-pg";
 import {
+	type RecordedEvent,
+	type RecordingScope,
 	decodeRecording,
 	makeSpanRecorder,
 	recordedEvents,
@@ -32,7 +34,8 @@ import {
 	installPgSubscriptions,
 	makePgProjector,
 } from "@lemol/framework/utils-pg";
-import { Context, Effect, Layer } from "effect";
+import { Context, Effect, Layer, Schema } from "effect";
+import { SqlClient } from "effect/sql/SqlClient";
 import {
 	type Account,
 	AccountCommand,
@@ -251,6 +254,153 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 
 			expect(Math.abs(waited)).toBeLessThan(60_000);
 			expect(JSON.stringify(recording)).not.toContain("Zoe Quinn");
+		});
+
+		describe("of part of a log", () => {
+			let part: PgFixture;
+
+			const told = (scope?: RecordingScope) =>
+				part.run(
+					exportRecording({
+						system: "bank",
+						sources: [accountSource],
+						models: { Account: model },
+						scope,
+					}),
+				);
+
+			const balance = (event: RecordedEvent): string =>
+				Schema.is(Schema.Struct({ balance: Schema.String }))(event.state)
+					? event.state.balance
+					: "";
+
+			const lines = (events: ReadonlyArray<RecordedEvent>) =>
+				events.map((event) => `${event.aggregateId} ${event.type}`);
+
+			// Ana's events are the first, third and fourth; rui's the others;
+			// then a marker that forgets ana, in a stream of its own.
+			beforeAll(async () => {
+				part = await makePgFixture({ driver });
+				await part.run(installPgEventStore());
+				await part.run(installPgCommandBus());
+
+				const node = await part.node(
+					makePgCommandBusLayer<AccountCommand, AccountError, Accounts>({
+						workflows: accountWorkflows(Accounts),
+					}).pipe(
+						Layer.provideMerge(
+							Layer.effect(Accounts, makePgRepository(accountRepositoryConfig)),
+						),
+					),
+				);
+
+				await node.run(
+					Effect.gen(function* () {
+						const bus = yield* Effect.service(Bus);
+
+						yield* bus.dispatch({
+							_tag: "OpenAccount",
+							id: "ana",
+							owner: "Ana",
+						});
+						yield* bus.dispatch({
+							_tag: "OpenAccount",
+							id: "rui",
+							owner: "Rui",
+						});
+						yield* bus.dispatch({ _tag: "Deposit", id: "ana", amount: 50n });
+						yield* bus.dispatch({
+							_tag: "Transfer",
+							from: "ana",
+							to: "rui",
+							amount: 20n,
+						});
+						yield* bus.dispatch({ _tag: "Deposit", id: "rui", amount: 5n });
+
+						const sql = yield* SqlClient;
+
+						yield* sql.unsafe(
+							`INSERT INTO events (event_id, aggregate_type, aggregate_id, version, event_type,
+							 schema_version, payload, metadata, occurred_at)
+							 VALUES (gen_random_uuid(), '$subject', 'ana', 1, 'SubjectForgotten', 1,
+							 '{"subject":"ana"}', '{}', now())`,
+						);
+					}),
+				);
+			});
+
+			afterAll(() => part.teardown());
+
+			it("holds the streams named, and says where the whole log stood", async () => {
+				const whole = recordedEvents(await told());
+				const streams = [{ aggregateType: "Account", aggregateId: "ana" }];
+				const recording = await told({ streams });
+				const events = recordedEvents(recording);
+
+				expect(whole).toHaveLength(7);
+				expect(lines(events)).toEqual([
+					"ana AccountOpened",
+					"ana Deposited",
+					"ana Withdrawn",
+				]);
+				expect(events.map(balance)).toEqual(["0", "50", "30"]);
+				expect(recording.scope).toEqual({
+					streams,
+					tip: whole.at(-1)?.position ?? 0,
+				});
+
+				// The marker is out of scope, and what it erased reads as erased.
+				expect(events[0]?.payload).toMatchObject({
+					owner: { masked: "name", state: "erased" },
+				});
+				expect(decodeRecording(JSON.parse(JSON.stringify(recording)))).toEqual(
+					recording,
+				);
+			});
+
+			it("holds the latest events of a type, each state folded from its stream's start", async () => {
+				const recording = await told({
+					streams: [{ aggregateType: "Account" }],
+					last: 2,
+				});
+
+				const events = recordedEvents(recording);
+
+				expect(lines(events)).toEqual(["rui Deposited", "rui Deposited"]);
+				expect(events.map(balance)).toEqual(["20", "25"]);
+				expect(events.map((event) => event.phase)).toEqual(["open", "open"]);
+			});
+
+			it("holds the latest events of the whole log", async () => {
+				const recording = await told({ last: 2 });
+
+				expect(lines(recordedEvents(recording))).toEqual([
+					"rui Deposited",
+					"ana SubjectForgotten",
+				]);
+				expect(recording.scope?.last).toBe(2);
+				expect(
+					recording.entries.some(
+						(entry) => entry.kind === "privacy" && entry.op === "forget",
+					),
+				).toBe(true);
+			});
+
+			it("holds the whole log when asked for more than there is", async () => {
+				expect(recordedEvents(await told({ last: 100 }))).toHaveLength(7);
+			});
+
+			it("fails on a scope that names no stream", async () => {
+				const failure = await told({ streams: [] }).then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+
+				expect(failure).toMatchObject({
+					_tag: "StorageError",
+					message: "Failed to read the store for a recording",
+				});
+			});
 		});
 
 		it("reads a store that has nothing beside its log", async () => {

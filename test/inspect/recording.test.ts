@@ -2,12 +2,16 @@ import { describe, expect, it } from "bun:test";
 import { CommandBus, personal } from "@lemol/framework/core";
 import {
 	type SQLiteRepository,
+	SqliteDatabase,
 	makeSQLiteRepository,
 } from "@lemol/framework/eventstore-sqlite";
 import { layerSqlite } from "@lemol/framework/eventstore-sqlite/bun-sqlite";
 import {
 	type RecordableEvent,
+	type RecordedEvent,
+	type RecordingScope,
 	buildRecording,
+	checkedScope,
 	decodeRecording,
 	makeSpanRecorder,
 	maskPayload,
@@ -34,6 +38,7 @@ import {
 	accountSource,
 	accountWorkflows,
 } from "../../examples/bank/domain";
+import { type SqliteDriver, sqliteDrivers } from "../support/sqlite";
 
 const name = personal(Schema.String, { category: "name", erased: "" });
 
@@ -240,8 +245,8 @@ const AccountRepository = Context.Service<AccountRepository>(
 
 const Bus = CommandBus<AccountCommand, AccountError>();
 
-const bank = () => {
-	const Database = layerSqlite({
+const bank = (connect: SqliteDriver[2] = layerSqlite) => {
+	const Database = connect({
 		dbPath: ":memory:",
 		schemaStatements: makeSqliteEventStoreSchemaSql(),
 	});
@@ -268,6 +273,143 @@ const model = {
 	phase: (state: Account) =>
 		state.closed ? "closed" : state.open ? "open" : "new",
 };
+
+describe("a recording of part of a log", () => {
+	const counted = {
+		...visits,
+		initial: () => 0,
+		evolve: (seen: number) => seen + 1,
+		phase: (seen: number) => `seen ${seen}`,
+	};
+
+	const scope = {
+		streams: [{ aggregateType: "Visit", aggregateId: "v1" }],
+		tip: 9,
+	};
+
+	it("folds what came before it, and tells none of it", () => {
+		const recording = buildRecording({
+			system: "ward",
+			sources: [visits],
+			models: { Visit: counted },
+			before: [stored(1, { payload: visit }), stored(2, { payload: visit })],
+			events: [stored(3, { payload: visit })],
+			scope,
+		});
+
+		expect(recordedEvents(recording).map((event) => event.position)).toEqual([
+			3,
+		]);
+		expect(recordedEvents(recording)[0]?.phase).toBe("seen 3");
+		expect(recording.scope).toEqual(scope);
+		expect(decodeRecording(JSON.parse(JSON.stringify(recording)))).toEqual(
+			recording,
+		);
+	});
+
+	it("reads a value as erased by a marker it does not tell", () => {
+		const recording = buildRecording({
+			system: "ward",
+			sources: [visits],
+			before: [
+				stored(2, {
+					aggregateType: "$subject",
+					aggregateId: "v1",
+					eventType: "SubjectForgotten",
+					version: 1,
+					payload: { subject: "v1" },
+				}),
+			],
+			events: [stored(1, { payload: visit })],
+			scope,
+		});
+
+		expect(recording.entries.map((entry) => entry.kind)).toEqual(["event"]);
+		expect(recordedEvents(recording)[0]?.payload).toMatchObject({
+			patient: { name: { masked: "name", state: "erased" } },
+		});
+	});
+
+	it("tells beside it what concerns it: its subjects and its streams", () => {
+		const when = at(30).toISOString();
+
+		const recording = buildRecording({
+			system: "ward",
+			sources: [visits],
+			events: [stored(1, { payload: visit })],
+			scope,
+			requests: [
+				{ subject: "v1", requestedAt: when },
+				{ subject: "v2", requestedAt: when },
+			],
+			accesses: ["v1", "v2"].map((subject) => ({
+				subject,
+				at: when,
+				actor: "nurse",
+				purpose: "care",
+				what: "{}",
+				kind: "read",
+			})),
+			privacy: [
+				{ kind: "privacy", at: when, op: "key-destroyed", subject: "v2" },
+			],
+			lifecycle: ["v1", "v2"].map((aggregateId) => ({
+				kind: "lifecycle" as const,
+				at: when,
+				op: "tombstone" as const,
+				aggregateType: "Visit",
+				aggregateId,
+			})),
+			consumers: [{ name: "wards", role: "projection", position: 9 }],
+		});
+
+		const beside = recording.entries.filter((entry) => entry.kind !== "event");
+
+		expect(
+			beside.map((entry) =>
+				entry.kind === "privacy"
+					? `${entry.op} ${entry.subject}`
+					: entry.kind === "lifecycle"
+						? `${entry.op} ${entry.aggregateId}`
+						: entry.kind,
+			),
+		).toEqual([
+			"erasure-requested v1",
+			"access v1",
+			"tombstone v1",
+			"consumer",
+		]);
+	});
+
+	it("tells all of it beside the whole log", () => {
+		const when = at(30).toISOString();
+
+		const recording = buildRecording({
+			system: "ward",
+			sources: [visits],
+			events: [stored(1, { payload: visit })],
+			requests: [{ subject: "v2", requestedAt: when }],
+		});
+
+		expect(recording.scope).toBeUndefined();
+		expect(recording.entries.map((entry) => entry.kind)).toEqual([
+			"event",
+			"privacy",
+		]);
+	});
+
+	it("takes a scope that narrows nothing as none", () => {
+		expect(checkedScope(undefined)).toBeUndefined();
+		expect(checkedScope({})).toBeUndefined();
+		expect(checkedScope({ last: 3 })).toEqual({ last: 3 });
+	});
+
+	it("refuses a scope that names no stream, or a count that is none", () => {
+		expect(() => checkedScope({ streams: [] })).toThrow(RangeError);
+		expect(() => checkedScope({ last: 0 })).toThrow(RangeError);
+		expect(() => checkedScope({ last: 1.5 })).toThrow(RangeError);
+	});
+});
 
 describe("an event of a source nobody described", () => {
 	const input = {
@@ -461,3 +603,139 @@ describe("exportRecording on SQLite", () => {
 		]);
 	});
 });
+
+describe.each(sqliteDrivers)(
+	"exportRecording of part of a log, on SQLite through %s",
+	(_name, _open, connect) => {
+		const snapshotted = { ...model, state: AccountSnapshot };
+
+		const balance = (event: RecordedEvent | undefined): string =>
+			Schema.is(Schema.Struct({ balance: Schema.String }))(event?.state)
+				? event.state.balance
+				: "";
+
+		// Six events: ana's at 1, 3 and 4, rui's at 2, 5 and 6.
+		const run = (scope: RecordingScope, forget?: string) =>
+			Effect.runPromise(
+				Effect.gen(function* () {
+					const bus = yield* Effect.service(Bus);
+
+					yield* bus.dispatch({ _tag: "OpenAccount", id: "ana", owner: "Ana" });
+					yield* bus.dispatch({ _tag: "OpenAccount", id: "rui", owner: "Rui" });
+					yield* bus.dispatch({ _tag: "Deposit", id: "ana", amount: 50n });
+					yield* bus.dispatch({
+						_tag: "Transfer",
+						from: "ana",
+						to: "rui",
+						amount: 20n,
+					});
+					yield* bus.dispatch({ _tag: "Deposit", id: "rui", amount: 5n });
+
+					if (forget !== undefined) {
+						const db = yield* SqliteDatabase;
+
+						db.run(
+							`INSERT INTO events (event_id, aggregate_type, aggregate_id, version, event_type,
+							 schema_version, payload, metadata, occurred_at)
+							 VALUES (?, ?, ?, 1, 'SubjectForgotten', 1, ?, '{}', ?)`,
+							"marker",
+							"$subject",
+							forget,
+							JSON.stringify({ subject: forget }),
+							new Date().toISOString(),
+						);
+					}
+
+					return yield* exportRecording({
+						system: "bank",
+						sources: [accountSource],
+						models: { Account: snapshotted },
+						scope,
+					});
+				}).pipe(Effect.provide(bank(connect))),
+			);
+
+		const positions = (events: ReadonlyArray<RecordedEvent>) =>
+			events.map((event) => event.position);
+
+		it("holds the streams named, and says where the whole log stood", async () => {
+			const streams = [{ aggregateType: "Account", aggregateId: "ana" }];
+			const recording = await run({ streams });
+			const events = recordedEvents(recording);
+
+			expect(positions(events)).toEqual([1, 3, 4]);
+			expect(events.map(balance)).toEqual(["0", "50", "30"]);
+			expect(recording.scope).toEqual({ streams, tip: 6 });
+			expect(JSON.stringify(recording)).not.toContain('"Ana"');
+			expect(decodeRecording(JSON.parse(JSON.stringify(recording)))).toEqual(
+				recording,
+			);
+		});
+
+		it("holds every stream of a type that is named without an id", async () => {
+			const recording = await run({ streams: [{ aggregateType: "Account" }] });
+
+			expect(positions(recordedEvents(recording))).toEqual([1, 2, 3, 4, 5, 6]);
+		});
+
+		it("holds the latest events, each state folded from its stream's start", async () => {
+			const recording = await run({ last: 2 });
+			const events = recordedEvents(recording);
+
+			expect(positions(events)).toEqual([5, 6]);
+			expect(events.map((event) => event.type)).toEqual([
+				"Deposited",
+				"Deposited",
+			]);
+			expect(events.map(balance)).toEqual(["20", "25"]);
+			expect(events.map((event) => event.phase)).toEqual(["open", "open"]);
+			expect(recording.scope).toEqual({ last: 2, tip: 6 });
+		});
+
+		it("holds the latest events of the streams named", async () => {
+			const recording = await run({
+				streams: [{ aggregateType: "Account", aggregateId: "ana" }],
+				last: 1,
+			});
+
+			const events = recordedEvents(recording);
+
+			expect(positions(events)).toEqual([4]);
+			expect(events.map(balance)).toEqual(["30"]);
+		});
+
+		it("holds the whole log when asked for more than there is", async () => {
+			const recording = await run({ last: 100 });
+
+			expect(positions(recordedEvents(recording))).toEqual([1, 2, 3, 4, 5, 6]);
+			expect(recording.scope).toEqual({ last: 100, tip: 6 });
+		});
+
+		it("reads a value as erased by a marker out of scope", async () => {
+			const recording = await run(
+				{ streams: [{ aggregateType: "Account", aggregateId: "ana" }] },
+				"ana",
+			);
+
+			const events = recordedEvents(recording);
+
+			expect(positions(events)).toEqual([1, 3, 4]);
+			expect(events[0]?.payload).toMatchObject({
+				owner: { masked: "name", state: "erased" },
+			});
+			expect(recording.scope?.tip).toBe(7);
+		});
+
+		it("fails on a scope that names no stream", async () => {
+			const failure = await run({ streams: [] }).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+
+			expect(failure).toMatchObject({
+				_tag: "StorageError",
+				message: "Failed to read the store for a recording",
+			});
+		});
+	},
+);
