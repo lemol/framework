@@ -1,0 +1,4 @@
+interface:
+  display_name: "Lemol Framework"
+  short_description: "Build event-sourced TypeScript apps with @lemol/framework"
+  default_prompt: "Use $lemol-framework to implement and test an event-sourced feature in my application."

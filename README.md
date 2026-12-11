@@ -6,6 +6,15 @@ single SQLite file, on Cloudflare D1 or Durable Objects, and on a fleet of proce
 Postgres: what changes is the wiring. [`examples/`](examples/README.md) has
 one small bank running each way.
 
+## Agent skill
+
+```sh
+npx skills add https://github.com/lemol/framework --skill lemol-framework
+```
+
+Alternatively, copy `node_modules/@lemol/framework/skills/lemol-framework`
+into `.agents/skills/`, `.claude/skills/`, or both.
+
 ## Public subpaths
 
 | Subpath | What it holds |

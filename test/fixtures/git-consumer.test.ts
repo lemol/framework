@@ -82,6 +82,29 @@ beforeAll(() => {
 
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
+function checkInstalledSkill(consumer: string) {
+	const framework = join(consumer, "node_modules/@lemol/framework");
+	const skill = join(consumer, ".agents/skills/lemol-framework");
+
+	cpSync(join(framework, "skills/lemol-framework"), skill, { recursive: true });
+
+	const instructions = readFileSync(join(skill, "SKILL.md"), "utf8");
+	const path = "node_modules/@lemol/framework/docs/implementation/guide.md";
+
+	expect(instructions).toContain(path);
+
+	const guide = join(consumer, path);
+	const references = readFileSync(guide, "utf8").match(
+		/references\/[\w-]+\.md/g,
+	);
+
+	expect(references).not.toBeNull();
+
+	for (const reference of references ?? []) {
+		expect(readFileSync(join(dirname(guide), reference), "utf8")).not.toBe("");
+	}
+}
+
 test("installs and imports every public framework subpath from Git", () => {
 	const consumer = join(root, "consumer");
 	const remote = join(root, "remote.git");
@@ -110,6 +133,8 @@ test("installs and imports every public framework subpath from Git", () => {
 	});
 
 	expect(install.status).toBe(0);
+	checkInstalledSkill(consumer);
+
 	const run = spawnSync("bun", ["run", "contract"], {
 		cwd: consumer,
 		encoding: "utf8",
