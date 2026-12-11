@@ -261,6 +261,10 @@ export const streamPage = (
 	const series = seriesOf(recording).get(stream.type) ?? 1;
 	const hasState = stream.events.some((event) => event.state !== undefined);
 
+	// A phase with no state is a stream that was folded and whose state the
+	// recording does not tell: it leaves states out, or masks this one.
+	const hasPhase = stream.events.some((event) => event.phase !== undefined);
+
 	return (
 		<>
 			<dl class="facts">
@@ -312,7 +316,9 @@ export const streamPage = (
 					<p>
 						{hasState
 							? "The state after each event, with what the event changed marked."
-							: "No state was folded for this stream: its model was not given, or its payloads are sealed."}
+							: hasPhase
+								? "The phase after each event. The recording tells no state for this stream."
+								: "No state was folded for this stream: its model was not given, or its payloads are sealed."}
 					</p>
 				</div>
 				{stream.events.length === 0 ? (
@@ -399,7 +405,11 @@ export const streamPage = (
 													: chip("aggregate", event.phase)}
 											</h3>
 											{event.state === undefined ? (
-												<p class="note">Not folded.</p>
+												<p class="note">
+													{event.phase === undefined
+														? "Not folded."
+														: "Not told."}
+												</p>
 											) : (
 												payload(
 													event.state,

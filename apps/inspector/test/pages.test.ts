@@ -459,6 +459,49 @@ describe("a recording of part of a log", () => {
 		);
 	});
 
+	it("says a stream told with phases and no states was folded, and its states not told", async () => {
+		const account = recording.entries.find(
+			(entry) => entry.kind === "event" && entry.state !== undefined,
+		);
+
+		if (account?.kind !== "event") throw new Error("no event with a state");
+
+		const stop = mount(
+			"http://bank-phases.invalid/_inspect/",
+			inspectHandler(
+				{
+					description: { ...file.description, name: "bank-phases" },
+					recording: Effect.succeed({
+						...recording,
+						system: "bank-phases",
+						entries: recording.entries.map((entry) => {
+							if (entry.kind !== "event") return entry;
+
+							const { state: _state, ...told } = entry;
+
+							return told;
+						}),
+					}),
+				},
+				{ runPromise: Effect.runPromise },
+				{ basePath: "/_inspect" },
+			),
+		);
+
+		try {
+			const { html } = await get(
+				`/s/bank-phases/r/1/streams/${account.aggregateType}/${account.aggregateId}`,
+			);
+
+			expect(html).toContain("The recording tells no state for this stream.");
+			expect(html).toContain("Not told.");
+			expect(html).not.toContain("Not folded.");
+			expect(html).not.toContain("No state was folded");
+		} finally {
+			stop();
+		}
+	});
+
 	it("draws no gap where an event's time and its position disagree", async () => {
 		const strata = (html: string) => html.split('class="gap ').length;
 
