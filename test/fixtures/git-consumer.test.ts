@@ -6,6 +6,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	readdirSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -105,6 +106,32 @@ function checkInstalledSkill(consumer: string) {
 	}
 }
 
+function checkInstalledPersonalDataSkill(consumer: string) {
+	const framework = join(consumer, "node_modules/@lemol/framework");
+	const skill = join(consumer, ".agents/skills/personal-data");
+
+	cpSync(join(framework, "skills/personal-data"), skill, { recursive: true });
+
+	const instructions = readFileSync(join(skill, "SKILL.md"), "utf8");
+
+	expect(instructions).toContain("docs/personal-data.md");
+	expect(instructions).toContain("docs/presets/");
+
+	const docs = instructions.match(/docs\/[\w\-/]+\.md/g);
+
+	expect(docs).not.toBeNull();
+
+	for (const doc of docs ?? []) {
+		expect(readFileSync(join(framework, doc), "utf8")).not.toBe("");
+	}
+
+	const presets = readdirSync(join(framework, "docs/presets")).filter((file) =>
+		file.endsWith(".md"),
+	);
+
+	expect(presets.length).toBeGreaterThan(0);
+}
+
 test("installs and imports every public framework subpath from Git", () => {
 	const consumer = join(root, "consumer");
 	const remote = join(root, "remote.git");
@@ -134,6 +161,7 @@ test("installs and imports every public framework subpath from Git", () => {
 
 	expect(install.status).toBe(0);
 	checkInstalledSkill(consumer);
+	checkInstalledPersonalDataSkill(consumer);
 
 	const run = spawnSync("bun", ["run", "contract"], {
 		cwd: consumer,

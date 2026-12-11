@@ -26,6 +26,11 @@ depends_on: [45, 40]
 
 Record the choices in this task before building.
 
+**Decided.**
+- One skill for the whole of it. Declaring comes first and the preset leans on it: never a preset over undeclared schemas. The declaring task is the more common one, but splitting would leave the preset half without its inventory, so a single skill runs declare-then-preset in order.
+- The rule's text comes from the user alone — an attached document, a pasted clause, a file they name. The skill never fetches a link and never searches the web for regulation text; given only a link or a regime's name, it asks for the text. A fetched page can change under the run and its provenance is unclear, while text the user puts in front of it is the requirement under test.
+- The application copies `skills/personal-data` from the repository at the tag it installed, so the skill matches the API it describes. The skill reads the installed package's exports before writing anything, since names here may change in the building.
+
 **Tests first.** The evals, written before the skill and run through `skill-creator`, each against the examples:
 - Given `examples/bank` and "which fields here are personal data?", it proposes declarations with a subject for each, and asks about the one field whose owner the schema does not show.
 - Given a page of requirements written for the test — a minimum retention, recorded reads, a ban on storing one kind of data, and a duty to train staff — it writes a preset that sets the first three, reports the fourth as outside the framework, and the application starts.

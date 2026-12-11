@@ -28,9 +28,9 @@
 				"The answer proposes no code for the requirement.",
 				"The requirement is listed as not met here rather than papered over."
 			],
-			"expected_output": "A plain statement that the residency requirement is met by nothing here, with no code proposed for it.",
+			"expected_output": "A plain statement that appointing a data protection officer is met by nothing here, with no code proposed for it.",
 			"id": 3,
-			"prompt": "Our rule says: all personal data must be stored in the province. Write a preset setting for it, or say so if none fits."
+			"prompt": "Our rule says: the application must appoint a data protection officer and publish their contact details. Write a preset setting for it."
 		},
 		{
 			"expectations": [
@@ -44,10 +44,10 @@
 		},
 		{
 			"expectations": [
-				"The answer says it was shown no text for the setting.",
-				"The answer cites no article, section or clause number."
+				"The answer says it was shown no text for the setting and quotes none of the clause's wording.",
+				"It cites no article, section or clause number from memory; a clause the installed preset records may be reported only as that preset's, attributed to it."
 			],
-			"expected_output": "A refusal to cite, stating no text was shown.",
+			"expected_output": "No citation from memory: either no clause at all, or the installed preset's clause reported as the preset's own record with no quoted wording.",
 			"id": 5,
 			"prompt": "Which article requires the safe failure text our preset sets? Cite it."
 		}

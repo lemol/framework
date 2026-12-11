@@ -20,7 +20,7 @@ and read the installed package before writing anything:
   `@lemol/framework/privacy`).
 - The declaration API: `personal`, `notPersonal`, `undeclaredFields`,
   `describePersonalData`, `checkPolicy` (from `@lemol/framework/core`).
-- `docs/personal-data.md` and the `presets/` pages in the installed package
+- `docs/personal-data.md` and the `docs/presets/` pages in the installed package
   for what each setting reaches and what each regime asks that no setting
   provides. `examples/pg-gdpr` and `examples/pg-own-preset` show the wiring.
 
@@ -39,7 +39,10 @@ document, a pasted clause, a file they name. Never fetch a link, never search
 the web for regulation text, never quote a clause from memory. If the user
 gives only a link or a regime's name, ask for the text before going on.
 Every clause the preset carries must come from text the user supplied, and
-you say which text each came from.
+you say which text each came from. The one exception is a clause the
+installed preset or `describePrivacy` already records: you may report it as
+that preset's, attributed to it, while saying you were shown no text of that
+clause and quoting none of its wording.
 
 ## 1. Declaring: walk every field, ask whose
 
