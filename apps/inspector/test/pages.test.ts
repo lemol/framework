@@ -772,6 +772,11 @@ describe("a system that lets an inspector act", () => {
 												optional: true,
 											},
 											{ path: "urgent", type: "boolean", optional: false },
+											// Neither text nor a number: typed as JSON.
+											{ path: "by", type: "Person | Agent", optional: true },
+											{ path: "tags", type: "string[]", optional: true },
+											{ path: "score", type: "1 | 2 | 3", optional: true },
+											{ path: "when", type: "Date", optional: true },
 										],
 									},
 								],
@@ -849,6 +854,7 @@ describe("a system that lets an inspector act", () => {
 			);
 			expect(page.html).toContain('name="amount"');
 			expect(page.html).toContain('pattern="-?[0-9]+"');
+			expect(page.html.split('placeholder="as JSON"').length).toBe(4);
 			expect(page.html).toContain("Try, storing nothing");
 			expect(page.html).toContain("stores nothing");
 
@@ -860,6 +866,11 @@ describe("a system that lets an inspector act", () => {
 				count: "2",
 				limit: "7",
 				urgent: "on",
+				by: '{"_tag":"Person","name":"alice"}',
+				tags: '["a","b"]',
+				score: "2",
+				// Not JSON: sent as the text it is.
+				when: "2026-12-11T10:00:00Z",
 			});
 
 			expect(done.status).toBe(200);
@@ -873,6 +884,10 @@ describe("a system that lets an inspector act", () => {
 						count: 2,
 						limit: 7,
 						urgent: true,
+						by: { _tag: "Person", name: "alice" },
+						tags: ["a", "b"],
+						score: 2,
+						when: "2026-12-11T10:00:00Z",
 					},
 					dryRun: false,
 				},

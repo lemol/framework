@@ -187,6 +187,11 @@ from its own pages; the system decides what an action is, and whoever can
 reach either can ask for every one. Offer actions over a store that is
 thrown away.
 
+A field that is neither text nor a number — a struct, a list, a union of
+structs — is typed as JSON in its own box, and what is typed there that is
+not JSON is sent as the text it is. A form with a nested or repeated field
+takes its whole input as JSON.
+
 The playground offers the bank's commands, a read model to catch up or to
 step one event at a time, archiving and tombstoning, sealing, tampering and
 verifying, an account's path as a spec, and, over customers whose names are

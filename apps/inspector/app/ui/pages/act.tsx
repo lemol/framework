@@ -26,6 +26,31 @@ export const needsJson = (form: ActionForm): boolean =>
 		(field) => field.path.includes(".") || field.path.includes("["),
 	);
 
+/**
+ * How a field is typed into a form, from its type as the description writes
+ * it. What is neither text nor a number is typed as JSON, one field at a
+ * time: a struct, a list, a union of structs.
+ */
+export const kindOf = (
+	type: string,
+): "text" | "number" | "boolean" | "json" => {
+	if (type === "boolean") return "boolean";
+
+	const parts = type.split(" | ");
+
+	if (
+		parts.every((part) => part === "number" || /^-?\d+(\.\d+)?$/.test(part))
+	) {
+		return "number";
+	}
+
+	return parts.some(
+		(part) => part === "string" || part === "bigint" || part.startsWith('"'),
+	)
+		? "text"
+		: "json";
+};
+
 /** The choices of a field whose type is a union of string literals. */
 const choices = (type: string): ReadonlyArray<string> | undefined => {
 	const parts = type.split(" | ");
@@ -66,7 +91,9 @@ const control = (
 		);
 	}
 
-	if (field.type === "number") {
+	const kind = kindOf(field.type);
+
+	if (kind === "number") {
 		return (
 			<input
 				id={id}
@@ -92,6 +119,7 @@ const control = (
 				required={!field.optional}
 				autocomplete="off"
 				spellcheck={false}
+				placeholder={kind === "json" ? "as JSON" : undefined}
 				value={value ?? ""}
 			/>
 			{/* Shown once the reader has left the field wrong, and said in
@@ -99,7 +127,9 @@ const control = (
 			<span class="error-msg">
 				{field.type === "bigint"
 					? "Error: enter a whole number, in digits only."
-					: "Error: this is needed."}
+					: kind === "json"
+						? "Error: this is needed, as JSON."
+						: "Error: this is needed."}
 			</span>
 		</>
 	);

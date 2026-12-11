@@ -14,7 +14,7 @@ import {
 	sourceOf,
 } from "../live.ts";
 import { routes } from "../routes.ts";
-import { type Asked, actPage, needsJson } from "../ui/pages/act.tsx";
+import { type Asked, actPage, kindOf, needsJson } from "../ui/pages/act.tsx";
 import {
 	aggregatePage,
 	catalogPage,
@@ -86,8 +86,18 @@ const actShell = (system: LoadedSystem, asked?: Asked): Page => ({
 /**
  * A form's values as the action's input. Everything is text when it leaves
  * a form: a number is made one again, a box that was not ticked is false,
- * and an optional field left empty is left out.
+ * and an optional field left empty is left out. A field typed as JSON is
+ * read as JSON; what is not JSON is sent as the text it is, for the action
+ * to say what it wanted.
  */
+const jsonOr = (text: string): unknown => {
+	try {
+		return JSON.parse(text) as unknown;
+	} catch {
+		return text;
+	}
+};
+
 const inputOf = (
 	form: ActionForm,
 	values: Readonly<Record<string, string>>,
@@ -105,7 +115,14 @@ const inputOf = (
 		} else if (value === undefined || (value === "" && field.optional)) {
 			continue;
 		} else {
-			input[field.path] = field.type === "number" ? Number(value) : value;
+			const kind = kindOf(field.type);
+
+			input[field.path] =
+				kind === "number"
+					? Number(value)
+					: kind === "json"
+						? jsonOr(value)
+						: value;
 		}
 	}
 
