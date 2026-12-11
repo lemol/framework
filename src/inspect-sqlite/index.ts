@@ -45,6 +45,7 @@ export interface SqliteRecordingOptions extends Pick<
 	| "dispatches"
 	| "spans"
 	| "integrity"
+	| "states"
 > {
 	readonly tables?: SqliteRecordingTables | undefined;
 	/** What each checkpoint's consumer is; one not named reads as a subscription. */
@@ -399,6 +400,7 @@ export const exportRecording = Effect.fn("inspect.exportRecording")(function* (
 		events: held.events,
 		before: held.before,
 		scope: held.scope,
+		states: options.states,
 		dispatches: options.dispatches,
 		spans: options.spans,
 		consumers: held.consumers,

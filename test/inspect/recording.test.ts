@@ -274,6 +274,53 @@ const model = {
 		state.closed ? "closed" : state.open ? "open" : "new",
 };
 
+describe("a recording asked for no states", () => {
+	const ticks = {
+		aggregateType: "Tally",
+		events: Schema.toCodecJson(
+			Schema.Union([Schema.TaggedStruct("Ticked", { id: Schema.String })]),
+		),
+		schemaVersion: 1,
+	} as const;
+
+	const tally = {
+		...ticks,
+		initial: () => 0,
+		evolve: (seen: number) => seen + 1,
+		phase: (seen: number) => (seen > 1 ? "many" : "one"),
+	};
+
+	const told = (states?: boolean) =>
+		recordedEvents(
+			buildRecording({
+				system: "tally",
+				sources: [ticks],
+				models: { Tally: tally },
+				events: [1, 2].map((position) =>
+					stored(position, {
+						aggregateType: "Tally",
+						aggregateId: "t1",
+						eventType: "Ticked",
+						payload: { _tag: "Ticked", id: "t1" },
+					}),
+				),
+				states,
+			}),
+		);
+
+	it("tells each event's phase, and its state unless asked not to", () => {
+		expect(told().map((event) => [event.phase, event.state])).toEqual([
+			["one", 1],
+			["many", 2],
+		]);
+
+		expect(told(false).map((event) => [event.phase, event.state])).toEqual([
+			["one", undefined],
+			["many", undefined],
+		]);
+	});
+});
+
 describe("a recording of part of a log", () => {
 	const counted = {
 		...visits,

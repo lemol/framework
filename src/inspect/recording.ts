@@ -146,6 +146,12 @@ export interface RecordingInput {
 	readonly before?: ReadonlyArray<RecordableEvent> | undefined;
 	/** Says the recording is part of the log, and which: see `buildRecording`. */
 	readonly scope?: RecordedScope | undefined;
+	/**
+	 * `false` folds each stream for its phase and tells no state. A state is
+	 * told again with every event of its stream, so a recording of many
+	 * events of large aggregates is mostly states.
+	 */
+	readonly states?: boolean | undefined;
 	readonly dispatches?: ReadonlyArray<RecordedDispatch> | undefined;
 	readonly consumers?:
 		| ReadonlyArray<Omit<RecordedConsumer, "kind" | "at">>
@@ -537,7 +543,10 @@ export const buildRecording = (input: RecordingInput): Recording => {
 		let folded: { state?: Schema.Json; phase?: string } = {};
 
 		if (advanced !== undefined && model !== undefined && source !== undefined) {
-			const state = stateOf(model, source, advanced.after, values);
+			const state =
+				input.states === false
+					? undefined
+					: stateOf(model, source, advanced.after, values);
 
 			folded = {
 				...(state !== undefined ? { state } : {}),

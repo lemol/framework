@@ -207,6 +207,10 @@ when a told event holds a value of theirs, and a tombstone or rewrite when
 the scope's streams name its stream; consumers, seals and queued messages
 are the store's own and are told whole.
 
+Each event told carries the state its aggregate was left in, which for a
+large aggregate is most of the recording. `states: false` folds each stream
+for its phase and tells no state.
+
 Both are plain JSON, with a schema (`decodeBundle`). `apps/inspector` draws
 them: the model, a catalog, a privacy map, each aggregate's decisions by
 phase, the log beside a core of its strata, conversations, streams version
