@@ -16,6 +16,10 @@ more domain, `campus/domain.ts`, keeps rules that no aggregate owns, and
 | [`pg-adopt`](pg-adopt/main.ts) | Postgres | A customer log written in the clear before protection, with clear snapshots and a read model. Protection (`protect: encrypted()`) is wired on writers and `adoptPgProtection` seals the older events in bounded batches while a writer keeps dispatching: no dispatch fails, the clear snapshots go, each rewrite is recorded in `event_rewrites` with payload hashes (never the payload), the events table holds no names or emails afterwards, and rebuilding the read model from the rewritten log matches what it held before. Then `redactPgEvent` clears a card number pasted into a free-text note without moving its position or version, and `forget` erases a customer whose events predated protection, `findPgValues` finding their name and addresses in no table. |
 | [`sqlite-forget`](sqlite-forget/main.ts) | SQLite | Uses `protect: encrypted()` with per-subject keys for events and snapshots, destroys one customer’s key, and rebuilds a read model while another customer remains readable, `findSqliteValues` finding the forgotten name in no table; also wires a protected tagged store, and exports one customer before the forget (both aggregates, only their fields) and again after (erased). |
 | [`pg-access`](pg-access/main.ts) | Postgres | Who read a patient's record, when and why: a clinician, a billing clerk and an emergency read inside `withAccess`, each recorded once per call in `subject_access`; a read of an invoices read model stated with `recordAccess`; a load with no reader refused with `AccessNotDeclared`; then the accounting for the patient, the disclosures outside treatment, payment and operations, and the emergency reads for review. |
+| [`pg-gdpr`](pg-gdpr/main.ts) | Postgres | One line of privacy wiring, `layerPrivacy(gdpr({ retention }))`: a club's members stored encrypted with no `protect` of their own, a second source that turns protection off refused at start naming GDPR Art. 32(1)(a), a forgotten member dropped from the roster and scrubbed from the events table, and `describePrivacy` listing what is in force. See [the page for `gdpr()`](../docs/presets/gdpr.md). |
+| [`pg-hipaa`](pg-hipaa/main.ts) | Postgres | `layerPrivacy(hipaa({ keepAtLeast: "6 years" }))`: a source keeping health data apart refused at start, a dispatch with no actor refused, a load outside `withAccess` refused and one inside recorded, an emergency read recorded as one, and erasure within the six years deferred. See [the page for `hipaa()`](../docs/presets/hipaa.md). |
+| [`pg-pci`](pg-pci/main.ts) | Postgres | `layerPrivacy(pciDss())`: a payment schema holding a security code refused at start naming 3.3.1.2, the card number readable in no row of the events table, and a read of it recorded. See [the page for `pciDss()`](../docs/presets/pci-dss.md). |
+| [`pg-own-preset`](pg-own-preset/main.ts) | Postgres | A regime the framework does not know, written in the example with `definePreset`: its own categories, clauses and a rule of its own. `combine` with `gdpr()` refuses to choose on erasure until the application decides; the preset's rule refuses a billing source that copies a diagnosis at start; `describePrivacy` lists each setting under its preset's name. |
 | [`pg-tamper`](pg-tamper/main.ts) | Postgres | A tamper-evident log: a sealer hashes each event and seals the log every four events, signed with Ed25519 or HMAC and kept outside the database through `onSeal`. A deposit changed by SQL loads without complaint, and `verifyLog` reports it `altered`; an event past the last seal, changed the same way, goes unseen. In a second run a deposit deleted by SQL is reported `missing`. |
 | [`pg-boundaries`](pg-boundaries/main.ts) | Postgres | Rules across entities with tags and a conditional append: a unique username, and a seat on a course within the student's own limit. Two registrations of one name race and exactly one commits. |
 | [`sqlite-boundaries`](sqlite-boundaries/main.ts) | SQLite, in memory or a file | The same rules as `pg-boundaries`, on either SQLite driver: one transaction checks the condition and inserts, so the same race commits exactly one. |
@@ -46,6 +50,10 @@ bun examples/pg-forget/main.ts
 bun examples/pg-kept-apart/main.ts
 bun examples/pg-adopt/main.ts
 bun examples/pg-access/main.ts
+bun examples/pg-gdpr/main.ts
+bun examples/pg-hipaa/main.ts
+bun examples/pg-pci/main.ts
+bun examples/pg-own-preset/main.ts
 bun examples/pg-tamper/main.ts
 bun examples/pg-boundaries/main.ts
 bun examples/d1-worker/main.ts
@@ -69,7 +77,8 @@ PG_DRIVER=bun bun examples/pg-monolith/main.ts            # Bun's built-in clien
 The Postgres examples use `postgres://localhost:5432/fw`, or `DATABASE_URL`.
 Each works in a schema of its own (`example_pg_monolith`,
 `example_pg_distributed`, `example_pg_parking`, `example_pg_forget`,
-`example_pg_kept_apart`, `example_pg_adopt`, `example_pg_tamper`, `example_pg_boundaries`),
+`example_pg_kept_apart`, `example_pg_adopt`, `example_pg_tamper`, `example_pg_boundaries`,
+`example_pg_gdpr`, `example_pg_hipaa`, `example_pg_pci`, `example_pg_own_preset`),
 which it drops and creates again when it starts. With `EXAMPLE_SCHEMA_SUFFIX`
 set, the name takes `_` and the suffix: `test/examples.test.ts` sets one per
 run, so two checkouts on one database never drop each other's schema.

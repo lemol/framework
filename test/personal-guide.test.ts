@@ -102,6 +102,9 @@ test("every example with declarations has an executable policy check", () => {
 
 		if (!/\b(?:personal|notPersonal)\s*\(/.test(source)) continue;
 
+		// A preset's policy is checked by layerPrivacy where each place is built.
+		if (/\blayerPrivacy\s*\(/.test(source)) continue;
+
 		expect(source, file).toMatch(/\bdefinePolicy\s*\(/);
 		expect(source, file).toMatch(/\bcheckPolicy\s*\(/);
 	}
@@ -159,4 +162,66 @@ test("an invalid Postgres policy fails before connecting to the database", async
 	} finally {
 		unlinkSync(path);
 	}
+});
+
+/** The rows of a page's settings table, as its cells. */
+const settingRows = (page: string) =>
+	(page.split("<!-- settings -->")[1] ?? "")
+		.split("\n")
+		.filter((line) => line.startsWith("| `"))
+		.map((line) => line.split("|").map((cell) => cell.trim()));
+
+const presetPages = [
+	["docs/presets/gdpr.md", privacy.gdpr(), ["scrub", "retention"]],
+	[
+		"docs/presets/hipaa.md",
+		privacy.hipaa({ keepAtLeast: "6 years" }),
+		["keepAtLeast", "emergencyPurposes"],
+	],
+	["docs/presets/pci-dss.md", privacy.pciDss(), ["cardCategories"]],
+] as const;
+
+test.each(presetPages)(
+	"%s lists every setting its preset turns on, with its clause and options",
+	(path, preset, options) => {
+		const page = readFileSync(path, "utf8");
+		const rows = settingRows(page);
+
+		for (const entry of preset.settings) {
+			const category = entry.category ?? "all";
+
+			const row = rows.find(
+				(cells) => cells[1] === `\`${entry.setting}\`` && cells[2] === category,
+			);
+
+			expect(row, `${entry.setting} for ${category}`).toBeDefined();
+			expect(row?.[3], `${entry.setting} value`).toBe(
+				`\`${JSON.stringify(entry.value)}\``,
+			);
+
+			if (entry.clause !== undefined) {
+				expect(row?.[4], `${entry.setting} clause`).toBe(entry.clause);
+			}
+		}
+
+		expect(rows.length).toBe(preset.settings.length);
+
+		for (const option of options) {
+			expect(page, option).toContain(`\`${option}\``);
+		}
+
+		expect(page).toContain("## What no setting provides");
+		expect(page).not.toMatch(/\bcompliant\b|\bcompliance\b|\bcertif/i);
+	},
+);
+
+test("the guide links each preset page and says what a preset of one's own cannot do", () => {
+	const guide = readFileSync("docs/personal-data.md", "utf8");
+
+	for (const [path] of presetPages) {
+		expect(guide).toContain(`(${path.replace("docs/", "")})`);
+	}
+
+	expect(guide).toContain("examples/pg-own-preset");
+	expect(guide).toContain("is a change to the framework, not a preset");
 });

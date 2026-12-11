@@ -434,6 +434,100 @@ describe("examples", () => {
 				expect(result.exitCode).toBe(0);
 			}, 60_000);
 
+			it(`pg-gdpr runs on the ${driver} driver`, async () => {
+				const result = await runOnPg(
+					"examples/pg-gdpr/main.ts",
+					"example_pg_gdpr",
+					driver,
+				);
+
+				expect(result.output).toContain(
+					"names or emails in the events table: false",
+				);
+				expect(result.output).toContain(
+					"refused: protection at Guest.name (GDPR Art. 32(1)(a))",
+				);
+				expect(result.output).toContain("forgotten; roster: Grace Hopper");
+				expect(result.output).toContain(
+					"ciphertext of mem-1 in the events table: false",
+				);
+				expect(result.output).toContain(
+					"forget.scrub: true from preset, GDPR Art. 17(1)",
+				);
+				expect(result.output).toContain(
+					"gdpr(): sealed, weakening refused at start, forgotten and scrubbed",
+				);
+				expect(result.exitCode).toBe(0);
+			}, 60_000);
+
+			it(`pg-hipaa runs on the ${driver} driver`, async () => {
+				const result = await runOnPg(
+					"examples/pg-hipaa/main.ts",
+					"example_pg_hipaa",
+					driver,
+				);
+
+				expect(result.output).toContain(
+					"refused: protection at Referral.diagnosis (HIPAA 45 CFR 164.312(a)(2)(iv))",
+				);
+				expect(result.output).toContain(
+					"with no actor: refused, naming 164.312(b): true",
+				);
+				expect(result.output).toContain("diagnosis in the events table: false");
+				expect(result.output).toContain(
+					"a load outside withAccess: AccessNotDeclared",
+				);
+				expect(result.output).toContain(
+					"recorded: dr-7 for treatment, dr-9 for emergency (emergency)",
+				);
+				expect(result.output).toMatch(/within the six years\n\s+deferred/);
+				expect(result.exitCode).toBe(0);
+			}, 60_000);
+
+			it(`pg-pci runs on the ${driver} driver`, async () => {
+				const result = await runOnPg(
+					"examples/pg-pci/main.ts",
+					"example_pg_pci",
+					driver,
+				);
+
+				expect(result.output).toContain(
+					"refused: forbidden-category at Checkout.cvv (PCI DSS 3.3.1.2)",
+				);
+				expect(result.output).toContain(
+					"card number in any row of the events table: false",
+				);
+				expect(result.output).toContain(
+					"refund of 42; recorded: clerk-5 for refund",
+				);
+				expect(result.output).toContain(
+					'reads.keep: "12 months" from preset, PCI DSS 10.5.1',
+				);
+				expect(result.exitCode).toBe(0);
+			}, 60_000);
+
+			it(`pg-own-preset runs on the ${driver} driver`, async () => {
+				const result = await runOnPg(
+					"examples/pg-own-preset/main.ts",
+					"example_pg_own_preset",
+					driver,
+				);
+
+				expect(result.output).toContain("combine refuses: erasure for health");
+				expect(result.output).toContain(
+					"refused: health-in-the-chart at Billing.diagnosis (s. 9(2))",
+				);
+				expect(result.output).toContain(
+					"chart sealed: true; card kept apart: true",
+				);
+				expect(result.output).toContain("reads recorded: dr-7 for treatment");
+				expect(result.output).toMatch(/deferred, as decided\n\s+deferred/);
+				expect(result.output).toContain(
+					'protection (health-card-number): ["kept-apart"] from provincial-health',
+				);
+				expect(result.exitCode).toBe(0);
+			}, 60_000);
+
 			it(`pg-tamper runs on the ${driver} driver`, async () => {
 				const result = await runOnPg(
 					"examples/pg-tamper/main.ts",

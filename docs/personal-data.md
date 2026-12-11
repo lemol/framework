@@ -83,6 +83,13 @@ preset.settings;
 yield* checkPolicy(preset.policy, { sources, projections, queues, access, erasure: { sources } });
 ```
 
+Each preset has a page listing every setting it turns on, the clause each
+serves, its options, what it refuses at start, and what the regime asks that
+no setting can provide: [`gdpr()`](presets/gdpr.md),
+[`hipaa({ keepAtLeast })`](presets/hipaa.md) and
+[`pciDss()`](presets/pci-dss.md). `examples/pg-gdpr`, `examples/pg-hipaa`
+and `examples/pg-pci` wire each in one line and check what it turned on.
+
 `combine` takes the stricter of two settings. Where two presets ask for
 opposite things, such as erasure on request against erasure deferred, it
 throws `PresetConflict` naming the setting until the application decides which
@@ -255,7 +262,25 @@ preset never sees, such as a second connection pool, is not caught: give
 A preset written outside the package combines settings the framework's parts
 already read, and checks what it likes at start with its own `rules`. A
 behaviour no part has, such as a new state of a subject or a new place data is
-kept, is a change to the framework, not a preset. A preset changes with the
+kept, is a change to the framework, not a preset. `examples/pg-own-preset`
+writes one, `provincialHealth`, with its own name, categories, clauses and a
+rule that health data stays in the chart, combines it with `gdpr()`, decides
+where the two disagree, and is refused at start by its own rule.
+
+What such a preset cannot do, beyond a new behaviour:
+
+- Give a setting a meaning. A setting name is one of the framework's, and a
+  part reads it as the framework defines it; a rule may check something no
+  setting names, and only at start, over the sources and fields it is given.
+- Apply a protection by itself other than `encrypted()`. A preset that accepts
+  `kept-apart`, or a name of the application's own, accepts it where a
+  source states it; a source with no `protect` of its own takes `encrypted()`.
+- Give one source two protections. A source is protected one way, so
+  categories that ask for different ones, such as `encrypted` for health data
+  and `kept-apart` for a card number, are held in different sources.
+- Reach a part the preset does not reach. `makePgErasure` and
+  `makeSqliteErasure` are given each source with the protection its
+  repository took: they do not yet take it from the preset. A preset changes with the
 package: when a rule changes, the preset changes in a release that says so.
 
 ## Choosing protection
