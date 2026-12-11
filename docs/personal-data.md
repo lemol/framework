@@ -178,13 +178,24 @@ the two it chose, whether the consumer is built before that repository or
 on a node where none is built. A kept value is read through the
 `KeptValues` where the consumer runs (`SyncKeptValues` on synchronous
 SQLite); a consumer with none fails the read, naming it, and never hands the
-reference on. A reference counts only in a declared field: a string typed
-into a field nothing declares is read as an encrypted source reads it. A
-repository built first whose own protection the reader cannot open — one of
-the application's own — refuses the consumer when it is built, and the
-consumer states that `protect` in its source; a consumer built before such a
-repository, or apart from it, cannot know it, and the guide does not pretend
-it can.
+reference on. A page of kept values is one lookup of the values table. A
+reference counts only in a field the source declares, in the shape the
+event was written in: the reader reads before the upcasters, so it brings a
+copy of an older payload to the current shape to find where a declared
+field was, and a field that has moved since is still read. A string typed
+into a field nothing declares is read as an encrypted source reads it.
+
+A form the layer cannot open on the consumer's face, such as `encrypted()`
+on synchronous SQLite with no `SyncSubjectKeys`, is left to the read: a
+value stored in it fails there, naming what to provide. The consumer is
+refused when it is built only where it could read nothing, where the layer
+can open none of the forms on its face, or where a repository under the
+same preset was built first with a form the consumer cannot open: one the
+repository took from the preset that the layer lacks keys for on the
+consumer's face, or a protection of the application's own. Then the consumer
+states that `protect` in its source, or the layer is given the keys. A
+consumer built before such a repository, or apart from it, cannot know it,
+and the guide does not pretend it can.
 
 Failure text stays an option of `run`, `relay` and `work`, and is checked
 when the consumer starts, before anything is delivered: a consumer of a
@@ -193,13 +204,20 @@ as an override at its place; `"full"`, or a formatter of the application's
 own, under a preset that asks for `"safe"`, needs `failureTextReason` beside
 it and otherwise dies with `PolicyViolation` naming the place, `failureText`
 and the clause. What a run gives is judged whole, and replaces what an
-earlier run listed at the place, so a consumer started again with the
-preset's defaults lists none; a consumer whose scope closes is listed no
-more. The `layer…` helpers that run a consumer check before they fork it, so
-the layer fails at start. A source a consumer knows by its aggregate type
-alone, which no repository under its own `layerPrivacy` has built — a
-consumer on a node of its own — is held as declared, and so is a
-subscription with no filter.
+earlier run of the same consumer listed, so a consumer started again with
+the preset's defaults lists none; a consumer whose scope closes is listed no
+more. Each consumer is held by itself, not by its name: two at one place,
+such as an old instance and its replacement, each keep what they set until
+each closes, and every lane of a partitioned projector is one consumer. The
+`layer…` helpers that run a consumer check before they fork it, so the layer
+fails at start. A source a consumer knows by its aggregate type alone, which
+no repository under its own `layerPrivacy` has built — a consumer on a node
+of its own — is held as declared, and so is a subscription with no filter.
+One that a repository there has built is held as that repository declares
+it, and asked again whenever a source is built under the preset: a
+subscription asks before each batch and before it reports a failure, so a
+version of the source that comes to declare a field is held to the preset
+from the next batch, whether the subscription is started again or running.
 
 Aggregate ids in spans and log lines follow the same rule for repositories
 and consumers of declared sources. A mode the store's options leave to the
