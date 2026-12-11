@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { type DataError, storageError } from "@lemol/framework/core";
 import {
 	type FindValuesOptions,
@@ -10,6 +9,7 @@ import {
 } from "@lemol/framework/privacy";
 import { Effect, Option } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
+import { bytesOfHex, randomUuid } from "#crypto";
 
 /**
  * Looking for a subject's values in every table of the Postgres schema the
@@ -26,7 +26,7 @@ const PAGE = 1000;
  * keeps one `FETCH` per text, with the columns of the first table it read.
  */
 const cursorName = () =>
-	`framework_find_values_${randomUUID().replaceAll("-", "")}`;
+	`framework_find_values_${randomUuid().replaceAll("-", "")}`;
 
 interface CatalogRow {
 	readonly schema: string;
@@ -172,7 +172,7 @@ const selectOf = (column: Column) =>
 		: `${quote(column.name)}::text`;
 
 const fromHex = (text: unknown): unknown =>
-	typeof text === "string" ? Buffer.from(text, "hex") : text;
+	typeof text === "string" ? bytesOfHex(text) : text;
 
 /** A key cell as text: bytes as Postgres writes them, `\x80`. */
 const keyText = (cell: unknown, bytes: boolean): string =>

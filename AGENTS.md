@@ -33,6 +33,18 @@ and Bun, with one subpath export per module.
   `@libsql/client`, and `src/eventstore-sqlite/sql-js.ts` the only one that
   imports `sql.js`; both are optional peers. Drivers for one store export
   the same entry point (`layerPg`, `layerSqlite`) with the same options.
+- **One seam for cryptography.** Modules import `#crypto`, never
+  `node:crypto`. The `imports` of `package.json` resolve it to
+  `src/crypto/node.ts`, the only file that imports `node:crypto` and the
+  only one that uses `Buffer`, or to `src/crypto/noble.ts`, the only file
+  that imports the `@noble` libraries, which are optional peers pinned
+  exactly. A browser build gets the second; `workerd` comes first in the
+  list, so a Worker keeps `node:crypto`. Everything in the seam is
+  synchronous. A new primitive goes in `types.ts` and in both files, and
+  both pass the same tests: `test/crypto/primitives.test.ts` has each read
+  what the other wrote, `bun run test:crypto:pure` runs the privacy and
+  integrity suites on the second, and `test/crypto/browser.test.ts` runs a
+  browser bundle with Node's globals taken away.
 - **The sql.js driver runs in a browser.** `sql-js.ts` imports nothing from
   Node or Bun, and its database is in memory only: it refuses a file. It
   reads SQLite's extended result code from sql.js's errors (`code`,

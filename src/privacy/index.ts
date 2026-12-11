@@ -18,9 +18,10 @@
  *
  * A synchronous store unwraps synchronously. `KeyWrap` always offers the
  * `Effect` API for network master keys (KMS, Vault Transit), and
- * additionally `wrapSync`/`unwrapSync` when the master key is local;
- * `node:crypto` is synchronous and present wherever a synchronous SQLite
- * driver is. Synchronous stores require the sync pair at layer build and
+ * additionally `wrapSync`/`unwrapSync` when the master key is local: the
+ * cryptography is synchronous wherever a synchronous SQLite driver is,
+ * `node:crypto` on a server and JavaScript alone in a browser (`#crypto` in
+ * `package.json` chooses). Synchronous stores require the sync pair at layer build and
  * refuse a network-only `KeyWrap` there; asynchronous stores open their keys
  * before the transaction instead.
  *

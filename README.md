@@ -1798,6 +1798,48 @@ bundled drivers and a handwritten one pass. A SQLite driver implements `SqliteDa
 batches), and proves itself with `runEventStoreContractSuite` from
 `eventstore-sqlite/contract`.
 
+## In a browser
+
+The SQLite modules, `privacy` and `integrity` run in a page: a store in
+memory on `eventstore-sqlite/sql-js`, fields sealed and seals signed as on a
+server. What changes is where the cryptography comes from, and the package
+chooses by itself:
+
+| Where | Cryptography | Needs |
+| --- | --- | --- |
+| Bun, Node, a Worker with `nodejs_compat` | `node:crypto` | nothing |
+| A bundle built for a browser | JavaScript alone, from the @noble libraries | `@noble/hashes`, `@noble/ciphers`, `@noble/curves` (optional peers) |
+
+Both are synchronous, so a synchronous store seals and opens inside its
+transaction in a page too: `defaultFieldCipher()` and `layerLocalKeyWrap` are
+the same calls. Each reads what the other wrote: the same AES-256-GCM
+layout, the same PEM keys (PKCS8 and SPKI), the same pseudonyms and seal
+signatures. The choice is a condition on `#crypto` in `package.json`: a
+bundler that sets `browser` gets the second, one that sets `workerd` keeps
+the first, and `pure-crypto` asks for the second anywhere, which is how it
+is tested on Bun:
+
+```sh
+bun build page.ts --target browser         # JavaScript alone
+bun --conditions=pure-crypto server.ts     # the same, on a server
+```
+
+A page says where the WebAssembly of sql.js is:
+
+```ts
+import { layerSqlite } from "@lemol/framework/eventstore-sqlite/sql-js";
+
+layerSqlite({
+	dbPath: ":memory:",
+	schemaStatements,
+	sqlJs: { locateFile: (file) => `/assets/${file}` },
+});
+```
+
+Neither implementation is a validated cryptographic module, and a key in a
+page is in the hands of whoever opens it: this is for a playground and for
+data that belongs to the person at the browser.
+
 ## Observability
 
 Every store records the same spans and metrics, through Effect's tracer and
@@ -1912,7 +1954,9 @@ that lasts.
 - **Bun** 1.4, **Postgres** 14 or later (developed against 16).
 - `effect` is an exact peer dependency. `@effect/sql-pg` is an optional exact
   peer, needed only for `eventstore-pg/effect-pg`; everything else depends on
-  Effect's `SqlClient` interface.
+  Effect's `SqlClient` interface. `@libsql/client`, `sql.js` and the three
+  `@noble` libraries are optional exact peers too, each needed only by the
+  driver or the browser build that names it.
   Effect marks its SQL and persistence modules unstable: expect to move with
   them on an `effect` upgrade, which is why both peers are pinned exactly.
 - **Long transactions delay consumers.** The reader's horizon is the oldest
@@ -1958,6 +2002,8 @@ skipped when it is unreachable; set `FRAMEWORK_PG_URL` to point elsewhere, and
 then an unreachable database is a failure. They run on Effect's client;
 `bun run test:pg:bun` runs them again on Bun's. The D1 suites run on a real
 local D1, through Miniflare. The examples are run as tests too.
+`bun run test:crypto:pure` runs the privacy and integrity suites again on
+the cryptography a browser gets.
 
 ## Install from Git
 

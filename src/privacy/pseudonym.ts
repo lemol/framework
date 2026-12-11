@@ -1,5 +1,10 @@
-import { createHmac } from "node:crypto";
 import { Config, Context, Effect, Layer, Option, Redacted } from "effect";
+import {
+	base64UrlOfBytes,
+	bytesOfBase64,
+	primitives,
+	utf8Bytes,
+} from "#crypto";
 import { KeyWrap, type KeyWrapError } from "./keywrap";
 
 /**
@@ -148,7 +153,7 @@ export const makePseudonyms = (
 			refuseNamespace(namespace, config.keys);
 
 			const keys = config.keys
-				.map(({ version, key }) => ({ version, key: Buffer.from(key) }))
+				.map(({ version, key }) => ({ version, key: new Uint8Array(key) }))
 				.toSorted((a, b) => b.version - a.version);
 
 			return [namespace, { normalize: config.normalize ?? [], keys }] as const;
@@ -169,14 +174,14 @@ export const makePseudonyms = (
 
 	const hash = (
 		namespace: string,
-		key: { readonly version: number; readonly key: Buffer },
+		key: { readonly version: number; readonly key: Uint8Array },
 		normalized: string,
 	) => {
-		const digest = createHmac("sha256", key.key)
-			.update(`${namespace}\u0000${normalized}`, "utf8")
-			.digest()
-			.subarray(0, HASH_BYTES)
-			.toString("base64url");
+		const digest = base64UrlOfBytes(
+			primitives
+				.hmacSha256(key.key, utf8Bytes(`${namespace}\u0000${normalized}`))
+				.subarray(0, HASH_BYTES),
+		);
 
 		return `${namespace}:p${key.version}.${digest}`;
 	};
@@ -277,7 +282,7 @@ const readKey = (
 		),
 		Effect.map((redacted) => ({
 			version: source.version,
-			key: new Uint8Array(Buffer.from(Redacted.value(redacted), "base64")),
+			key: bytesOfBase64(Redacted.value(redacted)),
 		})),
 	);
 };

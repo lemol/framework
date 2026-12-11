@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import type { Schema } from "effect";
+import { hexOfBytes, primitives, utf8Bytes } from "#crypto";
 import { canonicalizeJson } from "./jcs";
 import type {
 	AccessRecordHashInput,
@@ -21,7 +21,9 @@ const SEAL_SIG_DOMAIN = "lemol:seal-sig:v1:";
 
 /** Lowercase 64-character hex SHA-256 digest. */
 export const sha256Hex = (input: string | Uint8Array): string =>
-	createHash("sha256").update(input).digest("hex");
+	hexOfBytes(
+		primitives.sha256(typeof input === "string" ? utf8Bytes(input) : input),
+	);
 
 /** SHA-256 over the RFC 8785 canonical JSON of a stored payload. */
 export const hashPayload = (payload: Schema.Json): string =>

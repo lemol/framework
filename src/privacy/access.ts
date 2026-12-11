@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import {
 	AccessCall,
 	type AccessNotDeclared,
@@ -21,6 +20,7 @@ import {
 	Option,
 	SynchronizedRef,
 } from "effect";
+import { randomUuid } from "#crypto";
 
 /**
  * Who read a subject's protected data, when and why: one record per subject
@@ -192,7 +192,7 @@ const defaultInstance = (): string => {
 
 	return host !== undefined && host !== "" && pid !== undefined
 		? `${host}:${pid}`
-		: randomUUID();
+		: randomUuid();
 };
 
 const millisOf = (
@@ -264,7 +264,7 @@ export const makeAccessLog = Effect.fnUntraced(function* (
 
 			yield* sink.append(
 				[...fresh.values()].map((each): AccessRecord => ({
-					id: randomUUID(),
+					id: randomUuid(),
 					subject: each.subject,
 					actor: reader?.actor ?? null,
 					purpose: reader?.purpose ?? null,

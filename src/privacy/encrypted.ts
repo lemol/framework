@@ -147,7 +147,7 @@ export interface EncryptedOptions {
  * A cipher with the synchronous face builds a synchronous protection, for a
  * synchronous SQLite transaction or projection; an asynchronous-only cipher
  * builds an effectful one, which a synchronous store must refuse. The
- * default cipher is synchronous where `node:crypto` exists.
+ * default cipher is synchronous.
  */
 export function encrypted(options?: {
 	readonly cipher?: SyncFieldCipher | undefined;

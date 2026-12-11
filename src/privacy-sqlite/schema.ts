@@ -5,6 +5,7 @@ import {
 } from "@lemol/framework/eventstore-sqlite";
 import type { SubjectKeyRow } from "@lemol/framework/privacy";
 import { Effect } from "effect";
+import { bytesOfHex } from "#crypto";
 
 export const DEFAULT_SUBJECT_RESTRICTIONS_TABLE = "subject_restrictions";
 
@@ -83,10 +84,7 @@ export const rowOf = (r: Row): SubjectKeyRow => ({
 	subject: r.subject,
 	version: toSafeInteger(r.version, "version"),
 	keyId: r.key_id,
-	wrappedKey:
-		r.wrapped_key === null
-			? undefined
-			: new Uint8Array(Buffer.from(r.wrapped_key, "hex")),
+	wrappedKey: r.wrapped_key === null ? undefined : bytesOfHex(r.wrapped_key),
 	wrappedBy: r.wrapped_by,
 	createdAt: r.created_at,
 	expiresAt:

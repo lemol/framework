@@ -28,6 +28,7 @@ import {
 	webCryptoFieldCipher,
 } from "@lemol/framework/privacy";
 import { Effect, Layer, Result, Schema } from "effect";
+import { primitives } from "#crypto";
 import {
 	CustomerEventCodec,
 	CustomerEventV2Codec,
@@ -714,11 +715,12 @@ describe("field ciphers", () => {
 		}
 	});
 
-	it("is synchronous on node:crypto, which Bun finds by default", () => {
+	it("is synchronous by default, on the cryptography the package resolved to", () => {
 		const cipher = defaultFieldCipher();
 		const sealedBytes = cipher.sealSync!(key, plaintext, ad);
 
-		expect(cipher.name).toBe("node:crypto");
+		// `node:crypto` here, and `noble` under `bun run test:crypto:pure`.
+		expect(cipher.name).toBe(primitives.name);
 		expect(sealedBytes.nonce).toHaveLength(12);
 		expect(
 			new TextDecoder().decode(cipher.openSync!(key, sealedBytes, ad)),

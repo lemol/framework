@@ -11,6 +11,7 @@ import {
 	selectTables,
 } from "@lemol/framework/privacy";
 import { Effect } from "effect";
+import { bytesOfHex } from "#crypto";
 
 /**
  * Looking for a subject's values in every table of a SQLite database: on a
@@ -99,7 +100,7 @@ const utf8 = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 /** What a scan reads of one cell: its type, and its value as text or bytes. */
 const cellOf = (type: unknown, value: unknown): unknown =>
 	(type === "text" || type === "blob") && typeof value === "string"
-		? Buffer.from(value, "hex")
+		? bytesOfHex(value)
 		: value;
 
 /** A key cell as text: bytes as a blob literal; `undefined` for NULL. */
@@ -108,7 +109,7 @@ const keyTextOf = (type: unknown, value: unknown): string | undefined => {
 
 	if (type === "blob") return `x'${String(value).toUpperCase()}'`;
 
-	if (type === "text") return utf8.decode(Buffer.from(String(value), "hex"));
+	if (type === "text") return utf8.decode(bytesOfHex(String(value)));
 
 	return String(value);
 };

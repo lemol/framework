@@ -1,5 +1,11 @@
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { Config, Context, Effect, Layer, Redacted } from "effect";
+import {
+	bytesOfBase64,
+	concatBytes,
+	primitives,
+	randomBytes,
+	utf8Bytes,
+} from "#crypto";
 
 /**
  * Wrapping failed: the master key is misconfigured, or the wrapped bytes do
@@ -50,60 +56,55 @@ export const KeyWrap = Context.Service<KeyWrap>(
 	"@lemol/framework/privacy/KeyWrap",
 );
 
-const additionalDataOf = (keyId: string, version: number): Buffer =>
-	Buffer.from(`${keyId}:v${version}`, "utf8");
+const NONCE_BYTES = 12;
+const TAG_BYTES = 16;
+
+const additionalDataOf = (keyId: string, version: number): Uint8Array =>
+	utf8Bytes(`${keyId}:v${version}`);
 
 const failWrap = (message: string, cause: unknown): KeyWrapError =>
 	new KeyWrapError(message, { cause });
 
+/** The nonce, then the ciphertext, then its tag. */
 const wrapWith = (
-	master: Buffer,
+	master: Uint8Array,
 	keyId: string,
 	version: number,
 	plaintext: Uint8Array,
 ): Uint8Array => {
-	const iv = randomBytes(12);
+	const iv = randomBytes(NONCE_BYTES);
 
 	try {
-		const cipher = createCipheriv("aes-256-gcm", master, iv);
-
-		cipher.setAAD(additionalDataOf(keyId, version));
-
-		const ciphertext = Buffer.concat([
-			cipher.update(plaintext),
-			cipher.final(),
+		return concatBytes([
+			iv,
+			primitives.aes256GcmSeal(
+				master,
+				iv,
+				plaintext,
+				additionalDataOf(keyId, version),
+			),
 		]);
-
-		return new Uint8Array(Buffer.concat([iv, ciphertext, cipher.getAuthTag()]));
 	} catch (cause) {
 		throw failWrap(`Failed to wrap key ${keyId} v${version}`, cause);
 	}
 };
 
 const unwrapWith = (
-	master: Buffer,
+	master: Uint8Array,
 	keyId: string,
 	version: number,
 	wrapped: Uint8Array,
 ): Uint8Array => {
-	const bytes = Buffer.from(wrapped);
-
-	if (bytes.byteLength < 12 + 16) {
+	if (wrapped.byteLength < NONCE_BYTES + TAG_BYTES) {
 		throw failWrap(`Wrapped key ${keyId} v${version} is too short`, undefined);
 	}
 
-	const iv = bytes.subarray(0, 12);
-	const tag = bytes.subarray(bytes.byteLength - 16);
-	const ciphertext = bytes.subarray(12, bytes.byteLength - 16);
-
 	try {
-		const decipher = createDecipheriv("aes-256-gcm", master, iv);
-
-		decipher.setAAD(additionalDataOf(keyId, version));
-		decipher.setAuthTag(tag);
-
-		return new Uint8Array(
-			Buffer.concat([decipher.update(ciphertext), decipher.final()]),
+		return primitives.aes256GcmOpen(
+			master,
+			wrapped.subarray(0, NONCE_BYTES),
+			wrapped.subarray(NONCE_BYTES),
+			additionalDataOf(keyId, version),
 		);
 	} catch (cause) {
 		throw failWrap(`Failed to unwrap key ${keyId} v${version}`, cause);
@@ -119,7 +120,7 @@ const readMasterKey = Effect.fnUntraced(function* (
 		),
 	);
 
-	const master = Buffer.from(Redacted.value(redacted), "base64");
+	const master = bytesOfBase64(Redacted.value(redacted));
 
 	if (master.byteLength !== 32) {
 		return yield* Effect.fail(
@@ -134,9 +135,9 @@ const readMasterKey = Effect.fnUntraced(function* (
 
 /**
  * AES-256-GCM under a 32-byte base64 master key from `Config.redacted`, with
- * the row's key id and version as associated data. WebCrypto and
- * `node:crypto` are not validated cryptographic modules; `KeyWrap` is where a
- * validated one goes.
+ * the row's key id and version as associated data. Neither `node:crypto` nor
+ * the cryptography in JavaScript a browser runs is a validated cryptographic
+ * module; `KeyWrap` is where a validated one goes.
  */
 export const layerLocalKeyWrap = (
 	masterKey: Config.Config<Redacted.Redacted<string>>,

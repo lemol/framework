@@ -1,4 +1,5 @@
 import { Effect } from "effect";
+import { primitives } from "#crypto";
 
 /**
  * Sealing or opening failed. Opening fails this way when the value does not
@@ -28,7 +29,7 @@ export interface SealedBytes {
  * is synchronous, as `node:crypto` is, for a synchronous SQLite transaction.
  */
 export interface FieldCipher {
-	/** `node:crypto` or `webcrypto`. */
+	/** `node:crypto`, `noble` or `webcrypto`. */
 	readonly name: string;
 	readonly seal: (
 		key: Uint8Array,
@@ -215,8 +216,8 @@ const toBuffer = (bytes: Uint8Array): Uint8Array<ArrayBuffer> => {
 };
 
 /**
- * Asynchronous only, over WebCrypto: wherever `node:crypto` is not, as on a
- * Worker without `nodejs_compat`. Each raw key is imported once.
+ * Asynchronous only, over WebCrypto, for whoever wants the platform's own
+ * cipher where `node:crypto` is not. Each raw key is imported once.
  */
 export const webCryptoFieldCipher = (
 	subtle: SubtleCrypto = crypto.subtle,
@@ -290,20 +291,75 @@ export const webCryptoFieldCipher = (
 };
 
 /**
- * `node:crypto` where `process.getBuiltinModule` finds it — Bun, Node, a
- * Worker with `nodejs_compat` — and WebCrypto elsewhere. Found at run time,
- * so nothing here imports `node:crypto` where it is not.
+ * Synchronous and asynchronous, over the cryptography this package resolved
+ * to: `node:crypto` on Bun, Node and a Worker with `nodejs_compat`, and the
+ * one in JavaScript alone in a browser. Synchronous on both, so a browser can
+ * back a synchronous SQLite transaction too.
  */
-export const defaultFieldCipher = (): FieldCipher => {
-	const found = (
-		globalThis as {
-			readonly process?: {
-				readonly getBuiltinModule?: (name: string) => unknown;
-			};
-		}
-	).process?.getBuiltinModule?.("node:crypto") as NodeCrypto | undefined;
+const primitivesFieldCipher = (): SyncFieldCipher => {
+	const sealSync = (
+		key: Uint8Array,
+		plaintext: Uint8Array,
+		associatedData: Uint8Array,
+	): SealedBytes => {
+		try {
+			const nonce = randomNonce();
 
-	return typeof found?.createCipheriv === "function"
-		? nodeFieldCipher(found)
-		: webCryptoFieldCipher();
+			return {
+				nonce,
+				ciphertext: primitives.aes256GcmSeal(
+					key,
+					nonce,
+					plaintext,
+					associatedData,
+				),
+			};
+		} catch (cause) {
+			throw new FieldCipherError("Failed to seal a protected field", {
+				cause,
+			});
+		}
+	};
+
+	const openSync = (
+		key: Uint8Array,
+		sealed: SealedBytes,
+		associatedData: Uint8Array,
+	): Uint8Array => {
+		refuseShort(sealed);
+
+		try {
+			return primitives.aes256GcmOpen(
+				key,
+				sealed.nonce,
+				sealed.ciphertext,
+				associatedData,
+			);
+		} catch (cause) {
+			throw new FieldCipherError("A protected field failed to authenticate", {
+				cause,
+			});
+		}
+	};
+
+	return {
+		name: primitives.name,
+		seal: (key, plaintext, associatedData) =>
+			attempt("Failed to seal a protected field", () =>
+				sealSync(key, plaintext, associatedData),
+			),
+		open: (key, sealed, associatedData) =>
+			attempt("A protected field failed to authenticate", () =>
+				openSync(key, sealed, associatedData),
+			),
+		sealSync,
+		openSync,
+	};
 };
+
+/**
+ * The cipher over whichever cryptography the package resolved to, which is
+ * synchronous everywhere. `webCryptoFieldCipher` is asynchronous only, and
+ * is there to be asked for by name.
+ */
+export const defaultFieldCipher = (): FieldCipher => primitivesFieldCipher();

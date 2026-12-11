@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import {
 	type BatchStatement,
 	type BatchStatementResult,
@@ -19,6 +18,7 @@ import {
 	subjectKeyForgotten,
 } from "@lemol/framework/privacy";
 import { DateTime, Effect } from "effect";
+import { hexOfBytes, randomUuid } from "#crypto";
 import {
 	DEFAULT_SUBJECT_RESTRICTIONS_TABLE,
 	type Row,
@@ -115,14 +115,14 @@ export function makeSqliteKeyAccess(
 			const raw = db.get(latestSql(table), subject) as Row | null | undefined;
 
 			if (raw == null) {
-				const keyId = randomUUID();
+				const keyId = randomUuid();
 				const key = crypto.getRandomValues(new Uint8Array(32));
 
 				db.run(
 					mintSql(table, false),
 					subject,
 					keyId,
-					Buffer.from(wrapSync(keyId, 1, key)).toString("hex"),
+					hexOfBytes(wrapSync(keyId, 1, key)),
 					wrap.masterKeyId,
 					new Date().toISOString(),
 					millisOf(keyOptions),
@@ -252,7 +252,7 @@ export const prepareSqliteBatchKey = (
 		let prepared: SubjectKey;
 
 		if (raw == null) {
-			const keyId = randomUUID();
+			const keyId = randomUuid();
 			const key = crypto.getRandomValues(new Uint8Array(32));
 			const wrapped = yield* wrap.wrap(keyId, 1, key);
 
@@ -261,7 +261,7 @@ export const prepareSqliteBatchKey = (
 				params: [
 					subject,
 					keyId,
-					Buffer.from(wrapped).toString("hex"),
+					hexOfBytes(wrapped),
 					wrap.masterKeyId,
 					new Date().toISOString(),
 					millisOf(options),

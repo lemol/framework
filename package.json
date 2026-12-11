@@ -6,6 +6,14 @@
 		"apps/*"
 	],
 	"type": "module",
+	"imports": {
+		"#crypto": {
+			"pure-crypto": "./src/crypto/noble.ts",
+			"workerd": "./src/crypto/node.ts",
+			"browser": "./src/crypto/noble.ts",
+			"default": "./src/crypto/node.ts"
+		}
+	},
 	"exports": {
 		"./core": "./src/core/index.ts",
 		"./eventstore-sqlite": "./src/eventstore-sqlite/index.ts",
@@ -52,12 +60,16 @@
 		"test:boundaries": "bun test test/boundaries.test.ts",
 		"test:pg": "bun test test/eventstore-pg test/monolith-pg test/utils-pg test/distributed-pg test/privacy-pg test/integrity-pg",
 		"test:pg:bun": "FRAMEWORK_PG_DRIVER=bun bun run test:pg",
+		"test:crypto:pure": "bun test --conditions=pure-crypto test/crypto test/privacy test/integrity",
 		"test:contracts": "bun test test/contracts",
 		"test:git-consumer": "bun test test/fixtures/git-consumer.test.ts"
 	},
 	"devDependencies": {
 		"@effect/sql-pg": "4.0.0",
 		"@libsql/client": "0.18.0",
+		"@noble/ciphers": "2.5.0",
+		"@noble/curves": "2.5.0",
+		"@noble/hashes": "2.5.0",
 		"@stylistic/eslint-plugin": "^5.10.0",
 		"@types/bun": "latest",
 		"@types/sql.js": "1.16.1",
@@ -70,6 +82,9 @@
 	"peerDependencies": {
 		"@effect/sql-pg": "4.0.0",
 		"@libsql/client": "0.18.0",
+		"@noble/ciphers": "2.5.0",
+		"@noble/curves": "2.5.0",
+		"@noble/hashes": "2.5.0",
 		"effect": "4.0.0",
 		"sql.js": "1.17.0"
 	},
@@ -78,6 +93,15 @@
 			"optional": true
 		},
 		"@libsql/client": {
+			"optional": true
+		},
+		"@noble/ciphers": {
+			"optional": true
+		},
+		"@noble/curves": {
+			"optional": true
+		},
+		"@noble/hashes": {
 			"optional": true
 		},
 		"sql.js": {

@@ -77,6 +77,95 @@ test("the sql.js driver imports nothing a browser lacks", () => {
 	}
 });
 
+// One seam for cryptography: `#crypto` resolves to a file over `node:crypto`
+// or to one over the @noble libraries, by the conditions in `package.json`.
+// Nothing else imports either, so what a browser bundles never meets
+// `node:crypto`, and a server never needs the libraries.
+test("only the crypto seam imports node:crypto or the @noble libraries", () => {
+	for (const file of new Glob("src/**/*.ts").scanSync({ onlyFiles: true })) {
+		for (const specifier of moduleSpecifiers(readFileSync(file, "utf8"))) {
+			if (file !== "src/crypto/node.ts") {
+				expect(specifier, `${file} must ask #crypto, not node:crypto`).not.toBe(
+					"node:crypto",
+				);
+			}
+
+			if (file !== "src/crypto/noble.ts") {
+				expect(
+					specifier.startsWith("@noble/"),
+					`${file} must ask #crypto, not ${specifier}`,
+				).toBe(false);
+			}
+		}
+	}
+});
+
+test("the crypto seam imports nothing of the package", () => {
+	const files = [
+		...new Glob("src/crypto/**/*.ts").scanSync({ onlyFiles: true }),
+	];
+
+	expect(files.length).toBeGreaterThan(0);
+
+	for (const file of files) {
+		for (const specifier of moduleSpecifiers(readFileSync(file, "utf8"))) {
+			expect(
+				specifier === "node:crypto" ||
+					specifier.startsWith("@noble/") ||
+					specifier.startsWith("./"),
+				`${file}: the crypto seam stands alone, not on ${specifier}`,
+			).toBe(true);
+		}
+	}
+});
+
+test("#crypto resolves to the two implementations, a Worker asked before a browser", () => {
+	const manifest = JSON.parse(readFileSync("package.json", "utf8")) as {
+		readonly imports: Record<string, Record<string, string>>;
+	};
+
+	// In this order: a Worker meets `workerd` first and keeps node:crypto.
+	expect(Object.entries(manifest.imports["#crypto"] ?? {})).toEqual([
+		["pure-crypto", "./src/crypto/noble.ts"],
+		["workerd", "./src/crypto/node.ts"],
+		["browser", "./src/crypto/noble.ts"],
+		["default", "./src/crypto/node.ts"],
+	]);
+});
+
+// `Buffer` is Node's, and a browser has none: bytes go through the helpers
+// of `#crypto`. Named in a comment it is harmless, so the code is parsed.
+test("only the node:crypto side of the seam uses Buffer", () => {
+	const usesBuffer = (node: ts.Node): boolean =>
+		(ts.isIdentifier(node) && node.text === "Buffer") ||
+		(ts.forEachChild(node, usesBuffer) ?? false);
+
+	expect(
+		usesBuffer(
+			ts.createSourceFile(
+				"probe.ts",
+				"Buffer.from([])",
+				ts.ScriptTarget.ESNext,
+			),
+		),
+	).toBe(true);
+
+	for (const file of new Glob("src/**/*.ts").scanSync({ onlyFiles: true })) {
+		if (file === "src/crypto/node.ts") continue;
+
+		expect(
+			usesBuffer(
+				ts.createSourceFile(
+					file,
+					readFileSync(file, "utf8"),
+					ts.ScriptTarget.ESNext,
+				),
+			),
+			`${file} must use the byte helpers of #crypto, not Buffer`,
+		).toBe(false);
+	}
+});
+
 test("a module for one store does not reach into the other's", () => {
 	for (const file of new Glob("src/**/*.ts").scanSync({ onlyFiles: true })) {
 		const text = readFileSync(file, "utf8");
@@ -110,8 +199,8 @@ test("a module for one store does not reach into the other's", () => {
 });
 
 // Personal data declarations need their schemas and nothing that stores them.
-// The one exception is `node:crypto`: a synchronous store unwraps
-// synchronously, and it is present wherever a synchronous SQLite driver is.
+// The one exception is `#crypto`, the package's own cryptography: a
+// synchronous store unwraps synchronously, on a server and in a browser.
 test("privacy imports nothing but core", () => {
 	const files = [
 		...new Glob("src/privacy/**/*.ts").scanSync({ onlyFiles: true }),
@@ -124,7 +213,7 @@ test("privacy imports nothing but core", () => {
 			expect(
 				specifier === "@lemol/framework/core" ||
 					specifier === "effect" ||
-					specifier === "node:crypto" ||
+					specifier === "#crypto" ||
 					specifier.startsWith("./"),
 				`${file}: privacy imports nothing but core, not ${specifier}`,
 			).toBe(true);
@@ -133,7 +222,7 @@ test("privacy imports nothing but core", () => {
 });
 
 // Integrity primitives (canonical JSON, SHA-256 hashing, HMAC/Ed25519 signing)
-// know no store; only `node:crypto` is used alongside `core` and `effect`.
+// know no store; only `#crypto` is used alongside `core` and `effect`.
 test("integrity imports nothing but core", () => {
 	const files = [
 		...new Glob("src/integrity/**/*.ts").scanSync({ onlyFiles: true }),
@@ -148,7 +237,7 @@ test("integrity imports nothing but core", () => {
 			expect(
 				specifier === "@lemol/framework/core" ||
 					specifier === "effect" ||
-					specifier === "node:crypto" ||
+					specifier === "#crypto" ||
 					specifier.startsWith("./"),
 				`${file}: integrity imports nothing but core, not ${specifier}`,
 			).toBe(true);

@@ -632,7 +632,8 @@ is complete only when the last copy of the key has aged out**:
 
 #### Cryptographic modules and `KeyWrap`
 
-The shipped `layerLocalKeyWrap` wraps keys with AES-256-GCM via `node:crypto`
+The shipped `layerLocalKeyWrap` wraps keys with AES-256-GCM, via `node:crypto`
+on a server and in JavaScript alone in a browser,
 under a 32-byte key from `Config.redacted`, binding each wrapped key to its
 `(keyId, version)` as associated data so a row cannot be transplanted onto
 another subject. Cryptographic module status depends on the deployed module and its configuration.

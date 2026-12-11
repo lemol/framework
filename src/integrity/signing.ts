@@ -1,13 +1,5 @@
-import {
-	createHmac,
-	createPrivateKey,
-	createPublicKey,
-	generateKeyPairSync,
-	sign as signBytes,
-	timingSafeEqual,
-	verify as verifyBytes,
-} from "node:crypto";
 import { Config, Effect, Redacted } from "effect";
+import { base64OfBytes, bytesOfBase64, primitives, utf8Bytes } from "#crypto";
 import { sealSigningPayload } from "./hash";
 import type { SealSignature, SealSignatureInput } from "./types";
 
@@ -95,7 +87,10 @@ export function hmacSeal(
 	): Effect.fn.Return<SealSignature, SealSigningError> {
 		const secret = yield* readSecret(key, "HMAC seal key");
 		const payload = sealSigningPayload(seal);
-		const mac = createHmac("sha256", secret).update(payload).digest("base64");
+
+		const mac = base64OfBytes(
+			primitives.hmacSha256(utf8Bytes(secret), payload),
+		);
 
 		return {
 			algorithm: HMAC_ALGORITHM,
@@ -114,12 +109,9 @@ export function hmacSeal(
 
 		const secret = yield* readSecret(key, "HMAC seal key");
 		const payload = sealSigningPayload(seal);
-		const expected = createHmac("sha256", secret).update(payload).digest();
-		const actual = Buffer.from(signature.value, "base64");
+		const expected = primitives.hmacSha256(utf8Bytes(secret), payload);
 
-		if (actual.byteLength !== expected.byteLength) return false;
-
-		return timingSafeEqual(actual, expected);
+		return primitives.equal(bytesOfBase64(signature.value), expected);
 	});
 
 	return {
@@ -143,7 +135,7 @@ export function ed25519Seal(
 		const pem = yield* readSecret(privateKey, "Ed25519 seal private key");
 
 		return yield* Effect.try({
-			try: () => createPrivateKey(pem),
+			try: () => primitives.ed25519Signer(pem),
 			catch: (cause) =>
 				new SealSigningError("Invalid Ed25519 seal private key", { cause }),
 		});
@@ -152,11 +144,11 @@ export function ed25519Seal(
 	const sign = Effect.fnUntraced(function* (
 		seal: SealSignatureInput,
 	): Effect.fn.Return<SealSignature, SealSigningError> {
-		const keyObject = yield* loadKey();
+		const signer = yield* loadKey();
 		const payload = sealSigningPayload(seal);
 
 		const sig = yield* Effect.try({
-			try: () => signBytes(null, payload, keyObject).toString("base64"),
+			try: () => base64OfBytes(signer.sign(payload)),
 			catch: (cause) =>
 				new SealSigningError("Failed to sign seal with Ed25519", { cause }),
 		});
@@ -176,14 +168,13 @@ export function ed25519Seal(
 
 		if (!matchesKeyId(options.keyId, signature.keyId)) return false;
 
-		const keyObject = yield* loadKey();
-		const publicKey = createPublicKey(keyObject);
+		const signer = yield* loadKey();
 		const payload = sealSigningPayload(seal);
-		const sigBytes = Buffer.from(signature.value, "base64");
+		const sigBytes = bytesOfBase64(signature.value);
 
 		if (sigBytes.byteLength !== 64) return false;
 
-		return verifyBytes(null, payload, publicKey, sigBytes);
+		return signer.verify(payload, sigBytes);
 	});
 
 	return {
@@ -210,21 +201,18 @@ export function ed25519SealVerifier(
 
 		if (!matchesKeyId(options.keyId, signature.keyId)) return false;
 
-		const keyObject = yield* Effect.try({
-			try: () =>
-				createPublicKey(
-					typeof publicKey === "string" ? publicKey : Buffer.from(publicKey),
-				),
+		const verifier = yield* Effect.try({
+			try: () => primitives.ed25519Verifier(publicKey),
 			catch: (cause) =>
 				new SealSigningError("Invalid Ed25519 seal public key", { cause }),
 		});
 
 		const payload = sealSigningPayload(seal);
-		const sigBytes = Buffer.from(signature.value, "base64");
+		const sigBytes = bytesOfBase64(signature.value);
 
 		if (sigBytes.byteLength !== 64) return false;
 
-		return verifyBytes(null, payload, keyObject, sigBytes);
+		return verifier.verify(payload, sigBytes);
 	});
 
 	return {
@@ -240,10 +228,7 @@ export interface Ed25519SealKeyPair {
 
 /** Generates a PEM-encoded Ed25519 key pair for seal signing and verification. */
 export function generateEd25519SealKeyPair(): Ed25519SealKeyPair {
-	const { privateKey, publicKey } = generateKeyPairSync("ed25519", {
-		privateKeyEncoding: { type: "pkcs8", format: "pem" },
-		publicKeyEncoding: { type: "spki", format: "pem" },
-	});
+	const { privateKey, publicKey } = primitives.ed25519KeyPair();
 
 	return {
 		privateKey: Redacted.make(privateKey),

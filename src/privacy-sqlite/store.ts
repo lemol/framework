@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { type BatchStatement, storageError } from "@lemol/framework/core";
 import {
 	SqliteAsyncDatabase,
@@ -14,6 +13,7 @@ import {
 	layerSubjectKeys,
 } from "@lemol/framework/privacy";
 import { Effect, Layer } from "effect";
+import { hexOfBytes, randomUuid } from "#crypto";
 import { makeSqliteKeyAccess, prepareSqliteBatchKey } from "./append";
 import {
 	DEFAULT_RETENTION_HOLDS_TABLE,
@@ -72,9 +72,7 @@ const makeStore = (
 						row.subject,
 						row.version,
 						row.keyId,
-						row.wrappedKey === undefined
-							? null
-							: Buffer.from(row.wrappedKey).toString("hex"),
+						row.wrappedKey === undefined ? null : hexOfBytes(row.wrappedKey),
 						row.wrappedBy,
 						row.createdAt,
 						row.expiresAt ?? null,
@@ -99,7 +97,7 @@ const makeStore = (
 			batch([
 				{
 					sql: `INSERT INTO ${table} (subject,version,key_id,wrapped_key,wrapped_by,created_at,destroyed_at) VALUES (?,1,?,NULL,'',?,?) ON CONFLICT(subject,version) DO NOTHING`,
-					params: [subject, randomUUID(), at, at],
+					params: [subject, randomUuid(), at, at],
 				},
 				{
 					sql: `UPDATE ${table} SET wrapped_key = NULL, destroyed_at = ? WHERE subject = ? AND destroyed_at IS NULL`,
@@ -116,7 +114,7 @@ const makeStore = (
 				const result = yield* batch([
 					{
 						sql: `UPDATE ${table} SET wrapped_key = ?, wrapped_by = ? WHERE key_id = ? AND version = ? AND destroyed_at IS NULL`,
-						params: [Buffer.from(wrapped).toString("hex"), by, id, version],
+						params: [hexOfBytes(wrapped), by, id, version],
 					},
 				]);
 

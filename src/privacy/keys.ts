@@ -1,4 +1,3 @@
-import { randomBytes, randomUUID } from "node:crypto";
 import {
 	type BatchStatement,
 	type DataError,
@@ -16,6 +15,7 @@ import {
 	type Scope,
 	SynchronizedRef,
 } from "effect";
+import { randomBytes, randomUuid } from "#crypto";
 import { KeyWrap, KeyWrapError } from "./keywrap";
 import { SubjectKeyStore, type SubjectKeyRow } from "./store";
 
@@ -365,7 +365,7 @@ export const layerSubjectKeys = (
 				SubjectForgotten | KeyWrapError | DataError
 			> =>
 				Effect.gen(function* () {
-					const keyId = randomUUID();
+					const keyId = randomUuid();
 					const key = randomBytes(32);
 					const now = DateTime.nowUnsafe();
 

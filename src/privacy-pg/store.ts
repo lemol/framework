@@ -12,6 +12,7 @@ import { SubjectKeyStore, type SubjectKeyRow } from "@lemol/framework/privacy";
 import { Effect, Layer } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
+import { bytesOfHex, hexOfBytes } from "#crypto";
 import {
 	DEFAULT_RETENTION_HOLDS_TABLE,
 	DEFAULT_SUBJECT_KEYS_TABLE,
@@ -50,9 +51,7 @@ const toRow = (row: KeyRow): SubjectKeyRow => ({
 	subject: row.subject,
 	version: toSafeInteger(row.version, "version"),
 	wrappedKey:
-		row.wrapped_key === null
-			? undefined
-			: new Uint8Array(Buffer.from(row.wrapped_key, "hex")),
+		row.wrapped_key === null ? undefined : bytesOfHex(row.wrapped_key),
 	wrappedBy: row.wrapped_by,
 	createdAt: new Date(row.created_at).toISOString(),
 	expiresAt:
@@ -63,7 +62,7 @@ const toRow = (row: KeyRow): SubjectKeyRow => ({
 			: new Date(row.destroyed_at).toISOString(),
 });
 
-const hexOf = (bytes: Uint8Array): string => Buffer.from(bytes).toString("hex");
+const hexOf = hexOfBytes;
 
 const isoOf = (millis: number | undefined): string | null =>
 	millis === undefined ? null : new Date(millis).toISOString();
