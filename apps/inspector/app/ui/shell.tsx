@@ -73,6 +73,39 @@ const valuesChip = (recording: LoadedRecording): RemixNode =>
 		? chip("personal", "personal values masked")
 		: chip("warning", "values in the clear");
 
+const counted = (count: number, one: string): string =>
+	`${count.toLocaleString("en")} ${one}${count === 1 ? "" : "s"}`;
+
+/**
+ * What part of the log a recording holds, when it is not all of it: said on
+ * every page that shows one, since nothing else on the page tells a log that
+ * starts midway from one that is whole.
+ */
+const scopeChip = (recording: LoadedRecording): RemixNode => {
+	const scope = recording.recording.scope;
+
+	if (scope === undefined) return null;
+
+	const streams =
+		scope.streams === undefined
+			? undefined
+			: scope.streams.length === 1
+				? [scope.streams[0]?.aggregateType, scope.streams[0]?.aggregateId]
+						.filter((part) => part !== undefined)
+						.join("/")
+				: counted(scope.streams.length, "stream");
+
+	const part =
+		scope.last === undefined
+			? streams
+			: `latest ${counted(scope.last, "event")}${streams === undefined ? "" : ` of ${streams}`}`;
+
+	return chip(
+		"plain",
+		`part of the log: ${part}, log at ${scope.tip.toLocaleString("en")}`,
+	);
+};
+
 /**
  * The rail, the page's head and its body: the three landmarks of every page.
  * The rail lists what the bundle holds and nothing else — a view with nothing
@@ -286,6 +319,7 @@ export function Shell(handle: Handle<ShellProps>) {
 										</span>
 									</button>
 								)}
+								{scopeChip(recording)}
 								{valuesChip(recording)}
 								{chip(
 									"plain",

@@ -394,6 +394,72 @@ describe("a system that runs where the inspector does", () => {
 	});
 });
 
+describe("a recording of part of a log", () => {
+	const file = decodeBundle(
+		JSON.parse(
+			readFileSync(new URL("../data/bank.json", import.meta.url), "utf8"),
+		),
+	);
+
+	const recording = file.recordings[0]!;
+
+	// Each at an address of its own: what an address answered is kept for a
+	// moment, and these three would be read as one.
+	const shown = async (
+		name: string,
+		scope: NonNullable<typeof recording.scope>,
+	) => {
+		const stop = mount(
+			`http://${name}.invalid/_inspect/`,
+			inspectHandler(
+				{
+					description: { ...file.description, name },
+					recording: Effect.succeed({
+						...recording,
+						system: name,
+						scope,
+					}),
+				},
+				{ runPromise: Effect.runPromise },
+				{ basePath: "/_inspect" },
+			),
+		);
+
+		try {
+			return (await get(`/s/${name}/r/1`)).html;
+		} finally {
+			stop();
+		}
+	};
+
+	it("says on its pages which part it is, and where the whole log stood", async () => {
+		expect(await shown("bank-latest", { last: 200, tip: 187219 })).toContain(
+			"part of the log: latest 200 events, log at 187,219",
+		);
+
+		expect(
+			await shown("bank-stream", {
+				streams: [{ aggregateType: "Account", aggregateId: "alice" }],
+				tip: 9,
+			}),
+		).toContain("part of the log: Account/alice, log at 9");
+
+		expect(
+			await shown("bank-both", {
+				streams: [{ aggregateType: "Account" }, { aggregateType: "Customer" }],
+				last: 1,
+				tip: 9,
+			}),
+		).toContain("part of the log: latest 1 event of 2 streams, log at 9");
+	});
+
+	it("says nothing of the kind for a whole log", async () => {
+		expect((await get(to.log("bank", "1"))).html).not.toContain(
+			"part of the log",
+		);
+	});
+});
+
 describe("a system mounted here that has nothing to show yet", () => {
 	it("is not told as an address that never answered", async () => {
 		// A fork before anything was forked: its handler is there, and empty.

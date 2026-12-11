@@ -80,6 +80,14 @@ draws that state as a hatch, the same one everywhere, decoded by the legend
 in the rail: stippled is personal and in the clear, cross-hatched is sealed,
 one diagonal is kept apart, an open dashed box is erased, ruled is archived.
 
+## Part of a log
+
+A store too large to tell whole exports a recording with a `scope`: some
+streams, the latest events, or both. Every page that shows such a recording
+says so in its head, with where the whole log stood: `part of the log:
+latest 200 events, log at 187,219`. Its counts and its first position are
+those of the part.
+
 ## Bundles
 
 `INSPECT_DATA` names the directory of bundles; it defaults to `./data`, which
