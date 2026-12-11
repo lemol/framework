@@ -28,6 +28,7 @@ import {
 } from "@lemol/framework/privacy-pg";
 import { Context, Effect, Layer, Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
+import { TestClock } from "effect/testing";
 import type { CustomerCommand } from "../support/access";
 import {
 	customerSource,
@@ -172,6 +173,129 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 				await pg.closeNodes();
 
 				void index;
+			}
+		});
+
+		it("a per-call scrub false under gdpr() still scrubs", async () => {
+			const node = await pg.node(
+				layerPrivacy(gdpr()).pipe(Layer.provideMerge(keys)),
+			);
+
+			const out: any = await node.run(
+				Effect.gen(function* () {
+					const customers = yield* makePgRepository(repositoryConfig as any);
+
+					yield* customers.save(
+						"cus-percall",
+						0,
+						[registered("cus-percall", "Ada Lovelace", "ada@example.org")],
+						metadata,
+					);
+
+					const erasure = yield* makePgErasure({
+						sources: [protectedConfig as any],
+					});
+
+					const outcome = yield* erasure.forget("cus-percall", {
+						...forgetOptions,
+						scrub: false,
+					});
+
+					const sql = yield* Effect.service(SqlClient);
+
+					const after = yield* sql<{
+						readonly payload: string;
+					}>`SELECT payload::text AS payload FROM events WHERE aggregate_id = ${"cus-percall"}`;
+
+					return { outcome, after: JSON.stringify(after) };
+				}),
+			);
+
+			expect(out.outcome.status).toBe("forgotten");
+			expect(out.after).not.toContain("pd1.");
+
+			await pg.closeNodes();
+		});
+
+		it("a deferred per-call scrub false is swept clean under gdpr(), and kept under scrub false", async () => {
+			for (const scrub of [true, false]) {
+				const preset = scrub ? gdpr() : gdpr({ scrub: false });
+				const id = scrub ? "pat-9a" : "pat-9b";
+
+				const under = layerPrivacy(preset).pipe(Layer.provideMerge(keys));
+
+				const full = Layer.mergeAll(under, keys, TestClock.layer());
+
+				const node = await pg.node(full);
+
+				const out: any = await node.run(
+					Effect.gen(function* () {
+						yield* TestClock.setTime(Date.parse("2026-01-01T00:00:00.000Z"));
+
+						const patients = yield* makePgRepository(healthConfig as any);
+
+						yield* patients.save(
+							id,
+							0,
+							[{ _tag: "HealthVisit", id: id, diagnosis: "flu" }],
+							metadata,
+						);
+
+						const erasure = yield* makePgErasure({
+							sources: [protectedHealthConfig as any],
+						});
+
+						const deferred = yield* erasure.forget(id, {
+							...forgetOptions,
+							scrub: false,
+						});
+
+						const sql = yield* Effect.service(SqlClient);
+
+						const ledger = yield* sql<{
+							readonly scrub: boolean;
+						}>`SELECT scrub FROM erasure_requests WHERE subject = ${id}`;
+
+						const recorded = (yield* erasure.erasureRequests()).find(
+							(entry) => entry.subject === id,
+						);
+
+						const early = yield* erasure.sweepRetention();
+
+						yield* TestClock.setTime(Date.parse("2033-01-01T00:00:00.000Z"));
+
+						const swept = yield* erasure.sweepRetention();
+
+						const after = yield* sql<{
+							readonly payload: string;
+						}>`SELECT payload::text AS payload FROM events WHERE aggregate_id = ${id}`;
+
+						return {
+							deferred,
+							ledger: ledger[0]?.scrub,
+							recorded: recorded?.scrub,
+							early,
+							swept,
+							after: JSON.stringify(after),
+						};
+					}),
+				);
+
+				expect(out.deferred.status).toBe("deferred");
+
+				// The ledger holds the effective scrub, not the per-call opt-out.
+				expect(out.ledger).toBe(scrub);
+				expect(out.recorded).toBe(scrub ? true : undefined);
+				expect(out.early).toEqual([]);
+				expect(out.swept.length).toBeGreaterThan(0);
+
+				if (scrub) {
+					expect(out.after).not.toContain("pd1.");
+				} else {
+					expect(out.after).toContain("pd1.");
+				}
+
+				await pg.closeNodes();
 			}
 		});
 

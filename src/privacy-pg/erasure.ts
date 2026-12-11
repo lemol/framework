@@ -2370,8 +2370,10 @@ export const makePgErasure = <
 					const scrub = yield* Effect.map(
 						Effect.serviceOption(PrivacySettings),
 						(option) =>
-							forgetOptions.scrub ??
-							(Option.isSome(option) ? option.value.scrubDefault() : false),
+							scrubWanted(
+								forgetOptions.scrub,
+								Option.isSome(option) ? option.value.scrubDefault() : false,
+							),
 					);
 
 					// A request met already keeps its dates.
@@ -2416,8 +2418,10 @@ export const makePgErasure = <
 							const scrub = yield* Effect.map(
 								Effect.serviceOption(PrivacySettings),
 								(option) =>
-									forgetOptions.scrub ??
-									(Option.isSome(option) ? option.value.scrubDefault() : false),
+									scrubWanted(
+										forgetOptions.scrub,
+										Option.isSome(option) ? option.value.scrubDefault() : false,
+									),
 							);
 
 							// A request met already keeps its dates.

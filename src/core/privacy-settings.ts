@@ -1419,7 +1419,7 @@ export const makePrivacySettings = (
 				const names = [...(eventSourceNames.get(store) ?? [])];
 				const listed = names.length === 0 ? "the log" : names.join(", ");
 
-				const source = names[0] ?? "log";
+				const source = listed;
 
 				if (needsSealed && !sealedHandles.has(store)) {
 					findings.push({

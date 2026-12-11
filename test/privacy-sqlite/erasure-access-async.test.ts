@@ -27,6 +27,7 @@ import {
 	makeSqliteAsyncErasure,
 } from "@lemol/framework/privacy-sqlite";
 import { Context, Effect, Layer, Schema } from "effect";
+import { TestClock } from "effect/testing";
 import {
 	customerSource,
 	evolveCustomer,
@@ -157,6 +158,171 @@ describe.each([...asyncSqliteDrivers])(
 
 					expect(out.before).toContain("pd1.");
 					expect(out.outcome.status).toBe("forgotten");
+
+					if (scrub) {
+						expect(out.after).not.toContain("pd1.");
+					} else {
+						expect(out.after).toContain("pd1.");
+					}
+				} finally {
+					handle.close();
+				}
+			}
+		});
+
+		it("a per-call scrub false under gdpr() still scrubs", async () => {
+			const handle = await open();
+
+			try {
+				await handle.db.batch(
+					[
+						makeEventsTableSql(),
+						makeEventTagsTableSql(),
+						makeSnapshotsTableSql("snapshots"),
+						makeSqliteTombstonesTableSql(),
+						makeProjectionCheckpointsTableSql(),
+					].map((sql) => ({ sql })),
+				);
+
+				const db = Layer.succeed(SqliteAsyncDatabase, handle.db);
+
+				await Effect.runPromise(
+					Effect.gen(function* () {
+						yield* installSqliteAsyncSubjectKeys();
+						yield* installSqliteAsyncErasure({ sources: [protectedConfig] });
+					}).pipe(Effect.provide(db)),
+				);
+
+				const keys = layerSqliteAsyncSubjectKeys().pipe(
+					Layer.provideMerge(Layer.merge(db, wrapLayer)),
+				);
+
+				const under = layerPrivacy(gdpr()).pipe(Layer.provideMerge(keys));
+
+				const full = Layer.mergeAll(under, keys, db);
+
+				const after = await Effect.runPromise(
+					Effect.gen(function* () {
+						const customers =
+							yield* makeAsyncSQLiteRepository(repositoryConfig);
+
+						yield* customers.save(
+							"cus-1",
+							0,
+							[registered("cus-1", "Ada Lovelace", "ada@example.org")],
+							metadata,
+						);
+
+						const erasure = yield* makeSqliteAsyncErasure({
+							sources: [protectedConfig],
+						});
+
+						yield* erasure.forget("cus-1", { ...forgetOptions, scrub: false });
+
+						const rows = (yield* Effect.tryPromise(() =>
+							handle.db.all("SELECT payload FROM events"),
+						)) as ReadonlyArray<{ readonly payload: string }>;
+
+						return JSON.stringify(rows);
+					}).pipe(Effect.provide(full)),
+				);
+
+				expect(after).not.toContain("pd1.");
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("a deferred per-call scrub false is swept clean under gdpr(), and kept under scrub false", async () => {
+			for (const scrub of [true, false]) {
+				const handle = await open();
+
+				try {
+					await handle.db.batch(
+						[
+							makeEventsTableSql(),
+							makeEventTagsTableSql(),
+							makeSnapshotsTableSql("snapshots"),
+							makeSqliteTombstonesTableSql(),
+							makeProjectionCheckpointsTableSql(),
+						].map((sql) => ({ sql })),
+					);
+
+					const db = Layer.succeed(SqliteAsyncDatabase, handle.db);
+
+					await Effect.runPromise(
+						Effect.gen(function* () {
+							yield* installSqliteAsyncSubjectKeys();
+							yield* installSqliteAsyncErasure({
+								sources: [protectedHealthConfig as any],
+							});
+						}).pipe(Effect.provide(db)),
+					);
+
+					const keys = layerSqliteAsyncSubjectKeys().pipe(
+						Layer.provideMerge(Layer.merge(db, wrapLayer)),
+					);
+
+					const under = layerPrivacy(
+						scrub ? gdpr() : gdpr({ scrub: false }),
+					).pipe(Layer.provideMerge(keys));
+
+					const full = Layer.mergeAll(under, keys, db, TestClock.layer());
+
+					const out: any = await Effect.runPromise(
+						Effect.gen(function* () {
+							yield* TestClock.setTime(Date.parse("2026-01-01T00:00:00.000Z"));
+
+							const patients = yield* makeAsyncSQLiteRepository(
+								healthConfig as any,
+							);
+
+							yield* patients.save(
+								"pat-9",
+								0,
+								[{ _tag: "HealthVisit", id: "pat-9", diagnosis: "flu" }],
+								metadata,
+							);
+
+							const erasure = yield* makeSqliteAsyncErasure({
+								sources: [protectedHealthConfig as any],
+							});
+
+							const deferred = yield* erasure.forget("pat-9", {
+								...forgetOptions,
+								scrub: false,
+							});
+
+							const recorded = (yield* erasure.erasureRequests()).find(
+								(entry) => entry.subject === "pat-9",
+							);
+
+							const early = yield* erasure.sweepRetention();
+
+							yield* TestClock.setTime(Date.parse("2033-01-01T00:00:00.000Z"));
+
+							const swept = yield* erasure.sweepRetention();
+
+							const rows = (yield* Effect.tryPromise(() =>
+								handle.db.all("SELECT payload FROM events"),
+							)) as ReadonlyArray<{ readonly payload: string }>;
+
+							return {
+								deferred,
+								recorded: recorded?.scrub,
+								early,
+								swept,
+								after: JSON.stringify(rows),
+							};
+						}).pipe(Effect.provide(full)),
+					);
+
+					expect(out.deferred.status).toBe("deferred");
+
+					// The request holds the effective scrub, not the per-call opt-out.
+					expect(out.recorded).toBe(scrub ? true : undefined);
+					expect(out.early).toEqual([]);
+					expect(out.swept.length).toBeGreaterThan(0);
 
 					if (scrub) {
 						expect(out.after).not.toContain("pd1.");
