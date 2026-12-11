@@ -3,8 +3,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadSystems } from "../app/data.ts";
+import { Effect, Schema } from "effect";
+import { loadSystems } from "../app/files.ts";
+import { decodeBundle, defineAction, inspectHandler } from "../app/inspect.ts";
 import { to } from "../app/links.ts";
+import { mount } from "../app/live.ts";
 import { createInspectorRouter } from "../app/router.ts";
 import { pagesOf } from "../scripts/pages.ts";
 
@@ -281,6 +284,103 @@ describe("a system that is running", () => {
 		} finally {
 			delete process.env.INSPECT_LIVE;
 		}
+	});
+});
+
+describe("a system that runs where the inspector does", () => {
+	it("is asked as a function, for its pages, its actions and its stream, with no request sent", async () => {
+		const file = decodeBundle(
+			JSON.parse(
+				readFileSync(new URL("../data/bank.json", import.meta.url), "utf8"),
+			),
+		);
+
+		const recording = file.recordings[0]!;
+		let events = 4;
+
+		const handler = inspectHandler(
+			{
+				description: { ...file.description, name: "bank-here" },
+				recording: Effect.sync(() => ({
+					...recording,
+					system: "bank-here",
+					entries: recording.entries.filter(
+						(entry) => entry.kind !== "event" || entry.position <= events,
+					),
+				})),
+			},
+			{ runPromise: Effect.runPromise },
+			{
+				basePath: "/_inspect",
+				actions: {
+					show: defineAction({
+						label: "Show more of the log",
+						input: Schema.Struct({ through: Schema.Number }),
+						run: ({ through }) =>
+							through < events
+								? Effect.fail({ _tag: "AlreadyShown" })
+								: Effect.sync(() => {
+										events = through;
+
+										return { through };
+									}),
+					}),
+				},
+			},
+		);
+
+		// An address nothing answers at: were a request sent, it would fail.
+		const stop = mount("http://nowhere.invalid/_inspect/", handler);
+
+		const post = (through: number) =>
+			router.fetch(
+				new Request("http://inspector/s/bank-here/act/show", {
+					method: "POST",
+					body: new URLSearchParams({ through: String(through) }),
+				}),
+			);
+
+		try {
+			const home = await get("/");
+			const act = await get("/s/bank-here/act");
+
+			expect(home.html).toContain('href="/s/bank-here"');
+			expect(home.html).toContain("running");
+			expect(home.html).not.toContain("has not answered");
+			expect(act.status).toBe(200);
+			expect(act.html).toContain("Show more of the log");
+			expect((await get("/s/bank-here/r/1")).html).toContain('data-events="4"');
+
+			const done = await (await post(9)).text();
+
+			expect(done).toContain("is-success");
+			expect(done).toContain('value="9"');
+			expect((await get("/s/bank-here/r/1")).html).toContain('data-events="9"');
+
+			const refused = await (await post(2)).text();
+
+			expect(refused).toContain("AlreadyShown");
+			expect(refused).toContain("Refused. Nothing was stored.");
+
+			const gone = new AbortController();
+
+			const stream = await router.fetch(
+				new Request("http://inspector/s/bank-here/following", {
+					signal: gone.signal,
+				}),
+			);
+
+			const first = await stream.body?.getReader().read();
+
+			gone.abort();
+
+			expect(stream.headers.get("content-type")).toContain("text/event-stream");
+			expect(new TextDecoder().decode(first?.value)).toContain('"tip":9');
+		} finally {
+			stop();
+		}
+
+		expect((await get("/s/bank-here")).status).toBe(404);
 	});
 });
 

@@ -1,25 +1,23 @@
-import { readFileSync, readdirSync } from "node:fs";
-import * as path from "node:path";
-import {
-	type ActionDescription,
-	type Bundle,
-	type RecordedConsumer,
-	type RecordedDispatch,
-	type RecordedEvent,
-	type RecordedIntegrity,
-	type RecordedLifecycle,
-	type RecordedMessage,
-	type RecordedPrivacy,
-	type RecordedSpan,
-	type Recording,
-	type RecordingEntry,
-	type SystemDescription,
-	decodeBundle,
+import type {
+	ActionDescription,
+	Bundle,
+	RecordedConsumer,
+	RecordedDispatch,
+	RecordedEvent,
+	RecordedIntegrity,
+	RecordedLifecycle,
+	RecordedMessage,
+	RecordedPrivacy,
+	RecordedSpan,
+	Recording,
+	RecordingEntry,
+	SystemDescription,
 } from "./inspect.ts";
 
-/** Where the bundles are read from: every `*.json` in the directory. */
-export const dataDir =
-	process.env.INSPECT_DATA ?? path.resolve(import.meta.dirname, "../data");
+/**
+ * A bundle as the pages ask for it. Nothing here reads a file or knows where
+ * the inspector runs: a page in a browser loads this module too.
+ */
 
 /** Where a followed system stood when it was last read. */
 export interface LiveState {
@@ -221,21 +219,6 @@ export const loadSystem = (bundle: Bundle): LoadedSystem => ({
 	description: bundle.description,
 	recordings: bundle.recordings.map(loadRecording),
 });
-
-/** Every bundle in a directory, decoded: a file that is not one fails here. */
-export const loadSystems = (
-	directory: string = dataDir,
-): ReadonlyArray<LoadedSystem> =>
-	readdirSync(directory)
-		.filter((file) => file.endsWith(".json"))
-		.toSorted()
-		.map((file) =>
-			loadSystem(
-				decodeBundle(
-					JSON.parse(readFileSync(path.join(directory, file), "utf8")),
-				),
-			),
-		);
 
 /** How a time reads beside others of the same run: to the millisecond. */
 export const clock = (iso: string): string => iso.slice(11, 23);

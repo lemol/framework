@@ -1,6 +1,6 @@
 import { installCommandRuntime } from "@lemol/ui/remix/runtime";
 import { run } from "remix/component";
-import { enhance } from "./enhance.ts";
+import { enhanceEveryPage } from "./enhance.ts";
 
 // The scheme toggle and every other invoker command of the component library.
 installCommandRuntime();
@@ -25,4 +25,4 @@ const app = run({
 
 void app.ready();
 
-enhance(document);
+enhanceEveryPage(document);

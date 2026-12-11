@@ -27,6 +27,11 @@ export interface ShellProps {
 	title: string;
 	lede?: RemixNode | undefined;
 	crumbs?: ReadonlyArray<readonly [string, string]> | undefined;
+	/**
+	 * False where nothing can send the page a stream: a page that holds the
+	 * system itself is its only writer, and draws each change as it makes it.
+	 */
+	follows?: boolean | undefined;
 	children?: RemixNode | undefined;
 }
 
@@ -81,6 +86,7 @@ export function Shell(handle: Handle<ShellProps>) {
 			title,
 			lede,
 			crumbs = [],
+			follows,
 			children,
 		} = handle.props;
 
@@ -258,7 +264,7 @@ export function Shell(handle: Handle<ShellProps>) {
 							<div class="standing">
 								{/* Shown by the script that makes it work: without one the
 								    page is a recording like any other, read when it says. */}
-								{system?.live === undefined ? null : (
+								{system?.live === undefined || follows === false ? null : (
 									<button
 										type="button"
 										class="live"

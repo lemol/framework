@@ -4,10 +4,16 @@ import {
 	type Router,
 	createRouter,
 } from "remix/router";
-import rootController from "./actions/controller.tsx";
+import { createPages } from "./actions/controller.tsx";
+import servedController, { show as showDocument } from "./actions/served.tsx";
 import { assetServer } from "./assets.ts";
-import { refreshLive } from "./live.ts";
-import { routes } from "./routes.ts";
+import { loadBundles } from "./files.ts";
+import { refreshLive, show } from "./live.ts";
+import { routes, served } from "./routes.ts";
+
+// The data directory's bundles, read once per process: a bundle is a file,
+// and a file that is not one should stop the server rather than a page.
+show(loadBundles());
 
 /**
  * Passing the asset server to `render()` is what resolves a client entry to a
@@ -38,7 +44,8 @@ declare module "remix" {
 export function createInspectorRouter(): Router<InspectorContext> {
 	const router = createRouter({ middleware: createMiddleware() });
 
-	router.map(routes, rootController);
+	router.map(routes, createPages({ show: showDocument }));
+	router.map(served, servedController);
 
 	// A followed system is read again before the page that shows it is made.
 	const answer = router.fetch.bind(router);

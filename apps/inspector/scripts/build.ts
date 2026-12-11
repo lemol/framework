@@ -1,6 +1,6 @@
 import { mkdir, readdir, rm } from "node:fs/promises";
 import * as path from "node:path";
-import { loadSystems } from "../app/data.ts";
+import { loadSystems } from "../app/files.ts";
 import { createInspectorRouter } from "../app/router.ts";
 import { pagesOf } from "./pages.ts";
 

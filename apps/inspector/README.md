@@ -210,7 +210,11 @@ draws it to SVG where the page is rendered. The one browser entry,
 the reader, and a scrubber over a stream's versions.
 
 - `app/inspect.ts` is the one edge to the framework, and it is server-only.
-- `app/data.ts` reads and indexes the bundles.
+- `app/files.ts` reads the bundles of a directory and `app/data.ts` indexes
+  one; `app/live.ts` holds what is shown, the systems it follows among them.
+- `app/actions/controller.tsx` is the pages, over whatever draws them;
+  `app/actions/served.tsx` is what only a server does: the whole document,
+  the files beside it, a followed system's stream.
 - `app/theme.ts` is the token theme, `app/styles.ts` the app's own stylesheet.
 - `app/ui/` holds the shell, the shared parts and the pages.
 - `scripts/pages.ts` lists every page the bundles give rise to; the tests

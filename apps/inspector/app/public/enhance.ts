@@ -1,12 +1,13 @@
 /**
  * What a script adds to pages that are already complete: zoom and tracing on
  * a diagram, the core following the reader, a scrubber over a stream's
- * versions. Each looks for its own marker and does nothing without it.
+ * versions. Each looks for its own marker and does nothing without it, and
+ * each listens until its signal says the page it was added to is gone.
  */
 
 const zoomSteps = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 
-function diagrams(root: ParentNode): void {
+function diagrams(root: ParentNode, signal: AbortSignal): void {
 	for (const figure of root.querySelectorAll<HTMLElement>("[data-diagram]")) {
 		const view = figure.querySelector<HTMLElement>(".diagram-view");
 		const svg = view?.querySelector<SVGSVGElement>("svg");
@@ -34,56 +35,68 @@ function diagrams(root: ParentNode): void {
 
 		apply();
 
-		figure.addEventListener("click", (event) => {
-			const button = (event.target as Element).closest<HTMLElement>(
-				"[data-zoom]",
-			);
+		figure.addEventListener(
+			"click",
+			(event) => {
+				const button = (event.target as Element).closest<HTMLElement>(
+					"[data-zoom]",
+				);
 
-			if (button === null) return;
+				if (button === null) return;
 
-			const kind = button.dataset.zoom;
+				const kind = button.dataset.zoom;
 
-			step =
-				kind === "in"
-					? Math.min(zoomSteps.length - 1, step + 1)
-					: kind === "out"
-						? Math.max(0, step - 1)
-						: zoomSteps.indexOf(1);
+				step =
+					kind === "in"
+						? Math.min(zoomSteps.length - 1, step + 1)
+						: kind === "out"
+							? Math.max(0, step - 1)
+							: zoomSteps.indexOf(1);
 
-			apply();
-		});
+				apply();
+			},
+			{ signal },
+		);
 
 		// Drag to pan once the picture is larger than its frame.
 		let drag: { x: number; y: number; left: number; top: number } | null = null;
 
-		view.addEventListener("pointerdown", (event) => {
-			if (!figure.hasAttribute("data-pans") || event.button !== 0) return;
+		view.addEventListener(
+			"pointerdown",
+			(event) => {
+				if (!figure.hasAttribute("data-pans") || event.button !== 0) return;
 
-			if ((event.target as Element).closest(".pele-node") !== null) return;
+				if ((event.target as Element).closest(".pele-node") !== null) return;
 
-			drag = {
-				x: event.clientX,
-				y: event.clientY,
-				left: view.scrollLeft,
-				top: view.scrollTop,
-			};
+				drag = {
+					x: event.clientX,
+					y: event.clientY,
+					left: view.scrollLeft,
+					top: view.scrollTop,
+				};
 
-			view.setPointerCapture(event.pointerId);
-		});
+				view.setPointerCapture(event.pointerId);
+			},
+			{ signal },
+		);
 
-		view.addEventListener("pointermove", (event) => {
-			if (drag === null) return;
+		view.addEventListener(
+			"pointermove",
+			(event) => {
+				if (drag === null) return;
 
-			view.scrollLeft = drag.left - (event.clientX - drag.x);
-			view.scrollTop = drag.top - (event.clientY - drag.y);
-		});
+				view.scrollLeft = drag.left - (event.clientX - drag.x);
+				view.scrollTop = drag.top - (event.clientY - drag.y);
+			},
+			{ signal },
+		);
 
 		const release = () => {
 			drag = null;
 		};
 
-		view.addEventListener("pointerup", release);
-		view.addEventListener("pointercancel", release);
+		view.addEventListener("pointerup", release, { signal });
+		view.addEventListener("pointercancel", release, { signal });
 
 		// Pick a node: it and what it touches stay lit, the rest recedes, and
 		// the row that tells the same fact is marked in the table beside it.
@@ -138,16 +151,21 @@ function diagrams(root: ParentNode): void {
 			}
 		};
 
-		view.addEventListener("click", (event) => {
-			const node = (event.target as Element).closest<SVGElement>(".pele-node");
-			const id = node?.dataset.id ?? null;
+		view.addEventListener(
+			"click",
+			(event) => {
+				const target = event.target as Element;
+				const node = target.closest<SVGElement>(".pele-node");
+				const id = node?.dataset.id ?? null;
 
-			light(id !== null && figure.dataset.focus === id ? null : id);
-		});
+				light(id !== null && figure.dataset.focus === id ? null : id);
+			},
+			{ signal },
+		);
 	}
 }
 
-function cores(root: ParentNode): void {
+function cores(root: ParentNode, signal: AbortSignal): void {
 	for (const core of root.querySelectorAll<HTMLElement>("[data-core]")) {
 		const strata = new Map(
 			[...core.querySelectorAll<HTMLElement>("a[data-position]")].map(
@@ -168,10 +186,12 @@ function cores(root: ParentNode): void {
 		});
 
 		for (const row of rows) observer.observe(row);
+
+		signal.addEventListener("abort", () => observer.disconnect());
 	}
 }
 
-function scrubbers(root: ParentNode): void {
+function scrubbers(root: ParentNode, signal: AbortSignal): void {
 	for (const scrub of root.querySelectorAll<HTMLElement>("[data-scrub]")) {
 		const input = scrub.querySelector<HTMLInputElement>("input[type=range]");
 		const output = scrub.querySelector<HTMLOutputElement>("output");
@@ -207,12 +227,16 @@ function scrubbers(root: ParentNode): void {
 		};
 
 		// Moving the scale is asking for one version.
-		input.addEventListener("input", () => {
-			if (all !== null) all.checked = false;
+		input.addEventListener(
+			"input",
+			() => {
+				if (all !== null) all.checked = false;
 
-			show();
-		});
-		all?.addEventListener("change", show);
+				show();
+			},
+			{ signal },
+		);
+		all?.addEventListener("change", show, { signal });
 		show();
 	}
 }
@@ -230,7 +254,7 @@ interface Revision {
  * the rail's lists are replaced where they stand. Pausing leaves the page as
  * it is and counts what has happened since.
  */
-function follow(root: Document): void {
+function follow(root: Document, signal: AbortSignal): void {
 	const first = root.querySelector<HTMLButtonElement>("button[data-live]");
 
 	if (first === null || !("EventSource" in window)) return;
@@ -317,9 +341,9 @@ function follow(root: Document): void {
 		const main = root.querySelector<HTMLElement>("main.body");
 
 		if (main !== null) {
-			diagrams(main);
-			cores(main);
-			scrubbers(main);
+			diagrams(main, signal);
+			cores(main, signal);
+			scrubbers(main, signal);
 		}
 
 		if (atFoot) {
@@ -362,32 +386,44 @@ function follow(root: Document): void {
 
 	const source = new EventSource(url);
 
-	source.addEventListener("revision", (event) => {
-		latest = JSON.parse((event as MessageEvent<string>).data) as Revision;
-		reachable = true;
-		paint();
+	signal.addEventListener("abort", () => source.close());
 
-		if (following && latest.revision !== shown) void refresh();
-	});
+	source.addEventListener(
+		"revision",
+		(event) => {
+			latest = JSON.parse((event as MessageEvent<string>).data) as Revision;
+			reachable = true;
+			paint();
+
+			if (following && latest.revision !== shown) void refresh();
+		},
+		{ signal },
+	);
 
 	const lost = () => {
 		reachable = false;
 		paint();
 	};
 
-	source.addEventListener("unreadable", lost);
-	source.addEventListener("error", lost);
+	source.addEventListener("unreadable", lost, { signal });
+	source.addEventListener("error", lost, { signal });
 
-	root.addEventListener("click", (event) => {
-		if ((event.target as Element).closest("button[data-live]") === null) return;
+	root.addEventListener(
+		"click",
+		(event) => {
+			const target = event.target as Element;
 
-		following = !following;
-		paint();
+			if (target.closest("button[data-live]") === null) return;
 
-		if (following && latest !== undefined && latest.revision !== shown) {
-			void refresh();
-		}
-	});
+			following = !following;
+			paint();
+
+			if (following && latest !== undefined && latest.revision !== shown) {
+				void refresh();
+			}
+		},
+		{ signal },
+	);
 
 	paint();
 }
@@ -396,7 +432,7 @@ function follow(root: Document): void {
  * Files dropped on the home page's panel are handed to its file field and
  * sent as the form would send them: the same request, with or without script.
  */
-function drops(root: Document): void {
+function drops(root: Document, signal: AbortSignal): void {
 	for (const form of root.querySelectorAll<HTMLFormElement>(
 		"form[data-drop]",
 	)) {
@@ -414,34 +450,74 @@ function drops(root: Document): void {
 			form.classList.add("is-over");
 		};
 
-		form.addEventListener("dragenter", over);
-		form.addEventListener("dragover", over);
+		form.addEventListener("dragenter", over, { signal });
+		form.addEventListener("dragover", over, { signal });
 
-		form.addEventListener("dragleave", (event) => {
-			if (!form.contains(event.relatedTarget as Node | null)) {
+		form.addEventListener(
+			"dragleave",
+			(event) => {
+				if (!form.contains(event.relatedTarget as Node | null)) {
+					form.classList.remove("is-over");
+				}
+			},
+			{ signal },
+		);
+
+		form.addEventListener(
+			"drop",
+			(event) => {
+				const files = event.dataTransfer?.files;
+
 				form.classList.remove("is-over");
-			}
-		});
 
-		form.addEventListener("drop", (event) => {
-			const files = event.dataTransfer?.files;
+				if (files === undefined || files.length === 0) return;
 
-			form.classList.remove("is-over");
-
-			if (files === undefined || files.length === 0) return;
-
-			event.preventDefault();
-			field.files = files;
-			form.requestSubmit();
-		});
+				event.preventDefault();
+				field.files = files;
+				form.requestSubmit();
+			},
+			{ signal },
+		);
 	}
 }
 
+let added: AbortController | undefined;
+
+/**
+ * Adds every behaviour to the page as it now stands, and takes away what an
+ * earlier call added: a navigation answered in the page keeps the document
+ * and many of its elements, so what listened to the last page must stop.
+ */
 export function enhance(root: Document): void {
+	added?.abort();
+	added = new AbortController();
+
+	const { signal } = added;
+
 	root.documentElement.classList.add("js");
-	diagrams(root);
-	cores(root);
-	scrubbers(root);
-	follow(root);
-	drops(root);
+	diagrams(root, signal);
+	cores(root, signal);
+	scrubbers(root, signal);
+	follow(root, signal);
+	drops(root, signal);
+}
+
+/**
+ * Enhances the page now, and again whenever Remix has answered a navigation
+ * in the page instead of loading a document: it tells of each one on the
+ * window, with a promise that settles once the new page is drawn.
+ */
+export function enhanceEveryPage(root: Document): void {
+	enhance(root);
+
+	root.defaultView?.addEventListener("rmx:navigation", (event) => {
+		void event.finished.then(
+			(ended) => {
+				if (!ended.aborted) enhance(root);
+			},
+			() => {
+				// The navigation failed: the page is the one that was enhanced.
+			},
+		);
+	});
 }

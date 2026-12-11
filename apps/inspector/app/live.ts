@@ -1,4 +1,4 @@
-import { type LoadedSystem, loadSystem, loadSystems } from "./data.ts";
+import { type LoadedSystem, loadSystem } from "./data.ts";
 import {
 	type ActionDescription,
 	type Bundle,
@@ -8,24 +8,28 @@ import {
 } from "./inspect.ts";
 
 /**
- * The systems the pages show: every bundle in the data directory, read once,
- * and every running system named in `INSPECT_LIVE`, read again as pages ask.
+ * The systems the pages show: the bundles it was given, read once, and every
+ * running system it follows, read again as pages ask. A running system is one
+ * that mounts `inspectHandler`, and it is followed in one of two ways:
  *
  *   INSPECT_LIVE=http://localhost:4700/_inspect bun run dev
  *
- * A running system is one that mounts `inspectHandler`; the address is where
- * it is mounted, and several are separated by commas.
+ * names the address where another process mounts it, several separated by
+ * commas; `mount` takes the handler of one that runs where the inspector
+ * does, and asks it as a function. Nothing here reads a file: a page in a
+ * browser loads this module, and has no environment to name anything in.
  */
 
-/**
- * Read once per process: a bundle is a file, and a file that is not one
- * should stop the server rather than a page.
- */
-let fromFiles = loadSystems();
+/** What the environment names, where there is one: a page has none. */
+const named = (name: string): string | undefined =>
+	typeof process === "undefined" ? undefined : process.env[name];
+
+let fromFiles: ReadonlyArray<LoadedSystem> = [];
 
 /**
- * Stands these bundles in for the data directory's: what the serve command
- * was given, and given again whenever one of its files changes.
+ * The bundles to show beside what is followed: the data directory's when a
+ * server starts, or what the serve command was given, and given again
+ * whenever one of its files changes.
  */
 export const show = (
 	bundles: ReadonlyArray<Bundle>,
@@ -48,7 +52,50 @@ export const open = (bundle: Bundle): LoadedSystem => {
 };
 
 /** Whether this inspector renders to files: then nothing can be sent to it. */
-export const isStatic = (): boolean => process.env.INSPECT_STATIC === "1";
+export const isStatic = (): boolean => named("INSPECT_STATIC") === "1";
+
+/** A system's handler: what `inspectHandler` returns. */
+export type InspectHandler = (request: Request) => Promise<Response>;
+
+const mounted = new Map<string, InspectHandler>();
+
+const trimmed = (address: string): string => address.trim().replace(/\/+$/, "");
+
+/**
+ * Follows a system that runs where the inspector does, in its process or in
+ * its page. `address` is where the handler takes itself to be mounted, its
+ * `basePath` under any origin: what the pages ask of that address is asked
+ * of the handler itself, and no request is sent. What is returned stops
+ * following it.
+ */
+export const mount = (
+	address: string,
+	handler: InspectHandler,
+): (() => void) => {
+	const at = trimmed(address);
+
+	mounted.set(at, handler);
+
+	return () => {
+		if (mounted.get(at) === handler) mounted.delete(at);
+	};
+};
+
+/**
+ * Asks a followed system: its handler when it runs here, and its address
+ * when it does not.
+ */
+export const ask = (
+	source: string,
+	path: string,
+	init?: RequestInit,
+): Promise<Response> => {
+	const handler = mounted.get(source);
+
+	return handler === undefined
+		? fetch(`${source}${path}`, init)
+		: handler(new Request(`${source}${path}`, init));
+};
 
 interface Followed {
 	readonly system?: LoadedSystem | undefined;
@@ -60,12 +107,19 @@ const followed = new Map<string, Followed>();
 /** How long a read of a running system serves the pages that follow it. */
 const FRESH_MILLIS = 200;
 
-/** The addresses being followed, as the environment names them now. */
-export const liveSources = (): ReadonlyArray<string> =>
-	(process.env.INSPECT_LIVE ?? "")
-		.split(",")
-		.map((each) => each.trim().replace(/\/+$/, ""))
-		.filter((each) => each !== "");
+/**
+ * The addresses being followed: those the environment names now, then those
+ * of the systems mounted here.
+ */
+export const liveSources = (): ReadonlyArray<string> => [
+	...new Set([
+		...(named("INSPECT_LIVE") ?? "")
+			.split(",")
+			.map(trimmed)
+			.filter((each) => each !== ""),
+		...mounted.keys(),
+	]),
+];
 
 /**
  * A form reads a field's type to choose its input. An optional field's type
@@ -92,7 +146,7 @@ const actionsOf = async (
 	url: string,
 ): Promise<ReadonlyArray<ActionDescription>> => {
 	try {
-		const response = await fetch(`${url}/actions`, {
+		const response = await ask(url, "/actions", {
 			signal: AbortSignal.timeout(2000),
 		});
 
@@ -105,7 +159,7 @@ const actionsOf = async (
 };
 
 const read = async (url: string): Promise<LoadedSystem> => {
-	const response = await fetch(`${url}/bundle`, {
+	const response = await ask(url, "/bundle", {
 		signal: AbortSignal.timeout(2000),
 	});
 
