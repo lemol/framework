@@ -9,6 +9,7 @@ import {
 	type PrivacyPlaceConfig,
 	PrivacySettings,
 	type Protection,
+	bindAggregateIdFormatter,
 	type PrivacyFace,
 	type PrivacyProtections,
 	type RetentionRule,
@@ -1120,5 +1121,123 @@ describe("consumerUnderPrivacy", () => {
 
 		expect(settings.consumers()).toEqual([]);
 		expect(overridesOf(settings)).toEqual([]);
+	});
+
+	test("a consumer named like an aggregate type never clears that source's own overrides", () => {
+		const settings = settingsOf(gdpr());
+		const reason = "ids here are opaque";
+
+		const store = bindAggregateIdFormatter(
+			{},
+			makeAggregateIdFormatter({
+				aggregateId: "plain",
+				aggregateIdReason: reason,
+			}),
+		);
+
+		expect(
+			Exit.isSuccess(
+				placed(
+					source("Visit", Registered, { protect: encryptedStandIn }),
+					settings,
+					at(store),
+				),
+			),
+		).toBe(true);
+
+		const sourceOverride = {
+			setting: "spans.aggregate-id",
+			value: "plain",
+			place: "Visit",
+			reason,
+		};
+
+		expect(overridesOf(settings)).toContainEqual(
+			expect.objectContaining(sourceOverride),
+		);
+
+		// A consumer at a place of the same name, run and released.
+		Effect.runSync(
+			Effect.scoped(
+				Effect.gen(function* () {
+					const consumer = yield* consumerUnderPrivacy({
+						place: "Visit",
+						kind: "subscription",
+						sources: [examined],
+						aggregateIds: makeAggregateIdFormatter(),
+					});
+
+					yield* consumer.resolve({ failureText: "safe" });
+				}),
+			).pipe(Effect.provideService(PrivacySettings, settings)),
+		);
+
+		expect(overridesOf(settings)).toContainEqual(
+			expect.objectContaining(sourceOverride),
+		);
+	});
+});
+
+describe("the protection a consumer reads a source through", () => {
+	const keptStandIn = named("kept-apart");
+	const reader = named("reader");
+
+	const reading = (opens: ReadonlyArray<string>) =>
+		settingsOf(gdpr(), {
+			apply: (name) => (name === "encrypted" ? encryptedStandIn : undefined),
+			read: (names) => {
+				const known = names.filter((name) => opens.includes(name));
+
+				return known.length === 0
+					? undefined
+					: { protect: reader, opens: known };
+			},
+		});
+
+	const registered = {
+		aggregateType: "Customer",
+		events: codec(Registered),
+		subject: "id",
+	};
+
+	const readThrough = (settings: ReturnType<typeof settingsOf>) =>
+		Effect.runSyncExit(settings.readerProtection(registered, "transform"));
+
+	test("is the reader of every form the preset accepts, whether or not the repository is built yet", () => {
+		const settings = reading(["encrypted", "kept-apart"]);
+
+		// Before the repository: the reader.
+		expect(readThrough(settings)).toEqual(Exit.succeed(reader));
+
+		// After one that keeps its values apart: the reader still.
+		expect(
+			Exit.isSuccess(
+				placed(
+					source("Customer", Registered, { protect: keptStandIn }),
+					settings,
+				),
+			),
+		).toBe(true);
+		expect(readThrough(settings)).toEqual(Exit.succeed(reader));
+	});
+
+	test("refuses, once the repository is built, a form of its own the reader cannot open", () => {
+		const settings = reading(["encrypted"]);
+
+		expect(
+			Exit.isSuccess(
+				placed(
+					source("Customer", Registered, { protect: keptStandIn }),
+					settings,
+				),
+			),
+		).toBe(true);
+
+		expect(rulesOf(violation(readThrough(settings)).findings)).toEqual([
+			["protection", "Customer", "", "GDPR Art. 32(1)(a)"],
+		]);
+		expect(violation(readThrough(settings)).message).toContain(
+			"states kept-apart, which the consumer cannot open",
+		);
 	});
 });

@@ -21,9 +21,16 @@ import {
 	makePgCommandBusLayer,
 	PgCommandBus,
 } from "@lemol/framework/monolith-pg";
-import { describePrivacy, gdpr, layerPrivacy } from "@lemol/framework/privacy";
 import {
+	describePrivacy,
+	gdpr,
+	keptApart,
+	layerPrivacy,
+} from "@lemol/framework/privacy";
+import {
+	installPgKeptValues,
 	installPgSubjectKeys,
+	layerPgKeptValues,
 	layerPgSubjectKeys,
 } from "@lemol/framework/privacy-pg";
 import {
@@ -177,6 +184,7 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 			await pg.run(installPgEventStore());
 			await pg.run(installPgSubscriptions());
 			await pg.run(installPgSubjectKeys());
+			await pg.run(installPgKeptValues());
 		});
 
 		afterEach(() => pg.teardown());
@@ -406,6 +414,111 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 
 			expect(rows.length).toBe(1);
 			expect(rows[0]!.payload).not.toContain(email);
+		});
+
+		/** A node under gdpr() that keeps values apart where a repository asks. */
+		const keeping = () =>
+			pg.node(
+				Layer.merge(
+					layerPrivacy(gdpr()).pipe(Layer.provideMerge(keys)),
+					layerPgKeptValues(),
+				),
+			);
+
+		const saveKept = (id: string) =>
+			Effect.flatMap(
+				makePgRepository({ ...members, protect: keptApart() }),
+				(repository) =>
+					repository.save(
+						id,
+						0,
+						[{ _tag: "MemberJoined", id, email }],
+						metadata,
+					),
+			);
+
+		const storedPayloads = Effect.flatMap(
+			SqlClient,
+			(sql) =>
+				sql<{ readonly payload: string }>`
+					SELECT payload::text AS payload FROM events WHERE aggregate_type = 'Member'
+				`,
+		);
+
+		it("under gdpr(), a projector built before a repository that keeps its values apart is given the value as written, not the reference", async () => {
+			const node = await keeping();
+			const id = `cus-${crypto.randomUUID()}`;
+			const { seen, projection } = recording(`first-${crypto.randomUUID()}`);
+
+			const rows = await node.run(
+				Effect.scoped(
+					Effect.gen(function* () {
+						// Built first: no repository has told the preset its form.
+						const projector = yield* makePgProjector(projection);
+
+						yield* saveKept(id);
+						yield* projector.catchUp;
+
+						return yield* storedPayloads;
+					}),
+				),
+			);
+
+			expect(rows[0]!.payload).toContain("pv1.KEPT.");
+			expect(rows[0]!.payload).not.toContain(email);
+			expect(seen).toEqual([email]);
+		});
+
+		it("a projector on a node of its own reads a repository that keeps its values apart as written", async () => {
+			const producer = await keeping();
+			const consumer = await keeping();
+			const id = `cus-${crypto.randomUUID()}`;
+			const { seen, projection } = recording(`apart-${crypto.randomUUID()}`);
+
+			await producer.run(saveKept(id));
+			await consumer.run(
+				Effect.scoped(
+					Effect.flatMap(makePgProjector(projection), (p) => p.catchUp),
+				),
+			);
+
+			expect(seen).toEqual([email]);
+		});
+
+		it("a projector with no values table to read a kept reference from fails the read, and never hands the reference on", async () => {
+			const producer = await keeping();
+			const consumer = await under(gdpr());
+			const id = `cus-${crypto.randomUUID()}`;
+			const { seen, projection } = recording(`novalues-${crypto.randomUUID()}`);
+
+			await producer.run(saveKept(id));
+
+			const exit = await consumer.run(
+				Effect.scoped(
+					Effect.flatMap(makePgProjector(projection), (p) => p.catchUp),
+				).pipe(Effect.exit),
+			);
+
+			expect(Exit.isFailure(exit)).toBe(true);
+			expect(
+				(defectOf(exit) as { readonly message?: string }).message,
+			).toContain("KeptValues");
+			expect(seen).toEqual([]);
+		});
+
+		it("under gdpr(), a string that only looks like a kept reference, in a field nothing declares, is read as the encrypted source wrote it", async () => {
+			const node = await under(gdpr());
+			const id = `pv1.KEPT.${crypto.randomUUID()}`;
+			const { seen, projection } = recording(`typed-${crypto.randomUUID()}`);
+
+			await node.run(save(id));
+			await node.run(
+				Effect.scoped(
+					Effect.flatMap(makePgProjector(projection), (p) => p.catchUp),
+				),
+			);
+
+			expect(seen).toEqual([email]);
 		});
 
 		it("under gdpr(), a command bus gives its inline projection the value as written, and its dispatch spans no raw id", async () => {

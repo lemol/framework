@@ -232,7 +232,6 @@ export const makeSqliteProjector = Effect.fnUntraced(function* <E, R>(
 	});
 
 	// The first version is not handed over: a bus that lists it applies it.
-
 	const handsOver = version > 1;
 	const batchSize = options.batchSize ?? 500;
 	const metric = [MetricAttributes.subscription, name] as const;

@@ -19,6 +19,7 @@ import {
 import { Context, Effect, Layer, Option } from "effect";
 import { encrypted } from "./encrypted";
 import { BatchSubjectKeys, SubjectKeys, SyncSubjectKeys } from "./keys";
+import { makeReader } from "./reader";
 
 /**
  * `encrypted()` with the keys it reads already in hand, so a store that
@@ -102,6 +103,9 @@ export const layerPrivacy = (
 
 			const settings = makePrivacySettings(preset, {
 				apply: (name) => (name === "encrypted" ? protection : undefined),
+				// A consumer opens every form the preset accepts: encrypted with
+				// these keys, kept apart with the values table where it runs.
+				read: (names) => makeReader(names, protection),
 				lacks: (name, face) => {
 					if (name !== "encrypted") return undefined;
 

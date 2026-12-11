@@ -88,6 +88,9 @@ export interface PrivacyOverride {
 	readonly reason?: string | undefined;
 }
 
+/** What a place is: a source a repository builds, or a consumer of sources. */
+export type PrivacyPlaceKind = "source" | "consumer";
+
 /** A source as a consumer names it: its events where it has them. */
 export interface PrivacyConsumerSource {
 	readonly aggregateType: string;
@@ -220,20 +223,26 @@ export interface PrivacySettings {
 	 * they replace what was recorded at the place for `settings`. One that
 	 * fails records nothing, and the findings say why; an empty list clears
 	 * the place, so a consumer started again with the preset's defaults
-	 * lists none.
+	 * lists none. Places are kept by kind: a consumer's never clears a
+	 * source's of the same name.
 	 */
 	readonly replace: (
 		place: string,
 		settings: ReadonlyArray<PresetSettingName>,
 		overrides: ReadonlyArray<PrivacyOverride>,
+		kind?: PrivacyPlaceKind | undefined,
 	) => ReadonlyArray<PolicyFinding>;
 	/**
 	 * The protection a consumer reads `source` through when the source
 	 * states none: the one the preset gives its repository, bound for the
-	 * consumer's face. Nothing where the source declares nothing the preset
-	 * protects. Dies with `PolicyViolation` where the layer lacks the key
-	 * service the face reads, or the source's repository under the preset
-	 * states a protection of its own the consumer cannot know.
+	 * consumer's face. That is a reader of every form the preset accepts
+	 * for the source and the layer knows (`PrivacyProtections.read`), so a
+	 * consumer built before its repository, or on a node of its own, reads
+	 * what was written whichever form the repository chose. Nothing where
+	 * the source declares nothing the preset protects. Dies with
+	 * `PolicyViolation` where the layer lacks the key service the face
+	 * reads, or the source's repository under the preset, built first,
+	 * states a protection of its own the reader cannot open.
 	 */
 	readonly readerProtection: (
 		source: PrivacyConsumerSource & { readonly events: Schema.Top },
@@ -332,6 +341,22 @@ const namedOnly = (name: string): Protection<never> => ({
 export interface PrivacyProtections {
 	/** The protection by its name, ready to bind, or nothing when it cannot be applied. */
 	readonly apply: (name: string) => Protection<never> | undefined;
+	/**
+	 * What a consumer reads a source through, given every protection the
+	 * preset accepts for it: one that opens each of them it knows, telling
+	 * the stored forms apart by what each value says it is, so a consumer
+	 * reads what was written whichever of them the source's repository
+	 * chose, and whenever, or wherever, that repository is built. `opens`
+	 * names the ones it knows. Without it a consumer reads through `apply`'s.
+	 */
+	readonly read?:
+		| ((names: ReadonlyArray<string>) =>
+				| {
+						readonly protect: Protection<never>;
+						readonly opens: ReadonlyArray<string>;
+				  }
+				| undefined)
+		| undefined;
 	/**
 	 * What the layer lacks to bind the protection for a store of this face —
 	 * the service, and what provides it — or nothing when it has it all.
@@ -488,8 +513,8 @@ export const makePrivacySettings = (
 	const sources = new Map<string, PrivacySource>();
 	const checkedSources = new Map<string, PolicySource>();
 	const consumers = new Map<string, PrivacyConsumer>();
-	/** The sources whose repository states a protection of its own. */
-	const ownProtected = new Set<string>();
+	/** The sources whose repository states a protection of its own, by its name. */
+	const ownProtected = new Map<string, string>();
 
 	const categoriesOf = (
 		given: ReadonlyArray<PrivacyConsumerSource> | undefined,
@@ -598,6 +623,19 @@ export const makePrivacySettings = (
 	):
 		| { readonly name: string; readonly protect: Protection<never> }
 		| undefined => {
+		for (const name of acceptedFor(fields) ?? []) {
+			const protect = protections.apply(name);
+
+			if (protect !== undefined) return { name, protect };
+		}
+
+		return undefined;
+	};
+
+	/** Every protection the declared fields all accept, in the preset's order. */
+	const acceptedFor = (
+		fields: ReadonlyArray<SourceField>,
+	): ReadonlyArray<string> | undefined => {
 		let accepted: ReadonlyArray<string> | undefined;
 
 		for (const field of fields) {
@@ -617,13 +655,7 @@ export const makePrivacySettings = (
 					: accepted.filter((name) => required.includes(name));
 		}
 
-		for (const name of accepted ?? []) {
-			const protect = protections.apply(name);
-
-			if (protect !== undefined) return { name, protect };
-		}
-
-		return undefined;
+		return accepted;
 	};
 
 	/**
@@ -724,9 +756,11 @@ export const makePrivacySettings = (
 		return typeof wired?.name === "string" ? wired.name : "unnamed";
 	};
 
-	const record = (entry: PresetSetting) => {
+	// Each override is kept under the kind of its place, so a consumer
+	// named like an aggregate type clears only its own.
+	const record = (entry: PresetSetting, kind: PrivacyPlaceKind = "source") => {
 		overrides.set(
-			`${entry.setting}\u0000${entry.category ?? ""}\u0000${entry.place ?? ""}`,
+			`${kind}\u0000${entry.setting}\u0000${entry.category ?? ""}\u0000${entry.place ?? ""}`,
 			Object.freeze(entry),
 		);
 	};
@@ -834,6 +868,7 @@ export const makePrivacySettings = (
 		place: string,
 		names: ReadonlyArray<PresetSettingName>,
 		given: ReadonlyArray<PrivacyOverride>,
+		kind: PrivacyPlaceKind = "source",
 	): ReadonlyArray<PolicyFinding> => {
 		const judged = given.map(judge);
 		const findings = judged.flatMap((each) => each.findings);
@@ -841,12 +876,16 @@ export const makePrivacySettings = (
 		if (findings.length > 0) return findings;
 
 		for (const [key, entry] of overrides) {
-			if (entry.place === place && names.includes(entry.setting)) {
+			if (
+				key.startsWith(`${kind}\u0000`) &&
+				entry.place === place &&
+				names.includes(entry.setting)
+			) {
 				overrides.delete(key);
 			}
 		}
 
-		for (const each of judged) record(each.recorded);
+		for (const each of judged) record(each.recorded, kind);
 
 		return [];
 	};
@@ -977,7 +1016,7 @@ export const makePrivacySettings = (
 						);
 
 						if (statesProtect && !isUnprotected(config.protect)) {
-							ownProtected.add(source.aggregateType);
+							ownProtected.set(source.aggregateType, protectionName(config));
 						} else {
 							ownProtected.delete(source.aggregateType);
 						}
@@ -1076,7 +1115,7 @@ export const makePrivacySettings = (
 			if (consumers.get(given.place) !== given) return;
 
 			consumers.delete(given.place);
-			replace(given.place, consumerSettings, []);
+			replace(given.place, consumerSettings, [], "consumer");
 		},
 		consumers: () => [...consumers.values()],
 		categoriesOf: (given) => categoriesOf(given),
@@ -1112,22 +1151,32 @@ export const makePrivacySettings = (
 						]),
 					);
 
-				if (ownProtected.has(source.aggregateType)) {
+				const reader = protections.read?.(acceptedFor(fields) ?? []);
+				const own = ownProtected.get(source.aggregateType);
+
+				// A protection the reader cannot open is one the consumer
+				// cannot know: it states it in its source.
+				if (own !== undefined && !(reader?.opens.includes(own) ?? false)) {
 					return refuse(
-						"where its repository states one of its own: give the consumer's source the same protect",
+						`where its repository states ${own}, which the consumer cannot open: give the consumer's source the same protect`,
 					);
 				}
 
-				const chosen = protectionFor(fields);
+				const chosen =
+					reader === undefined
+						? protectionFor(fields)
+						: { name: reader.opens[0]!, protect: reader.protect };
 
 				if (chosen === undefined) return Effect.succeed(undefined);
 
-				const lacking = protections.lacks?.(chosen.name, face);
+				for (const name of reader?.opens ?? [chosen.name]) {
+					const lacking = protections.lacks?.(name, face);
 
-				if (lacking !== undefined) {
-					return refuse(
-						`and reads it through ${chosen.name} from ${preset.name}, which layerPrivacy was not given ${lacking} for: provide it under layerPrivacy`,
-					);
+					if (lacking !== undefined) {
+						return refuse(
+							`and reads it through ${name} from ${preset.name}, which layerPrivacy was not given ${lacking} for: provide it under layerPrivacy`,
+						);
+					}
 				}
 
 				return Effect.succeed(chosen.protect);
@@ -1494,7 +1543,7 @@ export const consumerUnderPrivacy = (
 				const categories = settings.categoriesOf(consumer.sources);
 
 				if (categories.length === 0) {
-					settings.replace(consumer.place, consumerSettings, []);
+					settings.replace(consumer.place, consumerSettings, [], "consumer");
 
 					const answer = {
 						failureText: failureText ?? "full",
@@ -1523,10 +1572,12 @@ export const consumerUnderPrivacy = (
 					consumer.aggregateIds,
 				);
 
-				const refused = settings.replace(consumer.place, consumerSettings, [
-					...failure.overrides,
-					...spans.overrides,
-				]);
+				const refused = settings.replace(
+					consumer.place,
+					consumerSettings,
+					[...failure.overrides, ...spans.overrides],
+					"consumer",
+				);
 
 				if (refused.length > 0) {
 					return Effect.die(new PolicyViolation(refused));

@@ -30,11 +30,15 @@ import {
 	makeBatchCommandBusLayer,
 	makeCommandBusLayer,
 } from "@lemol/framework/monolith-sqlite";
-import { gdpr, layerPrivacy } from "@lemol/framework/privacy";
+import { gdpr, keptApart, layerPrivacy } from "@lemol/framework/privacy";
 import {
+	installSqliteAsyncKeptValues,
 	installSqliteAsyncSubjectKeys,
+	installSqliteKeptValues,
 	installSqliteSubjectKeys,
+	layerSqliteAsyncKeptValues,
 	layerSqliteAsyncSubjectKeys,
+	layerSqliteKeptValues,
 	layerSqliteSubjectKeys,
 } from "@lemol/framework/privacy-sqlite";
 import {
@@ -287,6 +291,59 @@ describe.each([...sqliteDrivers])(
 
 				expect(payloads.length).toBe(1);
 				expect(payloads[0]).not.toContain(email);
+			} finally {
+				handle.close();
+			}
+		});
+
+		it("under gdpr(), a projector built before a repository that keeps its values apart reads the value as written, through the synchronous face", async () => {
+			const { handle, keys } = await setup();
+			const db = Layer.succeed(SqliteDatabase, handle.db);
+
+			try {
+				await Effect.runPromise(
+					installSqliteKeptValues().pipe(Effect.provide(db)),
+				);
+
+				const under = Layer.merge(
+					layerPrivacy(gdpr()).pipe(Layer.provideMerge(keys)),
+					layerSqliteKeptValues().pipe(Layer.provide(db)),
+				);
+
+				const { seen, projection } = recording(onSync);
+
+				await Effect.runPromise(
+					Effect.scoped(
+						Effect.gen(function* () {
+							// Built first: no repository has told the preset its form.
+							const projector = yield* makeSqliteProjector(projection);
+							const repository = yield* makeSQLiteRepository({
+								...members,
+								protect: keptApart(),
+							});
+
+							Result.getOrThrow(
+								repository.save(
+									id,
+									0,
+									[{ _tag: "MemberJoined", id, email }],
+									metadata,
+								),
+							);
+
+							yield* projector.catchUp;
+						}),
+					).pipe(Effect.provide(under)),
+				);
+
+				const payloads = (
+					handle.db.all(
+						"SELECT payload FROM events WHERE aggregate_type = 'Member'",
+					) as ReadonlyArray<{ readonly payload: string }>
+				).map((row) => row.payload);
+
+				expect(payloads[0]).toContain("pv1.KEPT.");
+				expect(seen).toEqual([email]);
 			} finally {
 				handle.close();
 			}
@@ -550,6 +607,65 @@ describe.each([...asyncSqliteDrivers])(
 					path: "no_forget",
 				},
 			]);
+
+			await handle.close();
+		});
+
+		it("under gdpr(), a batch projector built before a repository that keeps its values apart reads the value as written", async () => {
+			const handle = await open();
+			const db = Layer.succeed(SqliteAsyncDatabase, handle.db);
+
+			for (const statement of schema) {
+				await handle.db.exec(statement);
+			}
+
+			await Effect.runPromise(
+				Effect.andThen(
+					installSqliteAsyncSubjectKeys(),
+					installSqliteAsyncKeptValues(),
+				).pipe(Effect.provide(db)),
+			);
+
+			const under = Layer.merge(
+				layerPrivacy(gdpr()).pipe(
+					Layer.provideMerge(
+						layerSqliteAsyncSubjectKeys().pipe(
+							Layer.provideMerge(Layer.merge(db, wrapLayer)),
+						),
+					),
+				),
+				layerSqliteAsyncKeptValues().pipe(Layer.provide(db)),
+			);
+
+			const { seen, projection } = recording(on);
+
+			await Effect.runPromise(
+				Effect.scoped(
+					Effect.gen(function* () {
+						const projector = yield* makeSqliteBatchProjector(projection);
+						const repository = yield* makeAsyncSQLiteRepository({
+							...members,
+							protect: keptApart(),
+						});
+
+						yield* repository.save(
+							id,
+							0,
+							[{ _tag: "MemberJoined", id, email }],
+							metadata,
+						);
+
+						yield* projector.catchUp;
+					}),
+				).pipe(Effect.provide(under)),
+			);
+
+			const rows = (await handle.db.all(
+				"SELECT payload FROM events WHERE aggregate_type = 'Member'",
+			)) as ReadonlyArray<{ readonly payload: string }>;
+
+			expect(rows[0]!.payload).toContain("pv1.KEPT.");
+			expect(seen).toEqual([email]);
 
 			await handle.close();
 		});
