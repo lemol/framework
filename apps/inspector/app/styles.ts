@@ -359,6 +359,7 @@ svg.pele .pele-node.is-picked > :is(rect, path, polygon) { stroke: var(--ink); s
 .strata .bed { flex: 0 0 4px; min-block-size: 4px; border: 0; }
 .strata .bed-refusal { background: var(--k-refusal-line); }
 .strata .bed-deleted { background: var(--ink); }
+.strata .bed-untold { background: repeating-linear-gradient(90deg, var(--hatch) 0 4px, transparent 4px 8px); }
 .strata .h-archived { opacity: 0.55; }
 /* The depth scale: a position beside its own stratum, wherever that falls. */
 .strata li[data-tick]::before { content: attr(data-tick); position: absolute; inset-inline-end: calc(100% + 7px); inset-block-start: 50%; translate: 0 -50%; font: var(--fw-medium) 0.6875rem / 1 var(--narrow); color: var(--ink-subtle); }

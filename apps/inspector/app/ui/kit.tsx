@@ -354,31 +354,56 @@ type Layer =
 	| { readonly kind: "gap"; readonly position: number }
 	| {
 			readonly kind: "bed";
-			readonly what: "refusal" | "deleted";
+			readonly what: "refusal" | "deleted" | "untold";
 			readonly title: string;
 	  };
 
 /**
  * The log from its first position to its last, as what lies there: an event,
  * the void a deleted event left, or a bed for what stored nothing — a
- * refusal, a stream's deletion — where it happened.
+ * refusal, a stream's deletion — where it happened. A recording of part of
+ * a log does not say what lies at a position it leaves out, and a log may
+ * hold far more of those than a page can draw: each run of them is one bed.
  */
 const layersOf = (recording: LoadedRecording): ReadonlyArray<Layer> => {
 	const layers: Array<Layer> = [];
+	const part = recording.recording.scope !== undefined;
 	let next = 1;
 
-	for (const entry of recording.recording.entries) {
-		if (entry.kind === "event") {
-			for (; next < entry.position; next++) {
-				layers.push({ kind: "gap", position: next });
-			}
+	const skip = (to: number) => {
+		if (part && next < to) {
+			layers.push({
+				kind: "bed",
+				what: "untold",
+				title:
+					to - next === 1
+						? `${next} is not part of this recording`
+						: `${next} to ${to - 1} are not part of this recording`,
+			});
 
-			layers.push({ kind: "event", event: entry });
-			next = entry.position + 1;
+			next = to;
 		}
 
+		for (; next < to; next++) {
+			layers.push({ kind: "gap", position: next });
+		}
+	};
+
+	// A bed lies under the event told before it. Entries are in order of
+	// time, which the positions of a store several write to need not follow:
+	// the strata are walked by position, and a bed keeps to its event.
+	const beds = new Map<number, Array<Layer>>();
+	let under = 0;
+
+	const lay = (bed: Layer) => {
+		beds.set(under, [...(beds.get(under) ?? []), bed]);
+	};
+
+	for (const entry of recording.recording.entries) {
+		if (entry.kind === "event") under = entry.position;
+
 		if (entry.kind === "dispatch" && entry.outcome.status === "refused") {
-			layers.push({
+			lay({
 				kind: "bed",
 				what: "refusal",
 				title: `${entry.command} refused: ${entry.outcome.error}`,
@@ -386,7 +411,7 @@ const layersOf = (recording: LoadedRecording): ReadonlyArray<Layer> => {
 		}
 
 		if (entry.kind === "lifecycle" && entry.op === "tombstone") {
-			layers.push({
+			lay({
 				kind: "bed",
 				what: "deleted",
 				title: `${entry.aggregateType}/${entry.aggregateId} deleted`,
@@ -394,9 +419,16 @@ const layersOf = (recording: LoadedRecording): ReadonlyArray<Layer> => {
 		}
 	}
 
-	for (; next <= recording.tip; next++) {
-		layers.push({ kind: "gap", position: next });
+	layers.push(...(beds.get(0) ?? []));
+
+	for (const event of recording.events) {
+		skip(event.position);
+
+		layers.push({ kind: "event", event }, ...(beds.get(event.position) ?? []));
+		next = event.position + 1;
 	}
+
+	skip(recording.tip + 1);
 
 	return layers;
 };
@@ -414,7 +446,14 @@ export const core = (
 ): RemixNode => {
 	const series = seriesOf(recording);
 	const layers = layersOf(recording);
-	const step = Math.max(1, Math.ceil(recording.tip / 6 / 5) * 5);
+	const first = recording.events.at(0)?.position ?? 1;
+	const last = recording.events.at(-1)?.position ?? recording.tip;
+	const part = recording.recording.scope !== undefined;
+
+	// Part of a log is drawn from its first event to its last, not from 1.
+	const top = part ? first : 1;
+	const bottom = part ? last : recording.tip;
+	const step = Math.max(1, Math.ceil((bottom - top + 1) / 6 / 5) * 5);
 
 	const sealed = (position: number): boolean =>
 		recording.integrity.some(
@@ -425,7 +464,7 @@ export const core = (
 		);
 
 	const tick = (position: number): string | undefined =>
-		position === 1 || position === recording.tip || position % step === 0
+		position === top || position === bottom || position % step === 0
 			? String(position)
 			: undefined;
 
@@ -488,7 +527,9 @@ export const core = (
 				})}
 			</ol>
 			<div class="core-foot">
-				{recording.events.length} events, positions 1 to {recording.tip}
+				{part
+					? `${recording.events.length} events, positions ${top} to ${bottom} of ${recording.tip}`
+					: `${recording.events.length} events, positions 1 to ${recording.tip}`}
 			</div>
 		</nav>
 	);

@@ -86,7 +86,9 @@ A store too large to tell whole exports a recording with a `scope`: some
 streams, the latest events, or both. Every page that shows such a recording
 says so in its head, with where the whole log stood: `part of the log:
 latest 200 events, log at 187,219`. Its counts and its first position are
-those of the part.
+those of the part. The core draws the part from its first event to its
+last, and each run of positions left out as one hatched bed: the recording
+does not say what lies there.
 
 ## Bundles
 

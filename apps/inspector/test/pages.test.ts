@@ -458,6 +458,58 @@ describe("a recording of part of a log", () => {
 			"part of the log",
 		);
 	});
+
+	it("draws no gap where an event's time and its position disagree", async () => {
+		const strata = (html: string) => html.split('class="gap ').length;
+
+		const events = recording.entries.filter((entry) => entry.kind === "event");
+		const [first, second] = [events[0]!, events[1]!];
+
+		// Told in order of time, the second event before the first.
+		const swapped = recording.entries.map((entry) =>
+			entry === first ? second : entry === second ? first : entry,
+		);
+
+		const stop = mount(
+			"http://bank-swapped.invalid/_inspect/",
+			inspectHandler(
+				{
+					description: { ...file.description, name: "bank-swapped" },
+					recording: Effect.succeed({
+						...recording,
+						system: "bank-swapped",
+						entries: swapped,
+					}),
+				},
+				{ runPromise: Effect.runPromise },
+				{ basePath: "/_inspect" },
+			),
+		);
+
+		try {
+			expect(strata((await get("/s/bank-swapped/r/1")).html)).toBe(
+				strata((await get(to.log("bank", "1"))).html),
+			);
+		} finally {
+			stop();
+		}
+	});
+
+	it("draws the positions it leaves out as one bed, not one stratum each", async () => {
+		const last = Math.max(
+			...recording.entries.map((entry) =>
+				entry.kind === "event" ? entry.position : 0,
+			),
+		);
+
+		const html = await shown("bank-far", { last: 200, tip: 187219 });
+
+		expect(html).toContain(
+			`${last + 1} to 187219 are not part of this recording`,
+		);
+		expect(html).toContain(`to ${last} of 187219`);
+		expect(html.split('class="gap ').length).toBeLessThan(50);
+	});
 });
 
 describe("a system mounted here that has nothing to show yet", () => {

@@ -173,9 +173,10 @@ const loadRecording = (
 				? (iso) => `${iso.slice(0, 10)} ${iso.slice(11, 19)}`
 				: clock,
 		// The last position anything in the recording speaks of: a deleted
-		// stream's events are gone, but a consumer may have read them.
+		// stream's events are gone, but a consumer may have read them, and
+		// part of a log says where the whole of it stood.
 		tip: Math.max(
-			0,
+			recording.scope?.tip ?? 0,
 			...events.map((event) => event.position),
 			...consumers.map((consumer) => consumer.position),
 			...integrity.map((entry) => entry.through),
