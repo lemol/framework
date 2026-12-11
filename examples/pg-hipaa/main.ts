@@ -4,10 +4,12 @@
  *   bun examples/pg-hipaa/main.ts
  *   PG_DRIVER=bun bun examples/pg-hipaa/main.ts
  *
- * Shows: a clinic's patients, whose diagnosis is health data. The only
- * privacy wiring is `layerPrivacy(hipaa({ keepAtLeast: "6 years" }))`,
- * given the subject keys; beside it the application provides what the
- * preset asks to be there: an access log and a sealer. A source that keeps
+ * Shows: a clinic's patients, whose diagnosis is health data. The privacy
+ * wiring is `layerPrivacy(hipaa({ keepAtLeast: "6 years" }))`, given the
+ * subject keys; beside it the application provides what the preset asks to
+ * be there: an access log and a sealer. The erasure does not yet take a
+ * source's protection from the preset, so it is still told it where it is
+ * installed and made: a second place, until it does. A source that keeps
  * health data apart instead of encrypting it is refused at start, naming
  * the clause. The diagnosis is stored encrypted; a dispatch that names no
  * actor is refused; a load outside `withAccess` is refused, one inside it
@@ -155,7 +157,8 @@ const Keys = layerPgSubjectKeys().pipe(
 	),
 );
 
-// The one line: everything built under it takes its settings from hipaa().
+// The one line: everything built under it takes its settings from hipaa(),
+// but the erasure, which is still told the protection.
 const Privacy = layerPrivacy(hipaa({ keepAtLeast: "6 years" })).pipe(
 	Layer.provideMerge(Keys),
 );
@@ -183,6 +186,8 @@ const install = Effect.gen(function* () {
 	yield* installPgKeptValues();
 	yield* installPgSubjectAccess();
 	yield* installPgLogSealer();
+	// The erasure is not yet given a source's protection by the preset, so
+	// it is told the one the repository took: the first hipaa() allows.
 	yield* installPgErasure({
 		sources: [{ ...patientSource, protect: encrypted() }],
 	});
@@ -276,6 +281,7 @@ const program = Effect.gen(function* () {
 
 	yield* say("4. pat-1 asks to be erased within the six years");
 
+	// Told the protection, as at install: the preset does not reach it yet.
 	const erasure = yield* makePgErasure({
 		sources: [{ ...patientSource, protect: encrypted() }],
 	});

@@ -280,8 +280,10 @@ What such a preset cannot do, beyond a new behaviour:
   and `kept-apart` for a card number, are held in different sources.
 - Reach a part the preset does not reach. `makePgErasure` and
   `makeSqliteErasure` are given each source with the protection its
-  repository took: they do not yet take it from the preset. A preset changes with the
-package: when a rule changes, the preset changes in a release that says so.
+  repository took: they do not yet take it from the preset.
+
+A preset changes with the package: when a rule changes, the preset changes in
+a release that says so.
 
 ## Choosing protection
 

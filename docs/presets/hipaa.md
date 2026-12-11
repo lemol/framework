@@ -28,7 +28,7 @@ category holds.
 | --- | --- | --- | --- | --- |
 | `reads.reader` | all | `"required"` | HIPAA 45 CFR 164.312(a)(1) | A load of protected values outside `withAccess` is refused with `AccessNotDeclared` and hands back nothing. |
 | `reads.emergency` | all | `["emergency"]` | HIPAA 45 CFR 164.312(a)(2)(ii) | A read for one of these purposes is always recorded, marked as emergency access, and `accesses({ emergency: true })` lists it for review. |
-| `correction` | all | `"new-event"` | HIPAA 45 CFR 164.526 | A correction is a new event; `correct` refuses to overwrite an encrypted value in place. |
+| `correction` | all | `"new-event"` | HIPAA 45 CFR 164.526 | A correction is a new event: `correct`, which replaces kept-apart values in place, is refused under the preset, naming the clause. |
 | `dispatch.actor` | all | `"required"` | HIPAA 45 CFR 164.312(b) | A dispatch that names no `actor` is refused, naming the section. |
 | `log` | all | `"sealed"` | HIPAA 45 CFR 164.312(c)(1) | A dispatch through a command bus is refused until a log sealer runs on the database (`makePgLogSealer`, `layerPgLogSealer`). |
 | `protection` | health | `["encrypted"]` | HIPAA 45 CFR 164.312(a)(2)(iv) | A source holding health data is built with `encrypted()`; `keptApart()` or `unprotected()` is refused at start. |
