@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { Effect, Schema } from "effect";
 import {
 	aggregateSubject,
+	declaredPersonalFields,
 	personal,
 	personalAnnotationKey,
 	PersonalDeclarationError,
@@ -33,6 +34,24 @@ const CustomerEvent = Schema.Union([CustomerRegistered, CustomerDeactivated]);
 const CustomerEventCodec = Schema.toCodecJson(CustomerEvent);
 
 describe("personalFields", () => {
+	test("walks a codec once for each subject it is asked with", () => {
+		const first = declaredPersonalFields(CustomerEventCodec, { subject: "id" });
+
+		expect(declaredPersonalFields(CustomerEventCodec, { subject: "id" })).toBe(
+			first,
+		);
+
+		const other = declaredPersonalFields(CustomerEventCodec, {
+			subject: "referredBy",
+		});
+
+		expect(other).not.toBe(first);
+		expect(other.find((field) => field.path === "name")?.subject).toBe(
+			"referredBy",
+		);
+		expect(first.find((field) => field.path === "name")?.subject).toBe("id");
+	});
+
 	test("finds declared fields across a tagged union with source and field subjects", () => {
 		const fields = personalFields(CustomerEventCodec, { subject: "id" });
 

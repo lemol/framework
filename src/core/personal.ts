@@ -687,8 +687,33 @@ export const personalFields = (
 		({ schema: _schema, transformedAt: _transformedAt, ...field }) => field,
 	);
 
+// What a codec declares does not change, and a store asks for it with every
+// event it writes or tells: each codec is walked once per subject. A walk
+// that refuses a declaration is not kept, so it refuses again.
+const walked = new WeakMap<
+	SchemaAST.AST,
+	Map<PersonalSubject | undefined, ReadonlyArray<DeclaredPersonalField>>
+>();
+
 /** `personalFields`, with the schema each field was declared on. */
 export const declaredPersonalFields = (
+	codec: Schema.Top,
+	options?: PersonalFieldsOptions | undefined,
+): ReadonlyArray<DeclaredPersonalField> => {
+	const known = walked.get(codec.ast)?.get(options?.subject);
+
+	if (known !== undefined) return known;
+
+	const fields = walkDeclared(codec, options);
+	const bySubject = walked.get(codec.ast) ?? new Map();
+
+	bySubject.set(options?.subject, fields);
+	walked.set(codec.ast, bySubject);
+
+	return fields;
+};
+
+const walkDeclared = (
 	codec: Schema.Top,
 	options?: PersonalFieldsOptions | undefined,
 ): ReadonlyArray<DeclaredPersonalField> => {
