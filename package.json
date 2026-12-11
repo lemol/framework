@@ -11,6 +11,7 @@
 		"./eventstore-sqlite": "./src/eventstore-sqlite/index.ts",
 		"./eventstore-sqlite/bun-sqlite": "./src/eventstore-sqlite/bun-sqlite.ts",
 		"./eventstore-sqlite/node-sqlite": "./src/eventstore-sqlite/node-sqlite.ts",
+		"./eventstore-sqlite/sql-js": "./src/eventstore-sqlite/sql-js.ts",
 		"./eventstore-sqlite/rewrite": "./src/eventstore-sqlite/rewrite.ts",
 		"./eventstore-d1": "./src/eventstore-d1/index.ts",
 		"./eventstore-do": "./src/eventstore-do/index.ts",
@@ -59,21 +60,27 @@
 		"@libsql/client": "0.18.0",
 		"@stylistic/eslint-plugin": "^5.10.0",
 		"@types/bun": "latest",
+		"@types/sql.js": "1.16.1",
 		"effect": "4.0.0",
 		"miniflare": "^4.20260730.0",
 		"oxlint": "^1.86.0",
+		"sql.js": "1.17.0",
 		"typescript": "^5.6.0"
 	},
 	"peerDependencies": {
 		"@effect/sql-pg": "4.0.0",
 		"@libsql/client": "0.18.0",
-		"effect": "4.0.0"
+		"effect": "4.0.0",
+		"sql.js": "1.17.0"
 	},
 	"peerDependenciesMeta": {
 		"@effect/sql-pg": {
 			"optional": true
 		},
 		"@libsql/client": {
+			"optional": true
+		},
+		"sql.js": {
 			"optional": true
 		}
 	}

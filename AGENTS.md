@@ -27,17 +27,24 @@ and Bun, with one subpath export per module.
   imports `@effect/sql-pg`, an optional peer) and
   `src/eventstore-pg/bun-sql.ts`, the latter through the `PgDriver`
   interface in `driver.ts`. SQLite modules depend on `SqliteDatabase` and
-  `SqliteAsyncDatabase`; `bun-sqlite.ts`, `node-sqlite.ts`, `eventstore-d1`,
-  `eventstore-do` and `eventstore-libsql` provide them.
+  `SqliteAsyncDatabase`; `bun-sqlite.ts`, `node-sqlite.ts`, `sql-js.ts`,
+  `eventstore-d1`, `eventstore-do` and `eventstore-libsql` provide them.
   `src/eventstore-libsql/index.ts` is the only file that imports
-  `@libsql/client`, an optional peer. Drivers for one store export the same
-  entry point (`layerPg`, `layerSqlite`) with the same options.
+  `@libsql/client`, and `src/eventstore-sqlite/sql-js.ts` the only one that
+  imports `sql.js`; both are optional peers. Drivers for one store export
+  the same entry point (`layerPg`, `layerSqlite`) with the same options.
+- **The sql.js driver runs in a browser.** `sql-js.ts` imports nothing from
+  Node or Bun, and its database is in memory only: it refuses a file. It
+  reads SQLite's extended result code from sql.js's errors (`code`,
+  `errcode`), which is why `sql.js` is pinned to an exact version.
 - **Every driver passes the same tests.** `FRAMEWORK_PG_DRIVER=bun` runs
   the Postgres suites on Bun's client (`bun run test:pg:bun`); the default
   is Effect's. `test/eventstore-pg/driver.test.ts`,
   `test/eventstore-sqlite/driver.test.ts` and the contract suite run on
   every driver in one go. D1 tests run on a real local D1, through
-  Miniflare (`test/support/sqlite.ts`).
+  Miniflare (`test/support/sqlite.ts`). A test that needs what one driver
+  cannot have says so by name there (`memoryOnly`, `fullText`) instead of
+  leaving the driver out of the list.
 - **An asynchronous SQLite has no transaction.** What must be atomic on
   `SqliteAsyncDatabase` goes in one `batch`; a read cannot be part of it.
   A checkpoint moves by compare-and-swap (`guardStatement`).

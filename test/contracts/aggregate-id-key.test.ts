@@ -11,6 +11,7 @@ import {
 } from "@lemol/framework/eventstore-sqlite";
 import * as bunSqlite from "@lemol/framework/eventstore-sqlite/bun-sqlite";
 import * as nodeSqlite from "@lemol/framework/eventstore-sqlite/node-sqlite";
+import * as sqlJs from "@lemol/framework/eventstore-sqlite/sql-js";
 import { Effect, type Layer } from "effect";
 
 const id = "ada@example.org";
@@ -48,6 +49,7 @@ describe("a store layer's random aggregate-id key", () => {
 	it.each([
 		["bun:sqlite", bunSqlite.layerSqlite],
 		["node:sqlite", nodeSqlite.layerSqlite],
+		["sql.js", sqlJs.layerSqlite],
 	] as const)(
 		"is made once per %s layer, not once per build",
 		async (_name, layerSqlite) => {

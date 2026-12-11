@@ -24,6 +24,7 @@ import {
 	sqliteUniqueViolation,
 	uniqueConstraintOf,
 } from "@lemol/framework/eventstore-sqlite";
+import { layerSqlite as layerSqlJs } from "@lemol/framework/eventstore-sqlite/sql-js";
 import { Effect, Result } from "effect";
 import {
 	type Counter,
@@ -218,6 +219,61 @@ describe.each(sqliteDrivers)("SQLite through %s", (_name, open, layer) => {
 		);
 
 		expect(seen).toEqual([{ body: "written synchronously" }]);
+	});
+});
+
+describe("SQLite through sql.js, where it differs", () => {
+	it("binds a whole number above 32 bits as an integer, not as a float", async () => {
+		const row = await Effect.runPromise(
+			Effect.map(Effect.service(SqliteDatabase), (db) =>
+				db.get(
+					"SELECT typeof(?) AS wide, ? AS value, typeof(?) AS narrow, typeof(?) AS half",
+					2 ** 40,
+					2 ** 40,
+					7,
+					1.5,
+				),
+			).pipe(Effect.provide(layerSqlJs({ dbPath: ":memory:" }))),
+		);
+
+		expect(row).toEqual({
+			wide: "integer",
+			value: 2n ** 40n,
+			narrow: "integer",
+			half: "real",
+		});
+	});
+
+	it("refuses a file, which it would open empty and lose", async () => {
+		const failure = await Effect.runPromise(
+			Effect.service(SqliteDatabase).pipe(
+				Effect.provide(layerSqlJs({ dbPath: "app.db" })),
+			),
+		).catch((error: unknown) => error);
+
+		expect(String(failure)).toContain("keeps its database in memory");
+	});
+
+	it("says what it could not bind as an error, not as a string", () => {
+		const [, open] = sqliteDrivers.find(([name]) => name === "sql.js") ?? [];
+		const handle = open?.();
+
+		try {
+			handle?.db.exec("CREATE TABLE things (name TEXT)");
+
+			let failure: unknown;
+
+			try {
+				handle?.db.run("INSERT INTO things (name) VALUES (?)", undefined);
+			} catch (error) {
+				failure = error;
+			}
+
+			expect(failure).toBeInstanceOf(Error);
+			expect(handle?.db.all("SELECT name FROM things")).toEqual([]);
+		} finally {
+			handle?.close();
+		}
 	});
 });
 

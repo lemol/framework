@@ -29,7 +29,12 @@ import {
 	metadata,
 	registered,
 } from "../support/customer";
-import { asyncSqliteDrivers, closeD1, sqliteDrivers } from "../support/sqlite";
+import {
+	asyncSqliteDrivers,
+	closeD1,
+	fullText,
+	sqliteDrivers,
+} from "../support/sqlite";
 import { wrapLayer } from "../support/subject-keys-suite";
 
 afterAll(closeD1);
@@ -584,7 +589,11 @@ for (const [name, open] of asyncSqliteDrivers) {
 			const { db, close } = await open();
 
 			try {
-				await db.exec("CREATE VIRTUAL TABLE directory USING fts5(name)");
+				const text = fullText(name);
+
+				await db.exec(
+					`CREATE VIRTUAL TABLE directory USING ${text.module}(name)`,
+				);
 				await db.exec(`INSERT INTO directory VALUES ('${NEEDLE}')`);
 				await db.exec(
 					"CREATE TABLE directory_notes (id TEXT PRIMARY KEY, note TEXT)",
@@ -602,7 +611,7 @@ for (const [name, open] of asyncSqliteDrivers) {
 				);
 
 				expect(named.map((each) => [each.table, each.column])).toEqual([
-					["directory_content", "c0"],
+					["directory_content", text.column],
 				]);
 				expect(left.map((each) => each.table)).toEqual(["directory_notes"]);
 			} finally {

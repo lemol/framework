@@ -14,6 +14,7 @@ one small bank running each way.
 | `@lemol/framework/eventstore-sqlite` | Event store, snapshots, reader and checkpoints on SQLite. |
 | `@lemol/framework/eventstore-sqlite/bun-sqlite` | Driver: `bun:sqlite`. |
 | `@lemol/framework/eventstore-sqlite/node-sqlite` | Driver: `node:sqlite`, which Node and Bun both ship. |
+| `@lemol/framework/eventstore-sqlite/sql-js` | Driver: sql.js, SQLite compiled to WebAssembly. A database in memory, in a browser too. |
 | `@lemol/framework/eventstore-sqlite/rewrite` | Rewriting stored payloads in place on SQLite and D1, with `event_rewrites` records. |
 | `@lemol/framework/eventstore-sqlite/contract` | A test suite any SQLite driver has to pass. |
 | `@lemol/framework/eventstore-d1` | Driver and schema for Cloudflare D1. |
@@ -1742,6 +1743,11 @@ import { layerSqlite } from "@lemol/framework/eventstore-sqlite/bun-sqlite";
 import { layerSqlite } from "@lemol/framework/eventstore-sqlite/node-sqlite";
 
 layerSqlite({ dbPath: "app.db", schemaStatements });
+
+// SQLite as WebAssembly, where there is no file: a browser, for one.
+import { layerSqlite } from "@lemol/framework/eventstore-sqlite/sql-js";
+
+layerSqlite({ dbPath: ":memory:", schemaStatements });
 ```
 
 | Driver | Needs | Notes |
@@ -1750,6 +1756,7 @@ layerSqlite({ dbPath: "app.db", schemaStatements });
 | `eventstore-pg/bun-sql` | nothing | Bun's built-in client. |
 | `eventstore-sqlite/bun-sqlite` | nothing | Bun only. |
 | `eventstore-sqlite/node-sqlite` | nothing | The module Node ships too; tested here on Bun. |
+| `eventstore-sqlite/sql-js` | `sql.js` (optional peer) | SQLite compiled to WebAssembly: runs in a browser, and here on Bun. In memory only, so `dbPath` is `":memory:"` and a file is refused. A browser says where the WebAssembly is with `sqlJs`, which is what `initSqlJs` takes. Its build of SQLite has FTS4 and no FTS5. |
 | `eventstore-d1` | a D1 binding | Asynchronous only: batches instead of transactions. |
 | `eventstore-do` | `ctx.storage` | Synchronous (`SqliteDatabase`) and asynchronous (`SqliteAsyncDatabase`) on a SQLite-backed Durable Object. |
 | `eventstore-libsql` | `@libsql/client` (optional peer) | Asynchronous only: a write-mode batch is the unit of work; a local `file:` URL or Turso. |

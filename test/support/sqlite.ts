@@ -23,9 +23,15 @@ import {
 	makeNodeSqliteAsyncDatabase,
 	makeNodeSqliteDatabase,
 } from "@lemol/framework/eventstore-sqlite/node-sqlite";
+import {
+	layerSqlite as layerSqlJs,
+	makeSqlJsAsyncDatabase,
+	makeSqlJsDatabase,
+} from "@lemol/framework/eventstore-sqlite/sql-js";
 import { createClient } from "@libsql/client";
 import type { Layer } from "effect";
 import { Miniflare } from "miniflare";
+import initSqlJs from "sql.js";
 
 export interface SqliteHandle {
 	readonly db: SqliteDatabase;
@@ -40,6 +46,27 @@ export type SqliteDriver = readonly [
 		options: SqliteConnectOptions,
 	) => Layer.Layer<SqliteDatabase | SqliteAsyncDatabase>,
 ];
+
+/** Loaded once: opening a database on it afterwards is synchronous. */
+const sqlJs = await initSqlJs();
+
+/**
+ * The drivers whose database lives in one process's memory and cannot be a
+ * file that another connection or another process opens.
+ */
+export const memoryOnly = (name: string): boolean => name === "sql.js";
+
+/**
+ * The full-text module a driver's build of SQLite has, and the column its
+ * content table keeps the text in: sql.js is compiled with FTS4 and without
+ * FTS5.
+ */
+export const fullText = (
+	name: string,
+): { readonly module: string; readonly column: string } =>
+	name === "sql.js"
+		? { module: "fts4", column: "c0name" }
+		: { module: "fts5", column: "c0" };
 
 /** Every SQLite driver, each opening a fresh database in memory. */
 export const sqliteDrivers: ReadonlyArray<SqliteDriver> = [
@@ -68,6 +95,19 @@ export const sqliteDrivers: ReadonlyArray<SqliteDriver> = [
 			};
 		},
 		layerNodeSqlite,
+	],
+	[
+		"sql.js",
+		() => {
+			const raw = new sqlJs.Database();
+
+			return {
+				db: makeSqlJsDatabase(raw),
+				asyncDb: makeSqlJsAsyncDatabase(raw),
+				close: () => raw.close(),
+			};
+		},
+		layerSqlJs,
 	],
 ];
 

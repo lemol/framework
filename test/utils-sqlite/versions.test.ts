@@ -44,7 +44,12 @@ import {
 	metadata,
 } from "../support/counter";
 import { eventually } from "../support/eventually";
-import { asyncSqliteDrivers, closeD1, sqliteDrivers } from "../support/sqlite";
+import {
+	asyncSqliteDrivers,
+	closeD1,
+	memoryOnly,
+	sqliteDrivers,
+} from "../support/sqlite";
 import { makeTelemetry } from "../support/telemetry";
 import {
 	LIVE,
@@ -655,110 +660,118 @@ describe.each(sqliteDrivers)(
 			}
 		});
 
-		it("goes live while other processes write to the same file", async () => {
-			const dir = mkdtempSync(join(tmpdir(), "framework-versions-"));
-			const file = join(dir, "versions.db");
-			const WRITES = 60;
+		// A database in one process's memory has no other process to write to it.
+		it.skipIf(memoryOnly(name))(
+			"goes live while other processes write to the same file",
+			async () => {
+				const dir = mkdtempSync(join(tmpdir(), "framework-versions-"));
+				const file = join(dir, "versions.db");
+				const WRITES = 60;
 
-			const connection = ManagedRuntime.make(
-				layer({
-					dbPath: file,
-					schemaStatements: [...makeSqliteEventStoreSchemaSql(), ...tablesSql],
-				}),
-			);
-
-			const read = (sql: string) =>
-				Effect.map(Effect.service(SqliteDatabase), (each) => each.all(sql));
-
-			const logged = Effect.map(
-				read("SELECT count(*) AS n FROM events"),
-				(rows) => Number((rows[0] as { readonly n: unknown }).n),
-			);
-
-			try {
-				// The schema, before any writer opens the file.
-				await connection.runPromise(logged);
-
-				const writers = [0, 1].map((offset) =>
-					Bun.spawn(
-						[
-							process.execPath,
-							WRITER,
-							name,
-							file,
-							String(offset),
-							String(WRITES),
+				const connection = ManagedRuntime.make(
+					layer({
+						dbPath: file,
+						schemaStatements: [
+							...makeSqliteEventStoreSchemaSql(),
+							...tablesSql,
 						],
-						{ stdout: "pipe", stderr: "pipe" },
-					),
-				);
-
-				// Under way before it goes live.
-				await connection.runPromise(
-					Effect.gen(function* () {
-						while ((yield* logged) < 10) yield* Effect.sleep("5 millis");
-					}).pipe(Effect.timeout("20 seconds")),
-				);
-
-				await connection.runPromise(
-					Effect.gen(function* () {
-						const projector = yield* makeSqliteProjector(next, {
-							batchSize: 2,
-						});
-
-						yield* projector.catchUp;
 					}),
 				);
 
-				await connection.runPromise(
-					Effect.gen(function* () {
-						const projector = yield* makeSqliteProjector(next, {
-							batchSize: 2,
-						});
+				const read = (sql: string) =>
+					Effect.map(Effect.service(SqliteDatabase), (each) => each.all(sql));
 
-						return {
-							handled: yield* projector.goLive,
-							logged: yield* logged,
-						};
-					}),
+				const logged = Effect.map(
+					read("SELECT count(*) AS n FROM events"),
+					(rows) => Number((rows[0] as { readonly n: unknown }).n),
 				);
 
-				for (const writer of writers) {
-					const code = await writer.exited;
+				try {
+					// The schema, before any writer opens the file.
+					await connection.runPromise(logged);
 
-					if (code !== 0) {
-						throw new Error(await new Response(writer.stderr).text());
+					const writers = [0, 1].map((offset) =>
+						Bun.spawn(
+							[
+								process.execPath,
+								WRITER,
+								name,
+								file,
+								String(offset),
+								String(WRITES),
+							],
+							{ stdout: "pipe", stderr: "pipe" },
+						),
+					);
+
+					// Under way before it goes live.
+					await connection.runPromise(
+						Effect.gen(function* () {
+							while ((yield* logged) < 10) yield* Effect.sleep("5 millis");
+						}).pipe(Effect.timeout("20 seconds")),
+					);
+
+					await connection.runPromise(
+						Effect.gen(function* () {
+							const projector = yield* makeSqliteProjector(next, {
+								batchSize: 2,
+							});
+
+							yield* projector.catchUp;
+						}),
+					);
+
+					await connection.runPromise(
+						Effect.gen(function* () {
+							const projector = yield* makeSqliteProjector(next, {
+								batchSize: 2,
+							});
+
+							return {
+								handled: yield* projector.goLive,
+								logged: yield* logged,
+							};
+						}),
+					);
+
+					for (const writer of writers) {
+						const code = await writer.exited;
+
+						if (code !== 0) {
+							throw new Error(await new Response(writer.stderr).text());
+						}
 					}
+
+					const result = await connection.runPromise(
+						Effect.gen(function* () {
+							const projector = yield* makeSqliteProjector(next);
+
+							const rows = (table: string) =>
+								Effect.map(
+									read(`SELECT id, total, events FROM ${table} ORDER BY id`),
+									(all) => all.map((row) => toRow(row as TotalRow)),
+								);
+
+							return {
+								after: yield* projector.catchUp,
+								logged: yield* logged,
+								live: yield* rows(LIVE),
+								built: yield* rows(NEXT),
+							};
+						}),
+					);
+
+					expect(result.logged).toBe(2 * WRITES);
+					expect(result.after).toBe(0);
+					expect(sum(result.live)).toBe(2 * WRITES);
+					expect(result.built).toEqual(result.live);
+				} finally {
+					await connection.dispose();
+					rmSync(dir, { recursive: true, force: true });
 				}
-
-				const result = await connection.runPromise(
-					Effect.gen(function* () {
-						const projector = yield* makeSqliteProjector(next);
-
-						const rows = (table: string) =>
-							Effect.map(
-								read(`SELECT id, total, events FROM ${table} ORDER BY id`),
-								(all) => all.map((row) => toRow(row as TotalRow)),
-							);
-
-						return {
-							after: yield* projector.catchUp,
-							logged: yield* logged,
-							live: yield* rows(LIVE),
-							built: yield* rows(NEXT),
-						};
-					}),
-				);
-
-				expect(result.logged).toBe(2 * WRITES);
-				expect(result.after).toBe(0);
-				expect(sum(result.live)).toBe(2 * WRITES);
-				expect(result.built).toEqual(result.live);
-			} finally {
-				await connection.dispose();
-				rmSync(dir, { recursive: true, force: true });
-			}
-		}, 60_000);
+			},
+			60_000,
+		);
 
 		it("retires an old version with nothing of it left behind", async () => {
 			const plain = node([]);

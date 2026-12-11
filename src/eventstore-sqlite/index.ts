@@ -426,8 +426,9 @@ export function runSqliteImmediateTransaction<A, E>(
 export function uniqueConstraintOf(err: unknown): string | undefined {
 	if (typeof err !== "object" || err === null) return undefined;
 
-	// `bun:sqlite` names the extended result code; `node:sqlite` gives its
-	// number. A driver that does neither raises `sqliteUniqueViolation`.
+	// `bun:sqlite` names the extended result code, `node:sqlite` gives its
+	// number, and sql.js does both. A driver that does neither raises
+	// `sqliteUniqueViolation`.
 	const { code, errcode } = err as { code?: unknown; errcode?: unknown };
 
 	if (

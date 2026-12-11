@@ -49,6 +49,34 @@ test("only its own module needs the libSQL client", () => {
 	}
 });
 
+test("only its own driver needs sql.js", () => {
+	for (const file of new Glob("src/**/*.ts").scanSync({ onlyFiles: true })) {
+		if (file === "src/eventstore-sqlite/sql-js.ts") continue;
+
+		expect(
+			moduleSpecifiers(readFileSync(file, "utf8")),
+			`${file} must depend on SqliteDatabase, not on a driver`,
+		).not.toContain("sql.js");
+	}
+});
+
+// What runs in a browser cannot ask for Node or Bun: the WebAssembly driver
+// reaches the stores through core and the SQLite module, and nothing else.
+test("the sql.js driver imports nothing a browser lacks", () => {
+	const text = readFileSync("src/eventstore-sqlite/sql-js.ts", "utf8");
+
+	for (const specifier of moduleSpecifiers(text)) {
+		expect(
+			specifier === "@lemol/framework/core" ||
+				specifier === "effect" ||
+				specifier === "sql.js" ||
+				specifier.startsWith("../core/") ||
+				specifier.startsWith("./"),
+			`sql-js.ts must run in a browser, not import ${specifier}`,
+		).toBe(true);
+	}
+});
+
 test("a module for one store does not reach into the other's", () => {
 	for (const file of new Glob("src/**/*.ts").scanSync({ onlyFiles: true })) {
 		const text = readFileSync(file, "utf8");

@@ -21,6 +21,7 @@ import {
 } from "@lemol/framework/eventstore-sqlite";
 import * as bunSqlite from "@lemol/framework/eventstore-sqlite/bun-sqlite";
 import * as nodeSqlite from "@lemol/framework/eventstore-sqlite/node-sqlite";
+import * as sqlJs from "@lemol/framework/eventstore-sqlite/sql-js";
 import {
 	layerSqliteBatchProjector,
 	makeSqliteBatchProjector,
@@ -33,6 +34,10 @@ describe("@lemol/framework/eventstore-sqlite drivers", () => {
 		expect(typeof nodeSqlite.makeNodeSqliteDatabase).toBe("function");
 		expect(typeof nodeSqlite.makeNodeSqliteAsyncDatabase).toBe("function");
 		expect(typeof nodeSqlite.initNodeSqliteDb).toBe("function");
+		expect(typeof sqlJs.layerSqlite).toBe("function");
+		expect(typeof sqlJs.makeSqlJsDatabase).toBe("function");
+		expect(typeof sqlJs.makeSqlJsAsyncDatabase).toBe("function");
+		expect(typeof sqlJs.initSqlJsDb).toBe("function");
 	});
 
 	it("export what a driver and an asynchronous database need", () => {
