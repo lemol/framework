@@ -101,3 +101,5 @@ declares the `Bank` SQLite Durable Object migration for `wrangler deploy`.
 - `bank/pg.ts` — how the Postgres examples connect.
 - `campus/domain.ts` — usernames and course seats as decisions over tagged
   events, with no store in it.
+- `campus/playground.ts` — those rules as actions behind `inspectHandler`,
+  over whichever SQLite driver opens the store.

@@ -7,15 +7,15 @@
  * Shows: `inspectHandler` given actions over a tagged event store. The rules
  * are `campus/domain.ts` — a username unique across every user, a seat on a
  * course while there is one, a limit of courses per student — each one
- * decision over the events its query matches. An action is the rule itself,
- * so what an inspector is refused is what the application would be: the
- * refusal comes back by its tag, and nothing is stored.
+ * decision over the events its query matches. `campus/playground.ts` offers
+ * each rule as an action, so what an inspector is refused is what the
+ * application would be: the refusal comes back by its tag, and nothing is
+ * stored. This file opens the store, serves the handler and asks it.
  *
  * With `INSPECT_SERVE` set to a port it stays up, for a viewer to act on:
  *
  *   INSPECT_LIVE=http://localhost:4702/_inspect bun --cwd apps/inspector dev
  */
-import { makeSqliteTaggedEventStore } from "@lemol/framework/eventstore-sqlite";
 import { layerSqlite as layerBunSqlite } from "@lemol/framework/eventstore-sqlite/bun-sqlite";
 import { layerSqlite as layerNodeSqlite } from "@lemol/framework/eventstore-sqlite/node-sqlite";
 import {
@@ -23,75 +23,23 @@ import {
 	type Recording,
 	decodeActionOutcome,
 	decodeActions,
-	defineAction,
-	inspectHandler,
 	recordedEvents,
 } from "@lemol/framework/inspect";
-import { exportRecording } from "@lemol/framework/inspect-sqlite";
-import { makeSqliteEventStoreSchemaSql } from "@lemol/framework/utils-sqlite";
-import { Effect, ManagedRuntime, Schema } from "effect";
+import { Effect } from "effect";
 import { say } from "../bank/domain";
 import {
-	COURSES_PER_STUDENT,
-	campusSource,
-	defineCourse,
-	joinCourse,
-	register,
-} from "../campus/domain";
-import { describeCampus } from "../campus/inspect";
+	campusSchemaStatements,
+	makeCampusPlayground,
+} from "../campus/playground";
 
 const layerSqlite =
 	process.env.SQLITE_DRIVER === "node" ? layerNodeSqlite : layerBunSqlite;
 
-const app = ManagedRuntime.make(
+const playground = await makeCampusPlayground(
 	layerSqlite({
 		dbPath: ":memory:",
-		schemaStatements: makeSqliteEventStoreSchemaSql(),
+		schemaStatements: campusSchemaStatements(),
 	}),
-);
-
-// Built once, as an application would: the store its own rules decide over.
-const store = await app.runPromise(makeSqliteTaggedEventStore(campusSource));
-
-const actions = {
-	register: defineAction({
-		label: "Register a user",
-		about: "Refused when another user already holds the username.",
-		input: Schema.Struct({ id: Schema.String, username: Schema.String }),
-		run: ({ id, username }) =>
-			register(store, id, username).pipe(Effect.as({ registered: id })),
-	}),
-	course: defineAction({
-		label: "Define a course",
-		about: "With how many seats it has.",
-		input: Schema.Struct({ id: Schema.String, seats: Schema.Number }),
-		run: ({ id, seats }) =>
-			defineCourse(store, id, seats).pipe(Effect.as({ defined: id })),
-	}),
-	join: defineAction({
-		label: "Join a course",
-		about: `Refused when the course is full, the student has joined it already, or takes ${COURSES_PER_STUDENT} courses as it is.`,
-		input: Schema.Struct({ student: Schema.String, course: Schema.String }),
-		run: ({ student, course }) =>
-			joinCourse(store, student, course).pipe(
-				Effect.as({ joined: course, student }),
-			),
-	}),
-};
-
-const inspect = inspectHandler(
-	{
-		description: describeCampus("campus"),
-		recording: Effect.suspend(() =>
-			exportRecording({
-				system: "campus",
-				title: "The campus, to play with",
-				sources: [campusSource],
-			}),
-		),
-	},
-	app,
-	{ basePath: "/_inspect", actions },
 );
 
 const tell = (line: string) => Effect.runPromise(say(line));
@@ -105,7 +53,7 @@ const server = Bun.serve({
 	hostname: "127.0.0.1",
 	fetch: (request) =>
 		new URL(request.url).pathname.startsWith("/_inspect/")
-			? inspect(request)
+			? playground.inspect(request)
 			: new Response("the application's own routes", { status: 404 }),
 });
 
@@ -177,7 +125,7 @@ await tell("played with: every rule as the application decides it");
 
 if (port === 0) {
 	await server.stop(true);
-	await app.dispose();
+	await playground.dispose();
 } else {
 	await tell(`acting on: ${at("/actions")} (Ctrl-C stops it)`);
 }
