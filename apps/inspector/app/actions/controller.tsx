@@ -62,7 +62,8 @@ export interface PagesOptions {
 	readonly inPage?: boolean | undefined;
 }
 
-const missing = (what: string): Page => ({
+/** A page for what is not there, with the way back. */
+export const missing = (what: string): Page => ({
 	view: "home",
 	title: "Not in this bundle",
 	lede: what,
@@ -119,6 +120,10 @@ const recordingOf = (
 	slug: string,
 ): LoadedRecording | undefined =>
 	system?.recordings.find((each) => each.slug === slug);
+
+/** Sends the reader on to another of the inspector's pages. */
+const seeOther = (location: string): Response =>
+	new Response(null, { status: 303, headers: { location } });
 
 /**
  * The pages and the two forms, over whatever draws them: the same actions
@@ -203,12 +208,7 @@ export const createPages = ({ show, inPage = false }: PagesOptions) =>
 
 					const only = systems.length === 1 ? systems[0] : undefined;
 
-					return new Response(null, {
-						status: 303,
-						headers: {
-							location: only === undefined ? to.home() : to.model(only.slug),
-						},
-					});
+					return seeOther(only === undefined ? to.home() : to.model(only.slug));
 				} catch (error) {
 					return refused(
 						error instanceof Error ? error.message : String(error),
@@ -225,6 +225,14 @@ export const createPages = ({ show, inPage = false }: PagesOptions) =>
 						? missing("No running system of that name is followed here.")
 						: actShell(system),
 				);
+			},
+
+			openAgain() {
+				return seeOther(to.home());
+			},
+
+			actAgain(context) {
+				return seeOther(to.act(context.params.system));
 			},
 
 			// A form's answer is the page again, with what came of it where it was
@@ -672,8 +680,10 @@ function homeBody(inPage: boolean, refused?: string): RemixNode {
 					</h3>
 					<p class="note">
 						A bundle, or a description with its recordings, as the JSON an
-						export writes. This inspector's own server reads it and keeps it in
-						memory until it stops: nothing is written, nothing is sent on.
+						export writes.{" "}
+						{inPage
+							? "This page reads it and keeps it in memory until it is closed or loaded again: nothing is written, and nothing leaves the browser."
+							: "This inspector's own server reads it and keeps it in memory until it stops: nothing is written, nothing is sent on."}
 					</p>
 					{refused === undefined ? null : (
 						<p class="open-refused" role="alert">

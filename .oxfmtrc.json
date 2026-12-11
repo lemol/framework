@@ -16,6 +16,7 @@
 		"todo",
 		"apps/*/data",
 		"apps/*/dist",
+		"apps/*/dist-page",
 		"apps/*/.impeccable",
 		"**/*.md",
 		"**/*.yaml",

@@ -1,12 +1,7 @@
 import { Document, type DocumentScript } from "@lemol/ui/mini/document";
 import type { RemixNode } from "remix/component";
 import { inspectorTheme } from "../theme.ts";
-
-/** The name every page's title ends with. */
-export const SITE = "Inspector";
-
-/** A page's title as the browser's tab tells it. */
-export const titleOf = (title: string): string => `${title} · ${SITE}`;
+import { titleOf } from "./shell.tsx";
 
 const head = (
 	<>
@@ -24,8 +19,10 @@ const head = (
 
 /**
  * The inspector's document: its theme, its stylesheet and its one script,
- * around whatever the body is. A server writes it for every page; a page
- * that holds the inspector is written once, with an empty body it fills.
+ * around whatever the body is. A server writes it for every page; the page
+ * that holds the inspector is written once, by its build, with a body it
+ * fills. Server-only either way: a document is written where there is none
+ * yet, and a page never loads this.
  */
 export const documentOf = (options: {
 	readonly title: string;
@@ -38,9 +35,8 @@ export const documentOf = (options: {
 		entry={options.entry}
 		head={head}
 		scheme={options.scheme}
-		site={SITE}
 		theme={inspectorTheme}
-		title={options.title}
+		title={titleOf(options.title)}
 	>
 		{options.children}
 	</Document>

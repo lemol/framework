@@ -1,9 +1,10 @@
 {
 	"$schema": "./node_modules/remix/schema/remix.json",
 
-	// Browser-reachable source lives in `app/public/`. Everything else under
-	// `app/` is server-only: the pages are finished before a script runs, and
-	// what the browser loads only enhances them.
+	// What the asset server may send a browser lives in `app/public/`: the
+	// served pages are finished before a script runs, and what the browser
+	// loads only enhances them. The page that holds the inspector is another
+	// build, `scripts/build-page.tsx`, and does not come through here.
 	"assets": {
 		"basePath": "/assets",
 		"allowFiles": ["app/public/**"],

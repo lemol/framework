@@ -357,6 +357,16 @@ describe("a system that runs where the inspector does", () => {
 			expect(done).toContain('value="9"');
 			expect((await get("/s/bank-here/r/1")).html).toContain('data-events="9"');
 
+			// The form's address asked for again, without the form: the way back
+			// in a page that answers its own navigation, or the address pasted.
+			const again = await router.fetch(
+				new Request("http://inspector/s/bank-here/act/show"),
+			);
+
+			expect(`${again.status} ${again.headers.get("location")}`).toBe(
+				"303 /s/bank-here/act",
+			);
+
 			const refused = await (await post(2)).text();
 
 			expect(refused).toContain("AlreadyShown");

@@ -10,6 +10,8 @@
 		"start": "bun server.ts",
 		"serve": "bun serve.ts",
 		"build": "NODE_ENV=production bun scripts/build.ts",
+		"build:page": "NODE_ENV=production bun scripts/build-page.tsx",
+		"page": "bun run build:page && bun scripts/serve-page.ts",
 		"typecheck": "tsc -p tsconfig.json",
 		"test": "NODE_ENV=test bun test",
 		"check": "bun run typecheck && bun run test"

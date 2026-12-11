@@ -4,6 +4,9 @@ import type { LoadedRecording, LoadedSystem } from "../data.ts";
 import { to } from "../links.ts";
 import { chip, hatchDefs, standings, swatch } from "./kit.tsx";
 
+/** A page's title as the browser's tab tells it. */
+export const titleOf = (title: string): string => `${title} · Inspector`;
+
 export type View =
 	| "home"
 	| "model"

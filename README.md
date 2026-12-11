@@ -190,8 +190,9 @@ them: the model, a catalog, a privacy map, each aggregate's decisions by
 phase, the log beside a core of its strata, conversations, streams version
 by version, subjects, integrity and operations. `bun run inspect
 bundle.json` serves it on this machine over a bundle, a directory of them or
-a running system's address. See its README; the examples write the bundles
-it ships with.
+a running system's address, and `bun run --cwd apps/inspector page` builds a
+system and the inspector as one page, which runs in a browser with no server
+behind it. See its README; the examples write the bundles it ships with.
 
 A running system answers the same two things over HTTP. `inspectHandler`
 takes the description and an effect that exports the recording, and returns

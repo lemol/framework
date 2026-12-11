@@ -8,6 +8,7 @@ and what a run of it did. It reads bundles, the JSON `describeSystem` and
 bun serve.ts bundle.json   # the inspector on this machine, over what you name
 bun run dev                # http://localhost:4600, bundles from ./data, reloading as the app's code changes
 bun run build              # the same pages as files, in ./dist
+bun run page               # a system and the inspector as one page, in ./dist-page, served to look at
 bun run check              # typecheck and tests
 ```
 
@@ -201,6 +202,46 @@ In the second nothing runs the process manager: an action steps it one event
 at a time, and the cancellation it scheduled can be read under Operations,
 in the queue, until a worker takes it or a payment withdraws it.
 
+## In a page, with no server
+
+A system and the inspector can be one page that nothing answers behind: the
+store is SQLite compiled to WebAssembly, in the page's memory, the system's
+rules decide there, and the pages are drawn there.
+
+```sh
+bun run build:page         # ./dist-page: the document, one script, the WebAssembly, the stylesheet, the fonts
+bun run page               # the same, then served at http://127.0.0.1:4610/
+```
+
+The page is the framework's campus, the rules no aggregate owns, with a few
+moves already made: `page/campus.ts` opens the store on the `sql-js` driver,
+gives it to `examples/campus/playground.ts`, the same playground
+`sqlite-campus` serves, and hands the handler that comes back to
+`page/inspector.tsx`.
+
+- **A link or a form is answered in the page.** The routes and the pages are
+  the server's own. Remix's `remix/spa` calls the router in the page for the
+  first address and for every navigation after it, a form with its method
+  and its fields, and puts what it answers in the body.
+- **The system is asked as a function.** `inspectHandler` returns a function
+  from a request to its answer. `mount` in `app/live.ts` follows a handler
+  that runs where the inspector does: what the pages ask of its address is
+  asked of the handler itself, and no request is sent. A server can follow a
+  system in its own process the same way.
+- **Nothing leaves the browser.** The page fetches its own files and nothing
+  else; a bundle opened from the home page is read by the page.
+- **Loading the page again starts the system afresh.** Nothing is kept
+  between two loads.
+- **There is no `following` control.** The page is the system's only writer,
+  and draws each change as it makes it.
+- **It needs the browser's Navigation API**, with which a script answers a
+  navigation and learns which link or form began it. A browser without it is
+  told so in the page, and shown nothing else.
+- **Any server of files serves it, from its root**, as long as it gives the
+  document for an address it has no file for: the pages' addresses are the
+  inspector's own, and a reader may load one again. `scripts/serve-page.ts`
+  is such a server, for this machine.
+
 ## How it is built
 
 Every page is rendered on the server and complete without a script,
@@ -209,7 +250,8 @@ draws it to SVG where the page is rendered. The one browser entry,
 `app/public/entry.ts`, adds zoom and tracing to a diagram, the core following
 the reader, and a scrubber over a stream's versions.
 
-- `app/inspect.ts` is the one edge to the framework, and it is server-only.
+- `app/inspect.ts` is the one edge to the framework. The served pages'
+  browser entry never loads it; the page that holds the inspector does.
 - `app/files.ts` reads the bundles of a directory and `app/data.ts` indexes
   one; `app/live.ts` holds what is shown, the systems it follows among them.
 - `app/actions/controller.tsx` is the pages, over whatever draws them;
@@ -219,6 +261,9 @@ the reader, and a scrubber over a stream's versions.
 - `app/ui/` holds the shell, the shared parts and the pages.
 - `scripts/pages.ts` lists every page the bundles give rise to; the tests
   fetch each and the static build writes each.
+- `page/` is the inspector in a page: `inspector.tsx` runs the router there,
+  and `campus.ts` is the entry that brings a system with it.
+  `test/page.test.ts` holds that nothing it loads is a server's.
 
 `INSPECT_SCHEME=light` or `dark` pins the colour scheme, for a capture or a
 static build; unset, the page follows the reader's.

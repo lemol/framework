@@ -2,11 +2,14 @@ import { get, post, route } from "remix/routes";
 
 /**
  * The pages, and the two forms they post. A server answers them, and so does
- * a page that holds the inspector itself.
+ * a page that holds the inspector itself. A form's address can be asked for
+ * again without the form, by the way back or by loading the page again:
+ * that is answered with the page the form is on.
  */
 export const routes = route({
 	home: get("/"),
 	open: post("/open"),
+	openAgain: get("/open"),
 	model: get("/s/:system"),
 	lanes: get("/s/:system/lanes"),
 	catalog: get("/s/:system/catalog"),
@@ -14,6 +17,7 @@ export const routes = route({
 	lifecycles: get("/s/:system/lifecycles"),
 	act: get("/s/:system/act"),
 	actRun: post("/s/:system/act/:action"),
+	actAgain: get("/s/:system/act/:action"),
 	aggregate: get("/s/:system/aggregates/:aggregate"),
 	log: get("/s/:system/r/:recording"),
 	conversation: get("/s/:system/r/:recording/conversations/:conversation"),
