@@ -59,7 +59,7 @@ const leadsTo = (specifier: string, from: string): string | undefined => {
 	return seam === undefined ? undefined : path.join(framework, seam);
 };
 
-describe("the page that holds the inspector", () => {
+describe.each(["campus", "bank"])("the %s page", (name) => {
 	it("loads nothing of a server's, from its entry down to the package's own modules", () => {
 		const scanners = {
 			ts: new Bun.Transpiler({ loader: "ts" }),
@@ -93,7 +93,7 @@ describe("the page that holds the inspector", () => {
 			}
 		};
 
-		walk(path.join(app, "page/campus.ts"));
+		walk(path.join(app, "page", `${name}.ts`));
 
 		const loaded = [...seen].map((file) => path.relative(framework, file));
 
@@ -102,9 +102,19 @@ describe("the page that holds the inspector", () => {
 		// The walk went where the page does: the pages, the example, the store.
 		expect(loaded).toContain("apps/inspector/app/actions/controller.tsx");
 		expect(loaded).toContain("apps/inspector/app/ui/pages/log.tsx");
-		expect(loaded).toContain("examples/campus/playground.ts");
+		expect(loaded).toContain(
+			name === "bank"
+				? "examples/bank/playground-sqlite.ts"
+				: "examples/campus/playground.ts",
+		);
 		expect(loaded).toContain("src/eventstore-sqlite/sql-js.ts");
 		expect(loaded).toContain("src/inspect-sqlite/index.ts");
+
+		// The bank seals names and signs seals: in a page, in JavaScript alone.
+		if (name === "bank") {
+			expect(loaded).toContain("src/crypto/noble.ts");
+			expect(loaded).not.toContain("src/crypto/node.ts");
+		}
 	});
 
 	const out = mkdtempSync(path.join(tmpdir(), "inspector-page-"));
@@ -113,7 +123,13 @@ describe("the page that holds the inspector", () => {
 
 	it("builds to a document, one whole script and the files beside them", async () => {
 		const build = Bun.spawn(
-			[process.execPath, path.join(app, "scripts/build-page.tsx"), out],
+			[
+				process.execPath,
+				path.join(app, "scripts/build-page.tsx"),
+				name,
+				"--out",
+				out,
+			],
 			{
 				// Bun takes its JSX settings from the directory a command starts in.
 				cwd: app,
@@ -137,13 +153,13 @@ describe("the page that holds the inspector", () => {
 			"assets/sql-wasm-browser.wasm",
 			"fonts/archivo-latin.woff2",
 		]) {
-			expect(`${file} ${existsSync(path.join(out, file))}`).toBe(
+			expect(`${file} ${existsSync(path.join(out, name, file))}`).toBe(
 				`${file} true`,
 			);
 		}
 
-		const html = readFileSync(path.join(out, "index.html"), "utf8");
-		const script = readFileSync(path.join(out, "assets/page.js"), "utf8");
+		const html = readFileSync(path.join(out, name, "index.html"), "utf8");
+		const script = readFileSync(path.join(out, name, "assets/page.js"), "utf8");
 
 		expect(html.startsWith("<!DOCTYPE html>")).toBe(true);
 		expect(html).toContain('<script type="module" src="/assets/page.js">');

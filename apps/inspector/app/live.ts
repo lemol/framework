@@ -238,10 +238,15 @@ export const currentSystems = (): ReadonlyArray<LoadedSystem> => {
 	];
 };
 
-/** The addresses named that have never answered. */
+/**
+ * The addresses named that have never answered. A system mounted here is not
+ * one of them: its address is no place a reader could look, and a handler
+ * may well have nothing to show yet, as a fork does before anything is
+ * forked.
+ */
 export const neverRead = (): ReadonlyArray<string> =>
 	[...followed].flatMap(([url, each]) =>
-		each.system === undefined ? [url] : [],
+		each.system === undefined && !mounted.has(url) ? [url] : [],
 	);
 
 /** Where a followed system is read from; nothing for one that came from a file. */

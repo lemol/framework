@@ -1,9 +1,10 @@
+import { existsSync } from "node:fs";
 import * as path from "node:path";
 
 /**
  * A server of files for the page `build-page.tsx` writes, on this machine:
  *
- *   bun scripts/serve-page.ts [directory] [--port 4610]
+ *   bun scripts/serve-page.ts [campus | bank | directory] [--port 4610]
  *
  * It answers nothing of its own. A file is sent as it is; an address that
  * has none gets the document, which draws the page for it; and a form that
@@ -16,9 +17,13 @@ const named = args.find(
 	(arg, index) => !arg.startsWith("--") && (at === -1 || index !== at + 1),
 );
 
-const root = path.resolve(
-	named ?? path.join(import.meta.dirname, "../dist-page"),
-);
+// A page by its name, as the build wrote it, or a directory that holds one.
+const built = path.join(import.meta.dirname, "../dist-page", named ?? "campus");
+
+const root =
+	named === undefined || existsSync(path.join(built, "index.html"))
+		? built
+		: path.resolve(named);
 
 const index = Bun.file(path.join(root, "index.html"));
 

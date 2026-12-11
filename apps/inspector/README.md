@@ -9,6 +9,7 @@ bun serve.ts bundle.json   # the inspector on this machine, over what you name
 bun run dev                # http://localhost:4600, bundles from ./data, reloading as the app's code changes
 bun run build              # the same pages as files, in ./dist
 bun run page               # a system and the inspector as one page, in ./dist-page, served to look at
+bun run page bank          # the same, of the bank's playground
 bun run check              # typecheck and tests
 ```
 
@@ -209,15 +210,26 @@ store is SQLite compiled to WebAssembly, in the page's memory, the system's
 rules decide there, and the pages are drawn there.
 
 ```sh
-bun run build:page         # ./dist-page: the document, one script, the WebAssembly, the stylesheet, the fonts
-bun run page               # the same, then served at http://127.0.0.1:4610/
+bun run build:page         # ./dist-page/campus and ./dist-page/bank: a document, one script, the WebAssembly, the stylesheet, the fonts
+bun run page               # the same, then the campus served at http://127.0.0.1:4610/
+bun run page bank          # the same, then the bank
 ```
 
-The page is the framework's campus, the rules no aggregate owns, with a few
-moves already made: `page/campus.ts` opens the store on the `sql-js` driver,
-gives it to `examples/campus/playground.ts`, the same playground
-`sqlite-campus` serves, and hands the handler that comes back to
-`page/inspector.tsx`.
+There are two, each a directory to serve from a root of its own:
+
+- **The campus**, the rules no aggregate owns, with a few moves already
+  made. `page/campus.ts` gives `examples/campus/playground.ts`, the same
+  playground `sqlite-campus` serves, stores opened on the `sql-js` driver.
+- **The bank**, the playground of "Acting on a running system":
+  `page/bank.ts` over `examples/bank/playground-sqlite.ts`, the one
+  `sqlite-playground` serves. Names are sealed, seals are made and checked
+  and a key is destroyed with cryptography in JavaScript alone. Its fork is
+  a second store in the same page, listed as `playground-fork` once
+  something was forked.
+
+Either hands the handlers that come back to `page/inspector.tsx`;
+`page/system.ts` is what the two share. Another system needs an entry like
+theirs and a line in `scripts/build-page.tsx`.
 
 - **A link or a form is answered in the page.** The routes and the pages are
   the server's own. Remix's `remix/spa` calls the router in the page for the
@@ -262,7 +274,7 @@ the reader, and a scrubber over a stream's versions.
 - `scripts/pages.ts` lists every page the bundles give rise to; the tests
   fetch each and the static build writes each.
 - `page/` is the inspector in a page: `inspector.tsx` runs the router there,
-  and `campus.ts` is the entry that brings a system with it.
+  and `campus.ts` and `bank.ts` are the entries that bring a system with it.
   `test/page.test.ts` holds that nothing it loads is a server's.
 
 `INSPECT_SCHEME=light` or `dark` pins the colour scheme, for a capture or a

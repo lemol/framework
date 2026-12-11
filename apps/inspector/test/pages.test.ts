@@ -394,6 +394,25 @@ describe("a system that runs where the inspector does", () => {
 	});
 });
 
+describe("a system mounted here that has nothing to show yet", () => {
+	it("is not told as an address that never answered", async () => {
+		// A fork before anything was forked: its handler is there, and empty.
+		const stop = mount("http://nowhere.invalid/_fork", async () =>
+			Promise.resolve(new Response("Nothing was forked yet", { status: 404 })),
+		);
+
+		try {
+			const home = await get("/");
+
+			expect(home.status).toBe(200);
+			expect(home.html).not.toContain("has not answered");
+			expect(home.html).not.toContain("nowhere.invalid");
+		} finally {
+			stop();
+		}
+	});
+});
+
 describe("a system opened from the home page", () => {
 	const file = readFileSync(
 		new URL("../data/bank.json", import.meta.url),

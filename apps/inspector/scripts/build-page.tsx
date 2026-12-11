@@ -12,81 +12,114 @@ import { documentOf } from "../app/ui/document.tsx";
  * behind it: any server of files serves it, from its root, giving the
  * document for an address it has no file for.
  *
- *   bun scripts/build-page.tsx [out]
+ *   bun scripts/build-page.tsx                 # every page, each in ./dist-page/<name>
+ *   bun scripts/build-page.tsx bank            # one of them
+ *   bun scripts/build-page.tsx bank --out dir  # in dir/bank
  */
-const root = path.resolve(import.meta.dirname, "..");
-const out = path.resolve(process.argv[2] ?? path.join(root, "dist-page"));
 
-const write = async (file: string, body: string | ArrayBuffer) => {
-	const target = path.join(out, file);
-
-	await mkdir(path.dirname(target), { recursive: true });
-	await Bun.write(target, body);
+/** The pages there are: `page/<name>.ts` is the entry of each. */
+const pages: Readonly<Record<string, { title: string; heading: string }>> = {
+	bank: { title: "Bank", heading: "The bank, to play with" },
+	campus: { title: "Campus", heading: "The campus, to play with" },
 };
 
-await rm(out, { recursive: true, force: true });
+const root = path.resolve(import.meta.dirname, "..");
+const args = process.argv.slice(2);
+const at = args.indexOf("--out");
 
-// Whole: nothing is left for the page to fetch but the WebAssembly. A
-// browser build takes sql.js's browser entry and cryptography in JavaScript.
-const bundle = await Bun.build({
-	entrypoints: [path.join(root, "page/campus.ts")],
-	format: "esm",
-	minify: true,
-	target: "browser",
-});
+const out = path.resolve(
+	at === -1 ? path.join(root, "dist-page") : (args[at + 1] ?? ""),
+);
 
-const script = bundle.outputs[0];
+const asked = args.filter(
+	(arg, index) => !arg.startsWith("--") && (at === -1 || index !== at + 1),
+);
 
-if (!bundle.success || script === undefined) {
-	throw new AggregateError(bundle.logs, "The page did not build.");
+const names = asked.length === 0 ? Object.keys(pages) : asked;
+
+for (const name of names) {
+	if (!Object.hasOwn(pages, name)) {
+		console.error(
+			`No page is named ${name}: there are ${Object.keys(pages).join(" and ")}.`,
+		);
+		process.exit(2);
+	}
 }
 
-await write("assets/page.js", await script.text());
-
-// The file sql.js's browser entry asks for, where the page says it is.
+// The file sql.js's browser entry asks for, where the pages say it is.
 const wasm = "sql-wasm-browser.wasm";
 
-await write(
-	path.join("assets", wasm),
-	await Bun.file(
-		createRequire(import.meta.url).resolve(`sql.js/dist/${wasm}`),
-	).arrayBuffer(),
-);
+const wasmBytes = await Bun.file(
+	createRequire(import.meta.url).resolve(`sql.js/dist/${wasm}`),
+).arrayBuffer();
 
-const html = await renderToString(
-	documentOf({
-		title: "Campus",
-		entry: { href: "/assets/page.js", preloads: [], importMap: {} },
-		children: (
-			<noscript>
-				<main class="body">
-					<h1>The campus, to play with</h1>
-					<p class="note">
-						This page runs a system and its inspector in the browser, and needs
-						script to do it.
-					</p>
-				</main>
-			</noscript>
-		),
-	}),
-);
+const fonts = await readdir(path.join(root, "public/fonts"));
 
-await write(
-	"index.html",
-	html.startsWith("<!DOCTYPE") ? html : `<!DOCTYPE html>${html}`,
-);
+const near = (target: string) => path.relative(process.cwd(), target) || ".";
 
-await write("inspector.css", inspectorCss);
+for (const name of names) {
+	const page = pages[name] as { title: string; heading: string };
+	const target = path.join(out, name);
 
-for (const font of await readdir(path.join(root, "public/fonts"))) {
+	const write = async (file: string, body: string | ArrayBuffer) => {
+		await mkdir(path.dirname(path.join(target, file)), { recursive: true });
+		await Bun.write(path.join(target, file), body);
+	};
+
+	await rm(target, { recursive: true, force: true });
+
+	// Whole: nothing is left for the page to fetch but the WebAssembly. A
+	// browser build takes sql.js's browser entry and cryptography in
+	// JavaScript.
+	const bundle = await Bun.build({
+		entrypoints: [path.join(root, "page", `${name}.ts`)],
+		format: "esm",
+		minify: true,
+		target: "browser",
+	});
+
+	const script = bundle.outputs[0];
+
+	if (!bundle.success || script === undefined) {
+		throw new AggregateError(bundle.logs, `The ${name} page did not build.`);
+	}
+
+	await write("assets/page.js", await script.text());
+	await write(path.join("assets", wasm), wasmBytes);
+
+	const html = await renderToString(
+		documentOf({
+			title: page.title,
+			entry: { href: "/assets/page.js", preloads: [], importMap: {} },
+			children: (
+				<noscript>
+					<main class="body">
+						<h1>{page.heading}</h1>
+						<p class="note">
+							This page runs a system and its inspector in the browser, and
+							needs script to do it.
+						</p>
+					</main>
+				</noscript>
+			),
+		}),
+	);
+
 	await write(
-		path.join("fonts", font),
-		await Bun.file(path.join(root, "public/fonts", font)).arrayBuffer(),
+		"index.html",
+		html.startsWith("<!DOCTYPE") ? html : `<!DOCTYPE html>${html}`,
+	);
+
+	await write("inspector.css", inspectorCss);
+
+	for (const font of fonts) {
+		await write(
+			path.join("fonts", font),
+			await Bun.file(path.join(root, "public/fonts", font)).arrayBuffer(),
+		);
+	}
+
+	console.log(
+		`${name} as a page, ${(script.size / 1024 / 1024).toFixed(2)} MB of script, written to ${near(target).startsWith("..") ? target : near(target)}`,
 	);
 }
-
-const near = path.relative(process.cwd(), out) || ".";
-
-console.log(
-	`The campus as a page, ${(script.size / 1024 / 1024).toFixed(2)} MB of script, written to ${near.startsWith("..") ? out : near}`,
-);
