@@ -408,7 +408,8 @@ export const erasureSourcesUnderPrivacy = (
 export interface ErasureOptions<P> {
 	/**
 	 * Every source that writes to the log. One with declared fields must be
-	 * protected, or the erasure is refused where it is made.
+	 * protected by its own setting or the preset in force, or the erasure is
+	 * refused where it is made.
 	 */
 	readonly sources: ReadonlyArray<ErasureSource>;
 	/**

@@ -9,11 +9,11 @@
  * given the subject keys: the repository states no protection and no
  * retention, and takes both from the preset. The erasure takes its source's
  * protection from the preset. The events table holds no name or email; a
- * second repository that turns protection off is refused at
- * start, naming the source and the clause it falls short of (a roster with
+ * second repository that turns protection off is refused at start, naming
+ * the source and the clause it falls short of (a roster with
  * no `forget` hook never gets that far: `defineProjection` refuses it where
- * it is written); `forget` erases a member, the roster drops them
- * at the marker, and the scrub the preset turns on leaves no ciphertext of
+ * it is written); `forget` erases a member, the roster drops them at the
+ * marker, and the scrub the preset turns on leaves no ciphertext of
  * theirs in the events table. Then `describePrivacy` lists what is in force
  * and where each setting came from.
  *

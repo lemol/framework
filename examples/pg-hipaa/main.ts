@@ -8,8 +8,8 @@
  * wiring is `layerPrivacy(hipaa({ keepAtLeast: "6 years" }))`, given the
  * subject keys; beside it the application provides what the preset asks to
  * be there: an access log and a sealer. The erasure takes its source's
- * protection from the preset. A source that keeps
- * health data apart instead of encrypting it is refused at start, naming
+ * protection from the preset. A source that keeps health data apart instead
+ * of encrypting it is refused at start, naming
  * the clause. The diagnosis is stored encrypted; a dispatch that names no
  * actor is refused; a load outside `withAccess` is refused, one inside it
  * is recorded, and an emergency read is recorded as one; a request to erase
@@ -185,7 +185,7 @@ const install = Effect.gen(function* () {
 	yield* installPgSubjectAccess();
 	yield* installPgLogSealer();
 	yield* installPgErasure({
-		sources: [{ ...patientSource }],
+		sources: [patientSource],
 	});
 });
 
@@ -277,9 +277,8 @@ const program = Effect.gen(function* () {
 
 	yield* say("4. pat-1 asks to be erased within the six years");
 
-	// Told the protection, as at install: the preset does not reach it yet.
 	const erasure = yield* makePgErasure({
-		sources: [{ ...patientSource }],
+		sources: [patientSource],
 	});
 
 	const asked = yield* erasure.forget("pat-1", {

@@ -13,8 +13,8 @@
  * where the two disagree on erasure, until the application decides for
  * `health`. The privacy wiring is `layerPrivacy` of what it combined: the
  * erasure takes the chart's protection from the preset, the chart's diagnosis
- * is stored encrypted, the health card number is kept
- * out of the log, a billing source that holds a diagnosis is refused at
+ * is stored encrypted, the health card number is kept out of the log, a
+ * billing source that holds a diagnosis is refused at
  * start by the preset's own rule, a request to erase is deferred as decided,
  * and `describePrivacy` lists each setting under the preset it came from.
  *
@@ -320,7 +320,6 @@ const program = Effect.gen(function* () {
 
 	yield* say("4. pat-1 asks to be erased: deferred, as decided");
 
-	// Told the protection, as at install: the preset does not reach it yet.
 	const erasure = yield* makePgErasure({
 		sources: [{ ...chartSource, retention }],
 	});
