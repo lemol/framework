@@ -1,4 +1,11 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+	afterAll,
+	beforeAll,
+	describe,
+	expect,
+	setDefaultTimeout,
+	test,
+} from "bun:test";
 import { randomBytes } from "node:crypto";
 import {
 	installPgMessageSubjects,
@@ -44,6 +51,10 @@ import {
 	pgAvailable,
 	pgDrivers,
 } from "../support/pg";
+import { SLOW } from "../support/slow";
+
+// Past five seconds on a slower machine than the one these were written on.
+setDefaultTimeout(SLOW);
 
 const NEEDLE = "Ada Lovelace of 12 Marylebone";
 

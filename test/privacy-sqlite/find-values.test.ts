@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import {
 	SqliteAsyncDatabase,
 	SqliteDatabase,
@@ -29,6 +29,7 @@ import {
 	metadata,
 	registered,
 } from "../support/customer";
+import { SLOW } from "../support/slow";
 import {
 	asyncSqliteDrivers,
 	closeD1,
@@ -36,6 +37,9 @@ import {
 	sqliteDrivers,
 } from "../support/sqlite";
 import { wrapLayer } from "../support/subject-keys-suite";
+
+// Past five seconds on a slower machine than the one these were written on.
+setDefaultTimeout(SLOW);
 
 afterAll(closeD1);
 

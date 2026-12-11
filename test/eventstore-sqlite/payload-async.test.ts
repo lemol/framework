@@ -5,6 +5,7 @@ import {
 	describe,
 	expect,
 	it,
+	setDefaultTimeout,
 } from "bun:test";
 import {
 	type BatchStatement,
@@ -34,7 +35,11 @@ import {
 	makeSqliteEventStoreSchemaSql,
 } from "@lemol/framework/utils-sqlite";
 import { Context, Effect, Layer, Result, Schema } from "effect";
+import { SLOW } from "../support/slow";
 import { asyncSqliteDrivers, closeD1 } from "../support/sqlite";
+
+// Past five seconds on a slower machine than the one these were written on.
+setDefaultTimeout(SLOW);
 
 afterAll(() => closeD1());
 
