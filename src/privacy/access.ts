@@ -4,6 +4,7 @@ import {
 	type AccessWhat,
 	AllowRestricted,
 	type DataError,
+	PolicyViolation,
 	PrivacySettings,
 	type ReadKind,
 	ReadScope,
@@ -219,7 +220,11 @@ const recordedKind = (
 	}
 };
 
-/** The access log over the sink in context. */
+/** The access log over the sink in context.
+ * `requireAccess: false` or `record: { queries: false }` that weakens the
+ * preset in force fails the layer build with `PolicyViolation`, naming the
+ * setting, the source and the clause — the caller gets a finding at start,
+ * not a quiet opt-out. */
 export const makeAccessLog = Effect.fnUntraced(function* (
 	options: AccessLogOptions = {},
 ) {
@@ -227,6 +232,52 @@ export const makeAccessLog = Effect.fnUntraced(function* (
 	const instance = options.instance ?? defaultInstance();
 	const givenEmergency = new Set(options.emergencyPurposes ?? []);
 	const givenRequire = options.requireAccess;
+
+	const presetAtBuild = yield* Effect.serviceOption(PrivacySettings);
+
+	if (Option.isSome(presetAtBuild)) {
+		const settings = presetAtBuild.value;
+		const findings = [];
+
+		if (givenRequire === false && settings.accessRequire() === true) {
+			const clause = settings
+				.describe()
+				.find((entry) => entry.setting === "reads.reader")?.clause;
+
+			findings.push({
+				rule: "reads.reader",
+				source: "access log",
+				schema: "events" as const,
+				event: "",
+				path: "requireAccess",
+				...(clause === undefined ? {} : { clause }),
+				message: `access log sets requireAccess to false, which weakens the preset's required reader, under ${settings.preset.name}${clause === undefined ? "" : `: ${clause}`}`,
+			});
+		}
+
+		if (
+			options.record?.queries === false &&
+			settings.requiresAccessLog() === true
+		) {
+			const clause = settings
+				.describe()
+				.find((entry) => entry.setting === "reads")?.clause;
+
+			findings.push({
+				rule: "reads",
+				source: "access log",
+				schema: "events" as const,
+				event: "",
+				path: "record.queries",
+				...(clause === undefined ? {} : { clause }),
+				message: `access log sets record.queries to false, which weakens the preset's recorded reads, under ${settings.preset.name}${clause === undefined ? "" : `: ${clause}`}`,
+			});
+		}
+
+		if (findings.length > 0) {
+			return yield* Effect.die(new PolicyViolation(findings));
+		}
+	}
 
 	const write = (
 		reader: Reader | undefined,

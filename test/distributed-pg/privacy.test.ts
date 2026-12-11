@@ -27,7 +27,7 @@ import {
 	installPgCommandBus,
 	PgCommandBus,
 } from "@lemol/framework/monolith-pg";
-import { gdpr, layerPrivacy } from "@lemol/framework/privacy";
+import { gdpr, hipaa, layerPrivacy } from "@lemol/framework/privacy";
 import {
 	installPgSubjectKeys,
 	layerPgSubjectKeys,
@@ -514,6 +514,53 @@ describe.skipIf(!pgAvailable)(
 			expect(listed).toMatchObject([
 				{ setting: "failure-text", value: "full", reason },
 			]);
+		});
+		it("under hipaa, an enqueue without an actor is refused, and one with it is accepted", async () => {
+			const node = await pg.node(
+				Layer.mergeAll(
+					queues,
+					layerPrivacy(hipaa({ keepAtLeast: "6 years" })).pipe(
+						Layer.provideMerge(keys),
+					),
+					keys,
+				),
+			);
+
+			const refused = await node.run(
+				Effect.scoped(
+					Effect.gen(function* () {
+						const queue = yield* makeCommandQueue(greetings);
+
+						return yield* queue.enqueue({
+							_tag: "Greet",
+							id: "mem-1",
+							email,
+						} as typeof Greet.Type);
+					}),
+				).pipe(Effect.exit),
+			);
+
+			expect(refused._tag).toBe("Failure");
+			expect(String((refused as any).cause ?? refused)).toContain("actor");
+			expect(String((refused as any).cause ?? refused)).toContain(
+				"HIPAA 45 CFR 164.312(b)",
+			);
+
+			const id = await node.run(
+				Effect.scoped(
+					Effect.gen(function* () {
+						const queue = yield* makeCommandQueue(greetings);
+
+						return yield* queue.enqueue(
+							{ _tag: "Greet", id: "mem-1", email } as typeof Greet.Type,
+							{ actor: "clerk-1" },
+						);
+					}),
+				),
+			);
+
+			expect(typeof id).toBe("string");
+			expect(id.length).toBeGreaterThan(0);
 		});
 	},
 );

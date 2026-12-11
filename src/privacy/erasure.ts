@@ -47,6 +47,9 @@ export interface ForgetOptions {
 	 * with the erased value it carries, through `rewriteEvents`: no
 	 * ciphertext outlives its key. The ledger keeps the ask, so a `forget`
 	 * run again, or the sweeper completing a deferred one, goes on with it.
+	 * Where the preset in force scrubs (for example under `gdpr()`), a
+	 * per-call `scrub: false` does not opt out: the preset holds, so the
+	 * scrub still runs.
 	 */
 	readonly scrub?: boolean | undefined;
 }

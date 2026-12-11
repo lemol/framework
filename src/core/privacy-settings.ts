@@ -274,7 +274,8 @@ export interface PrivacySettings {
 	readonly accessRequire: () => boolean;
 	/** Purposes that are emergency access, always recorded. */
 	readonly emergencyPurposes: () => ReadonlyArray<string>;
-	/** How long recorded reads are kept, where the preset says. */
+	/** How long recorded reads are kept, where the preset says. Public API:
+	 * the access record is append-only, so it keeps at least this long. */
 	readonly readsKeep: () => RetentionDuration | undefined;
 	/** Whether every dispatch must name its actor. */
 	readonly requiresActor: () => boolean;
@@ -287,13 +288,6 @@ export interface PrivacySettings {
 	 * log is then in force for the databases the preset claims.
 	 */
 	readonly requiresAccessLog: () => boolean;
-	/**
-	 * Marks the database handle as sealed, or as holding the access record:
-	 * a sealer, or an access log, calls it when it is built. The mark lasts
-	 * as long as the handle.
-	 */
-	readonly markSealed: (store: object) => void;
-	readonly markAccess: (store: object) => void;
 	/**
 	 * What the databases the preset claims still lack for its sealed log and
 	 * its recorded reads: one finding per unsealed database, and one where
@@ -1409,12 +1403,6 @@ export const makePrivacySettings = (
 			preset.settings.some(
 				(entry) => entry.setting === "reads" && entry.value === "recorded",
 			),
-		markSealed: (store) => {
-			markLogSealed(store);
-		},
-		markAccess: (store) => {
-			markAccessLog(store);
-		},
 		sealedFindings: () => {
 			const findings: Array<PolicyFinding> = [];
 			const logEntry = entryOf("log");

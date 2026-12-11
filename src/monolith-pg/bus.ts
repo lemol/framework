@@ -72,8 +72,13 @@ const checkDispatchActor = (options?: DispatchOptions) =>
 	});
 
 /**
- * Fails the layer build where the preset's sealed log, or its recorded
- * reads, have nowhere to go.
+ * Fails the dispatch where the preset's sealed log, or its recorded reads,
+ * have nowhere to go. It runs at dispatch — not at layer build — so a sealer
+ * or an access log built beside the bus, in any order, has marked its
+ * database by the time the graph is built and the first command runs. Wire
+ * the sealer and the access log under the same `layerPrivacy` as the bus;
+ * a graph with no command bus is never checked — call `checkSealed` (from
+ * `PrivacySettings`) where one is required.
  */
 const checkSealedLog = Effect.flatMap(
 	Effect.serviceOption(PrivacySettings),
@@ -260,8 +265,6 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 			const context = Context.omit(Tracer.ParentSpan)(
 				yield* Effect.context<R>(),
 			) as Context.Context<R>;
-
-			yield* checkSealedLog.pipe(Effect.provide(context));
 
 			const client = yield* SqlClient;
 			const sql = client.withoutTransforms();
@@ -755,55 +758,59 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 			): Effect.Effect<string, BusError<Error>> => {
 				const byCommand = [MetricAttributes.command, command._tag] as const;
 
-				const checked = Effect.flatMap(checkDispatchActor(options), () =>
-					Effect.flatMap(
-						Effect.serviceOption(sql.transactionService),
-						(outer) => {
-							const joined = Option.isSome(outer);
-							// Per run of the dispatch, not per call of `dispatch`.
-							let attempts = 0;
+				const checked = Effect.flatMap(
+					checkSealedLog.pipe(Effect.provide(context)),
+					() =>
+						Effect.flatMap(checkDispatchActor(options), () =>
+							Effect.flatMap(
+								Effect.serviceOption(sql.transactionService),
+								(outer) => {
+									const joined = Option.isSome(outer);
+									// Per run of the dispatch, not per call of `dispatch`.
+									let attempts = 0;
 
-							// Once per run, outside the retries: every attempt and every
-							// command it cascades into stores this one.
-							const eventContext = storedContext(options?.context);
+									// Once per run, outside the retries: every attempt and every
+									// command it cascades into stores this one.
+									const eventContext = storedContext(options?.context);
 
-							const once = Effect.suspend(() => {
-								attempts += 1;
+									const once = Effect.suspend(() => {
+										attempts += 1;
 
-								return Effect.andThen(
-									attempts > 1
-										? count(Metrics.dispatchRetries, ...byCommand)
-										: Effect.void,
-									attempt(command, options, eventContext, joined),
-								);
-							}).pipe(
-								Effect.tapError((error) =>
-									isConcurrencyConflict(error as DataError) === true ||
-									isAppendConditionFailed(error) === true
-										? count(Metrics.dispatchConflicts, ...byCommand)
-										: Effect.void,
-								),
-							);
-
-							const schedule = config.conflictRetry;
-
-							// Inside a caller's transaction the dispatch is a savepoint of
-							// it. A conflict cannot be retried there: the transaction keeps
-							// its id, and a writer that was newer stays newer. The caller's
-							// unit of work is what has to run again.
-							// A decision that lost its race is retried under the same
-							// schedule: re-reading its query decides again on the new
-							// state.
-							return schedule === undefined || joined
-								? once
-								: Effect.retry(once, {
-										schedule,
-										while: (error) =>
+										return Effect.andThen(
+											attempts > 1
+												? count(Metrics.dispatchRetries, ...byCommand)
+												: Effect.void,
+											attempt(command, options, eventContext, joined),
+										);
+									}).pipe(
+										Effect.tapError((error) =>
 											isConcurrencyConflict(error as DataError) === true ||
-											isAppendConditionFailed(error) === true,
-									});
-						},
-					),
+											isAppendConditionFailed(error) === true
+												? count(Metrics.dispatchConflicts, ...byCommand)
+												: Effect.void,
+										),
+									);
+
+									const schedule = config.conflictRetry;
+
+									// Inside a caller's transaction the dispatch is a savepoint of
+									// it. A conflict cannot be retried there: the transaction keeps
+									// its id, and a writer that was newer stays newer. The caller's
+									// unit of work is what has to run again.
+									// A decision that lost its race is retried under the same
+									// schedule: re-reading its query decides again on the new
+									// state.
+									return schedule === undefined || joined
+										? once
+										: Effect.retry(once, {
+												schedule,
+												while: (error) =>
+													isConcurrencyConflict(error as DataError) === true ||
+													isAppendConditionFailed(error) === true,
+											});
+								},
+							),
+						),
 				);
 
 				// A dispatch's reads are not recorded as reads: its events are

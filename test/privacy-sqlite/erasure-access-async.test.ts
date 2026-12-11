@@ -377,5 +377,120 @@ describe.each([...asyncSqliteDrivers])(
 				handle.close();
 			}
 		});
+
+		it("the batch bus refuses a dispatch without a sealer, in any build order", async () => {
+			const { makeBatchCommandBusLayer } =
+				await import("@lemol/framework/monolith-sqlite");
+
+			const { CommandBus } = await import("@lemol/framework/core");
+
+			const handle = await open();
+
+			try {
+				await handle.db.batch(
+					[
+						makeEventsTableSql(),
+						makeEventTagsTableSql(),
+						makeSnapshotsTableSql("snapshots"),
+						makeSqliteTombstonesTableSql(),
+						makeProjectionCheckpointsTableSql(),
+					].map((sql) => ({ sql })),
+				);
+
+				const db = Layer.succeed(SqliteAsyncDatabase, handle.db);
+
+				await Effect.runPromise(
+					Effect.gen(function* () {
+						yield* installSqliteAsyncSubjectKeys();
+						yield* installSqliteAsyncSubjectAccess();
+						yield* installSqliteAsyncErasure({
+							sources: [protectedHealthConfig as any],
+						});
+					}).pipe(Effect.provide(db)),
+				);
+
+				const keys = layerSqliteAsyncSubjectKeys().pipe(
+					Layer.provideMerge(Layer.merge(db, wrapLayer)),
+				);
+
+				const under = layerPrivacy(hipaa({ keepAtLeast: "6 years" })).pipe(
+					Layer.provideMerge(keys),
+				);
+
+				const access = layerSqliteAsyncAccessLog({
+					instance: "node-a",
+				}).pipe(Layer.provide(db));
+
+				const seal = Layer.effectDiscard(
+					Effect.gen(function* () {
+						yield* makeSqliteBatchLogSealer();
+					}),
+				).pipe(Layer.provide(db));
+
+				const Patients = Context.Service<any>("async-hipaa-sealed/Patients");
+
+				const repository = Layer.effect(
+					Patients,
+					makeAsyncSQLiteRepository(healthConfig as any),
+				);
+
+				const bus = makeBatchCommandBusLayer({ workflows: {} });
+
+				const withoutSealer = bus.pipe(
+					Layer.provideMerge(repository),
+					Layer.provideMerge(access),
+					Layer.provideMerge(under),
+					Layer.provideMerge(keys),
+					Layer.provideMerge(db),
+				);
+
+				const siblingSealed = Layer.merge(bus, seal).pipe(
+					Layer.provideMerge(repository),
+					Layer.provideMerge(access),
+					Layer.provideMerge(under),
+					Layer.provideMerge(keys),
+					Layer.provideMerge(db),
+				);
+
+				const missing = await Effect.runPromiseExit(
+					Effect.gen(function* () {
+						const dispatcher = (yield* CommandBus<any, never>()) as any;
+
+						return yield* dispatcher.dispatch({ _tag: "Nope" } as any, {
+							actor: "agent-7",
+						});
+					}).pipe(Effect.provide(withoutSealer)) as Effect.Effect<
+						any,
+						any,
+						never
+					>,
+				);
+
+				expect(missing._tag).toBe("Failure");
+				expect(String((missing as any).cause ?? missing)).toContain("sealed");
+
+				// The sealer beside the bus, not under it, still holds: the
+				// check runs at dispatch, after every layer was built.
+				const sibling = await Effect.runPromiseExit(
+					Effect.gen(function* () {
+						const dispatcher = (yield* CommandBus<any, never>()) as any;
+
+						return yield* dispatcher.dispatch({ _tag: "Nope" } as any, {
+							actor: "agent-7",
+						});
+					}).pipe(Effect.provide(siblingSealed)) as Effect.Effect<
+						any,
+						any,
+						never
+					>,
+				);
+
+				expect(String((sibling as any).cause ?? sibling)).not.toContain(
+					"sealed",
+				);
+			} finally {
+				handle.close();
+			}
+		});
 	},
 );

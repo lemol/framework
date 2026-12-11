@@ -28,7 +28,7 @@ import {
 } from "@lemol/framework/privacy-pg";
 import { Context, Effect, Layer, Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
-import { type CustomerCommand, customerWorkflows } from "../support/access";
+import type { CustomerCommand } from "../support/access";
 import {
 	customerSource,
 	evolveCustomer,
@@ -275,38 +275,146 @@ describe.skipIf(!pgAvailable).each([...pgDrivers])(
 				makePgRepository(healthConfig as any),
 			);
 
+			// A workflow that succeeds, so a dispatch that passes the
+			// preset's gates resolves to its aggregate id.
+			const pingWorkflows = {
+				Ping: {
+					model: { repositoryService: Patients },
+					runner: (command: { readonly id: string }) =>
+						Effect.succeed({
+							aggregate: { id: command.id, version: 0 },
+							events: [],
+						}),
+				},
+			} as never;
+
 			const bus = makePgCommandBusLayer({
-				workflows: customerWorkflows(Patients as never),
+				workflows: pingWorkflows,
 			}).pipe(Layer.provideMerge(repository));
 
-			const node = await pg.node(
-				bus.pipe(
-					Layer.provideMerge(repository),
-					Layer.provideMerge(layerPgAccessLog({ instance: "node-a" })),
-					Layer.provideMerge(layerPgLogSealer()),
-					Layer.provideMerge(
-						layerPrivacy(hipaa({ keepAtLeast: "6 years" })).pipe(
-							Layer.provideMerge(keys),
-						),
+			const sealed = bus.pipe(
+				Layer.provideMerge(repository),
+				Layer.provideMerge(layerPgAccessLog({ instance: "node-a" })),
+				Layer.provideMerge(layerPgLogSealer()),
+				Layer.provideMerge(
+					layerPrivacy(hipaa({ keepAtLeast: "6 years" })).pipe(
+						Layer.provideMerge(keys),
 					),
-					Layer.provideMerge(keys),
 				),
+				Layer.provideMerge(keys),
 			);
 
-			const exit = await node.run(
+			const node = await pg.node(sealed);
+
+			const refused = await node.run(
 				Effect.gen(function* () {
 					const dispatcher = yield* Bus;
 
 					return yield* dispatcher.dispatch({
-						_tag: "ChangeEmail",
-						id: "cus-1",
-						email: "a@example.org",
+						_tag: "Ping",
+						id: "pat-1",
 					} as any);
 				}).pipe(Effect.exit),
 			);
 
-			expect(exit._tag).toBe("Failure");
-			expect(String((exit as any).cause ?? exit)).toContain("actor");
+			expect(refused._tag).toBe("Failure");
+			expect(String((refused as any).cause ?? refused)).toContain(
+				"WorkflowInternalError",
+			);
+			expect(String((refused as any).cause ?? refused)).toContain("actor");
+			expect(String((refused as any).cause ?? refused)).toContain(
+				"HIPAA 45 CFR 164.312(b)",
+			);
+
+			// With an actor the dispatch passes the preset's gates and
+			// resolves to the aggregate id.
+			const id = await node.run(
+				Effect.gen(function* () {
+					const dispatcher = yield* Bus;
+
+					return yield* dispatcher.dispatch(
+						{ _tag: "Ping", id: "pat-1" } as any,
+						{ actor: "dr-7" },
+					);
+				}),
+			);
+
+			expect(id).toBe("pat-1");
+
+			await pg.closeNodes();
+		});
+
+		it("under hipaa refuses a pg dispatch without a sealer, in any build order", async () => {
+			const repository = Layer.effect(
+				Patients,
+				makePgRepository(healthConfig as any),
+			);
+
+			const pingWorkflows = {
+				Ping: {
+					model: { repositoryService: Patients },
+					runner: (command: { readonly id: string }) =>
+						Effect.succeed({
+							aggregate: { id: command.id, version: 0 },
+							events: [],
+						}),
+				},
+			} as never;
+
+			const bus = makePgCommandBusLayer({
+				workflows: pingWorkflows,
+			}).pipe(Layer.provideMerge(repository));
+
+			const privacy = layerPrivacy(hipaa({ keepAtLeast: "6 years" })).pipe(
+				Layer.provideMerge(keys),
+			);
+
+			const withoutSealer = bus.pipe(
+				Layer.provideMerge(repository),
+				Layer.provideMerge(layerPgAccessLog({ instance: "node-a" })),
+				Layer.provideMerge(privacy),
+				Layer.provideMerge(keys),
+			);
+
+			// The sealer beside the bus, not under it: build order aside, it
+			// has marked the database by the time the first command runs.
+			const siblingSealed = Layer.merge(bus, layerPgLogSealer()).pipe(
+				Layer.provideMerge(repository),
+				Layer.provideMerge(layerPgAccessLog({ instance: "node-a" })),
+				Layer.provideMerge(privacy),
+				Layer.provideMerge(keys),
+			);
+
+			const bare = await pg.node(withoutSealer);
+
+			const missing = await bare.run(
+				Effect.gen(function* () {
+					const dispatcher = yield* Bus;
+
+					return yield* dispatcher.dispatch(
+						{ _tag: "Ping", id: "pat-1" } as any,
+						{ actor: "dr-7" },
+					);
+				}).pipe(Effect.exit),
+			);
+
+			expect(missing._tag).toBe("Failure");
+			expect(String((missing as any).cause ?? missing)).toContain("sealed");
+
+			const sibling = await pg.node(siblingSealed);
+
+			const id = await sibling.run(
+				Effect.gen(function* () {
+					const dispatcher = yield* Bus;
+
+					return yield* dispatcher.dispatch(
+						{ _tag: "Ping", id: "pat-1" } as any,
+						{ actor: "dr-7" },
+					);
+				}),
+			);
+
+			expect(id).toBe("pat-1");
 
 			await pg.closeNodes();
 		});

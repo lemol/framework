@@ -81,10 +81,13 @@ const checkDispatchActor = (options?: DispatchOptions) =>
 	});
 
 /**
- * Fails the layer build where the preset's sealed log, or its recorded
- * reads, have nowhere to go: the sources are built, so the handles a preset
- * claims are known, and a sealer or an access log built under the same
- * layer has marked them by now.
+ * Fails the dispatch where the preset's sealed log, or its recorded reads,
+ * have nowhere to go. It runs at dispatch — not at layer build — so a sealer
+ * or an access log built beside the bus, in any order, has marked its
+ * database by the time the graph is built and the first command runs. Wire
+ * the sealer and the access log under the same `layerPrivacy` as the bus;
+ * a graph with no command bus is never checked — call `checkSealed` (from
+ * `PrivacySettings`) where one is required.
  */
 const checkSealedLog = Effect.flatMap(
 	Effect.serviceOption(PrivacySettings),
@@ -181,8 +184,6 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 					Effect.provide(context),
 				));
 
-			yield* checkSealedLog.pipe(Effect.provide(context));
-
 			const workflows = config.workflows as unknown as Record<
 				string,
 				AnyWorkflowDef<Command, Command, Error, R>
@@ -216,6 +217,7 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 				options?: DispatchOptions,
 			): Effect.Effect<string, BusError<Error>> =>
 				Effect.gen(function* () {
+					yield* checkSealedLog.pipe(Effect.provide(context));
 					yield* checkDispatchActor(options);
 
 					const correlationId = options?.correlationId ?? crypto.randomUUID();
@@ -453,8 +455,6 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 			const context = Context.omit(Tracer.ParentSpan)(
 				yield* Effect.context<R>(),
 			) as Context.Context<R>;
-
-			yield* checkSealedLog.pipe(Effect.provide(context));
 
 			const workflows = config.workflows as unknown as Record<
 				string,
@@ -727,6 +727,7 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 				options?: DispatchOptions,
 			): Effect.Effect<string, BusError<Error>> =>
 				Effect.gen(function* () {
+					yield* checkSealedLog.pipe(Effect.provide(context));
 					yield* checkDispatchActor(options);
 
 					const workflow = workflows[command._tag];
