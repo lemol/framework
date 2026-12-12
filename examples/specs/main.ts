@@ -3,8 +3,8 @@
  *
  *   bun examples/specs/main.ts
  *
- * Shows: given/when/then over `decide` and `evolve`, a refusal stated as the
- * outcome, the message a broken spec gives, and a projection fed the rows a
+ * Shows: given/when/then over `decide` and `evolve`, events and commands
+ * built with their schema's `make`, a refusal stated as the outcome, the message a broken spec gives, and a projection fed the rows a
  * log would have handed it, into SQLite in memory.
  */
 import { applyProjection, describePersonalData } from "@lemol/framework/core";
@@ -23,6 +23,14 @@ import {
 	formatBalances,
 } from "../bank/balances-sqlite";
 import {
+	AccountClosed,
+	AccountOpened,
+	CloseAccount,
+	Deposit,
+	Deposited,
+	OpenAccount,
+	Withdraw,
+	Withdrawn,
 	accountRepositoryConfig,
 	accountSource,
 	decideAccount,
@@ -38,55 +46,55 @@ const alice = specify(
 	"alice",
 );
 
-const opened = { _tag: "AccountOpened", id: "alice", owner: "Alice" } as const;
+const opened = AccountOpened.make({ id: "alice", owner: "Alice" });
 
 const program = Effect.gen(function* () {
 	yield* say("1. The rules, given a history and a command");
 
 	alice
 		.given([])
-		.when({ _tag: "OpenAccount", id: "alice", owner: "Alice" })
+		.when(OpenAccount.make({ id: "alice", owner: "Alice" }))
 		.thenEmits([opened]);
 
 	alice
-		.given([opened, { _tag: "Deposited", id: "alice", amount: 100n }])
-		.when({ _tag: "Withdraw", id: "alice", amount: 30n })
-		.thenEmits([{ _tag: "Withdrawn", id: "alice", amount: 30n }]);
+		.given([opened, Deposited.make({ id: "alice", amount: 100n })])
+		.when(Withdraw.make({ id: "alice", amount: 30n }))
+		.thenEmits([Withdrawn.make({ id: "alice", amount: 30n })]);
 
 	yield* say("    an open account takes deposits and withdrawals");
 
 	alice
 		.given([opened])
-		.when({ _tag: "OpenAccount", id: "alice", owner: "Alice" })
+		.when(OpenAccount.make({ id: "alice", owner: "Alice" }))
 		.thenFails({ _tag: "AccountAlreadyOpen" });
 
 	alice
 		.given([])
-		.when({ _tag: "Deposit", id: "alice", amount: 10n })
+		.when(Deposit.make({ id: "alice", amount: 10n }))
 		.thenFails({ _tag: "AccountNotOpen", id: "alice" });
 
 	alice
-		.given([opened, { _tag: "Deposited", id: "alice", amount: 20n }])
-		.when({ _tag: "Withdraw", id: "alice", amount: 30n })
+		.given([opened, Deposited.make({ id: "alice", amount: 20n })])
+		.when(Withdraw.make({ id: "alice", amount: 30n }))
 		.thenFails({ _tag: "InsufficientFunds", balance: 20n });
 
 	yield* say("    and refuses what the rules forbid");
 
-	const closed = { _tag: "AccountClosed", id: "alice" } as const;
+	const closed = AccountClosed.make({ id: "alice" });
 
 	alice
 		.given([opened])
-		.when({ _tag: "CloseAccount", id: "alice" })
+		.when(CloseAccount.make({ id: "alice" }))
 		.thenEmits([closed]);
 
 	alice
-		.given([opened, { _tag: "Deposited", id: "alice", amount: 5n }])
-		.when({ _tag: "CloseAccount", id: "alice" })
+		.given([opened, Deposited.make({ id: "alice", amount: 5n })])
+		.when(CloseAccount.make({ id: "alice" }))
 		.thenFails({ _tag: "AccountNotEmpty", balance: 5n });
 
 	alice
 		.given([opened, closed])
-		.when({ _tag: "OpenAccount", id: "alice", owner: "Alice" })
+		.when(OpenAccount.make({ id: "alice", owner: "Alice" }))
 		.thenFails({ _tag: "AccountAlreadyClosed", id: "alice" });
 
 	yield* say("    an empty account closes, and stays closed");
@@ -98,8 +106,8 @@ const program = Effect.gen(function* () {
 			try: () =>
 				alice
 					.given([opened])
-					.when({ _tag: "Deposit", id: "alice", amount: 10n })
-					.thenEmits([{ _tag: "Deposited", id: "alice", amount: 100n }]),
+					.when(Deposit.make({ id: "alice", amount: 10n }))
+					.thenEmits([Deposited.make({ id: "alice", amount: 100n })]),
 			catch: (error) => error,
 		}),
 	);
@@ -114,8 +122,8 @@ const program = Effect.gen(function* () {
 
 	const aliceLog = storedEvents(accountSource, "alice", [
 		opened,
-		{ _tag: "Deposited", id: "alice", amount: 100n },
-		{ _tag: "Withdrawn", id: "alice", amount: 30n },
+		Deposited.make({ id: "alice", amount: 100n }),
+		Withdrawn.make({ id: "alice", amount: 30n }),
 	]);
 
 	// A second account, after the first in the same log.
@@ -123,8 +131,8 @@ const program = Effect.gen(function* () {
 		accountSource,
 		"bob",
 		[
-			{ _tag: "AccountOpened", id: "bob", owner: "Bob" },
-			{ _tag: "Deposited", id: "bob", amount: 30n },
+			AccountOpened.make({ id: "bob", owner: "Bob" }),
+			Deposited.make({ id: "bob", amount: 30n }),
 		],
 		{ after: aliceLog },
 	);

@@ -133,7 +133,7 @@ export const decideAccount = (
 		return state.open
 			? Result.fail({ _tag: "AccountAlreadyOpen" })
 			: Result.succeed([
-					{ _tag: "AccountOpened", id: command.id, owner: command.owner },
+					AccountOpened.make({ id: command.id, owner: command.owner }),
 				]);
 	}
 
@@ -141,20 +141,20 @@ export const decideAccount = (
 
 	if (command._tag === "CloseAccount") {
 		return state.balance === 0n
-			? Result.succeed([{ _tag: "AccountClosed", id: state.id }])
+			? Result.succeed([AccountClosed.make({ id: state.id })])
 			: Result.fail({ _tag: "AccountNotEmpty", balance: state.balance });
 	}
 
 	if (command._tag === "Deposit") {
 		return Result.succeed([
-			{ _tag: "Deposited", id: state.id, amount: command.amount },
+			Deposited.make({ id: state.id, amount: command.amount }),
 		]);
 	}
 
 	return state.balance < command.amount
 		? Result.fail({ _tag: "InsufficientFunds", balance: state.balance })
 		: Result.succeed([
-				{ _tag: "Withdrawn", id: state.id, amount: command.amount },
+				Withdrawn.make({ id: state.id, amount: command.amount }),
 			]);
 };
 
@@ -223,22 +223,17 @@ export const accountWorkflows = <
 					: loaded;
 
 				const events = yield* Effect.fromResult(
-					decideAccount(aggregate.state, {
-						_tag: "Withdraw",
-						id: command.from,
-						amount: command.amount,
-					}),
+					decideAccount(
+						aggregate.state,
+						Withdraw.make({ id: command.from, amount: command.amount }),
+					),
 				);
 
 				return {
 					aggregate,
 					events,
 					nextCommands: [
-						{
-							_tag: "Deposit",
-							id: command.to,
-							amount: command.amount,
-						} as const,
+						Deposit.make({ id: command.to, amount: command.amount }),
 					],
 				};
 			}),

@@ -324,15 +324,21 @@ import { specify, storedEvents } from "@lemol/framework/testing";
 const account = specify({ ...accountRepositoryConfig, decide }, "acc-1");
 
 account
-	.given([{ _tag: "AccountOpened", id: "acc-1" }])
-	.when({ _tag: "Deposit", id: "acc-1", amount: 10n })
-	.thenEmits([{ _tag: "Deposited", id: "acc-1", amount: 10n }]);
+	.given([AccountOpened.make({ id: "acc-1" })])
+	.when(Deposit.make({ id: "acc-1", amount: 10n }))
+	.thenEmits([Deposited.make({ id: "acc-1", amount: 10n })]);
 
 account
 	.given([])
-	.when({ _tag: "Deposit", id: "acc-1", amount: 10n })
+	.when(Deposit.make({ id: "acc-1", amount: 10n }))
 	.thenFails({ _tag: "AccountNotOpen", id: "acc-1" });
 ```
+
+`AccountOpened.make` is the constructor `Schema.TaggedStruct` gives every
+event and command: it fills in `_tag`, checks the value against the schema and
+throws when it does not hold. What it returns is a plain object, equal to the
+literal `{ _tag: "AccountOpened", id: "acc-1" }`, so the two can be mixed. A
+refusal declared as a plain type has no constructor and stays a literal.
 
 `given` is folded with `evolve` from `initial(id)`, then `decide` answers the
 command; leave the id out when `initial` takes none. `thenEmits` and `thenFails`
@@ -355,8 +361,8 @@ so it can be fed through `applyProjection` with no log:
 
 ```ts
 const log = storedEvents(accountSource, "acc-1", [
-	{ _tag: "AccountOpened", id: "acc-1" },
-	{ _tag: "Deposited", id: "acc-1", amount: 10n },
+	AccountOpened.make({ id: "acc-1" }),
+	Deposited.make({ id: "acc-1", amount: 10n }),
 ]);
 
 yield* Effect.forEach(log, (stored) => applyProjection(balances, stored));
