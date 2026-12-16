@@ -178,7 +178,9 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 
 					yield* writeCounters(1, 7);
 
-					const first = yield* each.sealNow;
+					// catchUp seals whole batches only, so the first five seal
+					// as one however the horizon moves; sealNow seals the rest.
+					const first = [...(yield* each.catchUp), ...(yield* each.sealNow)];
 					const empty = yield* each.sealNow;
 
 					yield* writeCounters(1, 1, "later");
@@ -198,6 +200,8 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 			});
 		});
 
+		// The retry waits out a transaction open anywhere in the database, so
+		// this allows time for another run's to clear.
 		it("seals nothing until N events are there, then step seals once", async () => {
 			const { sealer } = sealsOf();
 
@@ -211,10 +215,16 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 
 					yield* writeCounters(1, 1, "fifth");
 
-					const due = yield* eventually(
-						each.step,
-						(seal) => seal !== undefined,
-					);
+					// Another transaction anywhere in the database can hold the
+					// horizon back for seconds, so retry until the fifth event
+					// is final. The usual run seals on the first step.
+					const deadline = Date.now() + 20_000;
+
+					let due: Seal | undefined;
+
+					while (due === undefined && Date.now() < deadline) {
+						due = yield* eventually(each.step, (seal) => seal !== undefined);
+					}
 
 					return { early, due };
 				}),
@@ -222,7 +232,7 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 
 			expect(out.early).toBeUndefined();
 			expect(out.due?.eventCount).toBe(5);
-		});
+		}, 30_000);
 
 		it("three nodes sealing at once make one chain of seals", async () => {
 			await pg.run(writeCounters(5, 6));
@@ -1294,6 +1304,9 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 
 					const sealer = yield* makePgLogSealer({ every: 5, sign: key });
 
+					// catchUp waits until both accesses are final, so sealNow
+					// seals them in one seal however the horizon moved.
+					yield* sealer.catchUp;
 					yield* sealer.sealNow;
 
 					const rows = yield* accessRows;
@@ -1325,6 +1338,11 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 					yield* writeAccesses(2);
 
 					const sealer = yield* makePgLogSealer({ every: 5, sign: key });
+
+					// catchUp waits until both accesses are final, so the
+					// forced seal covers them together however the horizon moved.
+					yield* sealer.catchUp;
+
 					const sealed = yield* sealer.sealNow;
 					const empty = yield* sealer.sealNow;
 					const report = yield* verifyPgLog({ verifier: key });
@@ -1711,6 +1729,9 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 							}),
 					});
 
+					// catchUp waits until both accesses are final and seals
+					// them as one whole batch, so the tamper lands in seal 1.
+					yield* sealer.catchUp;
 					yield* sealer.sealNow;
 
 					const rows = yield* accessRows;
@@ -1895,10 +1916,20 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 					yield* writeAccesses(14);
 
 					const sealer = yield* makePgLogSealer({ every: 4, sign: key });
-					const first = yield* eventually(
-						sealer.step,
-						(seal) => seal !== undefined,
-					);
+
+					// Another transaction anywhere in the database can hold the
+					// horizon back for seconds, so retry until the first four
+					// accesses are final. The usual run seals on the first step.
+					const deadline = Date.now() + 20_000;
+
+					let first: Seal | undefined;
+
+					while (first === undefined && Date.now() < deadline) {
+						first = yield* eventually(
+							sealer.step,
+							(seal) => seal !== undefined,
+						);
+					}
 
 					const caughtUp = yield* sealer.catchUp;
 					const flushed = yield* sealer.sealNow;
@@ -1911,10 +1942,16 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 					yield* writeCounters(1, 2, "a");
 					yield* writeAccesses(2);
 
+					// catchUp waits until the new rows are final, so each
+					// forced seal below covers its rows in one seal.
+					yield* sealer.catchUp;
+
 					const eventSeal = yield* sealer.sealNow;
 
 					yield* writeCounters(1, 2, "b");
 					yield* writeAccesses(2);
+
+					yield* sealer.catchUp;
 					yield* sealer.sealNow;
 
 					const anchoredByPos = yield* verifyPgLog({
@@ -2031,8 +2068,9 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 		}, 30_000);
 
 		// A transaction open anywhere in the database holds the horizon back for
-		// seconds; the window outlasts it. It still stops at five seals, so the
-		// usual run stays fast.
+		// seconds; the window outlasts it. The writers stop at 2000 either way,
+		// so a long hold cannot pile up more backlog than the seals drain. It
+		// still stops at five seals, so the usual run stays fast.
 		it("seals access records steadily under sustained concurrent writers", async () => {
 			await pg.run(installPgSubjectAccess());
 
@@ -2046,7 +2084,7 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 					Effect.gen(function* () {
 						const log = layerPgAccessLog();
 
-						while (isRunning()) {
+						while (isRunning() && written < 2000) {
 							yield* withAccess(
 								{ actor: `worker-${worker}`, purpose: "treatment" },
 								recordAccess(`pat-${worker}`, {
