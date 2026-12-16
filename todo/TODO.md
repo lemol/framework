@@ -16,8 +16,6 @@
 
 ## Audit and integrity
 
-- [ ] [54 - The sealer's test waits for the fifth event before it steps](./audit-and-integrity/54-the-sealer-s-test-waits-for-the-fifth-event-before-it-steps.md)
-
 ## Triage
 
 - [ ] [55 - The installed personal-data skill's example paths are checked](./triage/55-the-installed-personal-data-skill-s-example-paths-are.md)
