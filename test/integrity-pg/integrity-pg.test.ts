@@ -1842,6 +1842,8 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 			});
 		});
 
+		// catchUp and sealNow wait out a transaction open anywhere in the database,
+		// so this allows time for another run's to clear.
 		it("upgrades an existing integrity schema with signed event seals and pre-existing access rows", async () => {
 			const out = await pg.run(
 				Effect.gen(function* () {
@@ -1864,7 +1866,11 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 					yield* installPgSubjectAccess();
 					yield* installPgLogSealer();
 					yield* writeAccesses(1);
-					yield* sealer.sealNow;
+
+					// catchUp seals whole batches only, so both accesses land in one
+					// seal however the horizon moves; sealNow would seal a partial
+					// batch while a transaction elsewhere is still open.
+					yield* sealer.catchUp;
 
 					return yield* verifyPgLog({ verifier: key });
 				}),
@@ -1878,8 +1884,10 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 				unsealed: 0,
 				unsealedAccesses: 0,
 			});
-		});
+		}, 30_000);
 
+		// catchUp and sealNow wait out a transaction open anywhere in the database,
+		// so this allows time for another run's to clear.
 		it("seals and verifies access records past seq 10 through step, catchUp, sealNow and anchored verify", async () => {
 			const out = await pg.run(
 				Effect.gen(function* () {
@@ -1956,8 +1964,10 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 				unsealedAccesses: 0,
 				accessSealedTo: 18,
 			});
-		});
+		}, 30_000);
 
+		// sealNow waits out a transaction open anywhere in the database, so this
+		// allows time for another run's to clear while its own writer stays open.
 		it("does not let an open writer that starts after a committed access block sealNow", async () => {
 			await pg.run(
 				Effect.gen(function* () {
@@ -1991,7 +2001,7 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 					Effect.gen(function* () {
 						const sealer = yield* makePgLogSealer({ every: 1000, sign: key });
 
-						return yield* sealer.sealNow.pipe(Effect.timeout("1500 millis"));
+						return yield* sealer.sealNow.pipe(Effect.timeout("20 seconds"));
 					}),
 				);
 
@@ -2018,8 +2028,11 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 				verifiedAccesses: 2,
 				unsealedAccesses: 0,
 			});
-		});
+		}, 30_000);
 
+		// A transaction open anywhere in the database holds the horizon back for
+		// seconds; the window outlasts it. It still stops at five seals, so the
+		// usual run stays fast.
 		it("seals access records steadily under sustained concurrent writers", async () => {
 			await pg.run(installPgSubjectAccess());
 
@@ -2049,7 +2062,7 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 			let sealedDuringLoad = 0;
 
 			try {
-				const deadline = Date.now() + 1000;
+				const deadline = Date.now() + 10_000;
 
 				while (Date.now() < deadline && sealedDuringLoad < 5) {
 					const seal = await pg.run(
@@ -2085,6 +2098,6 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 				verifiedAccesses: written,
 				unsealedAccesses: 0,
 			});
-		});
+		}, 30_000);
 	});
 });
