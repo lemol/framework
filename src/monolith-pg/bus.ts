@@ -735,6 +735,12 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 						}),
 					);
 
+					// A repeat stored nothing: the dispatch it repeats did.
+					yield* Effect.annotateCurrentSpan(
+						SpanAttributes.eventCount,
+						outcome.repeated ? 0 : state.events.length,
+					);
+
 					if (outcome.repeated) return outcome.id;
 
 					// A caller's transaction may still roll back, and run again.

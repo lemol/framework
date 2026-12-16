@@ -43,6 +43,14 @@ export type RecordedModel = InspectedModel & {
 	readonly state?: Schema.Top | undefined;
 };
 
+/**
+ * A dispatch as its span tells it: an accepted one says how many events it
+ * stored, cascades included, and the recording finds which.
+ */
+export type RecordableDispatch = RecordedDispatch & {
+	readonly stored?: number | undefined;
+};
+
 /** One request of the erasure ledger, as a store lists it. */
 export interface RecordableRequest {
 	readonly subject: string;
@@ -152,7 +160,7 @@ export interface RecordingInput {
 	 * events of large aggregates is mostly states.
 	 */
 	readonly states?: boolean | undefined;
-	readonly dispatches?: ReadonlyArray<RecordedDispatch> | undefined;
+	readonly dispatches?: ReadonlyArray<RecordableDispatch> | undefined;
 	readonly consumers?:
 		| ReadonlyArray<Omit<RecordedConsumer, "kind" | "at">>
 		| undefined;
@@ -342,30 +350,41 @@ const privacyOf = (stored: RecordableEvent): RecordedPrivacy | undefined => {
 };
 
 /**
- * A dispatch recorded from its span knows its command and its correlation
- * id, not what it stored: the events that carry its correlation id are its
- * own. Its time is the tracer's, not the clock that stamped the events, so
- * the two are never compared.
+ * A dispatch recorded from its span knows its correlation id and how many
+ * events it stored, not which. Its events are the first that many of its
+ * correlation's that no dispatch before it took: dispatches that share an id,
+ * a chain or a repeat, each take their own, in the order they ran. Its time
+ * is the tracer's, not the clock that stamped the events, so the two are
+ * never compared.
  */
-const linkDispatch = (
-	dispatch: RecordedDispatch,
+const linkDispatches = (
+	dispatches: ReadonlyArray<RecordableDispatch>,
 	events: ReadonlyArray<RecordedEvent>,
-): RecordedDispatch => {
-	if (dispatch.outcome.status !== "accepted") return dispatch;
+): ReadonlyArray<RecordedDispatch> => {
+	const taken = new Set<number>();
 
-	if (dispatch.outcome.events.length > 0) return dispatch;
+	return dispatches.map(({ stored, ...dispatch }) => {
+		if (dispatch.outcome.status !== "accepted") return dispatch;
 
-	if (dispatch.correlationId === undefined) return dispatch;
+		if (dispatch.outcome.events.length > 0) return dispatch;
 
-	return {
-		...dispatch,
-		outcome: {
-			status: "accepted",
-			events: events
-				.filter((event) => event.correlationId === dispatch.correlationId)
-				.map((event) => event.position),
-		},
-	};
+		if (dispatch.correlationId === undefined || stored === undefined) {
+			return dispatch;
+		}
+
+		const own = events
+			.filter(
+				(event) =>
+					event.correlationId === dispatch.correlationId &&
+					!taken.has(event.position),
+			)
+			.slice(0, stored)
+			.map((event) => event.position);
+
+		for (const position of own) taken.add(position);
+
+		return { ...dispatch, outcome: { status: "accepted", events: own } };
+	});
 };
 
 /** The order entries of one instant are told in: the log first. */
@@ -622,9 +641,7 @@ export const buildRecording = (input: RecordingInput): Recording => {
 	);
 
 	entries.push(
-		...(input.dispatches ?? []).map((dispatch) =>
-			linkDispatch(dispatch, stored),
-		),
+		...linkDispatches(input.dispatches ?? [], stored),
 		...(input.spans ?? []),
 		...(input.privacy ?? []).filter((each) => concerns(each.subject)),
 		...(input.messages ?? []),

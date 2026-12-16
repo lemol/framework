@@ -1,7 +1,8 @@
 import { SpanAttributes, Spans } from "@lemol/framework/core";
 import { Cause, Exit, Layer, Predicate, Tracer } from "effect";
-import type { RecordedDispatch, RecordedSpan } from "./contract";
+import type { RecordedSpan } from "./contract";
 import { tagOf } from "./decisions";
+import type { RecordableDispatch } from "./recording";
 
 /** Collects the framework's spans as a run makes them. */
 export interface SpanRecorder {
@@ -14,7 +15,7 @@ export interface SpanRecorder {
 	 * tag — the one thing a recording holds that the log cannot, since a
 	 * refusal stores nothing.
 	 */
-	readonly dispatches: () => ReadonlyArray<RecordedDispatch>;
+	readonly dispatches: () => ReadonlyArray<RecordableDispatch>;
 	readonly clear: () => void;
 }
 
@@ -96,12 +97,12 @@ export const makeSpanRecorder = (): SpanRecorder => {
 		});
 	};
 
-	const dispatches = (): ReadonlyArray<RecordedDispatch> =>
+	const dispatches = (): ReadonlyArray<RecordableDispatch> =>
 		ended()
 			.filter(
 				({ span }) => span.name === Spans.dispatch && !hasDispatchAbove(span),
 			)
-			.map(({ span, status }): RecordedDispatch => {
+			.map(({ span, status }): RecordableDispatch => {
 				const command = String(
 					span.attributes.get(SpanAttributes.command) ?? "command",
 				);
@@ -118,7 +119,13 @@ export const makeSpanRecorder = (): SpanRecorder => {
 				};
 
 				if (Exit.isSuccess(status.exit)) {
-					return { ...base, outcome: { status: "accepted", events: [] } };
+					const stored = span.attributes.get(SpanAttributes.eventCount);
+
+					return {
+						...base,
+						outcome: { status: "accepted", events: [] },
+						...(Predicate.isNumber(stored) ? { stored } : {}),
+					};
 				}
 
 				const error = Cause.squash(status.exit.cause);

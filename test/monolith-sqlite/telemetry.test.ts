@@ -129,6 +129,7 @@ describe.each(sqliteDrivers)("telemetry on %s", (_name, open, layer) => {
 
 		expect(dispatch?.attributes.get("command")).toBe("Increment");
 		expect(dispatch?.attributes.get("correlation.id")).toBe("c-1");
+		expect(dispatch?.attributes.get("event.count")).toBe(1);
 		expect(load?.attributes.get("aggregate.type")).toBe("Counter");
 		expect(load?.attributes.get("aggregate.id")).toBe("a");
 		expect(append?.attributes.get("event.count")).toBe(1);
@@ -392,6 +393,7 @@ describe.each(sqliteDrivers)("telemetry on %s", (_name, open, layer) => {
 
 		expect(dispatch?.attributes.get("command")).toBe("Increment");
 		expect(dispatch?.attributes.get("correlation.id")).toBe("c-1");
+		expect(dispatch?.attributes.get("event.count")).toBe(1);
 		expect(load?.attributes.get("aggregate.type")).toBe("Counter");
 		expect(telemetry.within(load!, dispatch!)).toBe(true);
 		expect(telemetry.within(commit!, dispatch!)).toBe(true);

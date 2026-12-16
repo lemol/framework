@@ -1912,7 +1912,7 @@ nothing. The names are exported from `@lemol/framework/core` as `Spans`,
 
 | Span | Attributes | Recorded by |
 | --- | --- | --- |
-| `CommandBus.dispatch` | `command`, `correlation.id` | every bus, around the whole dispatch and its retries; `correlation.id` is the one its events carry |
+| `CommandBus.dispatch` | `command`, `correlation.id`, `event.count` | every bus, around the whole dispatch and its retries; `correlation.id` is the one its events carry, `event.count` how many it stored, cascades included (0 for a repeat) |
 | `CommandBus.commit` | `statement.count` | the batch bus, committing on D1 or another asynchronous SQLite |
 | `Repository.load` | `aggregate.type`, `aggregate.id` | every repository |
 | `Repository.append` | `aggregate.type`, `aggregate.id`, `aggregate.version`, `event.count` | every repository; `aggregate.version` is the expected one |

@@ -141,6 +141,41 @@ describe("buildRecording", () => {
 		expect(decodeRecording(JSON.parse(text))).toEqual(recording);
 	});
 
+	it("gives a dispatch as many of its correlation's events as it stored, and a repeat none", () => {
+		const dispatch = (id: string, stored: number) => ({
+			kind: "dispatch" as const,
+			id,
+			at: at(1).toISOString(),
+			command: "Admit",
+			correlationId: "c1",
+			outcome: { status: "accepted" as const, events: [] },
+			stored,
+		});
+
+		const recording = buildRecording({
+			system: "ward",
+			sources: [visits],
+			events: [stored(1, { payload: visit }), stored(2, { payload: visit })],
+			dispatches: [
+				dispatch("first", 1),
+				dispatch("repeat", 0),
+				dispatch("next", 1),
+			],
+			recordedAt: at(30),
+		});
+
+		const linked = recording.entries.flatMap((entry) =>
+			entry.kind === "dispatch" ? [entry] : [],
+		);
+
+		expect(linked.map((entry) => entry.outcome)).toEqual([
+			{ status: "accepted", events: [1] },
+			{ status: "accepted", events: [] },
+			{ status: "accepted", events: [2] },
+		]);
+		expect(linked.some((entry) => "stored" in entry)).toBe(false);
+	});
+
 	it("reads a forgotten subject's values as erased, and its marker as an operation", () => {
 		const recording = buildRecording({
 			system: "ward",
@@ -602,6 +637,46 @@ describe("exportRecording on SQLite", () => {
 
 			expect(outcomes).toEqual([[1], [2], [3], [4, 5]]);
 		}
+	});
+
+	it("links each dispatch of one chain to what it stored, not the chain's", async () => {
+		const recorder = makeSpanRecorder();
+
+		const recording = await Effect.runPromise(
+			Effect.gen(function* () {
+				const bus = yield* Effect.service(Bus);
+
+				yield* bus.dispatch(
+					{ _tag: "OpenAccount", id: "ana", owner: "Ana" },
+					{ correlationId: "chain" },
+				);
+				yield* bus.dispatch(
+					{ _tag: "Deposit", id: "ana", amount: 50n },
+					{ correlationId: "chain", causationId: "evt-1" },
+				);
+				yield* bus.dispatch(
+					{ _tag: "Deposit", id: "ana", amount: 20n },
+					{ correlationId: "chain", causationId: "evt-2" },
+				);
+
+				return yield* exportRecording({
+					system: "bank",
+					sources: [accountSource],
+					models: { Account: model },
+					dispatches: recorder.dispatches(),
+				});
+			}).pipe(Effect.provide(bank()), Effect.provide(recorder.layer)),
+		);
+
+		const outcomes = recording.entries.flatMap((entry) =>
+			entry.kind === "dispatch" ? [entry.outcome] : [],
+		);
+
+		expect(outcomes).toEqual([
+			{ status: "accepted", events: [1] },
+			{ status: "accepted", events: [2] },
+			{ status: "accepted", events: [3] },
+		]);
 	});
 
 	it("derives the decisions the run made, by phase", async () => {

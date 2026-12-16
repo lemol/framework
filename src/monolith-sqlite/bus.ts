@@ -418,6 +418,10 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 						}
 					}
 
+					yield* Effect.annotateCurrentSpan(
+						SpanAttributes.eventCount,
+						allEvents.length,
+					);
 					yield* countAppended(appended);
 
 					if (allEvents.length) {
@@ -708,6 +712,10 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 			/** Runs post-commit work once the dispatch's transaction is durable. */
 			const afterCommit = (state: DispatchState<R>): Effect.Effect<void> =>
 				Effect.gen(function* () {
+					yield* Effect.annotateCurrentSpan(
+						SpanAttributes.eventCount,
+						state.events.length,
+					);
 					yield* countAppended(state.appended);
 
 					if (state.events.length > 0) {

@@ -145,6 +145,7 @@ describe.skipIf(!pgAvailable)("telemetry on Postgres", () => {
 
 		expect(dispatch?.attributes.get("command")).toBe("Increment");
 		expect(dispatch?.attributes.get("correlation.id")).toBe("c-1");
+		expect(dispatch?.attributes.get("event.count")).toBe(1);
 		expect(load?.attributes.get("aggregate.type")).toBe("Counter");
 		expect(load?.attributes.get("aggregate.id")).toBe(id);
 		expect(append?.attributes.get("event.count")).toBe(1);
@@ -171,6 +172,36 @@ describe.skipIf(!pgAvailable)("telemetry on Postgres", () => {
 		expect(
 			telemetry.value("framework_dispatch_retries", { command: "Increment" }),
 		).toBe(0);
+	});
+
+	it("counts on a dispatch's span what it stored, and nothing for a repeat", async () => {
+		const telemetry = makeTelemetry();
+		const id = `c-${crypto.randomUUID()}`;
+		const key = `k-${crypto.randomUUID()}`;
+
+		const app = makePgCommandBusLayer({
+			workflows: counterWorkflows(Repository),
+		}).pipe(
+			Layer.provideMerge(
+				Layer.effect(Repository, makePgRepository(counterConfig)),
+			),
+		);
+
+		await pg.run(
+			Effect.gen(function* () {
+				const bus = yield* Effect.service(Bus);
+				const increment = { _tag: "Increment", id, amount: 2n } as const;
+
+				yield* bus.dispatch(increment, { idempotencyKey: key });
+				yield* bus.dispatch(increment, { idempotencyKey: key });
+			}).pipe(Effect.provide(app), Effect.provide(telemetry.layer)),
+		);
+
+		expect(
+			telemetry
+				.named(Spans.dispatch)
+				.map((span) => span.attributes.get("event.count")),
+		).toEqual([1, 0]);
 	});
 
 	it("traces a subscription's batches, and counts what it handled, failed and parked", async () => {
