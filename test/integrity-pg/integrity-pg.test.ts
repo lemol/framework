@@ -51,6 +51,7 @@ import {
 	metadata as customerMetadata,
 	registered,
 } from "../support/customer";
+import { eventually } from "../support/eventually";
 import { type PgFixture, makePgFixture, pgAvailable } from "../support/pg";
 import { wrapLayer } from "../support/subject-keys-suite";
 
@@ -210,7 +211,10 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 
 					yield* writeCounters(1, 1, "fifth");
 
-					const due = yield* each.step;
+					const due = yield* eventually(
+						each.step,
+						(seal) => seal !== undefined,
+					);
 
 					return { early, due };
 				}),
@@ -1883,7 +1887,11 @@ describe.skipIf(!pgAvailable)("integrity on Postgres", () => {
 					yield* writeAccesses(14);
 
 					const sealer = yield* makePgLogSealer({ every: 4, sign: key });
-					const first = yield* sealer.step;
+					const first = yield* eventually(
+						sealer.step,
+						(seal) => seal !== undefined,
+					);
+
 					const caughtUp = yield* sealer.catchUp;
 					const flushed = yield* sealer.sealNow;
 					const full = yield* verifyPgLog({ verifier: key });
