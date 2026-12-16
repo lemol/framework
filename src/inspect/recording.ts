@@ -342,9 +342,10 @@ const privacyOf = (stored: RecordableEvent): RecordedPrivacy | undefined => {
 };
 
 /**
- * A dispatch recorded from its span knows its command and its window, not
- * what it stored: the events of that command inside the window are its own,
- * and with them its correlation id.
+ * A dispatch recorded from its span knows its command and its correlation
+ * id, not what it stored: the events that carry its correlation id are its
+ * own. Its time is the tracer's, not the clock that stamped the events, so
+ * the two are never compared.
  */
 const linkDispatch = (
 	dispatch: RecordedDispatch,
@@ -354,31 +355,15 @@ const linkDispatch = (
 
 	if (dispatch.outcome.events.length > 0) return dispatch;
 
-	const from = Date.parse(dispatch.at);
-	const to = from + (dispatch.durationMs ?? 0) + 1;
-
-	const first = events.find((event) => {
-		const at = Date.parse(event.at);
-
-		return (
-			at >= Math.floor(from) &&
-			at <= to &&
-			event.causationId === dispatch.command
-		);
-	});
-
-	if (first === undefined) return dispatch;
-
-	const own = events.filter(
-		(event) => event.correlationId === first.correlationId,
-	);
+	if (dispatch.correlationId === undefined) return dispatch;
 
 	return {
 		...dispatch,
-		correlationId: dispatch.correlationId ?? first.correlationId,
 		outcome: {
 			status: "accepted",
-			events: own.map((event) => event.position),
+			events: events
+				.filter((event) => event.correlationId === dispatch.correlationId)
+				.map((event) => event.position),
 		},
 	};
 };

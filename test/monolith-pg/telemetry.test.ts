@@ -101,7 +101,10 @@ describe.skipIf(!pgAvailable)("telemetry on Postgres", () => {
 				const sql = yield* SqlClient;
 				const bus = yield* Effect.service(Bus);
 
-				yield* bus.dispatch({ _tag: "Increment", id, amount: 2n });
+				yield* bus.dispatch(
+					{ _tag: "Increment", id, amount: 2n },
+					{ correlationId: "c-1" },
+				);
 
 				const conflict = yield* Effect.flip(
 					bus.dispatch({ _tag: "Stale", id }),
@@ -141,6 +144,7 @@ describe.skipIf(!pgAvailable)("telemetry on Postgres", () => {
 		const [handle] = telemetry.named(Spans.handle);
 
 		expect(dispatch?.attributes.get("command")).toBe("Increment");
+		expect(dispatch?.attributes.get("correlation.id")).toBe("c-1");
 		expect(load?.attributes.get("aggregate.type")).toBe("Counter");
 		expect(load?.attributes.get("aggregate.id")).toBe(id);
 		expect(append?.attributes.get("event.count")).toBe(1);

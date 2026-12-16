@@ -105,7 +105,10 @@ describe.each(sqliteDrivers)("telemetry on %s", (_name, open, layer) => {
 			Effect.gen(function* () {
 				const bus = yield* Effect.service(Bus);
 
-				yield* bus.dispatch({ _tag: "Increment", id: "a", amount: 2n });
+				yield* bus.dispatch(
+					{ _tag: "Increment", id: "a", amount: 2n },
+					{ correlationId: "c-1" },
+				);
 
 				return yield* Effect.flip(bus.dispatch({ _tag: "Stale", id: "a" }));
 			}).pipe(
@@ -125,6 +128,7 @@ describe.each(sqliteDrivers)("telemetry on %s", (_name, open, layer) => {
 		const [append] = telemetry.named(Spans.append);
 
 		expect(dispatch?.attributes.get("command")).toBe("Increment");
+		expect(dispatch?.attributes.get("correlation.id")).toBe("c-1");
 		expect(load?.attributes.get("aggregate.type")).toBe("Counter");
 		expect(load?.attributes.get("aggregate.id")).toBe("a");
 		expect(append?.attributes.get("event.count")).toBe(1);
@@ -355,7 +359,10 @@ describe.each(sqliteDrivers)("telemetry on %s", (_name, open, layer) => {
 			Effect.gen(function* () {
 				const bus = yield* Effect.service(Bus);
 
-				yield* bus.dispatch({ _tag: "Increment", id: "a", amount: 2n });
+				yield* bus.dispatch(
+					{ _tag: "Increment", id: "a", amount: 2n },
+					{ correlationId: "c-1" },
+				);
 
 				const refused = yield* Effect.flip(
 					bus.dispatch({ _tag: "Stale", id: "a" }),
@@ -384,6 +391,7 @@ describe.each(sqliteDrivers)("telemetry on %s", (_name, open, layer) => {
 		const [step] = telemetry.named(Spans.step);
 
 		expect(dispatch?.attributes.get("command")).toBe("Increment");
+		expect(dispatch?.attributes.get("correlation.id")).toBe("c-1");
 		expect(load?.attributes.get("aggregate.type")).toBe("Counter");
 		expect(telemetry.within(load!, dispatch!)).toBe(true);
 		expect(telemetry.within(commit!, dispatch!)).toBe(true);

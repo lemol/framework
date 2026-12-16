@@ -356,6 +356,10 @@ export function makeBatchCommandBusLayer<Command extends Tagged, Error, R>(
 						);
 					};
 
+					yield* Effect.annotateCurrentSpan(
+						SpanAttributes.correlationId,
+						correlationId,
+					);
 					yield* run(root, true);
 
 					if (allEvents.length && config.checkpointStatement) {
@@ -742,6 +746,11 @@ export function makeCommandBusLayer<Command extends Tagged, Error, R>(
 						appended: new Map(),
 						postCommit: [],
 					};
+
+					yield* Effect.annotateCurrentSpan(
+						SpanAttributes.correlationId,
+						state.correlationId,
+					);
 
 					// The fiber's own context: its tracer, its current span and its
 					// metrics, which a bare `runSync` would leave behind.

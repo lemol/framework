@@ -38,6 +38,7 @@ export const Spans = {
 /** The span attributes, by the same key on every store. */
 export const SpanAttributes = {
 	command: "command",
+	correlationId: "correlation.id",
 	aggregateType: "aggregate.type",
 	aggregateId: "aggregate.id",
 	aggregateVersion: "aggregate.version",

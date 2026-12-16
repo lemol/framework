@@ -106,11 +106,14 @@ export const makeSpanRecorder = (): SpanRecorder => {
 					span.attributes.get(SpanAttributes.command) ?? "command",
 				);
 
+				const correlationId = span.attributes.get(SpanAttributes.correlationId);
+
 				const base = {
 					kind: "dispatch" as const,
 					id: span.spanId,
 					at: new Date(millis(status.startTime)).toISOString(),
 					command,
+					...(Predicate.isString(correlationId) ? { correlationId } : {}),
 					durationMs: millis(status.endTime - status.startTime),
 				};
 

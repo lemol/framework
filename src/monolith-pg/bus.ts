@@ -700,6 +700,12 @@ export function makePgCommandBusLayer<Command extends Tagged, Error, R>(
 						skipping: new Set(),
 					};
 
+					// A retry's id replaces the one before: its events carry it.
+					yield* Effect.annotateCurrentSpan(
+						SpanAttributes.correlationId,
+						state.correlationId,
+					);
+
 					const key = options?.idempotencyKey;
 
 					const outcome = yield* transactional(sql)(

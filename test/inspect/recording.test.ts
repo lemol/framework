@@ -498,8 +498,12 @@ describe("an event of a source nobody described", () => {
 });
 
 describe("exportRecording on SQLite", () => {
-	const run = (clear: boolean) => {
+	/** `skewMs` moves the spans' clock against the one that stamps the events. */
+	const run = (clear: boolean, skewMs = 0) => {
 		const recorder = makeSpanRecorder();
+
+		const skewed = (at: string) =>
+			new Date(Date.parse(at) + skewMs).toISOString();
 
 		return Effect.runPromise(
 			Effect.gen(function* () {
@@ -525,7 +529,9 @@ describe("exportRecording on SQLite", () => {
 					system: "bank",
 					sources: [accountSource],
 					models: { Account: model },
-					dispatches: recorder.dispatches(),
+					dispatches: recorder
+						.dispatches()
+						.map((dispatch) => ({ ...dispatch, at: skewed(dispatch.at) })),
 					spans: recorder.spans(),
 					...(clear
 						? { clear: { actor: "auditor", purpose: "inspection" } }
@@ -582,6 +588,20 @@ describe("exportRecording on SQLite", () => {
 		expect(decodeRecording(JSON.parse(JSON.stringify(recording)))).toEqual(
 			recording,
 		);
+	});
+
+	it("links each dispatch to what it stored whatever the span's clock says", async () => {
+		for (const skewMs of [-5, 5]) {
+			const { recording } = await run(false, skewMs);
+
+			const outcomes = recording.entries.flatMap((entry) =>
+				entry.kind === "dispatch" && entry.outcome.status === "accepted"
+					? [entry.outcome.events]
+					: [],
+			);
+
+			expect(outcomes).toEqual([[1], [2], [3], [4, 5]]);
+		}
 	});
 
 	it("derives the decisions the run made, by phase", async () => {
