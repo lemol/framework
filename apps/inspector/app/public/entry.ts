@@ -26,3 +26,10 @@ const app = run({
 void app.ready();
 
 enhanceEveryPage(document);
+
+if (import.meta.hot) {
+	import.meta.hot.on("server:update", async () => {
+		await app.ready();
+		await app.frames.top.reload();
+	});
+}

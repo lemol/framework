@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAssetServer } from "remix/assets";
 import { loadConfig } from "remix/cli";
+import { componentHmr } from "remix/component-hmr/assets";
 
 const config = await loadConfig(path.resolve(import.meta.dirname, ".."));
 
@@ -28,6 +29,15 @@ const remixDir = path.dirname(
 
 const bunStoreDir = path.resolve(remixDir, "../../..");
 
+const hmr =
+	isDevelopment && process.env["REMIX_BUN_HMR"] === "1"
+		? {
+				channel: async () =>
+					(await import("remix/bun-hmr/runtime")).createBrowserHmrChannel(),
+				moduleImporter: "remix/multiple-import-maps-polyfill",
+			}
+		: undefined;
+
 export const assetServer = createAssetServer({
 	...config.assets,
 	mounts: {
@@ -39,4 +49,5 @@ export const assetServer = createAssetServer({
 	minify: isProduction,
 	fingerprint: isProduction,
 	watch: isDevelopment,
+	...(hmr ? { hmr, scripts: { loaders: [componentHmr()] } } : {}),
 });

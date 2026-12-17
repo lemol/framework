@@ -1,6 +1,7 @@
 {
 	"extends": "../../tsconfig.json",
 	"compilerOptions": {
+		"types": ["bun", "remix/assets/types/hmr"],
 		"lib": ["ESNext", "DOM", "DOM.Iterable"],
 		"jsx": "react-jsx",
 		"jsxImportSource": "remix/component",
@@ -11,6 +12,7 @@
 		"page",
 		"scripts",
 		"test",
+		"hmr.ts",
 		"server.ts",
 		"serve.ts",
 		"report.ts"

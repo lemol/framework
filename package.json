@@ -107,5 +107,8 @@
 		"sql.js": {
 			"optional": true
 		}
+	},
+	"overrides": {
+		"remix": "3.5.0"
 	}
 }

@@ -13,3 +13,7 @@ const server = Bun.serve({
 });
 
 console.log(`Inspector running at http://localhost:${server.port}`);
+
+if (process.env["REMIX_BUN_HMR"] === "1") {
+	(await import("remix/bun-hmr/runtime")).emitServerReady();
+}
