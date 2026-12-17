@@ -13,6 +13,7 @@
 		"scripts",
 		"test",
 		"hmr.ts",
+		"hmr-jsx.ts",
 		"server.ts",
 		"serve.ts",
 		"report.ts"
