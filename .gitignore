@@ -6,3 +6,4 @@ coverage/
 *.sqlite-wal
 .claude/worktrees/
 .wrangler/
+.DS_Store
