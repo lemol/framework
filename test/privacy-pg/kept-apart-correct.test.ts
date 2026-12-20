@@ -128,7 +128,7 @@ const dumpAllTables = Effect.gen(function* () {
 	return { events, snapshots, values };
 });
 
-describe.skipIf(!pgAvailable).each([...pgDrivers])(
+describe.skipIf(!pgAvailable).each(pgDrivers)(
 	"correct a kept-apart subject on Postgres through %s",
 	(driver) => {
 		let pg: PgFixture;

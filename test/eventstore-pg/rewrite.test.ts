@@ -160,7 +160,7 @@ const succeeded = <A, E>(exit: Exit.Exit<A, E>): A => {
 	return exit.value;
 };
 
-describe.skipIf(!pgAvailable).each([...pgDrivers])(
+describe.skipIf(!pgAvailable).each(pgDrivers)(
 	"rewriteEvents on Postgres through %s",
 	(driver) => {
 		let pg: PgFixture;

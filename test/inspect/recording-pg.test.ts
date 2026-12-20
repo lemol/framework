@@ -74,7 +74,7 @@ const model = {
 		state.closed ? "closed" : state.open ? "open" : "new",
 };
 
-describe.skipIf(!pgAvailable).each([...pgDrivers])(
+describe.skipIf(!pgAvailable).each(pgDrivers)(
 	"exportRecording on Postgres through %s",
 	(driver) => {
 		let pg: PgFixture;

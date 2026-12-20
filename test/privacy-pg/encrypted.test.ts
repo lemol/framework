@@ -123,7 +123,7 @@ describe("makePgRepository with protect", () => {
 	});
 });
 
-describe.skipIf(!pgAvailable).each([...pgDrivers])(
+describe.skipIf(!pgAvailable).each(pgDrivers)(
 	"encrypted declared fields on Postgres through %s",
 	(driver) => {
 		let pg: PgFixture;

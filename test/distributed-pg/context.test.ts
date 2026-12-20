@@ -94,7 +94,7 @@ const eventually = <A, E, R>(
 		Effect.timeout("8 seconds"),
 	);
 
-describe.skipIf(!pgAvailable).each([...pgDrivers])(
+describe.skipIf(!pgAvailable).each(pgDrivers)(
 	"a dispatch's context across nodes through %s",
 	(driver) => {
 		let pg: PgFixture;

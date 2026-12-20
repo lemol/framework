@@ -91,7 +91,7 @@ const protectedHealthConfig = {
 const Patients = Context.Service<any>("pg-erasure-access/Patients");
 const Bus = CommandBus<CustomerCommand, never>();
 
-describe.skipIf(!pgAvailable).each([...pgDrivers])(
+describe.skipIf(!pgAvailable).each(pgDrivers)(
 	"pg erasure access on %s",
 	(driver) => {
 		let pg: PgFixture;

@@ -58,7 +58,7 @@ const emailChanged = (id: string, email: string): CustomerEvent => ({
 
 const forgetOptions = { reason: "erasure request", actor: "dpo" };
 
-describe.skipIf(!pgAvailable).each([...pgDrivers])(
+describe.skipIf(!pgAvailable).each(pgDrivers)(
 	"forget a kept-apart subject on Postgres through %s",
 	(driver) => {
 		let pg: PgFixture;

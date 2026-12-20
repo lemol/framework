@@ -15,7 +15,7 @@ import {
 } from "../support/pg";
 import { wrapLayer } from "../support/subject-keys-suite";
 
-describe.skipIf(!pgAvailable).each([...pgDrivers])(
+describe.skipIf(!pgAvailable).each(pgDrivers)(
 	"destroy notifications on Postgres through %s",
 	(driver) => {
 		let pg: PgFixture;

@@ -122,7 +122,7 @@ const Repo = Context.Service<{ readonly built: true }>(
 	"test/layer-privacy-pg/Repo",
 );
 
-describe.skipIf(!pgAvailable).each([...pgDrivers])(
+describe.skipIf(!pgAvailable).each(pgDrivers)(
 	"layerPrivacy on Postgres through %s",
 	(driver) => {
 		let pg: PgFixture;

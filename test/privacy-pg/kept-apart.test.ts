@@ -141,7 +141,7 @@ const directory = () => {
 	return { projection, seen };
 };
 
-describe.skipIf(!pgAvailable).each([...pgDrivers])(
+describe.skipIf(!pgAvailable).each(pgDrivers)(
 	"declared fields kept apart on Postgres through %s",
 	(driver) => {
 		let pg: PgFixture;

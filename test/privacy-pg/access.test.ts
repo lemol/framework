@@ -90,7 +90,7 @@ const emails = defineProjection({
 const clinician = { actor: "dr-7", purpose: "treatment" } as const;
 const clerk = { actor: "clerk-2", purpose: "payment" } as const;
 
-describe.skipIf(!pgAvailable).each([...pgDrivers])(
+describe.skipIf(!pgAvailable).each(pgDrivers)(
 	"reads of protected data on Postgres through %s",
 	(driver) => {
 		let pg: PgFixture;

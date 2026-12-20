@@ -75,7 +75,7 @@ const valueRows = Effect.gen(function* () {
 	`;
 });
 
-describe.skipIf(!pgAvailable).each([...pgDrivers])(
+describe.skipIf(!pgAvailable).each(pgDrivers)(
 	"a message's kept values on Postgres through %s",
 	(driver) => {
 		let pg: PgFixture;

@@ -51,7 +51,7 @@ const context: EventContext = {
 	tenant: "acme",
 };
 
-describe.skipIf(!pgAvailable).each([...pgDrivers])(
+describe.skipIf(!pgAvailable).each(pgDrivers)(
 	"a dispatch's context on Postgres through %s",
 	(driver) => {
 		let pg: PgFixture;

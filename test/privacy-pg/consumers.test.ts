@@ -231,7 +231,7 @@ const runOptions = {
 	pollInterval: "10 millis",
 } as const;
 
-describe.skipIf(!pgAvailable).each([...pgDrivers])(
+describe.skipIf(!pgAvailable).each(pgDrivers)(
 	"consumers under layerPrivacy on Postgres through %s",
 	(driver) => {
 		let pg: PgFixture;

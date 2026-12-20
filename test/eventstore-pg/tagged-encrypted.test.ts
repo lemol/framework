@@ -18,7 +18,7 @@ import {
 	pgDrivers,
 } from "../support/pg";
 import { wrapLayer } from "../support/subject-keys-suite";
-describe.skipIf(!pgAvailable).each([...pgDrivers])(
+describe.skipIf(!pgAvailable).each(pgDrivers)(
 	"protected tagged events on %s",
 	(driver) => {
 		let pg: PgFixture;
