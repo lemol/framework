@@ -65,7 +65,7 @@
 		"test:git-consumer": "bun test test/fixtures/git-consumer.test.ts"
 	},
 	"devDependencies": {
-		"@effect/sql-pg": "4.0.0",
+		"@effect/sql-pg": "4.2.1",
 		"@libsql/client": "0.18.0",
 		"@noble/ciphers": "2.5.0",
 		"@noble/curves": "2.5.0",
@@ -73,18 +73,18 @@
 		"@stylistic/eslint-plugin": "^5.10.0",
 		"@types/bun": "latest",
 		"@types/sql.js": "1.16.1",
-		"effect": "4.0.0",
+		"effect": "4.2.1",
 		"miniflare": "^4.20260730.0",
 		"sql.js": "1.17.0",
 		"typescript": "^5.6.0"
 	},
 	"peerDependencies": {
-		"@effect/sql-pg": "4.0.0",
+		"@effect/sql-pg": "4.2.1",
 		"@libsql/client": "0.18.0",
 		"@noble/ciphers": "2.5.0",
 		"@noble/curves": "2.5.0",
 		"@noble/hashes": "2.5.0",
-		"effect": "4.0.0",
+		"effect": "4.2.1",
 		"sql.js": "1.17.0"
 	},
 	"peerDependenciesMeta": {

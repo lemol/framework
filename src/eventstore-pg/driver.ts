@@ -247,6 +247,9 @@ export const makePgDriverClient = (
 		),
 		compiler,
 		commit,
+		// The name `SqlClient.driver` reports: this module, whichever `PgDriver`
+		// (Bun's, or one the caller brings) runs under it.
+		driver: "@lemol/framework/eventstore-pg",
 		spanAttributes: [["db.system.name", "postgresql"]],
 	});
 

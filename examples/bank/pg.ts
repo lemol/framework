@@ -1,9 +1,11 @@
 /** How the Postgres examples connect, and get a clean schema to work in. */
 import type { ObservabilityOptions } from "@lemol/framework/core";
+import type { PgConnectOptions } from "@lemol/framework/eventstore-pg";
 import { layerPg as layerBunSql } from "@lemol/framework/eventstore-pg/bun-sql";
 import { layerPg as layerEffectPg } from "@lemol/framework/eventstore-pg/effect-pg";
 import { Effect, Layer } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
+import type { SqlError } from "effect/sql/SqlError";
 
 export const databaseUrl =
 	process.env.DATABASE_URL ??
@@ -12,7 +14,11 @@ export const databaseUrl =
 
 // Changing drivers is changing which module `layerPg` comes from: Effect's own
 // client (`@effect/sql-pg`), or the one built into Bun, with nothing to install.
-export const layerPg =
+// Typed as what both provide: a driver's own client is no longer a `SqlClient`
+// subtype (effect 4.1.3), so the two layers do not unify on their own.
+export const layerPg: (
+	options: PgConnectOptions,
+) => Layer.Layer<SqlClient, SqlError> =
 	process.env.PG_DRIVER === "bun" ? layerBunSql : layerEffectPg;
 
 /**
