@@ -9,9 +9,9 @@ and Bun, with one subpath export per module.
   consts; leave a blank line after a multi-line const, between consts and
   a following call, around every `if`, loop, `switch` and `try`, and
   before `return`. An `if` whose body spans lines takes braces; a one-line
-  `if (x) return y` does not. oxlint enforces this (`.oxlintrc.json`,
-  local rules in `lint/style.js`) and `bun fmt` formats (`.oxfmtrc.json`);
-  `bun run fix` applies both.
+  `if (x) return y` does not. `bun lint` enforces this from the
+  oxlint-format `.oxlintrc.json` (local rules in `lint/style.js`), and
+  `bun fmt` formats (`.oxfmtrc.json`); `bun run fix` applies both.
 - **One gate.** `bun run check` runs lint, typecheck, tests and boundaries.
   The typecheck covers `src`, `test` and `examples`.
 - **Effect version.** `effect` is an exact peer dependency. Before

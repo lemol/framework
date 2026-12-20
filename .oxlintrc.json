@@ -1,5 +1,4 @@
 {
-	"$schema": "./node_modules/oxlint/configuration_schema.json",
 	"jsPlugins": ["@stylistic/eslint-plugin", "./lint/style.js"],
 	"ignorePatterns": [
 		".agents/**",
@@ -14,6 +13,8 @@
 	},
 	"rules": {
 		"local/const-groups": "error",
+		"typescript/no-non-null-asserted-nullish-coalescing": "error",
+		"unicorn/no-useless-error-capture-stack-trace": "error",
 		"@stylistic/padding-line-between-statements": [
 			"error",
 			{

@@ -1,4 +1,4 @@
-// Local lint rules for layout the stock oxlint rules cannot express.
+// Local lint rules for layout the built-in lint rules cannot express.
 
 const isFunction = (node) =>
 	node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression";
