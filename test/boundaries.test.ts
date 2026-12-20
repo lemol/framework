@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+// TypeScript 7 ships no in-process compiler API; the 6.0 API parses here.
+import ts from "@typescript/typescript6";
 import { Glob } from "bun";
-import ts from "typescript";
 
 /** Any `@lemol/*` name but this package's own is an edge to another repository. */
 const otherLemolPackage = /@lemol\/(?!framework\b)/;

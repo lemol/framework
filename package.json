@@ -73,10 +73,11 @@
 		"@stylistic/eslint-plugin": "^5.10.0",
 		"@types/bun": "latest",
 		"@types/sql.js": "1.16.1",
+		"@typescript/typescript6": "6.0.2",
 		"effect": "4.2.1",
 		"miniflare": "^4.20260730.0",
 		"sql.js": "1.17.0",
-		"typescript": "^5.6.0"
+		"typescript": "7.1.2"
 	},
 	"peerDependencies": {
 		"@effect/sql-pg": "4.2.1",
