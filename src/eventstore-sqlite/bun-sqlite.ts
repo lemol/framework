@@ -23,14 +23,6 @@ const driverAttempt = <A>(run: () => A): A => {
 	}
 };
 
-/** `@types/bun` 1.3.14 omits `Statement.safeIntegers`, which Bun does implement. */
-interface SafeIntegerStatement {
-	readonly safeIntegers: (enable: boolean) => {
-		readonly all: (...params: ReadonlyArray<unknown>) => ReadonlyArray<unknown>;
-		readonly get: (...params: ReadonlyArray<unknown>) => unknown;
-	};
-}
-
 export function makeBunSqliteDatabase(db: Database): SqliteDatabase {
 	/**
 	 * Money is stored as `bigint` minor units. Without `safeIntegers` the driver
@@ -38,15 +30,18 @@ export function makeBunSqliteDatabase(db: Database): SqliteDatabase {
 	 * `BigInt(...)` conversion runs — the read model would silently undo the
 	 * reason the domain uses `bigint` at all.
 	 */
-	const read = (sql: string) =>
-		(db.prepare(sql) as unknown as SafeIntegerStatement).safeIntegers(true);
+	const read = (sql: string) => db.prepare(sql).safeIntegers(true);
 
 	return {
 		all: (sql: string, ...params: ReadonlyArray<unknown>) => {
-			return driverAttempt(() => read(sql).all(...params));
+			return driverAttempt(() =>
+				read(sql).all(...(params as ReadonlyArray<never>)),
+			);
 		},
 		get: (sql: string, ...params: ReadonlyArray<unknown>) => {
-			return driverAttempt(() => read(sql).get(...params));
+			return driverAttempt(() =>
+				read(sql).get(...(params as ReadonlyArray<never>)),
+			);
 		},
 		run: (sql: string, ...params: ReadonlyArray<unknown>) => {
 			driverAttempt(() =>
@@ -68,17 +63,18 @@ export function makeBunSqliteDatabase(db: Database): SqliteDatabase {
 }
 
 export function makeBunSqliteAsyncDatabase(db: Database): SqliteAsyncDatabase {
-	const read = (sql: string) =>
-		(db.prepare(sql) as unknown as SafeIntegerStatement).safeIntegers(true);
+	const read = (sql: string) => db.prepare(sql).safeIntegers(true);
 
 	return {
 		all: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) =>
-			driverAttempt(() => read(sql).all(...params)) as ReadonlyArray<T>,
+			driverAttempt(() =>
+				read(sql).all(...(params as ReadonlyArray<never>)),
+			) as ReadonlyArray<T>,
 		get: async <T = unknown>(sql: string, ...params: ReadonlyArray<unknown>) =>
 			// `bun:sqlite` answers a missing row with `null`.
-			(driverAttempt(() => read(sql).get(...params)) ?? undefined) as
-				| T
-				| undefined,
+			(driverAttempt(() =>
+				read(sql).get(...(params as ReadonlyArray<never>)),
+			) ?? undefined) as T | undefined,
 		exec: async (sql) => {
 			driverAttempt(() => db.exec(sql));
 		},
